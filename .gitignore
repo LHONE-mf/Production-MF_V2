@@ -1,0 +1,16 @@
+node_modules/
+dist/
+build/
+coverage/
+.gradle/
+.idea/
+*.apk
+*.aab
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.pem
+*.key
+.DS_Store
