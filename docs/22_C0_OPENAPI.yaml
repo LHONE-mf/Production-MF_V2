@@ -1,0 +1,4540 @@
+openapi: 3.1.0
+info:
+  title: Production MF V2 — контракт C0
+  version: 1.0.0-c0
+  description: Единый REST для Android и веба. Контракт проектный. Для защищённых Android-запросов сервер проверяет одобренное
+    устройство. Для веб-изменений сервер проверяет Origin и CSRF-токен. Все идемпотентные команды связывают ключ со средой,
+    автором, операцией и каноническим телом; повтор равного тела возвращает результат, другой хеш конфликтует. Сигналы
+    WebSocket сообщают о новых данных, подтверждение приходит по REST.
+servers:
+- url: /api/v1
+security:
+- bearerSession: []
+- webSession: []
+paths:
+  /auth/login:
+    post:
+      operationId: login
+      tags:
+      - auth
+      description: Личный онлайн-вход. Android указывает одобренное устройство и подписывает challenge, веб начинает
+        защищённую cookie-сессию.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResult'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Login'
+      security: []
+  /auth/password:
+    post:
+      operationId: changePassword
+      tags:
+      - auth
+      description: Сотрудник меняет собственный пароль, включая обязательную смену временного. Временная сессия имеет
+        только это право.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResult'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                newPassword:
+                  type: string
+                  format: password
+                  writeOnly: true
+              required:
+              - newPassword
+      parameters:
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+  /auth/logout:
+    post:
+      operationId: logout
+      tags:
+      - auth
+      description: Отзывает текущую сессию. Локальные оригиналы и очереди сохраняются.
+      responses:
+        '204':
+          description: Успешный ответ
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+  /auth/offline-permit:
+    post:
+      operationId: refreshPermit
+      tags:
+      - auth
+      description: Выдаёт подписанный допуск только персонально подтверждённому сотруднику на одобренном Android; permitId
+        служит anchorId, срок не более 24 ч.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Permit'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+  /devices:
+    post:
+      operationId: registerDevice
+      tags:
+      - devices
+      description: Создаёт pending-кандидат; не даёт доступ к данным. Повтор того же ID возвращает состояние.
+      responses:
+        '201':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Device'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                deviceId:
+                  type: string
+                  format: uuid
+                publicKey:
+                  type: string
+                  minLength: 1
+              required:
+              - deviceId
+              - publicKey
+      security: []
+  /devices/{deviceId}/challenge:
+    post:
+      operationId: deviceChallenge
+      tags:
+      - devices
+      description: Выдаёт одноразовый nonce для доказательства владения ключом; отказ не раскрывает данные сотрудников.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  challengeId:
+                    type: string
+                    format: uuid
+                  nonce:
+                    type: string
+                    minLength: 1
+                required:
+                - challengeId
+                - nonce
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: deviceId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      security: []
+  /devices/{deviceId}/decision:
+    post:
+      operationId: decideDevice
+      tags:
+      - devices
+      description: Только начальник организации может одобрить, повторно одобрить или отозвать устройство. Отзыв прекращает
+        доступ и аудируется.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Device'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: deviceId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum:
+                  - approved
+                  - revoked
+                reason:
+                  type: string
+                  minLength: 1
+              required:
+              - status
+              - reason
+  /employees:
+    get:
+      operationId: listEmployees
+      tags:
+      - employees
+      description: Разрешённым пользователям и одобренным Android — только имена, роли и участки.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Employee'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+    post:
+      operationId: createEmployee
+      tags:
+      - employees
+      description: Начальник создаёт сотрудника с одной ролью и временным паролем.
+      responses:
+        '201':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Employee'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmployeeCreate'
+  /employees/{employeeId}:
+    patch:
+      operationId: updateEmployee
+      tags:
+      - employees
+      description: Только начальник меняет роль, участки или блокировку. Сервер отзывает сессии при блокировке.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Employee'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: employeeId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmployeeUpdate'
+  /employees/{employeeId}/password-reset:
+    post:
+      operationId: resetPassword
+      tags:
+      - employees
+      description: Только начальник. Отзывает все сессии и требует смены выданного временного пароля.
+      responses:
+        '204':
+          description: Успешный ответ
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: employeeId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                temporaryPassword:
+                  type: string
+                  format: password
+                  writeOnly: true
+              required:
+              - temporaryPassword
+  /production-orders:
+    get:
+      operationId: listOrders
+      tags:
+      - production-orders
+      description: Подтверждённые ПЗ действующей области доступа, без личных черновиков.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: workshopId
+        in: query
+        schema:
+          type: string
+          format: uuid
+    post:
+      operationId: submitOrder
+      tags:
+      - production-orders
+      description: 'Начальник отправляет полноценное ПЗ. Источник: опубликованная неотозванная карта, экспериментальные
+        требования или план прежнего ПЗ без фактов.'
+      responses:
+        '201':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                orderId:
+                  type: string
+                  format: uuid
+                source:
+                  type: string
+                  enum:
+                  - card
+                  - experimental
+                  - copy
+                sourceId:
+                  type: string
+                  format: uuid
+                draftId:
+                  type: string
+                  format: uuid
+                requirements:
+                  type: object
+                  properties: {}
+                plannedResult:
+                  type: object
+                  properties: {}
+                proposedItems:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      itemId:
+                        type: string
+                        format: uuid
+                      name:
+                        type: string
+                        minLength: 1
+                      sku:
+                        type: string
+                        minLength: 1
+                      kind:
+                        type: string
+                        enum:
+                        - raw
+                        - material
+                        - intermediate
+                        - finished
+                      unit:
+                        type: string
+                        minLength: 1
+                    required:
+                    - itemId
+                    - name
+                    - kind
+                    - unit
+              required:
+              - orderId
+              - source
+              - requirements
+              - plannedResult
+              allOf:
+              - if:
+                  properties:
+                    source:
+                      enum:
+                      - card
+                      - copy
+                then:
+                  required:
+                  - sourceId
+  /production-orders/drafts/{draftId}:
+    put:
+      operationId: saveDraft
+      tags:
+      - production-orders
+      description: Начальник сохраняет приватную копию неполного черновика; сверяется исходная ревизия. Разногласие не
+        стирает ни одной копии.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Draft'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: draftId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                baseRevision:
+                  type: integer
+                  minimum: 0
+                spec:
+                  type: object
+                  properties: {}
+              required:
+              - baseRevision
+              - spec
+    get:
+      operationId: restoreDraft
+      tags:
+      - production-orders
+      description: Явное ручное восстановление ранее сохранённого черновика его автором после личного онлайн-входа на
+        одобренном Android.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Draft'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: draftId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+  /production-orders/{orderId}/versions:
+    post:
+      operationId: reviseOrder
+      tags:
+      - production-orders
+      description: Начальник/технолог сохраняет требования. При устаревшей baseVersionId сохраняется предложение, 409
+        version_stale с proposalId и currentVersionId.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: orderId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocumentEdit'
+  /production-orders/{orderId}/decision:
+    post:
+      operationId: decideOrder
+      tags:
+      - production-orders
+      description: Технолог утверждает обычным путём, начальник может форсировать или завершить с учётом факта и недовыпуска.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: orderId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                baseVersionId:
+                  type: string
+                  format: uuid
+                action:
+                  type: string
+                  enum:
+                  - approve
+                  - force_approve
+                  - complete
+                reason:
+                  type: string
+                  minLength: 1
+              required:
+              - baseVersionId
+              - action
+              - reason
+  /production-orders/tech-cards/{cardId}/versions:
+    post:
+      operationId: reviseTechCard
+      tags:
+      - production-orders
+      description: Начальник/технолог создаёт черновик версии карты/рецептуры. Устаревшая база сохраняется как предложение.
+        baseVersionId отсутствует только для первой версии.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  versionId:
+                    type: string
+                    format: uuid
+                  status:
+                    type: string
+                    enum:
+                    - draft
+                required:
+                - versionId
+                - status
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: cardId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                baseVersionId:
+                  type: string
+                  format: uuid
+                reason:
+                  type: string
+                  minLength: 1
+                requirements:
+                  type: object
+                  properties: {}
+              required:
+              - reason
+              - requirements
+  /production-orders/tech-cards/{cardId}/versions/{versionId}/decision:
+    post:
+      operationId: decideTechCard
+      tags:
+      - production-orders
+      description: Начальник/технолог публикует или отзывает с обоснованием критичности. Для затронутых действующих ПЗ
+        оформляется явное решение.
+      responses:
+        '204':
+          description: Успешный ответ
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: cardId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: versionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                action:
+                  type: string
+                  enum:
+                  - publish
+                  - withdraw
+                severity:
+                  type: string
+                  enum:
+                  - critical
+                  - noncritical
+                reason:
+                  type: string
+                  minLength: 1
+              required:
+              - action
+              - reason
+  /operations:
+    get:
+      operationId: listOperations
+      tags:
+      - operations
+      description: Оператор видит статусы участка и подробности лишь разрешённых назначений. Мастер ограничен своим участком.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Operation'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: orderId
+        in: query
+        schema:
+          type: string
+          format: uuid
+      - name: workshopId
+        in: query
+        schema:
+          type: string
+          format: uuid
+  /operations/{operationId}/assignment:
+    post:
+      operationId: assignOperation
+      tags:
+      - operations
+      description: Начальник или мастер своего участка меняет личное или бригадное назначение; действующие назначения
+        только после commit.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                employeeId:
+                  type: string
+                  format: uuid
+                crewId:
+                  type: string
+                  format: uuid
+                responsibleId:
+                  type: string
+                  format: uuid
+                reason:
+                  type: string
+                  minLength: 1
+              required:
+              - reason
+              oneOf:
+              - required:
+                - employeeId
+              - required:
+                - crewId
+  /operations/{operationId}/critical-start:
+    post:
+      operationId: criticalStart
+      tags:
+      - operations
+      description: Свежая онлайн-проверка исполнителя, версии, зависимостей, качества и всей потребности с атомарным
+        резервом. Повтор возвращает ранее выданный результат, не выдаёт новый старт.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StartResult'
+              example:
+                startAuthorizationId: 00000000-0000-4000-8000-000000000008
+                operationId: 00000000-0000-4000-8000-000000000007
+                versionId: 00000000-0000-4000-8000-000000000003
+                authorizedQuantity: '4'
+                unit: kg
+                reservationIds:
+                - 00000000-0000-4000-8000-000000000009
+                authorizedAt: '2026-11-23T10:00:00Z'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartRequest'
+            example:
+              versionId: 00000000-0000-4000-8000-000000000003
+              requestedQuantity: '4'
+              unit: kg
+  /inventory:
+    get:
+      operationId: listInventory
+      tags:
+      - inventory
+      description: Подтверждённые остатки по области доступа, физическое количество отдельно от резерва и доступного.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Position'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: lotId
+        in: query
+        schema:
+          type: string
+          format: uuid
+      - name: locationId
+        in: query
+        schema:
+          type: string
+          format: uuid
+  /inventory/lots/{lotId}/genealogy:
+    get:
+      operationId: lotGenealogy
+      tags:
+      - inventory
+      description: Разрешённые рёбра происхождения в обе стороны, без выдачи закрытых данных.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    sourceLotId:
+                      type: string
+                      format: uuid
+                    resultLotId:
+                      type: string
+                      format: uuid
+                    operationId:
+                      type: string
+                      format: uuid
+                    usedQuantity:
+                      type: string
+                      pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+                  required:
+                  - sourceLotId
+                  - resultLotId
+                  - operationId
+                  - usedQuantity
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: lotId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: direction
+        in: query
+        schema:
+          type: string
+          enum:
+          - upstream
+          - downstream
+  /reservations:
+    get:
+      operationId: listReservations
+      tags:
+      - reservations
+      description: Только серверные резервы доступных операций; окно времени их не отменяет. Резерв создаёт критический
+        старт, сверку/освобождение регистрируют отдельными событиями.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Reservation'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: operationId
+        in: query
+        schema:
+          type: string
+          format: uuid
+  /transfers/{transferId}:
+    get:
+      operationId: readTransfer
+      tags:
+      - transfers
+      description: Подтверждённая отправка и отдельные приёмки в доступной области. Отправка не даёт доступности у получателя.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: transferId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+  /transfers:
+    get:
+      operationId: findTransfer
+      tags:
+      - transfers
+      description: Поиск подтверждённой передачи по читаемому номеру в разрешённой области. Офлайн приёмка связывается
+        по UUID из QR или разрешаемого читаемого номера.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Transfer'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: number
+        in: query
+        schema:
+          type: string
+          minLength: 1
+        required: true
+  /quality/lots/{lotId}:
+    get:
+      operationId: readLotQuality
+      tags:
+      - quality
+      description: Читающий получает применимые ограничения; детали ОТК только в рамках полномочий. Факты проверок и
+        решения передаются через sync/events.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LotQuality'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: lotId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+  /sync/events:
+    post:
+      operationId: pushEvent
+      tags:
+      - sync
+      description: Создаёт долговечный оригинал. same eventId + same content возвращает текущее решение; изменённый оригинал
+        сохраняется как конфликт 409. Проверка physicalActionId препятствует второму учётному эффекту. Предыдущий автор
+        обслуживается ограниченным каналом устройства; ручное рассмотрение A6.8/A6.10.
+      responses:
+        '202':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReceiptStatus'
+              example:
+                eventId: 00000000-0000-4000-8000-000000000011
+                deliveryStatus: received
+                processingStatus: waiting_dependency
+                revision: 2
+                receivedAt: '2026-11-23T10:16:00Z'
+                reasonCode: dependency_missing
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '426':
+          $ref: '#/components/responses/E426'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+        '200':
+          description: Квитанция ранее принятого оригинала или завершённого применения
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReceiptStatus'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Event'
+            example:
+              envelopeVersion: 1
+              eventId: 00000000-0000-4000-8000-000000000011
+              type: receipt
+              physicalActionId: 00000000-0000-4000-8000-000000000012
+              authorId: 00000000-0000-4000-8000-000000000013
+              deviceId: 00000000-0000-4000-8000-000000000014
+              occurredAt: '2026-11-23T10:15:00Z'
+              dependencies: []
+              files: []
+              deviceSignature: synthetic-signature
+              offlineProof:
+                signedPermit: synthetic-permit
+                anchorId: 00000000-0000-4000-8000-000000000015
+                elapsedMillis: 900000
+                bootMarker: synthetic-boot
+              payload:
+                transferId: 00000000-0000-4000-8000-000000000016
+                destinationId: 00000000-0000-4000-8000-000000000017
+                quantity: '2'
+                damagedQuantity: '0.2'
+      security:
+      - bearerSession: []
+      - webSession: []
+      - deviceDelivery: []
+      parameters:
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+  /sync/events/{eventId}:
+    get:
+      operationId: readEventStatus
+      tags:
+      - sync
+      description: Автор или уполномоченный по объекту. Ограниченный канал устройства — только квитанция передачи доказанного
+        оригинала.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReceiptStatus'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: eventId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      security:
+      - bearerSession: []
+      - webSession: []
+      - deviceDelivery: []
+  /sync/critical:
+    get:
+      operationId: pullCritical
+      tags:
+      - sync
+      description: Подтверждённый поток. Клиент применяет полный пакет атомарно с курсором; 409 snapshot_required при
+        смене эпохи, области или отсутствии истории.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangePackage'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: cursor
+        in: query
+        schema:
+          type: string
+          minLength: 1
+  /sync/regular:
+    get:
+      operationId: pullRegular
+      tags:
+      - sync
+      description: Подтверждённый поток. Клиент применяет полный пакет атомарно с курсором; 409 snapshot_required при
+        смене эпохи, области или отсутствии истории.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangePackage'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: cursor
+        in: query
+        schema:
+          type: string
+          minLength: 1
+  /sync/snapshot:
+    get:
+      operationId: pullSnapshot
+      tags:
+      - sync
+      description: Разрешённая копия фиксированной серверной границы. Проверяется целиком до переключения проекций, outbox
+        не заменяется.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  critical:
+                    $ref: '#/components/schemas/ChangePackage'
+                  regular:
+                    $ref: '#/components/schemas/ChangePackage'
+                required:
+                - critical
+                - regular
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /sync/ack:
+    post:
+      operationId: ackCursor
+      tags:
+      - sync
+      description: После локального commit клиент подтверждает курсор своей пары устройство/сотрудник. Повтор не сдвигает
+        курсор назад.
+      responses:
+        '204':
+          description: Успешный ответ
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                stream:
+                  type: string
+                  enum:
+                  - critical
+                  - regular
+                cursor:
+                  type: string
+                  minLength: 1
+              required:
+              - stream
+              - cursor
+      parameters:
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+  /sync/compatibility:
+    get:
+      operationId: compatibility
+      tags:
+      - sync
+      description: Проверка версии клиента и конверта. 426 означает отложить обмен, сохранив данные.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  envelopeVersions:
+                    type: array
+                    items:
+                      type: integer
+                      minimum: 1
+                  environment:
+                    type: string
+                    enum:
+                    - test
+                    - production
+                required:
+                - envelopeVersions
+                - environment
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '426':
+          $ref: '#/components/responses/E426'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: clientVersion
+        in: query
+        schema:
+          type: string
+          minLength: 1
+  /sync/private-backups/{backupId}:
+    put:
+      operationId: stagePrivateBackup
+      tags:
+      - sync
+      description: Защищённая копия собственного манифеста, очереди и оригиналов A7.3. Манифест фиксируется до загрузки
+        файлов. Состояние pending_files допускает дозагрузку через uploads. Повтор manifest PUT возвращает verified после
+        проверки всех оригиналов, без производственного применения.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupStatus'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: backupId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sourceDeviceId:
+                  type: string
+                  format: uuid
+                events:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/Event'
+                fileIds:
+                  type: array
+                  items:
+                    type: string
+                    format: uuid
+                queue:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      eventId:
+                        type: string
+                        format: uuid
+                      state:
+                        type: string
+                        minLength: 1
+                    required:
+                    - eventId
+                    - state
+                manifestSha256:
+                  type: string
+                  pattern: ^[a-f0-9]{64}$
+              required:
+              - sourceDeviceId
+              - events
+              - fileIds
+              - queue
+              - manifestSha256
+    get:
+      operationId: restorePrivateBackup
+      tags:
+      - sync
+      description: Личный онлайн-вход на одобренном устройстве; только владелец копии. Восстанавливает проверенные оригиналы
+        и очередь для обычной проверки; pending_files не выдаётся за полную копию.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Event'
+                  files:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/FileReference'
+                  queue:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        eventId:
+                          type: string
+                          format: uuid
+                        state:
+                          type: string
+                          minLength: 1
+                      required:
+                      - eventId
+                      - state
+                  manifestSha256:
+                    type: string
+                    pattern: ^[a-f0-9]{64}$
+                required:
+                - events
+                - files
+                - queue
+                - manifestSha256
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: backupId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+  /files/uploads:
+    post:
+      operationId: openUpload
+      tags:
+      - files
+      description: Начать или возобновить загрузку стабильного fileId. Права по связи с ранее сохранённым исходным событием
+        или приватным манифестом резервной копии; лимит ресурсов возвращает явный отказ.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileStatus'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+        '507':
+          $ref: '#/components/responses/E507'
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - $ref: '#/components/schemas/FileReference'
+              - type: object
+                properties:
+                  sourceEventId:
+                    type: string
+                    format: uuid
+                  sourceBackupId:
+                    type: string
+                    format: uuid
+                oneOf:
+                - required:
+                  - sourceEventId
+                - required:
+                  - sourceBackupId
+      security:
+      - bearerSession: []
+      - webSession: []
+      - deviceDelivery: []
+  /files/uploads/{uploadId}:
+    get:
+      operationId: getUpload
+      tags:
+      - files
+      description: Квитанции подтверждённых частей и полного оригинала. Только автор/разрешённый доставщик.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileStatus'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: uploadId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      security:
+      - bearerSession: []
+      - webSession: []
+      - deviceDelivery: []
+  /files/uploads/{uploadId}/parts/{index}:
+    put:
+      operationId: uploadPart
+      tags:
+      - files
+      description: Часть по стабильному индексу, длине и SHA-256; равный повтор возвращает тот же подтверждённый индекс.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileStatus'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '422':
+          $ref: '#/components/responses/E422'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+        '507':
+          $ref: '#/components/responses/E507'
+      parameters:
+      - name: uploadId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: index
+        in: path
+        required: true
+        schema:
+          type: integer
+          minimum: 0
+      - name: Content-Length
+        in: header
+        required: true
+        schema:
+          type: integer
+          minimum: 1
+      - name: X-Part-Sha256
+        in: header
+        required: true
+        schema:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      security:
+      - bearerSession: []
+      - webSession: []
+      - deviceDelivery: []
+  /files/uploads/{uploadId}/complete:
+    post:
+      operationId: completeUpload
+      tags:
+      - files
+      description: Проверяет все части, непрерывность, размер и SHA-256 целого. verified только после долговечного размещения
+        оригинала.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileStatus'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '422':
+          $ref: '#/components/responses/E422'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+        '507':
+          $ref: '#/components/responses/E507'
+      parameters:
+      - name: uploadId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      security:
+      - bearerSession: []
+      - webSession: []
+      - deviceDelivery: []
+  /files/{fileId}:
+    get:
+      operationId: readFileMetadata
+      tags:
+      - files
+      description: Доступ к метаданным по области; backupId возвращается только после подтверждённого включения полного
+        оригинала в резервную копию.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reference:
+                    $ref: '#/components/schemas/FileReference'
+                  verified:
+                    type: boolean
+                  backupId:
+                    type: string
+                    format: uuid
+                required:
+                - reference
+                - verified
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: fileId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+  /files/{fileId}/content:
+    get:
+      operationId: readFile
+      tags:
+      - files
+      description: Выдача целого подтверждённого оригинала по запросу уполномоченного сотрудника, без публичного URL.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: fileId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+  /devices/{deviceId}/delivery-session:
+    post:
+      operationId: openDeliverySession
+      tags:
+      - devices
+      description: Доказательство владения ключом одобренного устройства по одноразовому challenge. Узкая сессия принимает
+        ранее подписанные оригиналы и нужные им файлы, без логина от имени автора и без чтения общих данных.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deliveryToken:
+                    type: string
+                    minLength: 1
+                  expiresAt:
+                    type: string
+                    format: date-time
+                required:
+                - deliveryToken
+                - expiresAt
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: deviceId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                challengeId:
+                  type: string
+                  format: uuid
+                deviceSignature:
+                  type: string
+                  minLength: 1
+              required:
+              - challengeId
+              - deviceSignature
+      security: []
+  /production-orders/tech-cards:
+    post:
+      operationId: createTechCard
+      tags:
+      - production-orders
+      description: Начальник или технолог создаёт карту с первой черновой версией.
+      responses:
+        '201':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  cardId:
+                    type: string
+                    format: uuid
+                  versionId:
+                    type: string
+                    format: uuid
+                required:
+                - cardId
+                - versionId
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                cardId:
+                  type: string
+                  format: uuid
+                code:
+                  type: string
+                  minLength: 1
+                requirements:
+                  type: object
+                  properties: {}
+                reason:
+                  type: string
+                  minLength: 1
+              required:
+              - cardId
+              - code
+              - requirements
+              - reason
+  /production-orders/{orderId}/route-proposal:
+    get:
+      operationId: proposeRoute
+      tags:
+      - production-orders
+      description: До резерва предлагает подходящие полуфабрикаты и стадии по версии требований; начальник подтверждает
+        выбор. Для личного черновика расчёт выполняется по его авторизованному контексту отдельно от ПЗ.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  suitablePositionIds:
+                    type: array
+                    items:
+                      type: string
+                      format: uuid
+                  stages:
+                    type: array
+                    items:
+                      type: string
+                      minLength: 1
+                required:
+                - suitablePositionIds
+                - stages
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: orderId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+  /production-orders/drafts/{draftId}/route-proposal:
+    post:
+      operationId: proposeDraftRoute
+      tags:
+      - production-orders
+      description: Начальник получает предложение по своему неполному черновику, когда заполнены применимые параметры.
+        Резерв не создаётся.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  suitablePositionIds:
+                    type: array
+                    items:
+                      type: string
+                      format: uuid
+                  stages:
+                    type: array
+                    items:
+                      type: string
+                      minLength: 1
+                required:
+                - suitablePositionIds
+                - stages
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: draftId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+  /production-orders/{orderId}/route:
+    put:
+      operationId: confirmRoute
+      tags:
+      - production-orders
+      description: Начальник подтверждает маршрут с выбранными полуфабрикатами; сервер проверяет версию, совместимость
+        и DAG.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: orderId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                baseVersionId:
+                  type: string
+                  format: uuid
+                operations:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      operationId:
+                        type: string
+                        format: uuid
+                      workshopId:
+                        type: string
+                        format: uuid
+                      stage:
+                        type: string
+                        minLength: 1
+                      predecessorIds:
+                        type: array
+                        items:
+                          type: string
+                          format: uuid
+                    required:
+                    - operationId
+                    - workshopId
+                    - stage
+                    - predecessorIds
+                selectedInputs:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      positionId:
+                        type: string
+                        format: uuid
+                      quantity:
+                        type: string
+                        pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+                    required:
+                    - positionId
+                    - quantity
+              required:
+              - baseVersionId
+              - operations
+              - selectedInputs
+  /operations/{operationId}/additional-mix:
+    post:
+      operationId: addMix
+      tags:
+      - operations
+      description: Начальник или мастер участка добавляет замес в утверждённый ПЗ в рамках неизменных требований без
+        переутверждения.
+      responses:
+        '201':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                newOperationId:
+                  type: string
+                  format: uuid
+                versionId:
+                  type: string
+                  format: uuid
+                plannedQuantity:
+                  type: string
+                  pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+                unit:
+                  type: string
+                  minLength: 1
+              required:
+              - newOperationId
+              - versionId
+              - plannedQuantity
+              - unit
+  /operations/{operationId}/queue:
+    patch:
+      operationId: reorderOperation
+      tags:
+      - operations
+      description: Начальник или мастер своего участка меняет порядок, не затрагивая технологические зависимости.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                queueRank:
+                  type: integer
+                  minimum: 0
+                reason:
+                  type: string
+                  minLength: 1
+              required:
+              - queueRank
+              - reason
+  /operations/{operationId}/requirements-transition:
+    post:
+      operationId: transitionRequirements
+      tags:
+      - operations
+      description: Начальник/технолог выбирает действие по новой или отозванной версии. Сервер блокирует новые затронутые
+        циклы до решения, при критическом отзыве выполняет безопасную остановку и изоляцию. Применение новых требований
+        в активной операции требует личного ACK назначенного оператора.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Operation'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                baseVersionId:
+                  type: string
+                  format: uuid
+                nextVersionId:
+                  type: string
+                  format: uuid
+                action:
+                  type: string
+                  enum:
+                  - continue_cycle
+                  - stop
+                  - revise
+                reason:
+                  type: string
+                  minLength: 1
+                completedPart:
+                  type: object
+                  properties: {}
+              required:
+              - baseVersionId
+              - action
+              - reason
+  /inventory/search:
+    get:
+      operationId: searchProduction
+      tags:
+      - inventory
+      description: Единый поиск разрешённых ПЗ, операций, партий/упаковок по QR и читаемому номеру.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id:
+                      type: string
+                      format: uuid
+                    kind:
+                      type: string
+                      enum:
+                      - order
+                      - operation
+                      - lot
+                      - handling_unit
+                      - transfer
+                    number:
+                      type: string
+                      minLength: 1
+                  required:
+                  - id
+                  - kind
+                  - number
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: q
+        in: query
+        schema:
+          type: string
+          minLength: 1
+        required: true
+  /production-orders/daily-summary:
+    get:
+      operationId: dailySummary
+      tags:
+      - production-orders
+      description: Автоматическая сменная/дневная сводка в пределах разрешённой области, с выгрузкой Excel. Границы производственного
+        дня определяются настройкой производства.
+      responses:
+        '200':
+          description: Представление сводки
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  asOf:
+                    type: string
+                    format: date-time
+                  entries:
+                    type: array
+                    items:
+                      type: object
+                      properties: {}
+                required:
+                - asOf
+                - entries
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: date
+        in: query
+        schema:
+          type: string
+          format: date
+        required: true
+  /quality/lots/{lotId}/passport:
+    get:
+      operationId: qualityPassport
+      tags:
+      - quality
+      description: Просмотр, PDF и печать уполномоченным после положительного итогового ОТК. Данные выводятся из подтверждённых
+        результатов и происхождения.
+      responses:
+        '200':
+          description: Паспорт качества
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: lotId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+components:
+  securitySchemes:
+    bearerSession:
+      type: http
+      scheme: bearer
+      description: Личная отзываемая Android-сессия, связанная с одобренным устройством.
+    webSession:
+      type: apiKey
+      in: cookie
+      name: mf_session
+      description: Защищённая личная веб-сессия; X-CSRF-Token для изменений.
+    deviceDelivery:
+      type: http
+      scheme: bearer
+      description: Узкий серверный токен для ранее созданной очереди с доказательством одобренного устройства. Без чтения
+        производственного состояния.
+  responses:
+    E400:
+      description: Неверная форма запроса
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    E401:
+      description: Требуется личная сессия или доказательство устройства
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    E403:
+      description: Запрещено текущей ролью, областью или состоянием доступа
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    E404:
+      description: Объект не существует в области доступа
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    E409:
+      description: Конфликт версий/идемпотентности, учёта или курсора
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          examples:
+            stale:
+              value:
+                code: version_stale
+                message: Базовая версия устарела, предложение сохранено
+                proposalId: 00000000-0000-4000-8000-000000000021
+                currentVersionId: 00000000-0000-4000-8000-000000000022
+            stock:
+              value:
+                code: insufficient_quantity
+                message: Недостаточно доступного количества
+    E422:
+      description: Контрольная сумма или комплектность файла не прошла проверку
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    E426:
+      description: Версия клиента или конверта не поддерживается
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    E429:
+      description: Временное ограничение частоты, допускается повтор
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    E503:
+      description: Сервис временно недоступен, включая окно обслуживания
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    E507:
+      description: Недостаточно ресурсов для полного сохранения
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    ErrorCode:
+      type: string
+      enum:
+      - invalid_request
+      - authentication_required
+      - permission_denied
+      - device_not_approved
+      - account_blocked
+      - password_change_required
+      - version_stale
+      - insufficient_quantity
+      - quality_restricted
+      - dependency_missing
+      - file_required
+      - checksum_mismatch
+      - idempotency_mismatch
+      - physical_action_conflict
+      - invalid_offline_proof
+      - quantity_exceeds_authorization
+      - snapshot_required
+      - incompatible_version
+      - not_found
+      - storage_unavailable
+      - maintenance
+      - rate_limited
+    Error:
+      type: object
+      properties:
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        message:
+          type: string
+          minLength: 1
+        currentVersionId:
+          type: string
+          format: uuid
+        proposalId:
+          type: string
+          format: uuid
+        conflictId:
+          type: string
+          format: uuid
+      required:
+      - code
+      - message
+    Employee:
+      type: object
+      properties:
+        employeeId:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+        role:
+          type: string
+          enum:
+          - chief
+          - technologist
+          - supervisor
+          - operator
+          - warehouse
+          - qa
+        workshopIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+      required:
+      - employeeId
+      - name
+      - role
+      - workshopIds
+    EmployeeCreate:
+      type: object
+      properties:
+        login:
+          type: string
+          minLength: 1
+        name:
+          type: string
+          minLength: 1
+        temporaryPassword:
+          type: string
+          format: password
+          writeOnly: true
+        role:
+          type: string
+          enum:
+          - chief
+          - technologist
+          - supervisor
+          - operator
+          - warehouse
+          - qa
+        workshopIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+      required:
+      - login
+      - name
+      - temporaryPassword
+      - role
+      - workshopIds
+    EmployeeUpdate:
+      type: object
+      properties:
+        role:
+          type: string
+          enum:
+          - chief
+          - technologist
+          - supervisor
+          - operator
+          - warehouse
+          - qa
+        workshopIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+        blocked:
+          type: boolean
+      minProperties: 1
+      additionalProperties: false
+    Device:
+      type: object
+      properties:
+        deviceId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+          - pending
+          - approved
+          - revoked
+        approvalEpoch:
+          type: integer
+          minimum: 0
+      required:
+      - deviceId
+      - status
+      - approvalEpoch
+    Login:
+      type: object
+      properties:
+        login:
+          type: string
+          minLength: 1
+        password:
+          type: string
+          format: password
+          writeOnly: true
+        deviceId:
+          type: string
+          format: uuid
+        challengeId:
+          type: string
+          format: uuid
+        deviceSignature:
+          type: string
+          minLength: 1
+      required:
+      - login
+      - password
+      dependentRequired:
+        deviceId:
+        - challengeId
+        - deviceSignature
+        challengeId:
+        - deviceId
+        deviceSignature:
+        - deviceId
+    LoginResult:
+      type: object
+      properties:
+        status:
+          type: string
+          enum:
+          - active
+          - password_change_required
+        sessionToken:
+          type: string
+          minLength: 1
+        serverTime:
+          type: string
+          format: date-time
+      required:
+      - status
+      - serverTime
+      description: Токен в теле для Android. Веб-сессия — cookie. Временная сессия даёт только смену пароля.
+    Permit:
+      type: object
+      properties:
+        permitId:
+          type: string
+          format: uuid
+        authorId:
+          type: string
+          format: uuid
+        deviceId:
+          type: string
+          format: uuid
+        environment:
+          type: string
+          enum:
+          - test
+          - production
+        approvalEpoch:
+          type: integer
+          minimum: 0
+        scopeRevision:
+          type: integer
+          minimum: 0
+        issuedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+        signedPermit:
+          type: string
+          minLength: 1
+      required:
+      - permitId
+      - authorId
+      - deviceId
+      - environment
+      - approvalEpoch
+      - scopeRevision
+      - issuedAt
+      - expiresAt
+      - signedPermit
+    OfflineProof:
+      type: object
+      properties:
+        signedPermit:
+          type: string
+          minLength: 1
+        anchorId:
+          type: string
+          format: uuid
+        elapsedMillis:
+          type: integer
+          minimum: 0
+        bootMarker:
+          type: string
+          minLength: 1
+      required:
+      - signedPermit
+      - anchorId
+      - elapsedMillis
+      - bootMarker
+    FileReference:
+      type: object
+      properties:
+        fileId:
+          type: string
+          format: uuid
+        sizeBytes:
+          type: integer
+          minimum: 0
+        sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        mediaType:
+          type: string
+          minLength: 1
+        required:
+          type: boolean
+      required:
+      - fileId
+      - sizeBytes
+      - sha256
+      - mediaType
+      - required
+    Order:
+      type: object
+      properties:
+        orderId:
+          type: string
+          format: uuid
+        number:
+          type: string
+          minLength: 1
+        baseVersionId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+          - submitted
+          - approved
+          - active
+          - completed
+        priority:
+          type: integer
+        plannedResult:
+          type: object
+          properties: {}
+      required:
+      - orderId
+      - number
+      - baseVersionId
+      - status
+      - priority
+      - plannedResult
+    Draft:
+      type: object
+      properties:
+        draftId:
+          type: string
+          format: uuid
+        revision:
+          type: integer
+          minimum: 1
+        spec:
+          type: object
+          properties: {}
+      required:
+      - draftId
+      - revision
+      - spec
+    DocumentEdit:
+      type: object
+      properties:
+        baseVersionId:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          minLength: 1
+        requirements:
+          type: object
+          properties: {}
+        plannedResult:
+          type: object
+          properties: {}
+      required:
+      - baseVersionId
+      - reason
+      - requirements
+    Operation:
+      type: object
+      properties:
+        operationId:
+          type: string
+          format: uuid
+        orderId:
+          type: string
+          format: uuid
+        workshopId:
+          type: string
+          format: uuid
+        stage:
+          type: string
+          minLength: 1
+        status:
+          type: string
+          enum:
+          - planned
+          - active
+          - stopped
+          - closed
+        versionId:
+          type: string
+          format: uuid
+        critical:
+          type: boolean
+        predecessorIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+        requirements:
+          type: object
+          properties: {}
+      required:
+      - operationId
+      - orderId
+      - workshopId
+      - stage
+      - status
+      description: 'Без широкой видимости: только назначенному исполнителю и уполномоченным возвращаются требования и
+        связанные детали.'
+    StartRequest:
+      type: object
+      properties:
+        versionId:
+          type: string
+          format: uuid
+        requestedQuantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        unit:
+          type: string
+          minLength: 1
+      required:
+      - versionId
+      - requestedQuantity
+      - unit
+    StartResult:
+      type: object
+      properties:
+        startAuthorizationId:
+          type: string
+          format: uuid
+        operationId:
+          type: string
+          format: uuid
+        versionId:
+          type: string
+          format: uuid
+        authorizedQuantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        unit:
+          type: string
+          minLength: 1
+        reservationIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+        authorizedAt:
+          type: string
+          format: date-time
+      required:
+      - startAuthorizationId
+      - operationId
+      - versionId
+      - authorizedQuantity
+      - unit
+      - reservationIds
+      - authorizedAt
+    Position:
+      type: object
+      properties:
+        positionId:
+          type: string
+          format: uuid
+        lotId:
+          type: string
+          format: uuid
+        handlingUnitId:
+          type: string
+          format: uuid
+        locationId:
+          type: string
+          format: uuid
+        physicalQuantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        reservedQuantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        availableQuantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        qualityState:
+          type: string
+          enum:
+          - unknown
+          - eligible
+          - restricted
+        unit:
+          type: string
+          minLength: 1
+        asOf:
+          type: string
+          format: date-time
+      required:
+      - positionId
+      - lotId
+      - locationId
+      - physicalQuantity
+      - reservedQuantity
+      - availableQuantity
+      - qualityState
+      - unit
+      - asOf
+    Reservation:
+      type: object
+      properties:
+        reservationId:
+          type: string
+          format: uuid
+        positionId:
+          type: string
+          format: uuid
+        operationId:
+          type: string
+          format: uuid
+        remaining:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        status:
+          type: string
+          enum:
+          - active
+          - consumed
+          - released
+      required:
+      - reservationId
+      - positionId
+      - operationId
+      - remaining
+      - status
+    Transfer:
+      type: object
+      properties:
+        transferId:
+          type: string
+          format: uuid
+        number:
+          type: string
+          minLength: 1
+        sentQuantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        receivedQuantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        unresolvedQuantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        destinationId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+          - awaiting_receipt
+          - partially_received
+          - received
+          - discrepancy
+      required:
+      - transferId
+      - number
+      - sentQuantity
+      - receivedQuantity
+      - unresolvedQuantity
+      - destinationId
+      - status
+    LotQuality:
+      type: object
+      properties:
+        lotId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+          - unknown
+          - eligible
+          - restricted
+        holds:
+          type: array
+          items:
+            type: object
+            properties:
+              holdId:
+                type: string
+                format: uuid
+              quantity:
+                type: string
+                pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+              reason:
+                type: string
+                minLength: 1
+            required:
+            - holdId
+            - quantity
+            - reason
+        finalDecisionId:
+          type: string
+          format: uuid
+      required:
+      - lotId
+      - status
+      - holds
+    Dispatch:
+      type: object
+      properties:
+        transferId:
+          type: string
+          format: uuid
+        sourcePositionId:
+          type: string
+          format: uuid
+        destinationId:
+          type: string
+          format: uuid
+        quantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        number:
+          type: string
+          minLength: 1
+      required:
+      - transferId
+      - sourcePositionId
+      - destinationId
+      - quantity
+      - number
+    Receipt:
+      type: object
+      properties:
+        transferId:
+          type: string
+          format: uuid
+        destinationId:
+          type: string
+          format: uuid
+        quantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        damagedQuantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        discrepancyReported:
+          type: boolean
+      required:
+      - transferId
+      - destinationId
+      - quantity
+      - damagedQuantity
+    Consumption:
+      type: object
+      properties:
+        operationId:
+          type: string
+          format: uuid
+        positionId:
+          type: string
+          format: uuid
+        reservationId:
+          type: string
+          format: uuid
+        quantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        remainingObserved:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        lossObserved:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+      required:
+      - operationId
+      - positionId
+      - quantity
+      - remainingObserved
+      - lossObserved
+    OperationResult:
+      type: object
+      properties:
+        operationId:
+          type: string
+          format: uuid
+        quantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        unit:
+          type: string
+          minLength: 1
+        outputLotId:
+          type: string
+          format: uuid
+        consumptionActionIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+        parameters:
+          type: object
+          properties: {}
+      required:
+      - operationId
+      - quantity
+      - unit
+      - parameters
+    Measurement:
+      type: object
+      properties:
+        operationId:
+          type: string
+          format: uuid
+        measurementId:
+          type: string
+          format: uuid
+        lotId:
+          type: string
+          format: uuid
+        objectId:
+          type: string
+          format: uuid
+        parameter:
+          type: string
+          minLength: 1
+        value: {}
+        unit:
+          type: string
+          minLength: 1
+        sampleContext:
+          type: object
+          properties: {}
+      required:
+      - operationId
+      - measurementId
+      - parameter
+      - value
+      - sampleContext
+    Correction:
+      type: object
+      properties:
+        measurementId:
+          type: string
+          format: uuid
+        previousCorrectionId:
+          type: string
+          format: uuid
+        oldValue: {}
+        newValue: {}
+        reason:
+          type: string
+          minLength: 1
+        permissionEventId:
+          type: string
+          format: uuid
+      required:
+      - measurementId
+      - oldValue
+      - newValue
+      - reason
+    QualityDecision:
+      type: object
+      properties:
+        lotId:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum:
+          - admit
+          - reject
+          - rework
+          - retest
+          - writeoff
+          - final_release
+        reportId:
+          type: string
+          format: uuid
+        previousDecisionId:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          minLength: 1
+      required:
+      - lotId
+      - kind
+      - reason
+      allOf:
+      - if:
+          properties:
+            kind:
+              const: final_release
+        then:
+          required:
+          - reportId
+    InventoryInbound:
+      type: object
+      properties:
+        positionId:
+          type: string
+          format: uuid
+        lotId:
+          type: string
+          format: uuid
+        itemId:
+          type: string
+          format: uuid
+        lotNumber:
+          type: string
+          minLength: 1
+        supplierLot:
+          type: string
+          minLength: 1
+        manufacturer:
+          type: string
+          minLength: 1
+        locationId:
+          type: string
+          format: uuid
+        quantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        supplier:
+          type: string
+          minLength: 1
+        inputCheckRequired:
+          type: boolean
+        arrivedAt:
+          type: string
+          format: date-time
+        manufacturedOn:
+          type: string
+          format: date
+        originalExpiresAt:
+          type: string
+          format: date-time
+        packaging:
+          type: array
+          items:
+            type: object
+            properties:
+              handlingUnitId:
+                type: string
+                format: uuid
+              code:
+                type: string
+                minLength: 1
+              kind:
+                type: string
+                minLength: 1
+              quantity:
+                type: string
+                pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+            required:
+            - handlingUnitId
+            - code
+            - kind
+            - quantity
+      required:
+      - positionId
+      - lotId
+      - itemId
+      - lotNumber
+      - locationId
+      - quantity
+      - supplier
+      - inputCheckRequired
+      - arrivedAt
+      - packaging
+    MaterialIssue:
+      type: object
+      properties:
+        sourcePositionId:
+          type: string
+          format: uuid
+        destinationId:
+          type: string
+          format: uuid
+        quantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+      required:
+      - sourcePositionId
+      - destinationId
+      - quantity
+    MaterialReturn:
+      type: object
+      properties:
+        sourcePositionId:
+          type: string
+          format: uuid
+        destinationId:
+          type: string
+          format: uuid
+        quantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+      required:
+      - sourcePositionId
+      - destinationId
+      - quantity
+    ReserveReconciled:
+      type: object
+      properties:
+        reservationId:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          minLength: 1
+      required:
+      - reservationId
+      - reason
+    ReserveReleased:
+      type: object
+      properties:
+        reservationId:
+          type: string
+          format: uuid
+        reconciliationEventId:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          minLength: 1
+      required:
+      - reservationId
+      - reconciliationEventId
+      - reason
+    TransferDiscrepancyResolved:
+      type: object
+      properties:
+        transferId:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          minLength: 1
+      required:
+      - transferId
+      - reason
+    OperationVersionAcknowledged:
+      type: object
+      properties:
+        operationId:
+          type: string
+          format: uuid
+        versionId:
+          type: string
+          format: uuid
+      required:
+      - operationId
+      - versionId
+    OperationClosed:
+      type: object
+      properties:
+        operationId:
+          type: string
+          format: uuid
+      required:
+      - operationId
+    OperationProblemReported:
+      type: object
+      properties:
+        operationId:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          minLength: 1
+      required:
+      - operationId
+      - reason
+    LotExpiryExtended:
+      type: object
+      properties:
+        lotId:
+          type: string
+          format: uuid
+        decisionId:
+          type: string
+          format: uuid
+        effectiveUntil:
+          type: string
+          format: date-time
+      required:
+      - lotId
+      - decisionId
+      - effectiveUntil
+    OperationProblemResolved:
+      type: object
+      properties:
+        operationId:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          minLength: 1
+      required:
+      - operationId
+      - reason
+    QualityHoldRecorded:
+      type: object
+      properties:
+        positionId:
+          type: string
+          format: uuid
+        quantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        reason:
+          type: string
+          minLength: 1
+      required:
+      - positionId
+      - quantity
+      - reason
+    QualityHoldReleased:
+      type: object
+      properties:
+        holdId:
+          type: string
+          format: uuid
+        decisionId:
+          type: string
+          format: uuid
+        quantity:
+          type: string
+          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+      required:
+      - holdId
+      - decisionId
+      - quantity
+    QualityCheckRecorded:
+      type: object
+      properties:
+        lotId:
+          type: string
+          format: uuid
+        criterionId:
+          type: string
+          format: uuid
+        result:
+          type: string
+          enum:
+          - pass
+          - fail
+      required:
+      - lotId
+      - criterionId
+      - result
+    QualityReportRecorded:
+      type: object
+      properties:
+        lotId:
+          type: string
+          format: uuid
+        checkIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+      required:
+      - lotId
+      - checkIds
+    RetestProgramProposed:
+      type: object
+      properties:
+        mode:
+          type: string
+          enum:
+          - all
+          - sample
+        reason:
+          type: string
+          minLength: 1
+        spec:
+          type: object
+          properties: {}
+      required:
+      - mode
+      - reason
+      - spec
+    RetestProgramApproved:
+      type: object
+      properties:
+        programVersionId:
+          type: string
+          format: uuid
+      required:
+      - programVersionId
+    ConflictReviewed:
+      type: object
+      properties:
+        conflictId:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          minLength: 1
+        evidence:
+          type: object
+          properties: {}
+      required:
+      - conflictId
+      - reason
+      - evidence
+    AccountingAdjusted:
+      type: object
+      properties:
+        conflictId:
+          type: string
+          format: uuid
+        reviewEventId:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          minLength: 1
+        spec:
+          type: object
+          properties: {}
+      required:
+      - conflictId
+      - reviewEventId
+      - reason
+      - spec
+    Event:
+      type: object
+      properties:
+        envelopeVersion:
+          type: integer
+          const: 1
+        eventId:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum:
+          - inventory_inbound
+          - dispatch
+          - receipt
+          - material_consumed
+          - operation_result
+          - measurement_recorded
+          - measurement_corrected
+          - quality_decided
+          - material_issue
+          - material_return
+          - reserve_reconciled
+          - reserve_released
+          - transfer_discrepancy_resolved
+          - operation_version_acknowledged
+          - operation_closed
+          - operation_problem_reported
+          - lot_expiry_extended
+          - operation_problem_resolved
+          - quality_hold_recorded
+          - quality_hold_released
+          - quality_check_recorded
+          - quality_report_recorded
+          - retest_program_proposed
+          - retest_program_approved
+          - conflict_reviewed
+          - accounting_adjusted
+        physicalActionId:
+          type: string
+          format: uuid
+        authorId:
+          type: string
+          format: uuid
+        deviceId:
+          type: string
+          format: uuid
+        occurredAt:
+          type: string
+          format: date-time
+        dependencies:
+          type: array
+          items:
+            type: string
+            format: uuid
+          uniqueItems: true
+        versionId:
+          type: string
+          format: uuid
+        startAuthorizationId:
+          type: string
+          format: uuid
+        offlineProof:
+          $ref: '#/components/schemas/OfflineProof'
+        deviceSignature:
+          type: string
+          minLength: 1
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/FileReference'
+        payload:
+          type: object
+          properties: {}
+      required:
+      - envelopeVersion
+      - eventId
+      - type
+      - authorId
+      - occurredAt
+      - dependencies
+      - files
+      - payload
+      dependentRequired:
+        offlineProof:
+        - deviceId
+        - deviceSignature
+        deviceId:
+        - deviceSignature
+        - offlineProof
+      allOf:
+      - if:
+          properties:
+            type:
+              const: inventory_inbound
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/InventoryInbound'
+          required:
+          - physicalActionId
+      - if:
+          properties:
+            type:
+              const: dispatch
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/Dispatch'
+          required:
+          - physicalActionId
+      - if:
+          properties:
+            type:
+              const: receipt
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/Receipt'
+          required:
+          - physicalActionId
+      - if:
+          properties:
+            type:
+              const: material_consumed
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/Consumption'
+          required:
+          - physicalActionId
+          - versionId
+      - if:
+          properties:
+            type:
+              const: operation_result
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/OperationResult'
+          required:
+          - physicalActionId
+          - versionId
+      - if:
+          properties:
+            type:
+              const: measurement_recorded
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/Measurement'
+          required:
+          - versionId
+      - if:
+          properties:
+            type:
+              const: measurement_corrected
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/Correction'
+      - if:
+          properties:
+            type:
+              const: quality_decided
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/QualityDecision'
+      - if:
+          properties:
+            type:
+              const: material_issue
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/MaterialIssue'
+          required:
+          - physicalActionId
+      - if:
+          properties:
+            type:
+              const: material_return
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/MaterialReturn'
+          required:
+          - physicalActionId
+      - if:
+          properties:
+            type:
+              const: reserve_reconciled
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/ReserveReconciled'
+      - if:
+          properties:
+            type:
+              const: reserve_released
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/ReserveReleased'
+      - if:
+          properties:
+            type:
+              const: transfer_discrepancy_resolved
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/TransferDiscrepancyResolved'
+      - if:
+          properties:
+            type:
+              const: operation_version_acknowledged
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/OperationVersionAcknowledged'
+          required:
+          - versionId
+      - if:
+          properties:
+            type:
+              const: operation_closed
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/OperationClosed'
+          required:
+          - versionId
+      - if:
+          properties:
+            type:
+              const: operation_problem_reported
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/OperationProblemReported'
+      - if:
+          properties:
+            type:
+              const: lot_expiry_extended
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/LotExpiryExtended'
+      - if:
+          properties:
+            type:
+              const: operation_problem_resolved
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/OperationProblemResolved'
+      - if:
+          properties:
+            type:
+              const: quality_hold_recorded
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/QualityHoldRecorded'
+      - if:
+          properties:
+            type:
+              const: quality_hold_released
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/QualityHoldReleased'
+      - if:
+          properties:
+            type:
+              const: quality_check_recorded
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/QualityCheckRecorded'
+          required:
+          - versionId
+      - if:
+          properties:
+            type:
+              const: quality_report_recorded
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/QualityReportRecorded'
+      - if:
+          properties:
+            type:
+              const: retest_program_proposed
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/RetestProgramProposed'
+      - if:
+          properties:
+            type:
+              const: retest_program_approved
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/RetestProgramApproved'
+      - if:
+          properties:
+            type:
+              const: conflict_reviewed
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/ConflictReviewed'
+      - if:
+          properties:
+            type:
+              const: accounting_adjusted
+        then:
+          properties:
+            payload:
+              $ref: '#/components/schemas/AccountingAdjusted'
+          required:
+          - physicalActionId
+    ReceiptStatus:
+      type: object
+      properties:
+        eventId:
+          type: string
+          format: uuid
+        deliveryStatus:
+          type: string
+          enum:
+          - received
+        processingStatus:
+          type: string
+          enum:
+          - received
+          - waiting_dependency
+          - waiting_file
+          - applied
+          - rejected
+          - conflict
+        revision:
+          type: integer
+          minimum: 1
+        receivedAt:
+          type: string
+          format: date-time
+        reasonCode:
+          $ref: '#/components/schemas/ErrorCode'
+        canonicalEventId:
+          type: string
+          format: uuid
+        conflictId:
+          type: string
+          format: uuid
+      required:
+      - eventId
+      - deliveryStatus
+      - processingStatus
+      - revision
+      - receivedAt
+    Change:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum:
+          - permission
+          - restriction
+          - assignment
+          - person
+          - order
+          - operation
+          - item
+          - lot
+          - position
+          - transfer
+          - quality
+          - file
+          - event_status
+          - reservation
+          - tech_card
+        action:
+          type: string
+          enum:
+          - upsert
+          - revoke
+        id:
+          type: string
+          format: uuid
+        data:
+          type: object
+          properties: {}
+      required:
+      - kind
+      - action
+      - id
+      description: Данные проекции соответствуют типу, чувствительные поля фильтруются. revoke содержит только ключ.
+    ChangePackage:
+      type: object
+      properties:
+        stream:
+          type: string
+          enum:
+          - critical
+          - regular
+        cursor:
+          type: string
+          minLength: 1
+        hasMore:
+          type: boolean
+        asOf:
+          type: string
+          format: date-time
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Change'
+      required:
+      - stream
+      - cursor
+      - hasMore
+      - asOf
+      - changes
+    FileStatus:
+      type: object
+      properties:
+        fileId:
+          type: string
+          format: uuid
+        uploadId:
+          type: string
+          format: uuid
+        sizeBytes:
+          type: integer
+          minimum: 0
+        sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        status:
+          type: string
+          enum:
+          - open
+          - verified
+        parts:
+          type: array
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+                minimum: 0
+              sizeBytes:
+                type: integer
+                minimum: 1
+              sha256:
+                type: string
+                pattern: ^[a-f0-9]{64}$
+            required:
+            - index
+            - sizeBytes
+            - sha256
+        backupId:
+          type: string
+          format: uuid
+      required:
+      - fileId
+      - uploadId
+      - sizeBytes
+      - sha256
+      - status
+      - parts
+    BackupStatus:
+      type: object
+      properties:
+        backupId:
+          type: string
+          format: uuid
+        acceptedAt:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum:
+          - pending_files
+          - verified
+        manifestSha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+      required:
+      - backupId
+      - acceptedAt
+      - status
+      - manifestSha256
