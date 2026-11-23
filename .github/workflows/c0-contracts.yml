@@ -1,0 +1,43 @@
+name: C0 contracts
+
+on:
+  pull_request:
+    paths:
+      - 'docs/*_C0_*'
+      - 'docs/01_BUSINESS_LOGIC_APPROVED_1-83.md'
+      - 'docs/05_DECISION_LOG.md'
+      - '.github/checks/c0.*'
+      - '.github/workflows/c0-contracts.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: c0_check
+          POSTGRES_PASSWORD: c0_ci_only
+          POSTGRES_DB: c0_contract
+        options: >-
+          --health-cmd "pg_isready -U c0_check -d c0_contract"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Validate OpenAPI and traceability
+        run: |
+          python3 -m venv "$RUNNER_TEMP/c0"
+          "$RUNNER_TEMP/c0/bin/pip" install openapi-spec-validator==0.7.2
+          "$RUNNER_TEMP/c0/bin/python" .github/checks/c0.py
+      - name: Apply DDL and check constraints on temporary PostgreSQL
+        env:
+          C0_POSTGRES: ${{ job.services.postgres.id }}
+        run: |
+          docker exec -i "$C0_POSTGRES" psql -X -U c0_check -d c0_contract -v ON_ERROR_STOP=1 --single-transaction -f - < docs/21_C0_POSTGRES_SCHEMA.sql
+          docker exec -i "$C0_POSTGRES" psql -X -U c0_check -d c0_contract -v ON_ERROR_STOP=1 -f - < .github/checks/c0.sql

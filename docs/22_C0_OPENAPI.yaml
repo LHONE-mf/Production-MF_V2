@@ -2,10 +2,12 @@ openapi: 3.1.0
 info:
   title: Production MF V2 — контракт C0
   version: 1.0.0-c0
-  description: Единый REST для Android и веба. Контракт проектный. Для защищённых Android-запросов сервер проверяет одобренное
-    устройство. Для веб-изменений сервер проверяет Origin и CSRF-токен. Все идемпотентные команды связывают ключ со средой,
-    автором, операцией и каноническим телом; повтор равного тела возвращает результат, другой хеш конфликтует. Сигналы
-    WebSocket сообщают о новых данных, подтверждение приходит по REST.
+  description: ПРОЕКТ — НА ТЕХНИЧЕСКОЙ ПРИЁМКЕ. Единый REST для Android и веба. Основания — утверждённая бизнес-логика
+    №1–83 и утверждённые решения A1–A8, C0.1–C0.10. Сервер проверяет сессию, организацию, роль, участок, назначение и
+    условия объекта. Для Android проверяется одобренное устройство, для веб-изменений — Origin и CSRF-токен. Android
+    подключается только по Wi-Fi. Test и Production используют независимые контуры. Idempotency-Key ограничен средой,
+    организацией, автором и операцией. Повтор равного тела возвращает квитанцию, другой хеш конфликтует. Повтор критического
+    старта отмечен replayed и не разрешает новый запуск. Сигнал WebSocket требует запроса состояния по REST.
 servers:
 - url: /api/v1
 security:
@@ -17,8 +19,8 @@ paths:
       operationId: login
       tags:
       - auth
-      description: Личный онлайн-вход. Android указывает одобренное устройство и подписывает challenge, веб начинает
-        защищённую cookie-сессию.
+      description: Личный онлайн-вход в указанной организации. Android указывает одобренное устройство этой организации
+        и подписывает challenge, веб начинает защищённую cookie-сессию.
       responses:
         '200':
           description: Успешный ответ
@@ -125,7 +127,8 @@ paths:
       tags:
       - auth
       description: Выдаёт подписанный допуск только персонально подтверждённому сотруднику на одобренном Android; permitId
-        служит anchorId, срок не более 24 ч.
+        служит anchorId, срок не более 24 ч. Повтор квитанции сохраняет прежние issuedAt и expiresAt. Нельзя перепривязать
+        старый допуск к новому монотонному якорю.
       responses:
         '200':
           description: Успешный ответ
@@ -158,12 +161,15 @@ paths:
           type: string
           minLength: 1
         description: Обязателен при аутентификации веб-cookie.
+      security:
+      - bearerSession: []
   /devices:
     post:
       operationId: registerDevice
       tags:
       - devices
-      description: Создаёт pending-кандидат; не даёт доступ к данным. Повтор того же ID возвращает состояние.
+      description: Создаёт pending-кандидата в указанной организации. organizationId задаёт только область заявки. Повтор
+        того же ID, организации и ключа возвращает квитанцию, доступ к данным требует одобрения и личного входа.
       responses:
         '201':
           description: Успешный ответ
@@ -203,9 +209,13 @@ paths:
                 publicKey:
                   type: string
                   minLength: 1
+                organizationId:
+                  type: string
+                  format: uuid
               required:
               - deviceId
               - publicKey
+              - organizationId
       security: []
   /devices/{deviceId}/challenge:
     post:
@@ -1105,8 +1115,11 @@ paths:
       operationId: criticalStart
       tags:
       - operations
-      description: Свежая онлайн-проверка исполнителя, версии, зависимостей, качества и всей потребности с атомарным
-        резервом. Повтор возвращает ранее выданный результат, не выдаёт новый старт.
+      description: Свежая онлайн-проверка авторизованного исполнителя, назначения, версии, зависимостей, качества и доступности
+        с атомарным резервом. Повтор ключа возвращает квитанцию replayed=true без разрешения на новый физический старт.
+        Если старт ещё не состоялся, новый запрос с новым ключом и existingAuthorizationId заново проверяет текущие права,
+        версию, качество и сохранённый резерв того же запуска, без второго резерва. При несовпадении контекста или недостаточном
+        резерве сервер отказывает. Запуск разрешает только живой успешный ответ replayed=false.
       responses:
         '200':
           description: Успешный ответ
@@ -1123,6 +1136,7 @@ paths:
                 reservationIds:
                 - 00000000-0000-4000-8000-000000000009
                 authorizedAt: '2026-11-23T10:00:00Z'
+                replayed: false
         '400':
           $ref: '#/components/responses/E400'
         '401':
@@ -1404,12 +1418,14 @@ paths:
       operationId: pushEvent
       tags:
       - sync
-      description: Создаёт долговечный оригинал. same eventId + same content возвращает текущее решение; изменённый оригинал
-        сохраняется как конфликт 409. Проверка physicalActionId препятствует второму учётному эффекту. Предыдущий автор
-        обслуживается ограниченным каналом устройства; ручное рассмотрение A6.8/A6.10.
+      description: Принимает долговечный оригинал. Совпадение eventId и хеша возвращает текущее решение. Изменённое содержимое
+        под прежним ID сохраняется как вариант, 409 idempotency_mismatch с conflictId. Коллизия физического действия
+        по новому eventId отражается в квитанции processingStatus=conflict. Узкая сессия устройства доставляет только
+        ранее авторизованные подписанные оригиналы, включая ручное рассмотрение A6.8/A6.10. Полномочия автора проверяются
+        по типу, объекту и стадии, включая матрицу ниже и docs/24.
       responses:
         '202':
-          description: Успешный ответ
+          description: Новый оригинал долговечно получен; обработка ещё не завершена.
           content:
             application/json:
               schema:
@@ -1436,7 +1452,7 @@ paths:
         '503':
           $ref: '#/components/responses/E503'
         '200':
-          description: Квитанция ранее принятого оригинала или завершённого применения
+          description: Квитанция повтора или завершённой синхронной обработки.
           content:
             application/json:
               schema:
@@ -1479,6 +1495,24 @@ paths:
           type: string
           minLength: 1
         description: Обязателен при аутентификации веб-cookie.
+      x-event-access:
+        inventory_inbound, material_issue, material_return: Кладовщик в полномочиях склада. Подтверждения фактического
+          движения и выдачи по правилам объекта.
+        dispatch, receipt, transfer_discrepancy_resolved: Отправитель в полномочиях, оператор/мастер принимающего участка
+          для приёмки; мастер участка/начальник разрешает расхождение. Складскую приёмку готовых изделий подтверждает
+          кладовщик после итогового ОТК.
+        material_consumed, operation_result, operation_version_acknowledged, operation_problem_reported: Назначенный
+          исполнитель в пределах операции. Начальник/мастер в своих полномочиях и с индивидуальным авторством.
+        operation_closed, operation_problem_resolved, reserve_reconciled: Мастер своего участка или начальник.
+        reserve_released, conflict_reviewed, accounting_adjusted: Начальник. Освобождение спорного резерва требует документальной
+          сверки.
+        measurement_recorded, quality_check_recorded: Назначенный исполнитель для своего измерения; ОТК проводит контроль,
+          назначенный оператор может выполнять предусмотренные повторные измерения, без права заключения.
+        measurement_corrected: Автор до фиксации. После закрытия отдельное исправление с разрешением ОТК/начальника.
+        quality_hold_recorded, quality_hold_released, quality_report_recorded, quality_decided, lot_expiry_extended: Оператор/мастер
+          регистрирует повреждение и изоляцию. ОТК оформляет протокол и итоговый выпуск. Снятие изоляции, допуск, доработка,
+          списание и продление — ОТК/начальник по критериям и доказательствам.
+        retest_program_proposed, retest_program_approved: Технолог готовит/редактирует. ОТК или начальник утверждает.
   /sync/events/{eventId}:
     get:
       operationId: readEventStatus
@@ -1663,6 +1697,8 @@ paths:
           type: string
           minLength: 1
         description: Обязателен при аутентификации веб-cookie.
+      security:
+      - bearerSession: []
   /sync/compatibility:
     get:
       operationId: compatibility
@@ -1715,9 +1751,9 @@ paths:
       operationId: stagePrivateBackup
       tags:
       - sync
-      description: Защищённая копия собственного манифеста, очереди и оригиналов A7.3. Манифест фиксируется до загрузки
-        файлов. Состояние pending_files допускает дозагрузку через uploads. Повтор manifest PUT возвращает verified после
-        проверки всех оригиналов, без производственного применения.
+      description: Только автор после личной онлайн-авторизации Android. Фиксирует неизменяемый приватный манифест A7.3
+        по backupId. Одинаковый хеш возвращает актуальную квитанцию, другой конфликтует. pending_files допускает дозагрузку
+        через uploads; verified только после подтверждения всех заявленных оригиналов. Производственное применение отдельно.
       responses:
         '200':
           description: Успешный ответ
@@ -1744,18 +1780,6 @@ paths:
         schema:
           type: string
           format: uuid
-      - name: Idempotency-Key
-        in: header
-        required: true
-        schema:
-          type: string
-          format: uuid
-      - name: X-CSRF-Token
-        in: header
-        schema:
-          type: string
-          minLength: 1
-        description: Обязателен при аутентификации веб-cookie.
       requestBody:
         required: true
         content:
@@ -1770,11 +1794,6 @@ paths:
                   type: array
                   items:
                     $ref: '#/components/schemas/Event'
-                fileIds:
-                  type: array
-                  items:
-                    type: string
-                    format: uuid
                 queue:
                   type: array
                   items:
@@ -1792,18 +1811,25 @@ paths:
                 manifestSha256:
                   type: string
                   pattern: ^[a-f0-9]{64}$
+                files:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/FileReference'
               required:
               - sourceDeviceId
               - events
-              - fileIds
+              - files
               - queue
               - manifestSha256
+      security:
+      - bearerSession: []
     get:
       operationId: restorePrivateBackup
       tags:
       - sync
       description: Личный онлайн-вход на одобренном устройстве; только владелец копии. Восстанавливает проверенные оригиналы
-        и очередь для обычной проверки; pending_files не выдаётся за полную копию.
+        и очередь для обычной проверки; pending_files не выдаётся за полную копию. При выдаче полной копии сервер проверяет
+        целостность манифеста и её файлов.
       responses:
         '200':
           description: Успешный ответ
@@ -1863,13 +1889,17 @@ paths:
         schema:
           type: string
           format: uuid
+      security:
+      - bearerSession: []
   /files/uploads:
     post:
       operationId: openUpload
       tags:
       - files
       description: Начать или возобновить загрузку стабильного fileId. Права по связи с ранее сохранённым исходным событием
-        или приватным манифестом резервной копии; лимит ресурсов возвращает явный отказ.
+        или приватным манифестом резервной копии; лимит ресурсов возвращает явный отказ. Метаданные сверяются с оригинальной
+        ссылкой. Узкий deviceDelivery допускается для файлов подписанных событий, а для приватной копии требуется личная
+        сессия её автора. Повтор открытия возвращает исходный uploadId; текущие части запрашиваются GET.
       responses:
         '200':
           description: Успешный ответ
@@ -2145,7 +2175,7 @@ paths:
       operationId: readFile
       tags:
       - files
-      description: Выдача целого подтверждённого оригинала по запросу уполномоченного сотрудника, без публичного URL.
+      description: Выдача целого оригинала по предметному праву либо владельцу полной приватной копии после личного онлайн-входа, без публичного URL.
       responses:
         '200':
           description: Успешный ответ
@@ -2313,7 +2343,8 @@ paths:
       tags:
       - production-orders
       description: До резерва предлагает подходящие полуфабрикаты и стадии по версии требований; начальник подтверждает
-        выбор. Для личного черновика расчёт выполняется по его авторизованному контексту отдельно от ПЗ.
+        выбор. Для личного черновика расчёт выполняется по его авторизованному контексту отдельно от ПЗ. Только начальник
+        производства в пределах организации.
       responses:
         '200':
           description: Успешный ответ
@@ -2359,8 +2390,8 @@ paths:
       operationId: proposeDraftRoute
       tags:
       - production-orders
-      description: Начальник получает предложение по своему неполному черновику, когда заполнены применимые параметры.
-        Резерв не создаётся.
+      description: 'Начальник получает предложение по своему неполному черновику, когда заполнены применимые параметры.
+        Резерв не создаётся. Приватность: только автор.'
       responses:
         '200':
           description: Успешный ответ
@@ -3100,9 +3131,13 @@ components:
         deviceSignature:
           type: string
           minLength: 1
+        organizationId:
+          type: string
+          format: uuid
       required:
       - login
       - password
+      - organizationId
       dependentRequired:
         deviceId:
         - challengeId
@@ -3161,6 +3196,9 @@ components:
         signedPermit:
           type: string
           minLength: 1
+        organizationId:
+          type: string
+          format: uuid
       required:
       - permitId
       - authorId
@@ -3171,6 +3209,7 @@ components:
       - issuedAt
       - expiresAt
       - signedPermit
+      - organizationId
     OfflineProof:
       type: object
       properties:
@@ -3208,6 +3247,8 @@ components:
           minLength: 1
         required:
           type: boolean
+          description: Обязательность для данного события. Сервер сверяет её с требованиями и не позволяет ссылкой отменить
+            обязательный оригинал.
       required:
       - fileId
       - sizeBytes
@@ -3331,10 +3372,13 @@ components:
           format: uuid
         requestedQuantity:
           type: string
-          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+          pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
         unit:
           type: string
           minLength: 1
+        existingAuthorizationId:
+          type: string
+          format: uuid
       required:
       - versionId
       - requestedQuantity
@@ -3353,7 +3397,7 @@ components:
           format: uuid
         authorizedQuantity:
           type: string
-          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+          pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
         unit:
           type: string
           minLength: 1
@@ -3365,6 +3409,8 @@ components:
         authorizedAt:
           type: string
           format: date-time
+        replayed:
+          type: boolean
       required:
       - startAuthorizationId
       - operationId
@@ -3373,6 +3419,7 @@ components:
       - unit
       - reservationIds
       - authorizedAt
+      - replayed
     Position:
       type: object
       properties:
@@ -3446,6 +3493,7 @@ components:
       - operationId
       - remaining
       - status
+      description: Резерв уменьшает доступность, не создаёт физического расхода и не истекает по времени.
     Transfer:
       type: object
       properties:
@@ -3533,7 +3581,7 @@ components:
           format: uuid
         quantity:
           type: string
-          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+          pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
         number:
           type: string
           minLength: 1
@@ -3549,15 +3597,17 @@ components:
         transferId:
           type: string
           format: uuid
+          description: Устойчивый идентификатор подтверждённой отправки. При отсутствии отправки обработка ожидает зависимость.
         destinationId:
           type: string
           format: uuid
         quantity:
           type: string
-          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+          pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
         damagedQuantity:
           type: string
           pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+          description: Часть реально принятого количества. Должна быть не больше quantity. Изолируется атомарно с приёмкой.
         discrepancyReported:
           type: boolean
       required:
@@ -3579,7 +3629,7 @@ components:
           format: uuid
         quantity:
           type: string
-          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+          pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
         remainingObserved:
           type: string
           pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
@@ -3697,6 +3747,12 @@ components:
         reason:
           type: string
           minLength: 1
+        positionId:
+          type: string
+          format: uuid
+        quantity:
+          type: string
+          pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
       required:
       - lotId
       - kind
@@ -3709,6 +3765,10 @@ components:
         then:
           required:
           - reportId
+      description: ОТК или начальник принимает решение в рамках критериев. Положительное решение после прежнего отрицательного
+        требует ссылки на предыдущее решение и подтверждённой повторной проверки. final_release принадлежит ОТК и требует
+        положительного протокола. Решение о браке оставляет физический остаток. Отдельное утверждение writeoff проводит
+        уменьшение в той же транзакции.
     InventoryInbound:
       type: object
       properties:
@@ -3735,7 +3795,7 @@ components:
           format: uuid
         quantity:
           type: string
-          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+          pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
         supplier:
           type: string
           minLength: 1
@@ -3794,7 +3854,7 @@ components:
           format: uuid
         quantity:
           type: string
-          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+          pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
       required:
       - sourcePositionId
       - destinationId
@@ -3810,7 +3870,7 @@ components:
           format: uuid
         quantity:
           type: string
-          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+          pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
       required:
       - sourcePositionId
       - destinationId
@@ -3923,7 +3983,7 @@ components:
           format: uuid
         quantity:
           type: string
-          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+          pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
         reason:
           type: string
           minLength: 1
@@ -3942,7 +4002,7 @@ components:
           format: uuid
         quantity:
           type: string
-          pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+          pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
       required:
       - holdId
       - decisionId
@@ -4130,6 +4190,9 @@ components:
         - deviceSignature
         deviceId:
         - deviceSignature
+        - offlineProof
+        deviceSignature:
+        - deviceId
         - offlineProof
       allOf:
       - if:
@@ -4366,6 +4429,28 @@ components:
               $ref: '#/components/schemas/AccountingAdjusted'
           required:
           - physicalActionId
+      - if:
+          properties:
+            type:
+              const: quality_decided
+            payload:
+              properties:
+                kind:
+                  const: writeoff
+              required:
+              - kind
+        then:
+          required:
+          - physicalActionId
+          properties:
+            payload:
+              required:
+              - positionId
+              - quantity
+      description: Android и ограниченный доставщик указывают исходное устройство, подпись и офлайн-доказательство, даже
+        если на момент записи была сеть. Веб-факт идёт из личной сессии со сверкой authorId. Для результата критической
+        операции startAuthorizationId обязателен по контексту. При ожидании зависимости либо обязательного файла учётный
+        эффект отсутствует. Для отправки physicalActionId равен transferId, каждая приёмка имеет отдельный physicalActionId.
     ReceiptStatus:
       type: object
       properties:
@@ -4405,6 +4490,34 @@ components:
       - processingStatus
       - revision
       - receivedAt
+      allOf:
+      - if:
+          properties:
+            processingStatus:
+              enum:
+              - waiting_dependency
+              - waiting_file
+              - rejected
+              - conflict
+        then:
+          required:
+          - reasonCode
+      - if:
+          properties:
+            processingStatus:
+              const: waiting_dependency
+        then:
+          properties:
+            reasonCode:
+              const: dependency_missing
+      - if:
+          properties:
+            processingStatus:
+              const: waiting_file
+        then:
+          properties:
+            reasonCode:
+              const: file_required
     Change:
       type: object
       properties:
