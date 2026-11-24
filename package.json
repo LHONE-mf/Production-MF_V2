@@ -1,0 +1,11 @@
+{
+  "name": "production-mf-v2",
+  "private": true,
+  "engines": { "node": ">=22.13" },
+  "workspaces": ["server", "web"],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces",
+    "build": "npm run build --workspaces",
+    "test": "npm test --workspace server"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "@production-mf/server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/main.js",
+    "migrate": "node dist/admin.js migrate",
+    "bootstrap": "node dist/admin.js bootstrap",
+    "test": "npm run build && node --test dist/foundation.test.js"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.0.2",
+    "@fastify/rate-limit": "^10.3.0",
+    "argon2": "^0.44.0",
+    "fastify": "^5.7.3",
+    "pg": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "@types/pg": "^8.16.0",
+    "typescript": "^5.9.3"
+  }
+}

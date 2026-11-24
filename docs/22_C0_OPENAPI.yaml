@@ -14,13 +14,113 @@ security:
 - bearerSession: []
 - webSession: []
 paths:
+  /environment:
+    get:
+      operationId: getEnvironment
+      tags:
+      - auth
+      description: Идентичность среды C1.1. Доступно до входа, не раскрывает данные организации.
+      security: []
+      responses:
+        '200':
+          description: Среда и идентификатор её установки
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  environment:
+                    type: string
+                    enum: [test, production]
+                  instanceId:
+                    type: string
+                    format: uuid
+                required: [environment, instanceId]
+  /auth/session:
+    get:
+      operationId: getWebSession
+      tags:
+      - auth
+      description: Восстановление статуса текущей веб-сессии и её CSRF-токена после обновления страницы.
+        Временная сессия не получает данные о сотрудниках и устройствах.
+      security:
+      - webSession: []
+      responses:
+        '200':
+          description: Состояние веб-сессии
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [active, password_change_required]
+                  csrfToken:
+                    type: string
+                    minLength: 1
+                required: [status, csrfToken]
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '503':
+          $ref: '#/components/responses/E503'
+  /me:
+    get:
+      operationId: getMyProfile
+      tags:
+      - employees
+      description: Личный профиль и назначенные участки. Требует активного личного входа.
+      responses:
+        '200':
+          description: Подтверждённый профиль
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  employee:
+                    $ref: '#/components/schemas/Employee'
+                  workshops:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Workshop'
+                required: [employee, workshops]
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '503':
+          $ref: '#/components/responses/E503'
+  /workshops:
+    get:
+      operationId: listWorkshops
+      tags:
+      - employees
+      description: Начальник получает участки своей организации для назначения сотрудников.
+      responses:
+        '200':
+          description: Доступные участки
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Workshop'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '503':
+          $ref: '#/components/responses/E503'
   /auth/login:
     post:
       operationId: login
       tags:
       - auth
       description: Личный онлайн-вход в указанной организации. Android указывает одобренное устройство этой организации
-        и подписывает challenge, веб начинает защищённую cookie-сессию.
+        и подписывает challenge. В C1.1 веб-вход предназначен для начальника производства и начинает защищённую cookie-сессию.
       responses:
         '200':
           description: Успешный ответ
@@ -164,12 +264,33 @@ paths:
       security:
       - bearerSession: []
   /devices:
+    get:
+      operationId: listDevices
+      tags:
+      - devices
+      description: Начальник получает ожидающие, одобренные и отозванные устройства своей организации.
+      responses:
+        '200':
+          description: Устройства организации
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Device'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '503':
+          $ref: '#/components/responses/E503'
     post:
       operationId: registerDevice
       tags:
       - devices
       description: Создаёт pending-кандидата в указанной организации. organizationId задаёт только область заявки. Повтор
-        того же ID, организации и ключа возвращает квитанцию, доступ к данным требует одобрения и личного входа.
+        того же ID, организации и ключа возвращает квитанцию. Запрос с новой командой для того же устройства возвращает
+        его текущий статус. Доступ к данным требует одобрения и личного входа.
       responses:
         '201':
           description: Успешный ответ
@@ -209,6 +330,7 @@ paths:
                 publicKey:
                   type: string
                   minLength: 1
+                  description: Открытый ключ EC P-256 в DER SPKI, стандартный Base64.
                 organizationId:
                   type: string
                   format: uuid
@@ -237,6 +359,7 @@ paths:
                   nonce:
                     type: string
                     minLength: 1
+                    description: 32 байта случайных данных в Base64url без padding, срок две минуты.
                 required:
                 - challengeId
                 - nonce
@@ -328,7 +451,8 @@ paths:
       operationId: listEmployees
       tags:
       - employees
-      description: Разрешённым пользователям и одобренным Android — только имена, роли и участки.
+      description: Android-справочник содержит идентификаторы, имена, роли и участки. Для начальника через веб
+        также возвращается состояние блокировки.
       responses:
         '200':
           description: Успешный ответ
@@ -354,7 +478,7 @@ paths:
       operationId: createEmployee
       tags:
       - employees
-      description: Начальник создаёт сотрудника с одной ролью и временным паролем.
+      description: Начальник создаёт сотрудника с одной ролью и временным паролем. Роль chief создаётся при защищённой инициализации.
       responses:
         '201':
           description: Успешный ответ
@@ -399,6 +523,7 @@ paths:
       tags:
       - employees
       description: Только начальник меняет роль, участки или блокировку. Сервер отзывает сессии при блокировке.
+        Действующая роль chief защищена от перевода на другую роль и блокировки.
       responses:
         '200':
           description: Успешный ответ
@@ -460,6 +585,8 @@ paths:
           $ref: '#/components/responses/E401'
         '403':
           $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
         '409':
           $ref: '#/components/responses/E409'
         '429':
@@ -3011,6 +3138,16 @@ components:
       required:
       - code
       - message
+    Workshop:
+      type: object
+      properties:
+        workshopId:
+          type: string
+          format: uuid
+        code:
+          type: string
+          minLength: 1
+      required: [workshopId, code]
     Employee:
       type: object
       properties:
@@ -3034,6 +3171,9 @@ components:
           items:
             type: string
             format: uuid
+        blocked:
+          type: boolean
+          description: Состояние для управления учётной записью начальником через веб.
       required:
       - employeeId
       - name
@@ -3157,6 +3297,10 @@ components:
         sessionToken:
           type: string
           minLength: 1
+        csrfToken:
+          type: string
+          minLength: 1
+          description: Токен для заголовка X-CSRF-Token, выдаётся веб-клиенту.
         serverTime:
           type: string
           format: date-time

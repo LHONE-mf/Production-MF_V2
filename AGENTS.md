@@ -8,5 +8,5 @@
 - Preserve original observations; corrections are appended with actor, reason and traceability.
 - Role authority and organization/workshop scoping must be enforced server-side, not only by hiding controls.
 - Keep changes small; add targeted tests; no broad abstractions, placeholder buttons or additional features outside approved scope.
-- Codex's current authorized task is C0 documentation only (`docs/11_CODEX_C0_FORMALIZATION_TASK.md`). Branches, commits, targeted checks, and PRs are permitted; do not start C1, merge into main, deploy server/web, publish APK or touch production data without explicit user authorization.
+- The current authorization covers C1.1 only. Branches, commits, targeted checks, and a PR are permitted. Use synthetic data in isolated development and test environments. Do not start C1.2 or later work, merge into main, deploy server/web, publish APK, or touch production data without explicit user authorization.
 - Legacy `LHONE-mf/production_mf` is read-only reference, not the new architecture or source of truth.
