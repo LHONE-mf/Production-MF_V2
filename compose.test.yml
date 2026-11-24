@@ -1,0 +1,65 @@
+name: mf-c14-test
+
+services:
+  db:
+    image: postgres:15.18-bookworm@sha256:e8db9bd3e9e1751eb639fb17be53cc6d1b62a322adf75b99e791767a7a16ce69
+    environment:
+      POSTGRES_DB: mf_test
+      POSTGRES_PASSWORD: ${TEST_DB_OWNER_PASSWORD:?Set TEST_DB_OWNER_PASSWORD}
+      TEST_DB_APP_PASSWORD: ${TEST_DB_APP_PASSWORD:?Set TEST_DB_APP_PASSWORD}
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres, -d, mf_test]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./test-install/init-db.sql:/docker-entrypoint-initdb.d/01-test-role.sql:ro
+      - ./scripts/c13-server-backup.sh:/usr/local/bin/mf-test-backup:ro
+      - type: bind
+        source: ${TEST_BACKUP_DIR:?Set TEST_BACKUP_DIR}
+        target: /test-backups
+        bind:
+          create_host_path: false
+
+  app:
+    image: production-mf-v2-test:local
+    build:
+      context: .
+      dockerfile: test-install/Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      APP_ENV: test
+      APP_DB_ROLE: mf_test_app
+      DATABASE_URL: postgres://mf_test_app:${TEST_DB_APP_PASSWORD:?Set TEST_DB_APP_PASSWORD}@db:5432/mf_test
+      APP_SECRET: ${TEST_APP_SECRET:?Set TEST_APP_SECRET}
+      WEB_ORIGIN: ${TEST_ORIGIN:?Set TEST_ORIGIN}
+      HOST: 0.0.0.0
+      TLS_KEY_FILE: /test-tls/key.pem
+      TLS_CERT_FILE: /test-tls/cert.pem
+    ports:
+      - "${TEST_BIND_IP:?Set TEST_BIND_IP}:${TEST_HTTPS_PORT:?Set TEST_HTTPS_PORT}:3443"
+    volumes:
+      - type: bind
+        source: ${TEST_TLS_DIR:?Set TEST_TLS_DIR}
+        target: /test-tls
+        read_only: true
+        bind:
+          create_host_path: false
+
+  admin:
+    image: production-mf-v2-test:local
+    profiles: [admin]
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: [node, server/dist/admin.js]
+    environment:
+      APP_ENV: test
+      APP_DB_ROLE: mf_test_app
+      MIGRATION_DATABASE_URL: postgres://postgres:${TEST_DB_OWNER_PASSWORD:?Set TEST_DB_OWNER_PASSWORD}@db:5432/mf_test
+
+volumes:
+  pgdata:

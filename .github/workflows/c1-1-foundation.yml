@@ -5,10 +5,16 @@ on:
     paths:
       - 'server/**'
       - 'scripts/c13-server-backup.sh'
+      - 'test-install/**'
+      - 'compose.test.yml'
+      - '.dockerignore'
+      - '.env.example'
       - 'web/**'
       - 'android/**'
       - 'package*.json'
       - 'docs/22_C0_OPENAPI.yaml'
+      - 'docs/30_C1_4_TEST_READINESS.md'
+      - '.github/checks/c14-test.sh'
       - '.github/workflows/c1-1-foundation.yml'
 
 permissions:
@@ -83,6 +89,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -101,11 +109,47 @@ jobs:
           "$c11_sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$c11_sdk" \
             'platforms;android-35' 'build-tools;35.0.0' < <(yes)
           printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$c11_sdk" "$c11_sdk" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/c14-android-user"
+          printf 'ANDROID_USER_HOME=%s\n' "$RUNNER_TEMP/c14-android-user" >> "$GITHUB_ENV"
       - name: Build and test Android
         working-directory: android
         run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest :app:assembleDebugAndroidTest
-      - uses: actions/upload-artifact@v4
+      - name: Verify APK and record metadata
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          apk_dir="$RUNNER_TEMP/c14-debug"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          mkdir "$apk_dir"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$apk_dir/"
+          cd "$apk_dir"
+          sha256sum app-debug.apk > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          "$tools/aapt" dump badging app-debug.apk > "$RUNNER_TEMP/c14-badging.txt"
+          grep -Eq "^package: name='ru\.productionmf\.v2' versionCode='[0-9]+' versionName='[^']+'" "$RUNNER_TEMP/c14-badging.txt"
+          grep -qx 'application-debuggable' "$RUNNER_TEMP/c14-badging.txt"
+          "$tools/apksigner" verify --print-certs app-debug.apk > "$RUNNER_TEMP/c14-signer.txt"
+          {
+            printf 'PR head: %s\nBuilt commit: %s\nSigning: ephemeral CI debug certificate (fresh installs only)\n' "$PR_HEAD_SHA" "$GITHUB_SHA"
+            grep -E '^(package:|sdkVersion:|targetSdkVersion:)' "$RUNNER_TEMP/c14-badging.txt"
+            grep -E '^Signer #1 certificate SHA-256 digest:' "$RUNNER_TEMP/c14-signer.txt"
+            cat SHA256SUMS
+          } > APK-DETAILS.txt
+          cat APK-DETAILS.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Production MF C1.4 debug APK
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: production-mf-c1-3-debug
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: production-mf-c1-4-debug
+          path: ${{ runner.temp }}/c14-debug/
           if-no-files-found: error
+
+  test-installation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Smoke test isolated HTTPS installation and restore
+        run: bash .github/checks/c14-test.sh

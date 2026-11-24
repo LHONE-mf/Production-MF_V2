@@ -1,0 +1,5 @@
+\getenv app_password TEST_DB_APP_PASSWORD
+CREATE ROLE mf_test_app LOGIN PASSWORD :'app_password';
+REVOKE ALL ON DATABASE mf_test FROM PUBLIC;
+GRANT CONNECT ON DATABASE mf_test TO mf_test_app;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
