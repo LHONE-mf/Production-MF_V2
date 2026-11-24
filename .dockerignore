@@ -1,0 +1,16 @@
+**
+!package.json
+!package-lock.json
+!server
+!server/package.json
+!server/tsconfig.json
+!server/src
+!server/src/**
+!server/migrations
+!server/migrations/**
+!web
+!web/package.json
+!web/tsconfig.json
+!web/index.html
+!web/src
+!web/src/**

@@ -11,8 +11,12 @@ coverage/
 !.env.example
 *.keystore
 *.jks
+*.p12
+*.pfx
 *.pem
 *.key
+*.crt
+*.dump
 .DS_Store
 
 local.properties
