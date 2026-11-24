@@ -1,0 +1,150 @@
+package ru.productionmf.v2
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.Closeable
+import java.io.IOException
+import java.net.InetAddress
+import java.net.Proxy
+import java.util.concurrent.TimeUnit
+
+class WifiUnavailable : IOException("Подключитесь к доступной сети Wi-Fi")
+class ApiRejected(val status: Int, val code: String, message: String) : IOException(message)
+
+internal fun serverOrigin(input: String): String {
+    val url = input.trim().toHttpUrlOrNull()
+    require(url != null && url.isHttps && url.username.isEmpty() && url.password.isEmpty() &&
+        url.encodedPath == "/" && url.query == null && url.fragment == null) {
+        "Укажите HTTPS-адрес сервера без пути"
+    }
+    return url.toString().removeSuffix("/")
+}
+
+internal fun wifiAllowed(wifi: Boolean, cellular: Boolean, vpn: Boolean, notVpn: Boolean) =
+    wifi && !cellular && !vpn && notVpn
+
+class WifiApi(context: Context) : Closeable {
+    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+    private val lock = Any()
+    private val calls = mutableMapOf<Call, Network>()
+    private val baseClient = OkHttpClient.Builder()
+        .proxy(Proxy.NO_PROXY)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(false)
+        .callTimeout(15, TimeUnit.SECONDS)
+        .build()
+    private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onLost(network: Network) = synchronized(lock) {
+            calls.filterValues { it == network }.keys.forEach(Call::cancel)
+        }
+
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (!isWifi(capabilities)) onLost(network)
+        }
+    }
+    private val defaultCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                synchronized(lock) { calls.keys.forEach(Call::cancel) }
+            }
+        }
+    }
+
+    init {
+        connectivity.registerNetworkCallback(
+            NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(),
+            wifiCallback,
+        )
+        connectivity.registerDefaultNetworkCallback(defaultCallback)
+    }
+
+    private fun isWifi(capabilities: NetworkCapabilities?) = capabilities != null && wifiAllowed(
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN),
+    )
+
+    private fun defaultIsVpn() = connectivity.activeNetwork?.let(connectivity::getNetworkCapabilities)
+        ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+
+    // A local Wi-Fi network can reach the server while Android chooses cellular as its default.
+    @Suppress("DEPRECATION")
+    private fun selectWifi(): Network {
+        if (defaultIsVpn()) throw WifiUnavailable()
+        val active = connectivity.activeNetwork
+        if (active != null && isWifi(connectivity.getNetworkCapabilities(active))) return active
+        return connectivity.allNetworks.singleOrNull { isWifi(connectivity.getNetworkCapabilities(it)) }
+            ?: throw WifiUnavailable()
+    }
+
+    suspend fun request(
+        origin: String,
+        path: String,
+        method: String = "GET",
+        body: JSONObject? = null,
+        token: String? = null,
+        idempotencyKey: String? = null,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val network = selectWifi()
+        val pool = ConnectionPool(0, 1, TimeUnit.SECONDS)
+        val client = baseClient.newBuilder()
+            .connectionPool(pool)
+            .socketFactory(network.socketFactory)
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = network.getAllByName(hostname).toList()
+            })
+            .build()
+        val request = Request.Builder().url(serverOrigin(origin) + "/api/v1" + path)
+        if (token != null) request.header("Authorization", "Bearer $token")
+        if (idempotencyKey != null) request.header("Idempotency-Key", idempotencyKey)
+        if (method == "POST") {
+            request.post((body?.toString() ?: "{}").toRequestBody("application/json".toMediaType()))
+        }
+        val call = client.newCall(request.build())
+        synchronized(lock) {
+            if (!isWifi(connectivity.getNetworkCapabilities(network)) || defaultIsVpn()) throw WifiUnavailable()
+            calls[call] = network
+        }
+        try {
+            call.execute().use { response ->
+                val raw = response.body?.string().orEmpty()
+                if (!isWifi(connectivity.getNetworkCapabilities(network)) || defaultIsVpn()) throw WifiUnavailable()
+                if (!response.isSuccessful) {
+                    val error = runCatching { JSONObject(raw) }.getOrNull()
+                    throw ApiRejected(response.code, error?.optString("code").orEmpty(),
+                        error?.optString("message").orEmpty().ifBlank { "Сервер отклонил запрос" })
+                }
+                if (response.code == 204) JSONObject() else JSONObject(raw)
+            }
+        } catch (error: IOException) {
+            if (!isWifi(connectivity.getNetworkCapabilities(network)) || defaultIsVpn()) throw WifiUnavailable()
+            throw error
+        } finally {
+            synchronized(lock) { calls.remove(call) }
+            pool.evictAll()
+        }
+    }
+
+    override fun close() {
+        connectivity.unregisterNetworkCallback(wifiCallback)
+        connectivity.unregisterNetworkCallback(defaultCallback)
+        synchronized(lock) { calls.keys.forEach(Call::cancel) }
+    }
+}

@@ -1,0 +1,286 @@
+import { useEffect, useState } from 'react'
+import type { FormEvent, ReactNode } from 'react'
+import { createRoot } from 'react-dom/client'
+import './style.css'
+
+const roleLabels = {
+  chief: 'Начальник производства', technologist: 'Технолог', supervisor: 'Мастер',
+  operator: 'Оператор', warehouse: 'Кладовщик', qa: 'ОТК',
+}
+const deviceLabels = { pending: 'Ожидает одобрения', approved: 'Одобрено', revoked: 'Отозвано' }
+const employeeRoles = Object.entries(roleLabels).filter(([role]) => role !== 'chief')
+type Role = keyof typeof roleLabels
+type Employee = { employeeId: string; name: string; role: Role; workshopIds: string[]; blocked: boolean }
+type Device = { deviceId: string; status: keyof typeof deviceLabels; approvalEpoch: number }
+type Workshop = { workshopId: string; code: string }
+type Session = { status: 'active' | 'password_change_required'; csrfToken: string }
+type Environment = { environment: 'test' | 'production' }
+
+class RequestError extends Error {
+  constructor(public status: number, message: string) {
+    super(message)
+  }
+}
+
+async function request<T>(path: string, options: {
+  method?: string; body?: object; csrf?: string; idempotent?: boolean;
+} = {}): Promise<T> {
+  const headers: Record<string, string> = {}
+  if (options.body) headers['Content-Type'] = 'application/json'
+  if (options.csrf) headers['X-CSRF-Token'] = options.csrf
+  if (options.idempotent) headers['Idempotency-Key'] = crypto.randomUUID()
+  const response = await fetch('/api/v1' + path, {
+    method: options.method ?? 'GET', credentials: 'same-origin', redirect: 'error',
+    headers, body: options.body ? JSON.stringify(options.body) : undefined,
+  })
+  if (!response.ok) {
+    const error = await response.json().catch(() => null)
+    throw new RequestError(response.status, error?.message ?? 'Сервер отклонил запрос')
+  }
+  return response.status === 204 ? undefined as T : response.json()
+}
+
+function App() {
+  const [env, setEnv] = useState<Environment>()
+  const [session, setSession] = useState<Session | null | undefined>(undefined)
+  const [employees, setEmployees] = useState<Employee[]>([])
+  const [workshops, setWorkshops] = useState<Workshop[]>([])
+  const [devices, setDevices] = useState<Device[]>([])
+  const [tab, setTab] = useState<'employees' | 'devices'>('employees')
+  const [edit, setEdit] = useState<string>()
+  const [reset, setReset] = useState<string>()
+  const [decide, setDecide] = useState<string>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+
+  function closeSession() {
+    setSession(null)
+    setEmployees([])
+    setWorkshops([])
+    setDevices([])
+    setEdit(undefined)
+    setReset(undefined)
+    setDecide(undefined)
+    setTab('employees')
+  }
+
+  function handleError(problem: unknown) {
+    if (problem instanceof RequestError && problem.status === 401) closeSession()
+    setError(problem instanceof Error ? problem.message : 'Запрос не выполнен')
+  }
+
+  async function loadSession() {
+    setEnv(await request<Environment>('/environment'))
+    try {
+      setSession(await request<Session>('/auth/session'))
+    } catch (problem) {
+      if (problem instanceof RequestError && problem.status === 401) setSession(null)
+      else throw problem
+    }
+  }
+
+  async function refresh() {
+    const [nextEmployees, nextWorkshops, nextDevices] = await Promise.all([
+      request<Employee[]>('/employees'), request<Workshop[]>('/workshops'), request<Device[]>('/devices'),
+    ])
+    setEmployees(nextEmployees)
+    setWorkshops(nextWorkshops)
+    setDevices(nextDevices)
+  }
+
+  useEffect(() => { void loadSession().catch(handleError) }, [])
+  useEffect(() => {
+    if (session?.status === 'active') void refresh().catch(handleError)
+  }, [session])
+
+  async function run(action: () => Promise<unknown>, success = '') {
+    setBusy(true)
+    setError('')
+    setNotice('')
+    try {
+      await action()
+      setNotice(success)
+    } catch (problem) {
+      handleError(problem)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function submit(action: (data: FormData, form: HTMLFormElement) => Promise<unknown>, success?: string) {
+    return (event: FormEvent<HTMLFormElement>) => {
+      event.preventDefault()
+      const form = event.currentTarget
+      const data = new FormData(form)
+      void run(() => action(data, form), success)
+    }
+  }
+
+  async function mutate(path: string, method: string, body: object) {
+    await request(path, { method, body, csrf: session?.csrfToken, idempotent: true })
+    await refresh()
+  }
+
+  const workshopLabel = (id: string) => workshops.find(workshop => workshop.workshopId === id)?.code ?? id
+  const passwordHelp = 'От 12 до 128 символов'
+
+  return <>
+    <header>
+      <div className="header-inner">
+        <span className="brand">Production MF V2</span>
+        {env && <span className={env.environment === 'test' ? 'environment test' : 'environment'}>
+          {env.environment === 'test' ? 'Test' : 'Production'}
+        </span>}
+        {session && <button className="secondary logout" disabled={busy} onClick={() => void run(async () => {
+          await request('/auth/logout', { method: 'POST', csrf: session.csrfToken })
+          closeSession()
+        })}>Выйти</button>}
+      </div>
+    </header>
+    <main className={session?.status === 'active' ? 'workspace' : 'auth'}>
+      {error && <p className="feedback error" role="alert">{error}</p>}
+      {notice && <p className="feedback" role="status">{notice}</p>}
+      {session === undefined && (error
+        ? <button onClick={() => void run(loadSession)} disabled={busy}>Повторить подключение</button>
+        : <p role="status">Подключение к серверу…</p>)}
+      {session === null && <Card title="Вход начальника производства">
+        <form onSubmit={submit(async (data, form) => {
+          setSession(await request<Session>('/auth/login', { method: 'POST', body: Object.fromEntries(data) }))
+          form.reset()
+        })}>
+          <label>Идентификатор организации<input name="organizationId" required autoCapitalize="none" spellCheck={false} /></label>
+          <label>Логин<input name="login" required autoComplete="username" autoCapitalize="none" spellCheck={false} /></label>
+          <label>Пароль<input name="password" required type="password" autoComplete="current-password" /></label>
+          <button disabled={busy}>Войти</button>
+        </form>
+      </Card>}
+      {session?.status === 'password_change_required' && <Card title="Установите личный пароль">
+        <form onSubmit={submit(async (data, form) => {
+          if (data.get('newPassword') !== data.get('confirmation')) throw new Error('Пароли не совпадают')
+          setSession(await request<Session>('/auth/password', {
+            method: 'POST', csrf: session.csrfToken, body: { newPassword: data.get('newPassword') },
+          }))
+          form.reset()
+        })}>
+          <label>Новый пароль<input name="newPassword" type="password" autoComplete="new-password" minLength={12} maxLength={128} required /><small>{passwordHelp}</small></label>
+          <label>Повторите пароль<input name="confirmation" type="password" autoComplete="new-password" required /></label>
+          <button disabled={busy}>Сохранить пароль</button>
+        </form>
+      </Card>}
+      {session?.status === 'active' && <>
+        <div className="section-bar">
+          <nav aria-label="Управление">
+            <button className={tab === 'employees' ? 'selected' : 'secondary'} aria-pressed={tab === 'employees'} onClick={() => setTab('employees')}>Сотрудники</button>
+            <button className={tab === 'devices' ? 'selected' : 'secondary'} aria-pressed={tab === 'devices'} onClick={() => setTab('devices')}>Устройства</button>
+          </nav>
+          <button className="secondary" onClick={() => void run(refresh)} disabled={busy}>Обновить</button>
+        </div>
+        {tab === 'employees' && <div className="employee-layout">
+          <Card title="Сотрудники">
+            {employees.length === 0 && <p className="muted">Список пока пуст.</p>}
+            <ul className="records">{employees.map(employee => {
+              const id = employee.employeeId
+              return <li key={id}>
+                <div className="record-heading">
+                  <div><strong>{employee.name}</strong><p className="muted">{roleLabels[employee.role]}{employee.workshopIds.length > 0 && ' · ' + employee.workshopIds.map(workshopLabel).join(', ')}</p></div>
+                  <span className={employee.blocked ? 'badge warning' : 'badge'}>{employee.blocked ? 'Заблокирован' : 'Активен'}</span>
+                </div>
+                <div className="actions">
+                  {employee.role !== 'chief' && <>
+                    <button className="secondary" disabled={busy} onClick={() => { setEdit(edit === id ? undefined : id); setReset(undefined) }}>Роль и участки</button>
+                    <button className={employee.blocked ? 'secondary' : 'danger'} disabled={busy} onClick={() => {
+                      if (employee.blocked || window.confirm(`Заблокировать сотрудника «${employee.name}» и отозвать его сессии?`)) {
+                        void run(() => mutate('/employees/' + id, 'PATCH', { blocked: !employee.blocked }), 'Статус сотрудника обновлён')
+                      }
+                    }}>{employee.blocked ? 'Разблокировать' : 'Заблокировать'}</button>
+                  </>}
+                  {employee.role !== 'chief' && <button className="secondary" disabled={busy} onClick={() => { setReset(reset === id ? undefined : id); setEdit(undefined) }}>Сбросить пароль</button>}
+                </div>
+                {edit === id && <form className="inline-form" onSubmit={submit(async data => {
+                  await mutate('/employees/' + id, 'PATCH', { role: data.get('role'), workshopIds: data.getAll('workshopIds') })
+                  setEdit(undefined)
+                }, 'Роль и участки сохранены')}>
+                  <RoleField current={employee.role} />
+                  <WorkshopFields workshops={workshops} selected={employee.workshopIds} />
+                  <button disabled={busy}>Сохранить</button>
+                </form>}
+                {reset === id && <form className="inline-form" onSubmit={submit(async (data, form) => {
+                  await mutate('/employees/' + id + '/password-reset', 'POST', { temporaryPassword: data.get('temporaryPassword') })
+                  form.reset()
+                  setReset(undefined)
+                }, 'Сессии отозваны. Передайте сотруднику временный пароль лично.')}>
+                  <TemporaryPassword />
+                  <button disabled={busy}>Подтвердить сброс</button>
+                </form>}
+              </li>
+            })}</ul>
+          </Card>
+          <Card title="Новый сотрудник">
+            <form onSubmit={submit(async (data, form) => {
+              await mutate('/employees', 'POST', {
+                name: data.get('name'), login: data.get('login'), role: data.get('role'),
+                temporaryPassword: data.get('temporaryPassword'), workshopIds: data.getAll('workshopIds'),
+              })
+              form.reset()
+            }, 'Сотрудник создан. Передайте ему логин и временный пароль лично.')}>
+              <label>Имя<input name="name" required maxLength={120} /></label>
+              <label>Логин<input name="login" required maxLength={64} autoComplete="off" autoCapitalize="none" /></label>
+              <RoleField current="operator" />
+              <WorkshopFields workshops={workshops} selected={[]} />
+              <TemporaryPassword />
+              <button disabled={busy}>Создать сотрудника</button>
+            </form>
+          </Card>
+        </div>}
+        {tab === 'devices' && <Card title="Android-устройства">
+          {devices.length === 0 && <p className="muted">Запросов на регистрацию пока нет.</p>}
+          <ul className="records">{devices.map(device => {
+            const approved = device.status === 'approved'
+            const action = approved ? 'Отозвать' : device.status === 'revoked' ? 'Одобрить повторно' : 'Одобрить'
+            return <li key={device.deviceId}>
+              <div className="record-heading">
+                <code>{device.deviceId}</code>
+                <span className={approved ? 'badge' : 'badge warning'}>{deviceLabels[device.status]}</span>
+              </div>
+              <button className={approved ? 'danger' : 'secondary'} disabled={busy} onClick={() => setDecide(decide === device.deviceId ? undefined : device.deviceId)}>{action}</button>
+              {decide === device.deviceId && <form className="inline-form" onSubmit={submit(async data => {
+                await mutate(`/devices/${device.deviceId}/decision`, 'POST', {
+                  status: approved ? 'revoked' : 'approved', reason: data.get('reason'),
+                })
+                setDecide(undefined)
+              }, approved ? 'Устройство отозвано' : 'Устройство одобрено')}>
+                <label>Причина<textarea name="reason" required maxLength={300} />{approved && <small>При утрате укажите, какие данные могли остаться на устройстве.</small>}</label>
+                <button disabled={busy}>Подтвердить</button>
+              </form>}
+            </li>
+          })}</ul>
+        </Card>}
+      </>}
+    </main>
+  </>
+}
+
+function Card({ title, children }: { title: string; children: ReactNode }) {
+  return <section className="card"><h1>{title}</h1>{children}</section>
+}
+
+function RoleField({ current }: { current: Role }) {
+  return <label>Роль<select name="role" defaultValue={current} required>
+    {employeeRoles.map(([role, label]) => <option key={role} value={role}>{label}</option>)}
+  </select></label>
+}
+
+function WorkshopFields({ workshops, selected }: { workshops: Workshop[]; selected: string[] }) {
+  return <fieldset><legend>Разрешённые участки</legend>
+    {workshops.map(({ workshopId, code }) => <label key={workshopId} className="checkbox">
+      <input type="checkbox" name="workshopIds" value={workshopId} defaultChecked={selected.includes(workshopId)} />{code}
+    </label>)}
+  </fieldset>
+}
+
+function TemporaryPassword() {
+  return <label>Временный пароль<input name="temporaryPassword" type="password" minLength={12} maxLength={128} required autoComplete="new-password" /><small>От 12 до 128 символов</small></label>
+}
+
+createRoot(document.getElementById('root')!).render(<App />)
