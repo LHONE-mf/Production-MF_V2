@@ -1,10 +1,11 @@
 import { createHmac, createPublicKey, randomBytes, randomUUID, timingSafeEqual, verify } from 'node:crypto'
+import { readFile, readdir } from 'node:fs/promises'
 import type { ServerOptions } from 'node:https'
+import { join } from 'node:path'
 import Fastify from 'fastify'
 import type { FastifyError, FastifyReply, FastifyRequest } from 'fastify'
 import cookie from '@fastify/cookie'
 import rateLimit from '@fastify/rate-limit'
-import fastifyStatic from '@fastify/static'
 import type { Pool, PoolClient } from 'pg'
 import {
   audit, hashPassword, hashSecret, installation, lockOrganization, maxPassword,
@@ -240,7 +241,18 @@ export async function buildApp(options: {
     reply.header('Content-Security-Policy', "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'")
   })
   await app.register(cookie)
-  if (options.webRoot) await app.register(fastifyStatic, { root: options.webRoot, wildcard: false })
+  if (options.webRoot) {
+    const index = await readFile(join(options.webRoot, 'index.html'))
+    app.get('/', async (_request, reply) => reply.type('text/html; charset=utf-8').header('Cache-Control', 'no-cache').send(index))
+    const directory = join(options.webRoot, 'assets')
+    const outputs = await readdir(directory, { withFileTypes: true })
+    for (const output of outputs) {
+      if (!output.isFile() || !/^[\w.-]+\.(js|css)$/.test(output.name)) continue
+      const bytes = await readFile(join(directory, output.name))
+      const type = output.name.endsWith('.js') ? 'text/javascript' : 'text/css'
+      app.get('/assets/' + output.name, async (_request, reply) => reply.type(type).send(bytes))
+    }
+  }
   await app.register(async api => {
     await api.register(rateLimit, {
       global: false,

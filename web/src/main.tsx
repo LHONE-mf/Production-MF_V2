@@ -266,7 +266,7 @@ function Card({ title, children }: { title: string; children: ReactNode }) {
 }
 
 function RoleField({ current }: { current: Role }) {
-  return <label>Роль<select name="role" defaultValue={current} required>
+  return <label>Роль<select name="role" aria-label="Роль" defaultValue={current} required>
     {employeeRoles.map(([role, label]) => <option key={role} value={role}>{label}</option>)}
   </select></label>
 }
