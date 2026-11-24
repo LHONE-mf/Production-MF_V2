@@ -1,9 +1,10 @@
-name: C1 foundation and private drafts
+name: C1 foundation, private drafts and recovery
 
 on:
   pull_request:
     paths:
       - 'server/**'
+      - 'scripts/c13-server-backup.sh'
       - 'web/**'
       - 'android/**'
       - 'package*.json'
@@ -49,6 +50,33 @@ jobs:
         run: |
           docker exec "$C11_POSTGRES" psql -X -U postgres -d c11_specs -v ON_ERROR_STOP=1 -c "CREATE ROLE c11_app LOGIN PASSWORD 'c11_ci_app'"
           node --test server/dist/foundation.test.js
+      - name: Verify the second-disk recovery procedure in temporary directories
+        env:
+          C11_POSTGRES: ${{ job.services.postgres.id }}
+        shell: bash
+        run: |
+          c13_backup_test=$(mktemp -d)
+          mkdir -p "$c13_backup_test"/{bin,source,destination,restored}
+          printf 'synthetic original file\n' > "$c13_backup_test/source/source.txt"
+          cat > "$c13_backup_test/bin/pg_dump" <<'SH'
+          #!/usr/bin/env bash
+          exec docker exec "$C11_POSTGRES" pg_dump -U postgres -d c11_specs "$@"
+          SH
+          cat > "$c13_backup_test/bin/pg_restore" <<'SH'
+          #!/usr/bin/env bash
+          exec docker exec -i "$C11_POSTGRES" pg_restore --list < "$2"
+          SH
+          chmod +x "$c13_backup_test"/bin/*
+          export PATH="$c13_backup_test/bin:$PATH"
+          c13_snapshot=$(scripts/c13-server-backup.sh create "$c13_backup_test/destination" "$c13_backup_test/source")
+          scripts/c13-server-backup.sh verify "$c13_snapshot"
+          tar -xf "$c13_snapshot/files.tar" -C "$c13_backup_test/restored"
+          cmp "$c13_backup_test/source/source.txt" "$c13_backup_test/restored/source.txt"
+          docker exec "$C11_POSTGRES" createdb -U postgres c13_restored
+          docker exec -i "$C11_POSTGRES" pg_restore --exit-on-error -U postgres -d c13_restored < "$c13_snapshot/database.dump"
+          docker exec "$C11_POSTGRES" psql -X -U postgres -d c13_restored -At -c             "SELECT count(*) FROM private_device_backups WHERE status='verified'" | grep -Eq '^[1-9][0-9]*$'
+          printf 'broken' >> "$c13_snapshot/files.tar"
+          if scripts/c13-server-backup.sh verify "$c13_snapshot"; then exit 1; fi
 
   android:
     runs-on: ubuntu-24.04
@@ -78,6 +106,6 @@ jobs:
         run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest :app:assembleDebugAndroidTest
       - uses: actions/upload-artifact@v4
         with:
-          name: production-mf-c1-2-debug
+          name: production-mf-c1-3-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

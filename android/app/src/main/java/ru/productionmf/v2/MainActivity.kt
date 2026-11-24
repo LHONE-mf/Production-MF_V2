@@ -76,7 +76,7 @@ data class UiState(
     val page: Page = Page.Loading, val settings: ServerSettings? = null, val profile: Profile? = null,
     val status: String? = null, val busy: Boolean = false, val error: String? = null,
     val drafts: List<DraftView> = emptyList(), val draftAccess: Boolean = false,
-    val syncError: String? = null,
+    val syncError: String? = null, val otherPending: Int = 0, val recoveryNotice: String? = null,
 )
 
 class FoundationModel(application: Application) : AndroidViewModel(application) {
@@ -115,11 +115,16 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         ui.update { it.copy(page = if (secret == null) Page.Device else Page.Home) }
         if (secret != null) {
             val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
-            permit = withContext(Dispatchers.IO) { runCatching { sync.savedPermit() }.getOrNull() }
+            permit = withContext(Dispatchers.IO) {
+                runCatching { sync.savedPermit() }.getOrNull()?.also {
+                    if (it.canWrite) vault.registerQueue(settings, it.author)
+                }
+            }
             checkPermitClock()
             showLocal(sync, secret)
             startSync()
         }
+        QueueDeliveryWorker.schedule(getApplication())
     }
 
     fun configure(input: String, environment: String, organizationId: String) = runAction {
@@ -192,7 +197,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun hideLocal() {
-        ui.update { it.copy(profile = null, drafts = emptyList(), draftAccess = false) }
+        ui.update { it.copy(profile = null, drafts = emptyList(), draftAccess = false, otherPending = 0, recoveryNotice = null) }
     }
 
     private suspend fun checkPermitClock() {
@@ -230,8 +235,10 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         val view = profileView(JSONObject(profile.confirmedJson))
         val canWrite = current.canWrite && view.role == "chief"
         val drafts = if (canWrite) store.draftViews() else emptyList()
+        val settings = ui.value.settings ?: return
+        val otherPending = withContext(Dispatchers.IO) { vault.otherQueueCount(settings, current.author) }
         if (token == secret && current == permit && current.time(permitClock(getApplication())) != null) {
-            ui.update { it.copy(profile = view, drafts = drafts, draftAccess = canWrite) }
+            ui.update { it.copy(profile = view, drafts = drafts, draftAccess = canWrite, otherPending = otherPending) }
         }
     }
 
@@ -249,6 +256,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                 }
                 sync.confirm()
                 val (access, cursor) = sync.critical(known)
+                withContext(Dispatchers.IO) { vault.bindQueueOwner(secret, access.author) }
                 if (known != null && !known.matches(access)) {
                     permit = null
                     hideLocal()
@@ -262,6 +270,10 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                 sync.ack("critical", cursor)
                 if (current != null) {
                     val store = sync.store(current.author)
+                    if (current.canWrite) {
+                        withContext(Dispatchers.IO) { vault.registerQueue(settings, current.author) }
+                        PrivateBackup(wifi, settings, secret).upload(store)
+                    }
                     if (current.canWrite || known?.canWrite == true) {
                         sync.push(store, deliveryOnly = !current.canWrite) { showLocal(sync, secret) }
                     }
@@ -290,6 +302,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                     ui.update { it.copy(page = Page.Device, status = null, error = error.message, syncError = null) }
                     token = null
                     withContext(Dispatchers.IO) { vault.clearSession() }
+                    QueueDeliveryWorker.schedule(getApplication())
                     if (known?.canWrite == true && error is ApiRejected && error.code != "device_not_approved") {
                         try {
                             sync.push(sync.store(known.author), deliveryOnly = true) {}
@@ -322,6 +335,9 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     fun saveDraft(version: DraftVersion?, dependency: String?, spec: DraftSpec, onSaved: () -> Unit) = runAction {
         val (current, sync) = requireDraftAccess()
         val secret = checkNotNull(token)
+        val settings = checkNotNull(ui.value.settings)
+        withContext(Dispatchers.IO) { vault.registerQueue(settings, current.author) }
+        QueueDeliveryWorker.schedule(getApplication())
         sync.store(current.author).saveDraft(
             DraftEdit(version?.id ?: UUID.randomUUID().toString(), version?.revision ?: 0, dependency, spec), current,
         ) {
@@ -341,15 +357,42 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         showLocal(sync, checkNotNull(token))
     }
 
+    fun restorePrivateBackups() = runAction {
+        val (current, sync) = requireDraftAccess()
+        val secret = checkNotNull(token)
+        val settings = checkNotNull(ui.value.settings)
+        ui.update { it.copy(recoveryNotice = null) }
+        val result = PrivateBackup(wifi, settings, secret).restore(sync.store(current.author))
+        showLocal(sync, secret)
+        if (secret == token) {
+            ui.update { it.copy(recoveryNotice =
+                "Добавлено оригиналов: ${result.added}. Расхождений: ${result.conflicts}. Неполных или повреждённых копий: ${result.incomplete + result.unavailable}.") }
+            startSync()
+        }
+    }
+
     fun logout() = runAction {
         val settings = checkNotNull(ui.value.settings)
         val secret = checkNotNull(token)
         syncJob?.cancel()
-        val id = withContext(Dispatchers.IO) { vault.queueLogout(settings, secret) }
+        val current = permit
+        val id = withContext(Dispatchers.IO) {
+            if (current?.canWrite == true) {
+                val store = ProfileStore(getApplication(), vault, settings, current.author)
+                // A failed count must not prevent the employee from closing the session.
+                try {
+                    vault.publishQueueCount(settings, current.author, store.use { it.drafts().awaitingDelivery() })
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) { }
+            }
+            vault.queueLogout(settings, secret)
+        }
         token = null
         permit = null
         hideLocal()
         ui.update { it.copy(page = Page.Login, syncError = null) }
+        QueueDeliveryWorker.schedule(getApplication())
         try {
             wifi.revoke(settings, secret)
             withContext(Dispatchers.IO) { vault.finishLogout(id) }
@@ -435,12 +478,13 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                 Page.Home -> {
                     Text("Главный экран", style = MaterialTheme.typography.titleLarge)
                     ui.profile?.let { Text(it.name) }
+                    if (ui.otherPending > 0) Text("Ожидают отправки в других очередях: ${ui.otherPending}")
                     Button(enabled = !ui.busy, onClick = model::openProfile) { Text("Профиль") }
                     if (ui.draftAccess) Button(enabled = !ui.busy, onClick = model::openDrafts) { Text("Личные черновики ПЗ") }
                     OutlinedButton(enabled = !ui.busy, onClick = model::logout) { Text("Выйти") }
                 }
                 Page.Drafts -> {
-                    if (ui.draftAccess) DraftScreen(ui.drafts, ui.busy, model)
+                    if (ui.draftAccess) DraftScreen(ui.drafts, ui.recoveryNotice, ui.busy, model)
                     else Text("Подтвердите допуск по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
@@ -463,7 +507,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
 private data class DraftForm(val version: DraftVersion?, val dependency: String?, val spec: DraftSpec?)
 
 @Composable
-private fun DraftScreen(drafts: List<DraftView>, busy: Boolean, model: FoundationModel) {
+private fun DraftScreen(drafts: List<DraftView>, recoveryNotice: String?, busy: Boolean, model: FoundationModel) {
     var form by remember { mutableStateOf<DraftForm?>(null) }
     var restoreId by remember { mutableStateOf("") }
     Text("Личные черновики ПЗ", style = MaterialTheme.typography.titleLarge)
@@ -495,6 +539,24 @@ private fun DraftScreen(drafts: List<DraftView>, busy: Boolean, model: Foundatio
             Text(version.spec.description)
             version.spec.parameters?.optString("projectCode")?.takeIf { it.isNotBlank() }?.let { Text("Код проекта · $it") }
             Text("${draft.status} · ревизия ${version.revision}")
+            draft.outbox?.let { outbox ->
+                Text(if (outbox.backupId != null) "Резервная копия подтверждена" else "Резервная копия не подтверждена")
+                if (outbox.backupId == null && outbox.delivery != "received") {
+                    Text("При утрате устройства эта правка может быть потеряна.", color = MaterialTheme.colorScheme.error)
+                }
+                val reason = when (outbox.reasonCode) {
+                    "account_blocked" -> "Учётная запись была заблокирована"
+                    "device_not_approved" -> if (outbox.processing == "conflict") {
+                        "Исходное устройство отозвано или его эпоха изменилась. Оригинал сохранён для разбора."
+                    } else "Изменилась эпоха устройства доставки. Повторите восстановление копий."
+                    "invalid_offline_proof" -> "Сервер не подтвердил происхождение или время оригинала"
+                    "version_stale" -> "Исходная ревизия устарела"
+                    "permission_denied" -> "Сервер потребовал повторной проверки полномочий"
+                    "idempotency_mismatch" -> "Под этим ID уже сохранён другой оригинал"
+                    else -> null
+                }
+                reason?.let { Text(it) }
+            }
             SelectionContainer { Text(version.id, style = MaterialTheme.typography.bodySmall) }
             if (!draft.blocked) {
                 TextButton(enabled = !busy, onClick = {
@@ -510,6 +572,8 @@ private fun DraftScreen(drafts: List<DraftView>, busy: Boolean, model: Foundatio
             }
         }
         HorizontalDivider()
+        OutlinedButton(enabled = !busy, onClick = model::restorePrivateBackups) { Text("Восстановить мои резервные копии") }
+        recoveryNotice?.let { Text(it) }
         OutlinedTextField(restoreId, { restoreId = it }, enabled = !busy, singleLine = true,
             label = { Text("UUID черновика для восстановления") }, modifier = Modifier.fillMaxWidth())
         OutlinedButton(enabled = !busy && restoreId.isNotBlank(), onClick = { model.restoreDraft(restoreId) }) {

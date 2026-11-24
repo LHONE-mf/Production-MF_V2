@@ -121,11 +121,11 @@ class Vault(context: Context) {
     fun session(): String? = read("session")?.decodeToString()
     @Synchronized
     fun saveSession(token: String) {
-        check(preferences.edit().putString("session", seal("session", token.toByteArray())).remove("active_permit").commit())
+        check(preferences.edit().putString("session", seal("session", token.toByteArray())).remove("active_permit").remove("queue_owner").commit())
     }
 
     @Synchronized
-    fun clearSession() { check(preferences.edit().remove("session").remove("active_permit").commit()) }
+    fun clearSession() { check(preferences.edit().remove("session").remove("active_permit").remove("queue_owner").commit()) }
 
     fun activePermit(token: String): JSONObject? = read("active_permit")?.let {
         JSONObject(it.decodeToString()).takeIf { value -> value.getString("session") == digest(token) }
@@ -159,13 +159,52 @@ class Vault(context: Context) {
         val id = UUID.randomUUID().toString()
         val name = "logout.$id"
         val payload = settings.json().put("token", token).toString().toByteArray()
-        check(preferences.edit().putString(name, seal(name, payload)).remove("session").remove("active_permit").commit())
+        check(preferences.edit().putString(name, seal(name, payload)).remove("session").remove("active_permit").remove("queue_owner").commit())
         return id
     }
 
     fun pendingIds() = preferences.all.keys.filter { it.startsWith("logout.") }.map { it.removePrefix("logout.") }
     fun pendingLogout(id: String) = read("logout.$id")?.let { JSONObject(it.decodeToString()) }
     fun finishLogout(id: String) { check(preferences.edit().remove("logout.$id").commit()) }
+
+    private fun queueKey(settings: ServerSettings, author: String) = "queue." + digest("${settings.scope}:$author")
+
+    fun registerQueue(settings: ServerSettings, employeeId: String) {
+        val key = queueKey(settings, employeeId)
+        save(key, settings.json().put("author", employeeId).toString().toByteArray())
+    }
+
+    fun queueScopes() = preferences.all.keys.filter { it.startsWith("queue.") }.sorted().mapNotNull { key ->
+        runCatching {
+            val data = JSONObject(checkNotNull(read(key)).decodeToString())
+            QueueScope(key, ServerSettings.from(data), data.getString("author"))
+        }.getOrNull()
+    }
+
+    @Synchronized
+    fun bindQueueOwner(token: String, author: String) {
+        check(session() == token)
+        val value = "${digest(token)}:$author"
+        if (read("queue_owner")?.decodeToString() != value) save("queue_owner", value.toByteArray())
+    }
+
+    fun activeQueue(settings: ServerSettings, author: String): Boolean {
+        val activeSettings = settings() ?: return false
+        if (activeSettings.scope != settings.scope) return false
+        val session = session() ?: return false
+        val owner = read("queue_owner")?.decodeToString()?.split(':', limit = 2)?.let {
+            it.getOrNull(1)?.takeIf { _ -> it[0] == digest(session) }
+        } ?: activePermit(session)?.getJSONObject("claims")?.optString("authorId")
+        return owner.isNullOrEmpty() || owner == author
+    }
+
+    fun publishQueueCount(settings: ServerSettings, author: String, count: Int) {
+        save("stats.${queueKey(settings, author)}", count.toString().toByteArray())
+    }
+
+    fun otherQueueCount(settings: ServerSettings, author: String): Int =
+        queueScopes().filter { it.settings.scope == settings.scope && it.author != author }
+            .sumOf { read("stats.${it.key}")?.decodeToString()?.toIntOrNull() ?: 0 }
 
     fun roomPassphrase(scope: String): ByteArray = synchronized(keyLock) {
         val name = "room.$scope"
@@ -189,8 +228,8 @@ interface ProfileDao {
 }
 
 @Database(
-    entities = [LocalProfile::class, LocalDraft::class, DraftOriginal::class, DraftOutbox::class, ConfirmedDraft::class, LocalCursor::class],
-    version = 2,
+    entities = [LocalProfile::class, LocalDraft::class, DraftOriginal::class, DraftOutbox::class, ConfirmedDraft::class, LocalCursor::class, RestoreVariant::class],
+    version = 3,
 )
 abstract class ProfileDatabase : RoomDatabase() {
     abstract fun profiles(): ProfileDao
@@ -208,6 +247,15 @@ private val draftMigration = object : Migration(1, 2) {
     }
 }
 
+private val backupMigration = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE draft_outbox ADD COLUMN backupId TEXT")
+        db.execSQL("ALTER TABLE draft_outbox ADD COLUMN restoreTicket TEXT")
+        db.execSQL("ALTER TABLE draft_outbox ADD COLUMN reasonCode TEXT")
+        db.execSQL("CREATE TABLE restore_variants (eventId TEXT NOT NULL, sha256 TEXT NOT NULL, original TEXT NOT NULL, backupId TEXT NOT NULL, PRIMARY KEY(eventId, sha256))")
+    }
+}
+
 class ProfileStore(context: Context, private val vault: Vault, settings: ServerSettings, val employeeId: String) {
     private val context = context.applicationContext
     private val scope = digest("${settings.scope}:$employeeId")
@@ -216,7 +264,7 @@ class ProfileStore(context: Context, private val vault: Vault, settings: ServerS
         System.loadLibrary("sqlcipher")
         val passphrase = vault.roomPassphrase(scope)
         val db = Room.databaseBuilder(context, ProfileDatabase::class.java, "profile-$scope.db")
-            .openHelperFactory(SupportOpenHelperFactory(passphrase)).addMigrations(draftMigration).build()
+            .openHelperFactory(SupportOpenHelperFactory(passphrase)).addMigrations(draftMigration, backupMigration).build()
         try {
             block(db)
         } finally {

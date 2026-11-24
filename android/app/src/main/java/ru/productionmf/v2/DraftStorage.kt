@@ -24,7 +24,13 @@ data class DraftOriginal(
 )
 
 @Entity(tableName = "draft_outbox")
-data class DraftOutbox(@PrimaryKey val eventId: String, val delivery: String, val processing: String)
+data class DraftOutbox(
+    @PrimaryKey val eventId: String, val delivery: String, val processing: String,
+    val backupId: String? = null, val restoreTicket: String? = null, val reasonCode: String? = null,
+)
+
+@Entity(tableName = "restore_variants", primaryKeys = ["eventId", "sha256"])
+data class RestoreVariant(val eventId: String, val sha256: String, val original: String, val backupId: String)
 
 @Entity(tableName = "confirmed_drafts")
 data class ConfirmedDraft(@PrimaryKey val id: String, val revision: Int, val json: String)
@@ -46,12 +52,33 @@ interface DraftDao {
     @Query("UPDATE draft_outbox SET delivery = 'queued' WHERE delivery = 'local'")
     suspend fun markQueued()
 
-    @Query("UPDATE draft_outbox SET delivery = COALESCE(:delivery, delivery), processing = :processing WHERE eventId = :id")
-    suspend fun status(id: String, delivery: String?, processing: String)
+    @Query("UPDATE draft_outbox SET delivery = COALESCE(:delivery, delivery), processing = :processing, reasonCode = :reason WHERE eventId = :id")
+    suspend fun status(id: String, delivery: String?, processing: String, reason: String? = null)
 
     @Query("""SELECT e.* FROM draft_originals e JOIN draft_outbox o ON o.eventId = e.eventId
         WHERE o.processing IN ('pending', 'received', 'waiting_dependency') ORDER BY (o.processing = 'waiting_dependency'), e.ordinal LIMIT :limit""")
     suspend fun pending(limit: Int): List<DraftOriginal>
+
+    @Query("SELECT COUNT(*) FROM draft_outbox WHERE delivery IN ('local', 'queued')")
+    suspend fun awaitingDelivery(): Int
+
+    @Query("SELECT COUNT(*) FROM draft_outbox WHERE processing IN ('pending', 'received', 'waiting_dependency')")
+    suspend fun pendingCount(): Int
+
+    @Query("SELECT e.* FROM draft_originals e JOIN draft_outbox o ON o.eventId=e.eventId WHERE o.backupId IS NULL ORDER BY e.ordinal LIMIT :limit")
+    suspend fun awaitingBackup(limit: Int): List<DraftOriginal>
+
+    @Query("UPDATE draft_outbox SET backupId = :backupId, restoreTicket = COALESCE(:ticket,restoreTicket) WHERE eventId = :id")
+    suspend fun markBackedUp(id: String, backupId: String, ticket: String? = null)
+
+    @Query("SELECT * FROM draft_originals WHERE eventId = :id")
+    suspend fun original(id: String): DraftOriginal?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun saveVariant(variant: RestoreVariant)
+
+    @Query("SELECT * FROM local_drafts WHERE id = :id")
+    suspend fun local(id: String): LocalDraft?
 
     @Query("SELECT * FROM local_drafts")
     suspend fun local(): List<LocalDraft>
@@ -156,7 +183,7 @@ internal suspend fun ProfileStore.draftViews() = use { db ->
             val status = checkNotNull(dao.outbox(saved.eventId))
             val version = DraftVersion(saved.id, saved.revision, saved.updatedAt, DraftSpec.from(JSONObject(saved.spec)))
             if (server != null && status.processing == "applied" && server.revision >= version.revision) {
-                DraftView(server, null)
+                DraftView(server, status.takeIf { server.revision == version.revision })
             } else DraftView(version, status, server)
         }
         (local + confirmed.values.map { DraftView(it, null) }).sortedByDescending { Instant.parse(it.version.updatedAt) }

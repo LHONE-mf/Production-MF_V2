@@ -1,8 +1,9 @@
 import { randomUUID, timingSafeEqual, verify } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { Pool, PoolClient } from 'pg'
-import { audit, hashSecret, lockOrganization, transaction, uuidPattern } from './db.js'
+import { audit, canonicalJson, hashSecret, lockOrganization, transaction, uuidPattern } from './db.js'
 import type { Environment } from './db.js'
+import { registerPrivateBackups } from './private-backups.js'
 
 const day = 86_400_000
 const uuid = { type: 'string', pattern: uuidPattern }
@@ -42,7 +43,7 @@ type Spec = { title: string; description: string; projectParameters?: { version:
 type Edit = { baseRevision: number; spec: Spec }
 type Draft = { draftId: string; revision: number; ownerId: string; updatedAt: string; spec: Spec }
 type Proof = { signedPermit: string; anchorId: string; elapsedMillis: number; bootMarker: string }
-type Event = {
+export type Event = {
   envelopeVersion: number; eventId: string; type: 'draft_saved'; authorId: string; occurredAt: string;
   deviceId?: string; deviceSignature?: string; offlineProof?: Proof;
   dependencies: string[]; files: []; payload: Edit & { draftId: string };
@@ -52,7 +53,7 @@ type Permit = {
   organizationId: string; approvalEpoch: number; scopeRevision: number; issuedAt: string; expiresAt: string;
   bootMarker: string; scopes: string[];
 }
-type Access = {
+export type Access = {
   org_id: string; employee_id: string; role: string; device_id: string | null;
   access_revision: string; approval_epoch: string | null;
 }
@@ -66,8 +67,8 @@ type EventRow = {
   author_id: string; device_id: string | null; draft_id: string; original: string;
   original_hash: Buffer; scope_revision: string; received_at: Date;
 }
-type Hooks = {
-  db: Pool; environment: Environment; instanceId: string;
+export type Hooks = {
+  db: Pool; environment: Environment; instanceId: string; syncEpoch: string; backupKey: Buffer;
   mac: (purpose: string, data: string) => Buffer;
   fail: (status: number, code: string, message: string, detail?: object) => never;
   withAccess: <T>(request: FastifyRequest, mode: 'read' | 'write', requirement: 'active' | 'chief',
@@ -83,15 +84,6 @@ const receiptColumns = `e.event_id AS "eventId", 'received' AS "deliveryStatus",
 const draftPath = '/production-orders/drafts/:draftId'
 const deliveryPrefix = 'draft-delivery.'
 const scope = 'drafts.write'
-
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']'
-  if (value && typeof value === 'object') {
-    return '{' + Object.entries(value).sort(([left], [right]) => left < right ? -1 : left === right ? 0 : 1)
-      .map(([key, item]) => JSON.stringify(key) + ':' + canonical(item)).join(',') + '}'
-  }
-  return JSON.stringify(value)
-}
 
 // The fixed field order and NUL separator are shared with Android. Text schemas exclude NUL.
 export function signedDraftFields(event: Event): Buffer {
@@ -141,12 +133,12 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
     return permit
   }
 
-  async function verifyOrigin(tx: PoolClient, event: Event, permit: Permit) {
+  async function verifyOrigin(tx: PoolClient, event: Event, permit: Permit, allowRevoked = false) {
     const found = (await tx.query<{ status: string; public_key: Buffer }>(
       'SELECT status,public_key FROM devices WHERE org_id=$1 AND id=$2',
       [permit.organizationId, permit.deviceId],
     )).rows[0]
-    if (!found || found.status !== 'approved') return notApproved()
+    if (!found || (!allowRevoked && found.status !== 'approved')) return notApproved()
     const signature = Buffer.from(event.deviceSignature ?? '', 'base64')
     if (signature.toString('base64') !== event.deviceSignature ||
         !verify('sha256', signedDraftFields(event), { key: found.public_key, type: 'spki', format: 'der' }, signature)) badProof()
@@ -178,7 +170,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
   async function receive(tx: PoolClient, org: string, event: Event, scopeRevision: string, original = JSON.stringify(event)) {
     const id = event.eventId.toLowerCase()
     const author = event.authorId
-    const fingerprint = hashSecret(canonical(event))
+    const fingerprint = hashSecret(canonicalJson(event))
     const inserted = await tx.query(`
       INSERT INTO server_events (org_id,event_id,author_id,device_id,draft_id,dependency_id,original,original_hash,scope_revision)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING`,
@@ -325,6 +317,13 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
     await sweep
   })
 
+  const restoredDelivery = registerPrivateBackups(api, hooks, eventSchema, async (tx, event, org, allowRevoked) => {
+    const permit = deviceProof(event)
+    if (permit.organizationId !== org) return badProof()
+    await verifyOrigin(tx, event, permit, allowRevoked)
+    return String(permit.scopeRevision)
+  })
+
   function deliveryToken(request: FastifyRequest) {
     const header = request.headers.authorization
     if (header?.startsWith('Bearer ' + deliveryPrefix)) return header.slice(7 + deliveryPrefix.length) || badProof()
@@ -346,7 +345,12 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
       const delivery = deliveryToken(request)
       let org: string
       let result: Awaited<ReturnType<typeof receive>>
-      if (delivery) {
+      const restoredToken = request.headers.authorization?.match(/^Bearer restored-delivery\.([A-Za-z0-9_.-]+)$/i)?.[1]
+      if (restoredToken) {
+        const accepted = await restoredDelivery(request, restoredToken, event, originals.get(request) ?? '', receive)
+        org = accepted.org
+        result = accepted.result
+      } else if (delivery) {
         const permit = deviceProof(event, delivery)
         org = permit.organizationId
         result = await transaction(db, async tx => {
@@ -450,7 +454,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
   })
 
   function cursorScope(access: Access) {
-    return [access.org_id, access.employee_id, device(access), access.access_revision, access.approval_epoch].join(':')
+    return [hooks.syncEpoch, access.org_id, access.employee_id, device(access), access.access_revision, access.approval_epoch].join(':')
   }
 
   function sequence(access: Access, stream: Stream, cursor?: string) {
@@ -527,7 +531,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
   api.get<{ Querystring: { clientVersion?: string } }>('/sync/compatibility', {
     schema: { querystring: object({ clientVersion: string(40, 1) }, []) },
   }, request => withAccess(request, 'read', 'active', async () => {
-    if (request.query.clientVersion && request.query.clientVersion !== 'c1.2') return incompatible()
+    if (request.query.clientVersion && !['c1.2', 'c1.3'].includes(request.query.clientVersion)) return incompatible()
     return { envelopeVersions: [1], environment }
   }))
 }

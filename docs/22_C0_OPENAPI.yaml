@@ -1635,6 +1635,12 @@ paths:
           type: string
           minLength: 1
         description: Обязателен при аутентификации веб-cookie.
+      - name: X-Restored-Device-Proof
+        in: header
+        schema:
+          type: string
+          minLength: 1
+        description: Подпись нового Android при доставке через restored-delivery.
       x-event-access:
         draft_saved: Только автор с ролью начальника. Android подписывает конверт с выданным сервером допуском.
         inventory_inbound, material_issue, material_return: Кладовщик в полномочиях склада. Подтверждения фактического
@@ -1845,7 +1851,7 @@ paths:
       operationId: compatibility
       tags:
       - sync
-      description: Проверка версии клиента и конверта. 426 означает отложить обмен, сохранив данные. Для среза C1.2 значение clientVersion равно c1.2.
+      description: Проверка версии клиента и конверта. 426 означает отложить обмен, сохранив данные. Для черновиков поддерживаются clientVersion c1.2 и c1.3.
       responses:
         '200':
           description: Успешный ответ
@@ -1887,6 +1893,42 @@ paths:
         schema:
           type: string
           minLength: 1
+  /sync/private-backups:
+    get:
+      operationId: listPrivateBackups
+      tags:
+      - sync
+      description: Личные метаданные копий на одобренном Android. Для чтения исходников требуется отдельное ручное восстановление.
+      security:
+      - bearerSession: []
+      parameters:
+      - name: after
+        in: query
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Страница копий автора
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/BackupStatus'
+                  next:
+                    type: [string, "null"]
+                    format: uuid
+                required: [items, next]
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '503':
+          $ref: '#/components/responses/E503'
   /sync/private-backups/{backupId}:
     put:
       operationId: stagePrivateBackup
@@ -1895,6 +1937,8 @@ paths:
       description: Только автор после личной онлайн-авторизации Android. Фиксирует неизменяемый приватный манифест A7.3
         по backupId. Одинаковый хеш возвращает актуальную квитанцию, другой конфликтует. pending_files допускает дозагрузку
         через uploads; verified только после подтверждения всех заявленных оригиналов. Производственное применение отдельно.
+        C1.3 обслуживает подписанные черновики C1.2 без вложений. Копия с перечисленными, но отсутствующими файлами
+        остаётся pending_files. Передача производственных вложений относится к следующему срезу.
       responses:
         '200':
           description: Успешный ответ
@@ -1928,6 +1972,15 @@ paths:
             schema:
               type: object
               properties:
+                formatVersion:
+                  type: integer
+                  const: 1
+                originals:
+                  type: array
+                  description: Точный UTF-8 текст каждого исходного конверта в порядке events и queue.
+                  items:
+                    type: string
+                    minLength: 1
                 sourceDeviceId:
                   type: string
                   format: uuid
@@ -1979,6 +2032,21 @@ paths:
               schema:
                 type: object
                 properties:
+                  formatVersion:
+                    type: integer
+                    const: 1
+                  sourceDeviceId:
+                    type: string
+                    format: uuid
+                  originals:
+                    type: array
+                    items:
+                      type: string
+                      minLength: 1
+                  deliveryTicket:
+                    type: string
+                    minLength: 1
+                    description: Разрешение доставить конкретные оригиналы копии с доказательством ключа нового устройства.
                   events:
                     type: array
                     items:
@@ -3035,6 +3103,9 @@ components:
       description: Узкий серверный токен для ранее созданной очереди с доказательством одобренного устройства. Без чтения
         производственного состояния. В C1.2 bearer имеет префикс draft-delivery. и содержит signedPermit.
         POST требует подпись исходного устройства. GET читает только квитанции оригиналов пары автор/устройство.
+        C1.3 восстанавливает точные оригиналы через bearer с префиксом restored-delivery. и разрешением из личной копии.
+        Такой POST также передаёт X-Restored-Device-Proof с подписью ключа устройства восстановления над разрешением,
+        eventId и SHA-256 тела. Этот вариант допуска даёт только отправку конкретного неизменённого оригинала.
   responses:
     E400:
       description: Неверная форма запроса
@@ -4871,6 +4942,9 @@ components:
         backupId:
           type: string
           format: uuid
+        formatVersion:
+          type: integer
+          const: 1
         acceptedAt:
           type: string
           format: date-time

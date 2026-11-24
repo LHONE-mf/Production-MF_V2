@@ -12,6 +12,15 @@ export const maxPassword = 128
 
 export const randomSecret = () => randomBytes(32).toString('base64url')
 export const hashSecret = (secret: string) => createHash('sha256').update(secret).digest()
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']'
+  if (value && typeof value === 'object') {
+    return '{' + Object.entries(value).sort(([left], [right]) => left < right ? -1 : left === right ? 0 : 1)
+      .map(([key, item]) => JSON.stringify(key) + ':' + canonicalJson(item)).join(',') + '}'
+  }
+  return JSON.stringify(value)
+}
+
 export const hashPassword = (password: string) => argon2.hash(password, {
   type: argon2.argon2id, memoryCost: 65536, timeCost: 3, parallelism: 1,
 })
@@ -55,7 +64,7 @@ export async function lockOrganization(tx: PoolClient, orgId: string) {
 }
 
 export async function installation(db: Pool | PoolClient, environment: Environment) {
-  const result = await db.query<{ id: string; environment: string }>('SELECT id, environment FROM app_installation')
+  const result = await db.query<{ id: string; environment: string; sync_epoch: string }>('SELECT id, environment, sync_epoch FROM app_installation')
   const row = result.rows[0]
   if (!row || row.environment !== environment) throw new Error('Database belongs to a different environment or needs migration')
   return row
@@ -90,17 +99,17 @@ export async function migrate(pool: Pool, environment: Environment, runtimeRole:
       await tx.query(sql)
       await tx.query('INSERT INTO c11_migrations (filename, checksum) VALUES ($1, $2)', [filename, checksum])
     }
-    await tx.query('INSERT INTO app_installation VALUES (true, $1, $2) ON CONFLICT DO NOTHING', [environment, randomUUID()])
+    await tx.query('INSERT INTO app_installation (singleton,environment,id) VALUES (true, $1, $2) ON CONFLICT DO NOTHING', [environment, randomUUID()])
     await installation(tx, environment)
     const roleName = pg.escapeIdentifier(runtimeRole)
     await tx.query(`
       GRANT USAGE ON SCHEMA public TO ${roleName};
       GRANT SELECT ON app_installation, organizations, workshops, employees, employee_workshops,
         devices, sessions, device_challenges, command_idempotency, server_events, event_processing,
-        event_variants, production_order_drafts, draft_devices, server_changes, device_sync_state TO ${roleName};
+        event_variants, production_order_drafts, draft_devices, server_changes, device_sync_state, private_device_backups TO ${roleName};
       GRANT INSERT ON employees, employee_workshops, devices, sessions, device_challenges,
         command_idempotency, security_audit, server_events, event_processing, event_variants,
-        production_order_drafts, draft_devices, server_changes, device_sync_state TO
+        production_order_drafts, draft_devices, server_changes, device_sync_state, private_device_backups TO
         ${roleName};
       GRANT UPDATE (status,revision,reason_code,conflict_id) ON event_processing TO ${roleName};
       GRANT UPDATE (revision,spec,updated_at,event_id) ON production_order_drafts TO ${roleName};

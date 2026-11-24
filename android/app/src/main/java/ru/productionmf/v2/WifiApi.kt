@@ -102,6 +102,7 @@ class WifiApi(context: Context) : Closeable {
         token: String? = null,
         idempotencyKey: String? = null,
         rawBody: String? = null,
+        restoredProof: String? = null,
     ): JSONObject = withContext(Dispatchers.IO) {
         val network = selectWifi()
         val pool = ConnectionPool(0, 1, TimeUnit.SECONDS)
@@ -115,8 +116,9 @@ class WifiApi(context: Context) : Closeable {
         val request = Request.Builder().url(serverOrigin(origin) + "/api/v1" + path)
         if (token != null) request.header("Authorization", "Bearer $token")
         if (idempotencyKey != null) request.header("Idempotency-Key", idempotencyKey)
-        if (method == "POST") {
-            request.post((rawBody ?: body?.toString() ?: "{}").toRequestBody("application/json".toMediaType()))
+        if (restoredProof != null) request.header("X-Restored-Device-Proof", restoredProof)
+        if (method != "GET") {
+            request.method(method, (rawBody ?: body?.toString() ?: "{}").toRequestBody("application/json".toMediaType()))
         }
         val call = client.newCall(request.build())
         synchronized(lock) {
