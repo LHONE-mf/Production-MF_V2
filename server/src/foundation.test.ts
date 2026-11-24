@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
-import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
+import { createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import { buildApp } from './app.js'
+import { signedDraftFields } from './drafts.js'
 import { bootstrap, connect, hashPassword, migrate, required } from './db.js'
 
 const browserOrigin = 'https://mf-test.example'
@@ -16,7 +18,7 @@ function expect(response: LightMyRequestResponse, status: number, code?: string)
   return response.body ? response.json() : undefined
 }
 
-test('C1.1 using a fresh synthetic PostgreSQL database and the restricted runtime role', async t => {
+test('C1.1–C1.2 using a fresh synthetic PostgreSQL database and the restricted runtime role', async t => {
   const owner = connect(required('C11_TEST_OWNER_URL'))
   const db = connect(required('C11_TEST_APP_URL'))
   t.after(async () => { await db.end(); await owner.end() })
@@ -26,7 +28,7 @@ test('C1.1 using a fresh synthetic PostgreSQL database and the restricted runtim
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 1)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 2)
   assert.equal((await owner.query("SELECT to_regclass('production_orders')")).rows[0].to_regclass, null)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -191,6 +193,182 @@ test('C1.1 using a fresh synthetic PostgreSQL database and the restricted runtim
     androidChief = expect(await androidRequest(await challenge(), 'Chief-Locally-Set', 'chief'), 200).sessionToken
   })
 
+  type DraftEvent = Parameters<typeof signedDraftFields>[0]
+  let oldDelivery: ReturnType<typeof bearer>
+  let heldOriginal: DraftEvent
+
+  await t.test('private draft permissions, two-phase commits, replay, cursor and reconstruction', async () => {
+    const mobile = bearer(androidChief)
+    const draftId = randomUUID()
+    const draftPath = '/production-orders/drafts/' + draftId
+    const critical = expect(await request('GET', '/sync/critical', undefined, mobile), 200)
+    assert.equal(critical.changes[0].data.canWriteDrafts, true)
+    const authorId = critical.changes[0].id
+    const permitHeaders = header(mobile)
+    const bootMarker = '42'
+    expect(await request('POST', '/auth/offline-permit', { bootMarker }, mobile), 400)
+    expect(await request('POST', '/auth/offline-permit', { bootMarker }, header(chief)), 403)
+    const permit = expect(await request('POST', '/auth/offline-permit', { bootMarker }, permitHeaders), 200)
+    assert.deepEqual(expect(await request('POST', '/auth/offline-permit', { bootMarker }, permitHeaders), 200), permit)
+    assert.equal(Date.parse(permit.expiresAt) - Date.parse(permit.issuedAt), 86_400_000)
+    assert.deepEqual([permit.authorId, permit.deviceId, permit.environment, permit.organizationId],
+      [authorId, deviceId, 'test', organizationId])
+    assert.deepEqual(expect(await request('POST', '/auth/offline-permit', { bootMarker }, header(bearer(operator))), 200).scopes,
+      ['profile.read'])
+    expect(await request('GET', '/sync/compatibility?clientVersion=c1.2', undefined, mobile), 200)
+    expect(await request('GET', '/sync/compatibility?clientVersion=old', undefined, mobile), 426)
+    expect(await request('POST', '/sync/ack', { stream: 'critical', cursor: critical.cursor }, mobile), 204)
+    const signEvent = (event: DraftEvent) => ({
+      ...event, deviceSignature: sign('sha256', signedDraftFields(event), deviceKey.privateKey).toString('base64'),
+    })
+    function event(baseRevision: number, title: string, dependencies: string[] = []): DraftEvent {
+      return signEvent({
+        envelopeVersion: 1, type: 'draft_saved', eventId: randomUUID(), authorId, deviceId,
+        occurredAt: permit.issuedAt, dependencies, files: [],
+        offlineProof: { signedPermit: permit.signedPermit, anchorId: permit.permitId, bootMarker, elapsedMillis: 0 },
+        payload: { draftId, baseRevision, spec: { title, description: 'Неполный черновик\nТолько владельцу' } },
+      })
+    }
+    const first = event(0, 'Работа без Wi-Fi')
+    const second = event(1, 'Правка', [first.eventId])
+    const submit = (original: DraftEvent, session = mobile) => request('POST', '/sync/events', original, session)
+    const readEvent = (id: string, session: Record<string, string> = mobile) => request('GET', '/sync/events/' + id, undefined, session)
+    expect(await submit({ ...first, envelopeVersion: 999 }), 426)
+    expect(await submit({ ...first, payload: { ...first.payload, spec: { title: 'подмена', description: '' } } }), 403, 'invalid_offline_proof')
+    expect(await submit(first, bearer(operator)), 403, 'permission_denied')
+    const original = JSON.stringify(first, null, 2)
+    const received = expect(await app.inject({ method: 'POST', url: path('/sync/events'),
+      payload: original, headers: { ...mobile, 'content-type': 'application/json' } }), 202)
+    assert.equal(received.deliveryStatus, 'received')
+    assert.equal(received.processingStatus, 'received')
+    assert.deepEqual(expect(await readEvent(first.eventId), 200), received)
+    expect(await request('GET', draftPath, undefined, mobile), 404)
+    assert.equal(expect(await submit(second), 202).processingStatus, 'received')
+    assert.equal(expect(await submit(second), 200).processingStatus, 'waiting_dependency')
+    await owner.query(`CREATE FUNCTION synthetic_change_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'synthetic projection failure'; END
+      $$;
+      CREATE TRIGGER synthetic_change_failure BEFORE INSERT ON server_changes FOR EACH ROW EXECUTE FUNCTION synthetic_change_failure()`)
+    try {
+      expect(await submit(first), 503, 'storage_unavailable')
+      assert.equal(expect(await readEvent(first.eventId), 200).processingStatus, 'received')
+      expect(await request('GET', draftPath, undefined, mobile), 404)
+    } finally {
+      await owner.query('DROP TRIGGER synthetic_change_failure ON server_changes; DROP FUNCTION synthetic_change_failure()')
+    }
+    const committed = await submit(first)
+    assert.equal(committed.statusCode, 200)
+    // The client can lose the response after apply has committed.
+    const replay = expect(await submit(first), 200)
+    assert.equal(replay.processingStatus, 'applied')
+    assert.equal(replay.revision, 2)
+    assert.equal(expect(await submit(second), 200).processingStatus, 'applied')
+    assert.equal(expect(await request('GET', draftPath, undefined, mobile), 200).revision, 2)
+    assert.equal((await owner.query('SELECT original FROM server_events WHERE event_id=$1', [first.eventId])).rows[0].original, original)
+    await assert.rejects(db.query("UPDATE server_events SET original='modified'"), { code: '42501' })
+    await assert.rejects(db.query('DELETE FROM event_variants'), { code: '42501' })
+    await assert.rejects(db.query('DELETE FROM server_changes'), { code: '42501' })
+
+    const afterReplay = await owner.query('SELECT count(*)::integer AS count FROM server_changes WHERE draft_id=$1', [draftId])
+    assert.equal(afterReplay.rows[0].count, 2)
+    const webHeaders = header(chief)
+    const webEdit = { baseRevision: 2, spec: { title: 'Правка из веб-сессии', description: '', projectParameters: { version: 1, projectCode: 'TEST' } } }
+    expect(await request('PUT', draftPath, { ...webEdit, spec: { ...webEdit.spec, projectParameters: { version: 2 } } }, header(chief)), 400)
+    expect(await request('PUT', draftPath, webEdit, header(mobile)), 403)
+    expect(await request('PUT', draftPath, webEdit, { ...webHeaders, origin: 'https://wrong.example' }), 403)
+    const webSaved = expect(await request('PUT', draftPath, webEdit, webHeaders), 200)
+    assert.deepEqual(expect(await request('PUT', draftPath, webEdit, webHeaders), 200), webSaved)
+    assert.equal(webSaved.revision, 3)
+    const stale = event(2, 'Конкурирующая копия')
+    assert.equal(expect(await submit(stale), 202).processingStatus, 'received')
+    const conflict = expect(await submit(stale), 200)
+    assert.equal(conflict.processingStatus, 'conflict')
+    assert.equal(conflict.reasonCode, 'version_stale')
+    assert.equal(expect(await request('GET', draftPath, undefined, mobile), 200).spec.title, webEdit.spec.title)
+    const variant = signEvent({ ...stale, payload: { ...stale.payload, spec: { title: 'Вариант', description: '' } } })
+    const mismatch = expect(await submit(variant), 409, 'idempotency_mismatch')
+    assert.equal(expect(await submit(variant), 409).conflictId, mismatch.conflictId)
+    assert.equal((await owner.query('SELECT count(*)::integer AS count FROM event_variants WHERE event_id=$1', [stale.eventId])).rows[0].count, 1)
+
+    const invalidTime = event(3, 'Свидетельство времени')
+    const lateProof = signEvent({ ...invalidTime,
+      occurredAt: permit.expiresAt, offlineProof: { ...invalidTime.offlineProof!, elapsedMillis: 86_400_000 } })
+    expect(await submit(lateProof), 202)
+    assert.equal(expect(await submit(lateProof), 200).reasonCode, 'invalid_offline_proof')
+
+    const other = webSession(await browserLogin(otherOrg, 'chief', otherPassword))
+    expect(await request('GET', draftPath, undefined, other), 404)
+    expect(await readEvent(first.eventId, other), 404)
+    expect(await request('PUT', draftPath, webEdit, header(other)), 404)
+    expect(await request('GET', draftPath, undefined, bearer(operator)), 403)
+    expect(await readEvent(first.eventId, bearer(operator)), 403)
+    assert.deepEqual(expect(await request('GET', '/sync/regular', undefined, bearer(operator)), 200).changes, [])
+    const regular = expect(await request('GET', '/sync/regular', undefined, mobile), 200)
+    assert.deepEqual(regular.changes.map((c: { data: { revision: number } }) => c.data.revision), [1, 2, 3])
+    expect(await request('POST', '/sync/ack', { stream: 'regular', cursor: regular.cursor }, mobile), 204)
+    const empty = expect(await request('GET', '/sync/regular?cursor=' + regular.cursor, undefined, mobile), 200)
+    assert.deepEqual(empty.changes, [])
+    expect(await request('GET', '/sync/regular?cursor=' + critical.cursor, undefined, mobile), 409, 'snapshot_required')
+    expect(await request('GET', '/sync/regular?cursor=' + regular.cursor, undefined, bearer(operator)), 409, 'snapshot_required')
+    const snapshot = expect(await request('GET', '/sync/snapshot', undefined, mobile), 200)
+    assert.equal(snapshot.critical.asOf, snapshot.regular.asOf)
+    assert.deepEqual(snapshot.regular.changes.map((c: { data: unknown }) => c.data), [webSaved])
+
+    const otherDevice = randomUUID()
+    const pair = keys()
+    expect(await request('POST', '/devices', { organizationId, deviceId: otherDevice, publicKey: publicKey(pair) }, header({})), 201)
+    expect(await request('POST', '/devices/' + otherDevice + '/decision',
+      { status: 'approved', reason: 'Восстановление на устройстве' }, header(chief)), 200)
+    const fresh = bearer(expect(await androidRequest(await challenge(otherDevice), 'Chief-Locally-Set', 'chief', pair,
+      organizationId, otherDevice), 200).sessionToken)
+    assert.deepEqual(expect(await request('GET', '/sync/snapshot', undefined, fresh), 200).regular.changes, [])
+    assert.equal(expect(await request('GET', draftPath, undefined, fresh), 200).revision, 3)
+    assert.deepEqual(expect(await request('GET', '/sync/snapshot', undefined, fresh), 200).regular.changes.map(
+      (c: { data: unknown }) => c.data), [webSaved])
+    expect(await request('GET', '/sync/regular?cursor=' + regular.cursor, undefined, fresh), 409, 'snapshot_required')
+
+    oldDelivery = bearer('draft-delivery.' + permit.signedPermit)
+    expect(await request('GET', draftPath, undefined, oldDelivery), 401)
+    expect(await request('GET', '/sync/regular', undefined, oldDelivery), 401)
+    assert.deepEqual(expect(await readEvent(first.eventId, oldDelivery), 200), replay)
+    expect(await readEvent(webHeaders['idempotency-key'], oldDelivery), 404)
+
+    const longSource = event(0, 'Полный лимит UTF-8 💡')
+    const large = signEvent({ ...longSource, payload: { ...longSource.payload, draftId: randomUUID(),
+      spec: { ...longSource.payload.spec, description: '\u0001'.repeat(4000) } } })
+    expect(await submit(large), 202)
+    assert.equal(expect(await submit(large), 200).processingStatus, 'applied')
+
+    const { signedPermit: _signature, ...oldClaims } = permit
+    const issuedAt = new Date(Date.now() - 90_000_000).toISOString()
+    const expiresAt = new Date(Date.parse(issuedAt) + 86_400_000).toISOString()
+    const encoded = Buffer.from(JSON.stringify({ ...oldClaims, issuedAt, expiresAt })).toString('base64url')
+    const signature = createHmac('sha256', appOptions.signingSecret)
+      .update(`${permit.instanceId}:draft-permit:${encoded}`).digest('base64url')
+    const delayed = event(0, 'Достоверная поздняя доставка')
+    const delayedSigned = signEvent({ ...delayed, occurredAt: issuedAt,
+      payload: { ...delayed.payload, draftId: randomUUID() },
+      offlineProof: { ...delayed.offlineProof!, signedPermit: encoded + '.' + signature } })
+    expect(await submit(delayedSigned), 202)
+    assert.equal(expect(await submit(delayedSigned), 200).processingStatus, 'applied')
+
+    await owner.query('UPDATE employees SET blocked_at=clock_timestamp() WHERE id=$1', [authorId])
+    try {
+      const blocked = event(3, 'Ранее записанный черновик')
+      expect(await request('GET', '/sync/critical', undefined, mobile), 403, 'account_blocked')
+      assert.equal(expect(await submit(blocked, oldDelivery), 202).processingStatus, 'received')
+      assert.equal(expect(await submit(blocked, oldDelivery), 200).reasonCode, 'account_blocked')
+    } finally {
+      await owner.query('UPDATE employees SET blocked_at=NULL WHERE id=$1', [authorId])
+    }
+    expect(await request('GET', '/sync/critical?cursor=' + critical.cursor, undefined, mobile), 409, 'snapshot_required')
+    const renewed = expect(await request('POST', '/auth/offline-permit', { bootMarker }, header(mobile)), 200)
+    oldDelivery = bearer('draft-delivery.' + renewed.signedPermit)
+    const held = event(3, 'Оригинал до отзыва устройства')
+    heldOriginal = signEvent({ ...held, occurredAt: renewed.issuedAt,
+      offlineProof: { ...held.offlineProof!, signedPermit: renewed.signedPermit, anchorId: renewed.permitId } })
+  })
+
   await t.test('reset, blocking, revocation, repeat approval, and logout', async () => {
     const resetPassword = 'Synthetic-Reset-Password'
     const second = expect(await androidRequest(await challenge(), operatorPassword), 200).sessionToken
@@ -211,10 +389,13 @@ test('C1.1 using a fresh synthetic PostgreSQL database and the restricted runtim
     const beforeRevoke = await challenge()
     const revoked = expect(await request('POST', `/devices/${deviceId}/decision`, { status: 'revoked', reason: 'Синтетическая утрата устройства' }, header(chief)), 200)
     assert.equal(revoked.approvalEpoch, 2)
+    expect(await request('POST', '/sync/events', heldOriginal, oldDelivery), 403, 'device_not_approved')
     expect(await request('GET', '/me', undefined, bearer(androidChief)), 401)
     expect(await request('POST', `/devices/${deviceId}/challenge`, {}), 403, 'device_not_approved')
     const reapproved = expect(await request('POST', `/devices/${deviceId}/decision`, { status: 'approved', reason: 'Устройство найдено' }, header(chief)), 200)
     assert.equal(reapproved.approvalEpoch, 3)
+    assert.equal(expect(await request('POST', '/sync/events', heldOriginal, oldDelivery), 202).processingStatus, 'received')
+    assert.equal(expect(await request('POST', '/sync/events', heldOriginal, oldDelivery), 200).reasonCode, 'device_not_approved')
     expect(await androidRequest(beforeRevoke, 'Chief-Locally-Set', 'chief'), 403)
     expect(await request('GET', '/me', undefined, bearer(androidChief)), 401)
     const fresh = expect(await androidRequest(await challenge(), 'Chief-Locally-Set', 'chief'), 200)
@@ -222,14 +403,15 @@ test('C1.1 using a fresh synthetic PostgreSQL database and the restricted runtim
     expect(await request('GET', '/me', undefined, bearer(fresh.sessionToken)), 401)
     expect(await request('POST', '/auth/logout', undefined, chief), 204)
     expect(await request('GET', '/employees', undefined, chief), 401)
-    expect(await request('POST', '/auth/offline-permit', {}, chief), 404)
+    expect(await request('POST', '/auth/offline-permit', {}, chief), 401)
   })
 
   await t.test('security audit and rate limiting', async () => {
     const audit = await owner.query('SELECT action,detail,reason FROM security_audit WHERE org_id=$1', [organizationId])
     const actions = audit.rows.map(row => row.action)
     for (const action of ['chief_bootstrapped', 'login', 'login_denied', 'employee_created', 'employee_updated',
-      'password_changed', 'password_reset', 'device_registered', 'device_approved', 'device_revoked', 'logout']) {
+      'password_changed', 'password_reset', 'device_registered', 'device_approved', 'device_revoked', 'logout',
+      'draft_event_received', 'draft_event_applied', 'draft_event_conflict', 'draft_event_variant']) {
       assert.ok(actions.includes(action), action)
     }
     assert.equal(actions.filter(action => action === 'employee_created').length, 1)
@@ -239,5 +421,33 @@ test('C1.1 using a fresh synthetic PostgreSQL database and the restricted runtim
       request('POST', `/devices/${randomUUID()}/challenge`, {}, {}, '192.0.2.3')))
     assert.equal(responses.at(-1)?.statusCode, 429)
     assert.equal(responses.at(-1)?.json().code, 'rate_limited')
+  })
+
+  await t.test('server recovers pending and dependency work without another client POST', async () => {
+    const session = webSession(await browserLogin(organizationId, 'chief', 'Chief-Locally-Set'))
+    const authorId = expect(await request('GET', '/me', undefined, session), 200).employee.employeeId
+    const draftId = randomUUID()
+    const first: DraftEvent = { envelopeVersion: 1, type: 'draft_saved', eventId: randomUUID(), authorId,
+      occurredAt: new Date().toISOString(), dependencies: [], files: [],
+      payload: { draftId, baseRevision: 0, spec: { title: 'Первая версия', description: '' } } }
+    const second: DraftEvent = { ...first, eventId: randomUUID(), dependencies: [first.eventId],
+      payload: { ...first.payload, baseRevision: 1, spec: { title: 'После зависимости', description: '' } } }
+    expect(await request('POST', '/sync/events', second, session), 202)
+    assert.equal(expect(await request('POST', '/sync/events', second, session), 200).processingStatus, 'waiting_dependency')
+    expect(await request('POST', '/sync/events', first, session), 202)
+
+    const restarted = await buildApp({ ...appOptions, environment: 'test' })
+    try {
+      await restarted.listen({ port: 0, host: '127.0.0.1' })
+      let processingStatus = 'waiting_dependency'
+      for (let i = 0; i < 100 && processingStatus !== 'applied'; i++) {
+        processingStatus = expect(await request('GET', '/sync/events/' + second.eventId, undefined, session), 200).processingStatus
+        if (processingStatus !== 'applied') await delay(100)
+      }
+      assert.equal(processingStatus, 'applied')
+      assert.equal(expect(await request('GET', '/production-orders/drafts/' + draftId, undefined, session), 200).revision, 2)
+    } finally {
+      await restarted.close()
+    }
   })
 })

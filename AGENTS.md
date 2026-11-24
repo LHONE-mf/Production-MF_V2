@@ -8,5 +8,5 @@
 - Preserve original observations; corrections are appended with actor, reason and traceability.
 - Role authority and organization/workshop scoping must be enforced server-side, not only by hiding controls.
 - Keep changes small; add targeted tests; no broad abstractions, placeholder buttons or additional features outside approved scope.
-- The current authorization covers C1.1 only. Branches, commits, targeted checks, and a PR are permitted. Use synthetic data in isolated development and test environments. Do not start C1.2 or later work, merge into main, deploy server/web, publish APK, or touch production data without explicit user authorization.
+- The user explicitly authorized C1.2, building on C1.1. Branches, commits, targeted checks, and a PR are permitted. Use synthetic data in isolated development and test environments. Do not start C2 or later work, merge into main, deploy server/web, publish an APK release, or touch production data without explicit user authorization.
 - Legacy `LHONE-mf/production_mf` is read-only reference, not the new architecture or source of truth.

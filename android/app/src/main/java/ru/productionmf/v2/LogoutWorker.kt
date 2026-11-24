@@ -11,10 +11,12 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import kotlinx.coroutines.CancellationException
 
+class ServerScopeChanged : IllegalArgumentException("Серверная среда изменилась")
+
 suspend fun WifiApi.confirm(settings: ServerSettings) {
     val response = request(settings.origin, "/environment")
-    require(response.getString("environment") == settings.environment &&
-        response.getString("instanceId") == settings.instanceId) { "Серверная среда изменилась" }
+    if (response.getString("environment") != settings.environment ||
+        response.getString("instanceId") != settings.instanceId) throw ServerScopeChanged()
 }
 
 suspend fun WifiApi.revoke(settings: ServerSettings, token: String) {

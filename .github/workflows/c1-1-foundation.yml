@@ -1,4 +1,4 @@
-name: C1.1 foundation
+name: C1 foundation and private drafts
 
 on:
   pull_request:
@@ -75,4 +75,9 @@ jobs:
           printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$c11_sdk" "$c11_sdk" >> "$GITHUB_ENV"
       - name: Build and test Android
         working-directory: android
-        run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest
+        run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest :app:assembleDebugAndroidTest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: production-mf-c1-2-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

@@ -96,10 +96,16 @@ export async function migrate(pool: Pool, environment: Environment, runtimeRole:
     await tx.query(`
       GRANT USAGE ON SCHEMA public TO ${roleName};
       GRANT SELECT ON app_installation, organizations, workshops, employees, employee_workshops,
-        devices, sessions, device_challenges, command_idempotency TO ${roleName};
+        devices, sessions, device_challenges, command_idempotency, server_events, event_processing,
+        event_variants, production_order_drafts, draft_devices, server_changes, device_sync_state TO ${roleName};
       GRANT INSERT ON employees, employee_workshops, devices, sessions, device_challenges,
-        command_idempotency, security_audit TO ${roleName};
-      GRANT UPDATE (role, password_hash, must_change_password, blocked_at) ON employees TO ${roleName};
+        command_idempotency, security_audit, server_events, event_processing, event_variants,
+        production_order_drafts, draft_devices, server_changes, device_sync_state TO
+        ${roleName};
+      GRANT UPDATE (status,revision,reason_code,conflict_id) ON event_processing TO ${roleName};
+      GRANT UPDATE (revision,spec,updated_at,event_id) ON production_order_drafts TO ${roleName};
+      GRANT UPDATE (sequence) ON device_sync_state TO ${roleName};
+      GRANT UPDATE (role, password_hash, must_change_password, blocked_at, access_revision) ON employees TO ${roleName};
       GRANT UPDATE (status, approval_epoch) ON devices TO ${roleName};
       GRANT UPDATE (revoked_at) ON sessions TO ${roleName};
       GRANT DELETE ON employee_workshops, device_challenges TO ${roleName};
