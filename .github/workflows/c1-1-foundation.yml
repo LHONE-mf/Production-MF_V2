@@ -60,7 +60,19 @@ jobs:
           distribution: temurin
           java-version: 21
       - name: Prepare Android SDK
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+        shell: bash
+        run: |
+          c11_sdk="$RUNNER_TEMP/c11-android-sdk"
+          c11_tools="$RUNNER_TEMP/c11-android-tools.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o "$c11_tools"
+          printf '%s  %s\n' '2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258' "$c11_tools" | sha256sum --check
+          unzip -q "$c11_tools" -d "$RUNNER_TEMP/c11-tools"
+          mkdir -p "$c11_sdk/cmdline-tools"
+          mv "$RUNNER_TEMP/c11-tools/cmdline-tools" "$c11_sdk/cmdline-tools/latest"
+          "$c11_sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$c11_sdk" \
+            'platforms;android-35' 'build-tools;35.0.0' < <(yes)
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$c11_sdk" "$c11_sdk" >> "$GITHUB_ENV"
       - name: Build and test Android
         working-directory: android
         run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest
