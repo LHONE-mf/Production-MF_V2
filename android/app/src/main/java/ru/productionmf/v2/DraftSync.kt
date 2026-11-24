@@ -1,0 +1,265 @@
+package ru.productionmf.v2
+
+import android.content.Context
+import android.os.SystemClock
+import android.provider.Settings
+import androidx.room.withTransaction
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.time.Instant
+import java.util.UUID
+import kotlin.math.abs
+
+internal const val permitDay = 86_400_000L
+internal data class PermitClock(val boot: String, val elapsed: Long, val wall: Long)
+
+internal fun permitElapsed(anchor: PermitClock, now: PermitClock, duration: Long): Long? {
+    val elapsed = now.elapsed - anchor.elapsed
+    if (anchor.boot.isEmpty() || anchor.boot != now.boot || elapsed !in 0 until duration) return null
+    return elapsed.takeIf { abs((now.wall - anchor.wall) - elapsed) <= 120_000 }
+}
+
+internal fun permitClock(context: Context) = PermitClock(
+    Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1).takeIf { it >= 0 }?.toString().orEmpty(),
+    SystemClock.elapsedRealtime(), System.currentTimeMillis(),
+)
+
+internal class OfflinePermit private constructor(
+    private val claims: JSONObject, val anchor: PermitClock, invalidated: Boolean,
+) {
+    @Volatile private var invalidated = invalidated
+    val signature = claims.getString("signedPermit")
+    val id = claims.getString("permitId")
+    val author = claims.getString("authorId")
+    val deviceId = claims.getString("deviceId")
+    val issuedAt = Instant.parse(claims.getString("issuedAt")).toEpochMilli()
+    private val duration = Instant.parse(claims.getString("expiresAt")).toEpochMilli() - issuedAt
+    val scopeRevision = claims.whole("scopeRevision")
+    val approvalEpoch = claims.whole("approvalEpoch")
+    val canWrite = claims.getJSONArray("scopes").let { scopes ->
+        (0 until scopes.length()).any { scopes.getString(it) == "drafts.write" }
+    }
+
+    fun matches(access: CriticalAccess) = author == access.author && scopeRevision == access.scopeRevision &&
+        approvalEpoch == access.approvalEpoch && canWrite == access.canWrite
+
+    fun time(now: PermitClock) = if (invalidated) null else permitElapsed(anchor, now, duration)
+
+    fun invalidate(): Boolean {
+        if (invalidated) return false
+        invalidated = true
+        return true
+    }
+
+    fun stored() = JSONObject().put("claims", claims).put("boot", anchor.boot)
+        .put("elapsed", anchor.elapsed).put("wall", anchor.wall).put("invalidated", invalidated)
+
+    companion object {
+        fun bind(settings: ServerSettings, claims: JSONObject, anchor: PermitClock, invalidated: Boolean = false): OfflinePermit {
+            val permit = OfflinePermit(claims, anchor, invalidated)
+            require(permit.deviceId == settings.deviceId && claims.getString("instanceId") == settings.instanceId &&
+                claims.getString("organizationId") == settings.organizationId && claims.getString("environment") == settings.environment &&
+                validUuid(permit.id) && validUuid(permit.author) && permit.signature.isNotBlank() &&
+                permit.duration in 1..permitDay && claims.getString("bootMarker") == anchor.boot &&
+                permit.approvalEpoch >= 0 && permit.scopeRevision >= 0)
+            return permit
+        }
+
+        fun restore(settings: ServerSettings, stored: JSONObject) = bind(
+            settings, stored.getJSONObject("claims"),
+            PermitClock(stored.getString("boot"), stored.whole("elapsed"), stored.whole("wall")),
+            stored.optBoolean("invalidated"),
+        )
+    }
+}
+
+internal data class CriticalAccess(
+    val author: String, val profile: JSONObject, val scopeRevision: Long, val approvalEpoch: Long, val canWrite: Boolean,
+) {
+    companion object {
+        fun from(change: JSONObject): CriticalAccess {
+            val data = change.getJSONObject("data")
+            val profile = data.getJSONObject("profile")
+            val employee = profile.getJSONObject("employee")
+            val author = employee.get("employeeId") as String
+            require(validUuid(author) && change.get("id") == author && change.get("kind") == "permission" &&
+                change.get("action") == "upsert" && data.whole("scopeRevision") >= 0 && data.whole("approvalEpoch") >= 0 &&
+                data.get("canWriteDrafts") == (employee.get("role") == "chief"))
+            profileView(profile)
+            return CriticalAccess(author, profile, data.whole("scopeRevision"), data.whole("approvalEpoch"), data.get("canWriteDrafts") as Boolean)
+        }
+    }
+}
+
+internal fun profileView(json: JSONObject): Profile {
+    val employee = json.getJSONObject("employee")
+    val name = employee.get("name") as String
+    val role = employee.get("role") as String
+    require(role in setOf("chief", "technologist", "supervisor", "operator", "warehouse", "qa"))
+    return Profile(name, role, json.getJSONArray("workshops").objects().map {
+        require(validUuid(it.get("workshopId") as String))
+        it.get("code") as String
+    })
+}
+
+internal class SyncPackage(json: JSONObject, val stream: String) {
+    val cursor = json.get("cursor") as String
+    val asOf = Instant.parse(json.get("asOf") as String)
+    val more = json.get("hasMore") as Boolean
+    val changes = json.getJSONArray("changes").objects()
+
+    init {
+        require(json.get("stream") == stream && cursor.isNotBlank() && cursor.length <= 1024)
+    }
+
+    fun access(): CriticalAccess? {
+        require(stream == "critical" && !more && changes.size <= 1)
+        return changes.singleOrNull()?.let(CriticalAccess::from)
+    }
+
+    fun drafts(author: String): List<ConfirmedDraft> {
+        require(stream == "regular")
+        return changes.map {
+            val draft = confirmedDraft(it.getJSONObject("data"), author)
+            require(it.get("kind") == "draft" && it.get("action") == "upsert" && it.get("id") == draft.id)
+            draft
+        }
+    }
+}
+
+internal class DraftSync(
+    private val context: Context, private val api: WifiApi, private val vault: Vault, private val settings: ServerSettings,
+    private val sessionToken: String,
+) {
+    fun store(author: String) = ProfileStore(context, vault, settings, author)
+    fun savedPermit(): OfflinePermit? = vault.activePermit(sessionToken)?.let { OfflinePermit.restore(settings, it) }
+
+    suspend fun confirm() = api.confirm(settings)
+
+    suspend fun compatibility() {
+        val result = api.request(settings.origin, "/sync/compatibility?clientVersion=c1.2", token = sessionToken)
+        require(result.getString("environment") == settings.environment &&
+            (0 until result.getJSONArray("envelopeVersions").length()).any { result.getJSONArray("envelopeVersions").get(it) == 1 })
+    }
+
+    private suspend fun pull(stream: String, cursor: String?) = SyncPackage(api.request(settings.origin,
+        "/sync/$stream" + (cursor?.let { "?cursor=$it" } ?: ""), token = sessionToken), stream)
+
+    suspend fun critical(known: OfflinePermit?): Pair<CriticalAccess, String> {
+        val pkg = pull("critical", null)
+        val access = checkNotNull(pkg.access())
+        require(known == null || known.author == access.author)
+        store(access.author).use { db ->
+            db.withTransaction {
+                db.profiles().save(LocalProfile(access.author, access.profile.toString()))
+                db.drafts().cursor(LocalCursor("critical", pkg.cursor))
+            }
+        }
+        return access to pkg.cursor
+    }
+
+    suspend fun permit(known: OfflinePermit?, access: CriticalAccess, reconnected: Boolean): OfflinePermit? {
+        val anchor = permitClock(context)
+        if (anchor.boot.isEmpty()) return null
+        if (!reconnected && known != null && known.matches(access) && (known.time(anchor) ?: permitDay) < permitDay - 600_000) return known
+        val claims = api.request(settings.origin, "/auth/offline-permit", "POST", JSONObject().put("bootMarker", anchor.boot),
+            sessionToken, UUID.randomUUID().toString())
+        val permit = OfflinePermit.bind(settings, claims, anchor)
+        require(permit.matches(access) && permit.time(permitClock(context)) != null)
+        check(permit.id != known?.id)
+        withContext(Dispatchers.IO) { vault.savePermit(sessionToken, permit.stored()) }
+        return permit
+    }
+
+    suspend fun ack(stream: String, cursor: String) {
+        api.request(settings.origin, "/sync/ack", "POST", JSONObject().put("stream", stream).put("cursor", cursor), sessionToken)
+    }
+
+    suspend fun push(store: ProfileStore, deliveryOnly: Boolean = false, changed: suspend () -> Unit) {
+        val pending = store.use { it.drafts().pending(25) }
+        for (original in pending) {
+            val token = if (deliveryOnly) {
+                "draft-delivery." + JSONObject(original.original).getJSONObject("offlineProof").getString("signedPermit")
+            } else sessionToken
+            // A fresh POST is a durable receipt. Replay makes the same stored original eligible for processing.
+            for (attempt in 1..2) {
+                val processing = try {
+                    val receipt = api.request(settings.origin, "/sync/events", "POST", token = token, rawBody = original.original)
+                    require(receipt.get("eventId") == original.eventId && receipt.get("deliveryStatus") == "received" &&
+                        receipt.whole("revision") > 0)
+                    Instant.parse(receipt.get("receivedAt") as String)
+                    (receipt.get("processingStatus") as String).also { status ->
+                        require(status in setOf("received", "waiting_dependency", "applied", "conflict", "rejected"))
+                        if (status in setOf("waiting_dependency", "conflict", "rejected")) require(receipt.getString("reasonCode").isNotBlank())
+                    }
+                } catch (error: ApiRejected) {
+                    if (error.code == "invalid_offline_proof") {
+                        store.use { it.drafts().status(original.eventId, null, "rejected") }
+                        changed()
+                        break
+                    }
+                    if (error.code != "idempotency_mismatch") throw error
+                    "conflict"
+                }
+                store.use { it.drafts().status(original.eventId, "received", processing) }
+                changed()
+                if (processing != "received") break
+            }
+        }
+    }
+
+    suspend fun regular(store: ProfileStore, criticalCursor: String, permit: OfflinePermit) {
+        repeat(5) {
+            val last = store.use { it.drafts().cursor("regular") }
+            val pkg = try {
+                pull("regular", last)
+            } catch (error: ApiRejected) {
+                if (error.code != "snapshot_required") throw error
+                val snapshot = api.request(settings.origin, "/sync/snapshot", token = sessionToken)
+                val critical = SyncPackage(snapshot.getJSONObject("critical"), "critical")
+                val regular = SyncPackage(snapshot.getJSONObject("regular"), "regular")
+                val access = checkNotNull(critical.access())
+                require(access.author == permit.author && !regular.more && critical.asOf == regular.asOf)
+                if (critical.cursor != criticalCursor || access.scopeRevision != permit.scopeRevision ||
+                    access.approvalEpoch != permit.approvalEpoch || access.canWrite != permit.canWrite) {
+                    throw ApiRejected(409, "snapshot_required", "Права изменились. Повторите синхронизацию.")
+                }
+                val rows = regular.drafts(store.employeeId)
+                require(rows.map { it.id }.distinct().size == rows.size)
+                store.use { db -> db.withTransaction {
+                    db.profiles().save(LocalProfile(access.author, access.profile.toString()))
+                    db.drafts().cursor(LocalCursor("critical", critical.cursor))
+                    db.drafts().clearConfirmed()
+                    for (draft in rows) db.drafts().saveConfirmed(draft)
+                    db.drafts().cursor(LocalCursor("regular", regular.cursor))
+                } }
+                ack("regular", regular.cursor)
+                return
+            }
+            val rows = pkg.drafts(store.employeeId)
+            require(!pkg.more || (rows.isNotEmpty() && pkg.cursor != last))
+            store.commitRegular(pkg.cursor, rows)
+            ack("regular", pkg.cursor)
+            if (!pkg.more) return
+        }
+    }
+
+    suspend fun restoreDraft(store: ProfileStore, id: String) {
+        val result = api.request(settings.origin, "/production-orders/drafts/$id", token = sessionToken)
+        val draft = confirmedDraft(result, store.employeeId)
+        require(draft.id == id)
+        store.commitRegular(null, listOf(draft))
+    }
+}
+
+internal suspend fun ProfileStore.commitRegular(cursor: String?, rows: List<ConfirmedDraft>) = use { db ->
+    db.withTransaction {
+        val dao = db.drafts()
+        for (draft in rows) {
+            val previous = dao.confirmed(draft.id)
+            if (previous == null || previous.revision < draft.revision) dao.saveConfirmed(draft)
+        }
+        if (cursor != null) dao.cursor(LocalCursor("regular", cursor))
+    }
+}

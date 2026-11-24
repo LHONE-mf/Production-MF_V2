@@ -12,6 +12,7 @@ import {
   minPassword, randomSecret, roles, transaction, uuidPattern, verifyPassword,
 } from './db.js'
 import type { Environment } from './db.js'
+import { registerDraftSync } from './drafts.js'
 
 type Role = typeof roles[number]
 type DeviceStatus = 'pending' | 'approved' | 'revoked'
@@ -20,6 +21,7 @@ type Device = { deviceId: string; status: DeviceStatus; approvalEpoch: number }
 type Access = {
   org_id: string; employee_id: string; role: Role; must_change_password: boolean;
   device_id: string | null; id: string; secret: string;
+  access_revision: string; approval_epoch: string | null;
 }
 type Credentials = { organizationId: string; login: string; password: string }
 type Login = Credentials & { deviceId?: string; challengeId?: string; deviceSignature?: string }
@@ -30,13 +32,13 @@ type DeviceDecision = { status: 'approved' | 'revoked'; reason: string }
 type Outcome = { status: number; body?: unknown }
 
 class ApiError extends Error {
-  constructor(public statusCode: number, public code: string, message: string) {
+  constructor(public statusCode: number, public code: string, message: string, public detail?: object) {
     super(message)
   }
 }
 
-function fail(status: number, code: string, message: string): never {
-  throw new ApiError(status, code, message)
+function fail(status: number, code: string, message: string, detail?: object): never {
+  throw new ApiError(status, code, message, detail)
 }
 
 const invalid = (message: string): never => fail(400, 'invalid_request', message)
@@ -73,7 +75,7 @@ async function employee(db: PoolClient, org: string, id: string) {
   return result.rows[0] ?? notFound()
 }
 
-async function workshops(db: PoolClient, access: Access) {
+async function workshops(db: PoolClient, access: Pick<Access, 'org_id' | 'employee_id'> & { role: string }) {
   const filter = access.role === 'chief' ? '' : `
     AND EXISTS (SELECT 1 FROM employee_workshops ew
       WHERE ew.org_id=w.org_id AND ew.workshop_id=w.id AND ew.employee_id=$2)`
@@ -81,6 +83,12 @@ async function workshops(db: PoolClient, access: Access) {
     `SELECT w.id AS "workshopId", w.code FROM workshops w WHERE w.org_id=$1 ${filter} ORDER BY w.code, w.id`,
     access.role === 'chief' ? [access.org_id] : [access.org_id, access.employee_id],
   )).rows
+}
+
+async function ownProfile(tx: PoolClient, access: Pick<Access, 'org_id' | 'employee_id'> & { role: string }) {
+  const { employeeId, name, role, workshopIds } = await employee(tx, access.org_id, access.employee_id)
+  const assigned = (await workshops(tx, access)).filter(workshop => workshopIds.includes(workshop.workshopId))
+  return { employee: { employeeId, name, role, workshopIds }, workshops: assigned }
 }
 
 async function setWorkshops(db: PoolClient, org: string, id: string, ids: string[]) {
@@ -171,7 +179,7 @@ export async function buildApp(options: {
       }
       const result = await tx.query<Omit<Access, 'secret'> & { blocked_at: Date | null; device_status: DeviceStatus | null }>(`
         SELECT s.id,s.org_id,s.employee_id,s.device_id,e.role,e.must_change_password,e.blocked_at,
-          d.status AS device_status
+          e.access_revision,d.approval_epoch,d.status AS device_status
         FROM sessions s JOIN employees e ON e.org_id=s.org_id AND e.id=s.employee_id
         LEFT JOIN devices d ON d.org_id=s.org_id AND d.id=s.device_id
         WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()`, [tokenHash])
@@ -262,7 +270,7 @@ export async function buildApp(options: {
       reply.header('Cache-Control', 'no-store')
     })
     api.setErrorHandler<FastifyError>((error, request, reply) => {
-      if (error instanceof ApiError) return reply.code(error.statusCode).send({ code: error.code, message: error.message })
+      if (error instanceof ApiError) return reply.code(error.statusCode).send({ code: error.code, message: error.message, ...error.detail })
       if (error.code === '23505') return reply.code(409).send({ code: 'invalid_request', message: 'Запись с таким идентификатором уже существует' })
       if (error.statusCode && error.statusCode >= 400 && error.statusCode < 500) {
         return reply.code(error.statusCode).send({ code: 'invalid_request', message: 'Некорректный запрос' })
@@ -376,11 +384,8 @@ export async function buildApp(options: {
       return reply.code(204).send()
     })
 
-    api.get('/me', async request => withAccess(request, 'read', 'active', async (tx, access) => {
-      const { employeeId, name, role, workshopIds } = await employee(tx, access.org_id, access.employee_id)
-      const assigned = (await workshops(tx, access)).filter(workshop => workshopIds.includes(workshop.workshopId))
-      return { employee: { employeeId, name, role, workshopIds }, workshops: assigned }
-    }))
+    api.get('/me', request => withAccess(request, 'read', 'active', ownProfile))
+    registerDraftSync(api, { db, environment, instanceId: instance.id, mac, fail, withAccess, command, profile: ownProfile })
 
     api.get('/workshops', async request => withAccess(request, 'read', 'chief', workshops))
 
@@ -425,7 +430,10 @@ export async function buildApp(options: {
             UPDATE employees SET role=COALESCE($3,role),
               blocked_at=CASE WHEN $4 IS TRUE THEN COALESCE(blocked_at,now()) WHEN $4 IS FALSE THEN NULL ELSE blocked_at END
             WHERE org_id=$1 AND id=$2`, [access.org_id, id, role ?? null, blocked ?? null])
-          if (ids) await setWorkshops(tx, access.org_id, id, ids)
+          if (ids && JSON.stringify(ids) !== JSON.stringify(previous.workshopIds)) {
+            await setWorkshops(tx, access.org_id, id, ids)
+            await tx.query('UPDATE employees SET access_revision=access_revision+1 WHERE org_id=$1 AND id=$2', [access.org_id, id])
+          }
           if (blocked) await revokeEmployee(tx, access.org_id, id)
           await audit(tx, access.org_id, 'employee_updated', {
             actor: access.employee_id, employee: id,

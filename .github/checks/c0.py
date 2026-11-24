@@ -56,6 +56,16 @@ receipt = push["requestBody"]["content"]["application/json"]["example"]
 for field in ("physicalActionId", "offlineProof"):
     assert not event_validator.is_valid({k: v for k, v in receipt.items() if k != field})
 assert not event_validator.is_valid({**receipt, "payload": {**receipt["payload"], "quantity": "0"}})
+draft = {
+    **{k: v for k, v in receipt.items() if k != "physicalActionId"},
+    "type": "draft_saved", "payload": {
+        "draftId": receipt["payload"]["transferId"], "baseRevision": 0,
+        "spec": {"title": "", "description": "Черновик", "projectParameters": {"version": 1}},
+    },
+}
+assert event_validator.is_valid(draft)
+assert not event_validator.is_valid({**draft, "physicalActionId": receipt["physicalActionId"]})
+assert not event_validator.is_valid({**draft, "payload": {**draft["payload"], "spec": {"title": ""}}})
 counts = schemas["ReceiptStatus"]["properties"]
 status_enum = set(counts["processingStatus"]["enum"])
 assert counts["deliveryStatus"]["enum"] == ["received"]
@@ -80,4 +90,4 @@ for number in range(20, 27):
     for link in re.findall(r"\]\((\d[^)#]+)", text) if path.suffix == ".md" else []:
         assert (docs / link).is_file(), link
 
-print(f"OpenAPI 3.1, {len(operations)} operations, {examples} examples, 5 negative schema checks and 83 trace rows: OK")
+print(f"OpenAPI 3.1, {len(operations)} operations, {examples} examples, 8 event and receipt schema checks and 83 trace rows: OK")

@@ -101,6 +101,7 @@ class WifiApi(context: Context) : Closeable {
         body: JSONObject? = null,
         token: String? = null,
         idempotencyKey: String? = null,
+        rawBody: String? = null,
     ): JSONObject = withContext(Dispatchers.IO) {
         val network = selectWifi()
         val pool = ConnectionPool(0, 1, TimeUnit.SECONDS)
@@ -115,7 +116,7 @@ class WifiApi(context: Context) : Closeable {
         if (token != null) request.header("Authorization", "Bearer $token")
         if (idempotencyKey != null) request.header("Idempotency-Key", idempotencyKey)
         if (method == "POST") {
-            request.post((body?.toString() ?: "{}").toRequestBody("application/json".toMediaType()))
+            request.post((rawBody ?: body?.toString() ?: "{}").toRequestBody("application/json".toMediaType()))
         }
         val call = client.newCall(request.build())
         synchronized(lock) {

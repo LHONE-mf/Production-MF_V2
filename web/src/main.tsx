@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import './style.css'
@@ -14,6 +14,8 @@ type Employee = { employeeId: string; name: string; role: Role; workshopIds: str
 type Device = { deviceId: string; status: keyof typeof deviceLabels; approvalEpoch: number }
 type Workshop = { workshopId: string; code: string }
 type Session = { status: 'active' | 'password_change_required'; csrfToken: string }
+type DraftSpec = { title: string; description: string; projectParameters?: { version: 1; projectCode?: string; notes?: string } }
+type Draft = { draftId: string; revision: number; spec: DraftSpec }
 type Environment = { environment: 'test' | 'production' }
 
 class RequestError extends Error {
@@ -23,12 +25,13 @@ class RequestError extends Error {
 }
 
 async function request<T>(path: string, options: {
-  method?: string; body?: object; csrf?: string; idempotent?: boolean;
+  method?: string; body?: object; csrf?: string; idempotent?: boolean; idempotencyKey?: string;
 } = {}): Promise<T> {
   const headers: Record<string, string> = {}
   if (options.body) headers['Content-Type'] = 'application/json'
   if (options.csrf) headers['X-CSRF-Token'] = options.csrf
-  if (options.idempotent) headers['Idempotency-Key'] = crypto.randomUUID()
+  if (options.idempotencyKey) headers['Idempotency-Key'] = options.idempotencyKey
+  else if (options.idempotent) headers['Idempotency-Key'] = crypto.randomUUID()
   const response = await fetch('/api/v1' + path, {
     method: options.method ?? 'GET', credentials: 'same-origin', redirect: 'error',
     headers, body: options.body ? JSON.stringify(options.body) : undefined,
@@ -46,7 +49,7 @@ function App() {
   const [employees, setEmployees] = useState<Employee[]>([])
   const [workshops, setWorkshops] = useState<Workshop[]>([])
   const [devices, setDevices] = useState<Device[]>([])
-  const [tab, setTab] = useState<'employees' | 'devices'>('employees')
+  const [tab, setTab] = useState<'employees' | 'devices' | 'drafts'>('employees')
   const [edit, setEdit] = useState<string>()
   const [reset, setReset] = useState<string>()
   const [decide, setDecide] = useState<string>()
@@ -173,9 +176,11 @@ function App() {
           <nav aria-label="Управление">
             <button className={tab === 'employees' ? 'selected' : 'secondary'} aria-pressed={tab === 'employees'} onClick={() => setTab('employees')}>Сотрудники</button>
             <button className={tab === 'devices' ? 'selected' : 'secondary'} aria-pressed={tab === 'devices'} onClick={() => setTab('devices')}>Устройства</button>
+            <button className={tab === 'drafts' ? 'selected' : 'secondary'} aria-pressed={tab === 'drafts'} onClick={() => setTab('drafts')}>Личные черновики ПЗ</button>
           </nav>
-          <button className="secondary" onClick={() => void run(refresh)} disabled={busy}>Обновить</button>
+          {tab !== 'drafts' && <button className="secondary" onClick={() => void run(refresh)} disabled={busy}>Обновить</button>}
         </div>
+        {tab === 'drafts' && <PersonalDraft csrf={session.csrfToken} busy={busy} submit={submit} />}
         {tab === 'employees' && <div className="employee-layout">
           <Card title="Сотрудники">
             {employees.length === 0 && <p className="muted">Список пока пуст.</p>}
@@ -259,6 +264,41 @@ function App() {
       </>}
     </main>
   </>
+}
+
+function PersonalDraft({ csrf, busy, submit }: {
+  csrf: string
+  busy: boolean
+  submit: (action: (data: FormData, form: HTMLFormElement) => Promise<unknown>, success?: string) => (event: FormEvent<HTMLFormElement>) => void
+}) {
+  const [draft, setDraft] = useState<Draft>()
+  const pending = useRef<{ fingerprint: string; key: string }>(undefined)
+  const route = (id: string) => '/production-orders/drafts/' + encodeURIComponent(id)
+  return <Card title="Личные черновики ПЗ">
+    <form onSubmit={submit(async data => {
+      const id = String(data.get('draftId')).trim().toLowerCase()
+      setDraft(await request<Draft>(route(id)))
+      pending.current = undefined
+    })}>
+      <label>UUID черновика<input name="draftId" required spellCheck={false} autoCapitalize="none" /></label>
+      <button disabled={busy}>Открыть</button>
+    </form>
+    {draft && <form key={draft.draftId + ':' + draft.revision} className="inline-form" onSubmit={submit(async data => {
+      const spec = { ...draft.spec, title: String(data.get('title')), description: String(data.get('description')) }
+      const body = { baseRevision: draft.revision, spec }
+      const fingerprint = JSON.stringify(body)
+      if (pending.current?.fingerprint !== fingerprint) pending.current = { fingerprint, key: crypto.randomUUID() }
+      setDraft(await request<Draft>(route(draft.draftId), {
+        method: 'PUT', body, csrf, idempotencyKey: pending.current.key,
+      }))
+      pending.current = undefined
+    }, 'Черновик подтверждён сервером')}>
+      <p className="muted">Ревизия {draft.revision}</p>
+      <label>Название<input name="title" maxLength={160} defaultValue={draft.spec.title} /></label>
+      <label>Описание<textarea name="description" maxLength={4000} defaultValue={draft.spec.description} /></label>
+      <button disabled={busy}>Сохранить</button>
+    </form>}
+  </Card>
 }
 
 function Card({ title, children }: { title: string; children: ReactNode }) {

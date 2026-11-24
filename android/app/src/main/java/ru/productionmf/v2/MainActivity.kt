@@ -2,6 +2,7 @@ package ru.productionmf.v2
 
 import android.app.Application
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -26,6 +27,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -41,6 +43,9 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -65,11 +70,13 @@ private val roleLabels = mapOf(
 )
 private val uuidPattern = Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 
-enum class Page { Loading, Setup, Device, Login, Password, Home, Profile }
+enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts }
 data class Profile(val name: String, val role: String, val workshops: List<String>)
 data class UiState(
     val page: Page = Page.Loading, val settings: ServerSettings? = null, val profile: Profile? = null,
     val status: String? = null, val busy: Boolean = false, val error: String? = null,
+    val drafts: List<DraftView> = emptyList(), val draftAccess: Boolean = false,
+    val syncError: String? = null,
 )
 
 class FoundationModel(application: Application) : AndroidViewModel(application) {
@@ -77,10 +84,22 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     private val vault = Vault(application)
     private val ui = MutableStateFlow(UiState())
     val state = ui.asStateFlow()
-    private var token: String? = null
+    @Volatile private var token: String? = null
+    @Volatile private var permit: OfflinePermit? = null
+    private var syncJob: Job? = null
+    private var nextSync = 0L
+    private var backoff = 5_000L
+    private var reconnect = false
 
     init {
         runAction { restore() }
+        viewModelScope.launch {
+            while (isActive) {
+                delay(1_000)
+                checkPermitClock()
+                if (!ui.value.busy && SystemClock.elapsedRealtime() >= nextSync) startSync()
+            }
+        }
     }
 
     fun reload() = runAction { restore() }
@@ -92,14 +111,14 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
             token = vault.session()
         }
         val settings = ui.value.settings ?: return
-        ui.update { it.copy(page = if (token == null) Page.Device else Page.Home) }
-        if (token != null) {
-            try {
-                refreshProfile(settings)
-            } catch (error: ApiRejected) {
-                if (error.code == "password_change_required") ui.update { it.copy(page = Page.Password) }
-                else throw error
-            }
+        val secret = token
+        ui.update { it.copy(page = if (secret == null) Page.Device else Page.Home) }
+        if (secret != null) {
+            val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
+            permit = withContext(Dispatchers.IO) { runCatching { sync.savedPermit() }.getOrNull() }
+            checkPermitClock()
+            showLocal(sync, secret)
+            startSync()
         }
     }
 
@@ -145,7 +164,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
             .put("deviceId", settings.deviceId).put("challengeId", challenge.getString("challengeId"))
             .put("deviceSignature", signature),
         )
-        acceptSession(settings, result)
+        acceptSession(result)
     }
 
     fun changePassword(password: String, confirmation: String) = runAction {
@@ -155,58 +174,182 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         wifi.confirm(settings)
         val result = wifi.request(settings.origin, "/auth/password", "POST",
             JSONObject().put("newPassword", password), checkNotNull(token))
-        acceptSession(settings, result)
+        acceptSession(result)
     }
 
-    private suspend fun acceptSession(settings: ServerSettings, response: JSONObject) {
+    private suspend fun acceptSession(response: JSONObject) {
         val secret = response.getString("sessionToken")
         withContext(Dispatchers.IO) { vault.saveSession(secret) }
         token = secret
+        permit = null
+        hideLocal()
         if (response.getString("status") == "password_change_required") {
-            ui.update { it.copy(page = Page.Password, profile = null) }
+            ui.update { it.copy(page = Page.Password) }
         } else {
-            ui.update { it.copy(page = Page.Home, profile = null) }
-            refreshProfile(settings)
+            ui.update { it.copy(page = Page.Home) }
+            startSync()
+        }
+    }
+
+    private fun hideLocal() {
+        ui.update { it.copy(profile = null, drafts = emptyList(), draftAccess = false) }
+    }
+
+    private suspend fun checkPermitClock() {
+        val current = permit ?: return
+        val secret = token ?: return
+        if (current.time(permitClock(getApplication())) != null) return
+        hideLocal()
+        if (current.invalidate()) {
+            withContext(Dispatchers.IO) { runCatching { vault.invalidatePermit(secret, current.id) } }
         }
     }
 
     fun openProfile() {
-        if (!ui.value.busy && token != null) {
-            ui.update { it.copy(page = Page.Profile) }
-            refresh()
-        }
+        if (!ui.value.busy && token != null) ui.update { it.copy(page = Page.Profile) }
     }
 
     fun openHome() {
         if (!ui.value.busy && token != null) ui.update { it.copy(page = Page.Home) }
     }
 
-    fun refresh() {
-        if ((ui.value.page == Page.Home || ui.value.page == Page.Profile) && token != null) runAction {
-            refreshProfile(checkNotNull(ui.value.settings))
+    fun openDrafts() {
+        if (!ui.value.busy && ui.value.draftAccess) ui.update { it.copy(page = Page.Drafts) }
+    }
+
+    fun refresh() = startSync()
+
+    private suspend fun showLocal(sync: DraftSync, secret: String) {
+        val current = permit ?: return
+        if (current.time(permitClock(getApplication())) == null) {
+            hideLocal()
+            return
+        }
+        val store = sync.store(current.author)
+        val profile = store.use { it.profiles().get(current.author) } ?: return
+        val view = profileView(JSONObject(profile.confirmedJson))
+        val canWrite = current.canWrite && view.role == "chief"
+        val drafts = if (canWrite) store.draftViews() else emptyList()
+        if (token == secret && current == permit && current.time(permitClock(getApplication())) != null) {
+            ui.update { it.copy(profile = view, drafts = drafts, draftAccess = canWrite) }
         }
     }
 
-    private suspend fun refreshProfile(settings: ServerSettings) {
-        ui.update { it.copy(profile = null) }
-        wifi.confirm(settings)
-        val profile = wifi.request(settings.origin, "/me", token = checkNotNull(token))
-        val employee = profile.getJSONObject("employee")
-        val workshops = profile.getJSONArray("workshops")
-        val view = Profile(employee.getString("name"), employee.getString("role"),
-            List(workshops.length()) { index -> workshops.getJSONObject(index).getString("code") })
-        withContext(Dispatchers.IO) {
-            storeProfile(getApplication(), vault, settings, employee.getString("employeeId"), profile)
+    private fun startSync() {
+        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts)) return
+        val secret = token ?: return
+        val settings = ui.value.settings ?: return
+        val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
+        syncJob = viewModelScope.launch {
+            val known = permit
+            try {
+                if (known?.canWrite == true) {
+                    sync.store(known.author).use { it.drafts().markQueued() }
+                    showLocal(sync, secret)
+                }
+                sync.confirm()
+                val (access, cursor) = sync.critical(known)
+                if (known != null && !known.matches(access)) {
+                    permit = null
+                    hideLocal()
+                    withContext(Dispatchers.IO) { vault.clearPermit() }
+                }
+                val current = sync.permit(known, access, reconnect)
+                permit = current
+                if (current == null) ui.update { it.copy(profile = profileView(access.profile)) }
+                else showLocal(sync, secret)
+                sync.compatibility()
+                sync.ack("critical", cursor)
+                if (current != null) {
+                    val store = sync.store(current.author)
+                    if (current.canWrite || known?.canWrite == true) {
+                        sync.push(store, deliveryOnly = !current.canWrite) { showLocal(sync, secret) }
+                    }
+                    sync.regular(store, cursor, current)
+                    showLocal(sync, secret)
+                }
+                reconnect = false
+                backoff = 5_000
+                nextSync = SystemClock.elapsedRealtime() + 15_000
+                ui.update { it.copy(syncError = null) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (token != secret) return@launch
+                if (error is ApiRejected && error.code == "password_change_required") {
+                    permit = null
+                    hideLocal()
+                    withContext(Dispatchers.IO) { vault.clearPermit() }
+                    ui.update { it.copy(page = Page.Password, syncError = null) }
+                    return@launch
+                }
+                if ((error is ApiRejected && error.status in listOf(401, 403) &&
+                        error.code != "invalid_offline_proof") || error is ServerScopeChanged) {
+                    permit = null
+                    hideLocal()
+                    ui.update { it.copy(page = Page.Device, status = null, error = error.message, syncError = null) }
+                    token = null
+                    withContext(Dispatchers.IO) { vault.clearSession() }
+                    if (known?.canWrite == true && error is ApiRejected && error.code != "device_not_approved") {
+                        try {
+                            sync.push(sync.store(known.author), deliveryOnly = true) {}
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // Local originals remain available for the same author after personal sign-in.
+                        }
+                    }
+                    return@launch
+                }
+                if (permit == null || error is SSLException) hideLocal()
+                if (error is IOException && error !is ApiRejected) reconnect = true
+                nextSync = SystemClock.elapsedRealtime() + backoff
+                backoff = (backoff * 2).coerceAtMost(60_000)
+                ui.update { it.copy(syncError = message(error)) }
+            }
         }
-        ui.update { it.copy(profile = view) }
+    }
+
+    private suspend fun requireDraftAccess(): Pair<OfflinePermit, DraftSync> {
+        checkPermitClock()
+        val current = permit
+        require(current != null && current.canWrite && current.time(permitClock(getApplication())) != null) {
+            "Подтвердите допуск по Wi-Fi"
+        }
+        return current to DraftSync(getApplication(), wifi, vault, checkNotNull(ui.value.settings), checkNotNull(token))
+    }
+
+    fun saveDraft(version: DraftVersion?, dependency: String?, spec: DraftSpec, onSaved: () -> Unit) = runAction {
+        val (current, sync) = requireDraftAccess()
+        val secret = checkNotNull(token)
+        sync.store(current.author).saveDraft(
+            DraftEdit(version?.id ?: UUID.randomUUID().toString(), version?.revision ?: 0, dependency, spec), current,
+        ) {
+            require(current == permit && token == secret) { "Подтвердите допуск по Wi-Fi" }
+            permitClock(getApplication())
+        }
+        onSaved()
+        showLocal(sync, secret)
+    }
+
+    fun restoreDraft(input: String) = runAction {
+        val id = input.trim().lowercase()
+        require(validUuid(id)) { "Укажите UUID черновика" }
+        val (current, sync) = requireDraftAccess()
+        sync.confirm()
+        sync.restoreDraft(sync.store(current.author), id)
+        showLocal(sync, checkNotNull(token))
     }
 
     fun logout() = runAction {
         val settings = checkNotNull(ui.value.settings)
         val secret = checkNotNull(token)
+        syncJob?.cancel()
         val id = withContext(Dispatchers.IO) { vault.queueLogout(settings, secret) }
         token = null
-        ui.update { it.copy(page = Page.Login, profile = null) }
+        permit = null
+        hideLocal()
+        ui.update { it.copy(page = Page.Login, syncError = null) }
         try {
             wifi.revoke(settings, secret)
             withContext(Dispatchers.IO) { vault.finishLogout(id) }
@@ -229,21 +372,25 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                 if (error is ApiRejected && (
                     (token != null && (error.status == 401 || error.status == 403)) || error.code == "device_not_approved"
                 )) {
+                    syncJob?.cancel()
                     token = null
-                    ui.update { it.copy(page = Page.Device, status = null, profile = null) }
+                    permit = null
+                    hideLocal()
+                    ui.update { it.copy(page = Page.Device, status = null, syncError = null) }
                     withContext(Dispatchers.IO) { runCatching { vault.clearSession() } }
                 }
-                val message = when (error) {
-                    is SSLException -> "Не удалось подтвердить подлинность HTTPS-сервера"
-                    is WifiUnavailable, is ApiRejected, is IllegalArgumentException -> error.message
-                    is IOException -> "Сервер недоступен по Wi-Fi"
-                    else -> "Не удалось завершить действие. Проверьте подключение и защищённое хранилище."
-                }
-                ui.update { it.copy(error = message) }
+                ui.update { it.copy(error = message(error)) }
             } finally {
                 ui.update { it.copy(busy = false) }
             }
         }
+    }
+
+    private fun message(error: Exception): String = when (error) {
+        is SSLException -> "Не удалось подтвердить подлинность HTTPS-сервера"
+        is WifiUnavailable, is ApiRejected, is IllegalArgumentException -> error.message ?: "Действие не выполнено"
+        is IOException -> "Сервер недоступен по Wi-Fi"
+        else -> "Не удалось завершить действие. Проверьте подключение и защищённое хранилище."
     }
 
     override fun onCleared() = wifi.close()
@@ -266,7 +413,8 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
             }
             HorizontalDivider()
             ui.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            if (ui.busy) Text("Подключение…")
+            ui.syncError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            if (ui.busy) Text("Выполняется действие…")
             when (ui.page) {
                 Page.Loading -> if (!ui.busy) Button(onClick = model::reload) { Text("Повторить") }
                 Page.Setup -> Setup(ui.settings, ui.busy, model::configure)
@@ -288,7 +436,13 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     Text("Главный экран", style = MaterialTheme.typography.titleLarge)
                     ui.profile?.let { Text(it.name) }
                     Button(enabled = !ui.busy, onClick = model::openProfile) { Text("Профиль") }
+                    if (ui.draftAccess) Button(enabled = !ui.busy, onClick = model::openDrafts) { Text("Личные черновики ПЗ") }
                     OutlinedButton(enabled = !ui.busy, onClick = model::logout) { Text("Выйти") }
+                }
+                Page.Drafts -> {
+                    if (ui.draftAccess) DraftScreen(ui.drafts, ui.busy, model)
+                    else Text("Подтвердите допуск по Wi-Fi")
+                    OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
                 Page.Profile -> {
                     Text("Профиль", style = MaterialTheme.typography.titleLarge)
@@ -297,10 +451,69 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                         Text(roleLabels[profile.role] ?: profile.role)
                         Text(if (profile.workshops.isEmpty()) "Участки не назначены" else "Участки · ${profile.workshops.joinToString(", ")}")
                     }
+                    if (ui.profile == null) Text("Подтвердите допуск по Wi-Fi")
                     Button(enabled = !ui.busy, onClick = model::refresh) { Text("Обновить профиль") }
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
             }
+        }
+    }
+}
+
+private data class DraftForm(val version: DraftVersion?, val dependency: String?, val spec: DraftSpec?)
+
+@Composable
+private fun DraftScreen(drafts: List<DraftView>, busy: Boolean, model: FoundationModel) {
+    var form by remember { mutableStateOf<DraftForm?>(null) }
+    var restoreId by remember { mutableStateOf("") }
+    Text("Личные черновики ПЗ", style = MaterialTheme.typography.titleLarge)
+    form?.let { draft ->
+        key(draft) {
+            var title by remember { mutableStateOf(draft.spec?.title.orEmpty()) }
+            var description by remember { mutableStateOf(draft.spec?.description.orEmpty()) }
+            var projectCode by remember { mutableStateOf(draft.spec?.parameters?.optString("projectCode").orEmpty()) }
+            OutlinedTextField(title, { title = it }, enabled = !busy, label = { Text("Название") }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(description, { description = it }, enabled = !busy,
+                label = { Text("Описание") }, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(projectCode, { projectCode = it }, enabled = !busy,
+                label = { Text("Код проекта (необязательно)") }, modifier = Modifier.fillMaxWidth())
+            Button(enabled = !busy, onClick = {
+                val parameters = draft.spec?.parameters?.let { JSONObject(it.toString()) } ?: JSONObject().put("version", 1)
+                if (projectCode.isBlank()) parameters.remove("projectCode") else parameters.put("projectCode", projectCode)
+                model.saveDraft(draft.version, draft.dependency,
+                    DraftSpec(title, description, parameters.takeIf { it.length() > 1 })) { form = null }
+            }) { Text("Сохранить черновик") }
+            TextButton(enabled = !busy, onClick = { form = null }) { Text("Закрыть редактор") }
+        }
+    } ?: run {
+        Button(enabled = !busy, onClick = { form = DraftForm(null, null, null) }) { Text("Новый черновик") }
+        OutlinedButton(enabled = !busy, onClick = model::refresh) { Text("Синхронизировать") }
+        for (draft in drafts) {
+            val version = draft.version
+            HorizontalDivider()
+            Text(version.spec.title.ifBlank { "Без названия" }, style = MaterialTheme.typography.titleMedium)
+            Text(version.spec.description)
+            version.spec.parameters?.optString("projectCode")?.takeIf { it.isNotBlank() }?.let { Text("Код проекта · $it") }
+            Text("${draft.status} · ревизия ${version.revision}")
+            SelectionContainer { Text(version.id, style = MaterialTheme.typography.bodySmall) }
+            if (!draft.blocked) {
+                TextButton(enabled = !busy, onClick = {
+                    form = DraftForm(version, draft.dependency, version.spec)
+                }) { Text("Редактировать") }
+            } else draft.server?.let { server ->
+                Text("Серверная ревизия ${server.revision} · ${server.spec.title.ifBlank { "Без названия" }}")
+                Text(server.spec.description)
+                server.spec.parameters?.optString("projectCode")?.takeIf { it.isNotBlank() }?.let { Text("Код проекта · $it") }
+                TextButton(enabled = !busy, onClick = { form = DraftForm(server, null, version.spec) }) {
+                    Text("Подготовить правку от серверной ревизии")
+                }
+            }
+        }
+        HorizontalDivider()
+        OutlinedTextField(restoreId, { restoreId = it }, enabled = !busy, singleLine = true,
+            label = { Text("UUID черновика для восстановления") }, modifier = Modifier.fillMaxWidth())
+        OutlinedButton(enabled = !busy && restoreId.isNotBlank(), onClick = { model.restoreDraft(restoreId) }) {
+            Text("Восстановить серверную копию")
         }
     }
 }

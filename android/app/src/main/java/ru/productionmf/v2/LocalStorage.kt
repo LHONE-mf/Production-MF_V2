@@ -10,8 +10,13 @@ import androidx.room.Entity
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
+import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import org.json.JSONObject
 import java.security.KeyPairGenerator
@@ -67,9 +72,11 @@ object DeviceIdentity {
 
     fun publicKey(deviceId: String) = b64(entry(deviceId).certificate.publicKey.encoded)
 
-    fun sign(deviceId: String, nonce: String): String = Signature.getInstance("SHA256withECDSA").run {
+    fun sign(deviceId: String, nonce: String) = signBytes(deviceId, Base64.decode(nonce, Base64.URL_SAFE or Base64.NO_WRAP))
+
+    fun signBytes(deviceId: String, bytes: ByteArray): String = Signature.getInstance("SHA256withECDSA").run {
         initSign(entry(deviceId).privateKey)
-        update(Base64.decode(nonce, Base64.URL_SAFE or Base64.NO_WRAP))
+        update(bytes)
         b64(sign())
     }
 }
@@ -112,19 +119,47 @@ class Vault(context: Context) {
     fun settings(): ServerSettings? = read("server")?.let { ServerSettings.from(JSONObject(it.decodeToString())) }
     fun saveSettings(settings: ServerSettings) = save("server", settings.json().toString().toByteArray())
     fun session(): String? = read("session")?.decodeToString()
-    fun saveSession(token: String) = save("session", token.toByteArray())
-    fun clearSession() { check(preferences.edit().remove("session").commit()) }
+    @Synchronized
+    fun saveSession(token: String) {
+        check(preferences.edit().putString("session", seal("session", token.toByteArray())).remove("active_permit").commit())
+    }
+
+    @Synchronized
+    fun clearSession() { check(preferences.edit().remove("session").remove("active_permit").commit()) }
+
+    fun activePermit(token: String): JSONObject? = read("active_permit")?.let {
+        JSONObject(it.decodeToString()).takeIf { value -> value.getString("session") == digest(token) }
+            ?.getJSONObject("permit")
+    }
+
+    @Synchronized
+    fun savePermit(token: String, permit: JSONObject) {
+        check(session() == token)
+        save("active_permit", JSONObject().put("session", digest(token)).put("permit", permit).toString().toByteArray())
+    }
+
+    @Synchronized
+    fun invalidatePermit(token: String, permitId: String) {
+        val current = activePermit(token) ?: return
+        if (current.getJSONObject("claims").getString("permitId") == permitId) {
+            savePermit(token, current.put("invalidated", true))
+        }
+    }
+
+    @Synchronized
+    fun clearPermit() { check(preferences.edit().remove("active_permit").commit()) }
 
     fun deviceId(instance: String, org: String): String = synchronized(keyLock) {
         val name = "device.$instance.$org"
         read(name)?.decodeToString() ?: UUID.randomUUID().toString().also { save(name, it.toByteArray()) }
     }
 
+    @Synchronized
     fun queueLogout(settings: ServerSettings, token: String): String {
         val id = UUID.randomUUID().toString()
         val name = "logout.$id"
         val payload = settings.json().put("token", token).toString().toByteArray()
-        check(preferences.edit().putString(name, seal(name, payload)).remove("session").commit())
+        check(preferences.edit().putString(name, seal(name, payload)).remove("session").remove("active_permit").commit())
         return id
     }
 
@@ -148,23 +183,45 @@ data class LocalProfile(@PrimaryKey val employeeId: String, val confirmedJson: S
 interface ProfileDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun save(profile: LocalProfile)
+
+    @Query("SELECT * FROM profile WHERE employeeId = :id")
+    suspend fun get(id: String): LocalProfile?
 }
 
-@Database(entities = [LocalProfile::class], version = 1)
+@Database(
+    entities = [LocalProfile::class, LocalDraft::class, DraftOriginal::class, DraftOutbox::class, ConfirmedDraft::class, LocalCursor::class],
+    version = 2,
+)
 abstract class ProfileDatabase : RoomDatabase() {
     abstract fun profiles(): ProfileDao
+    abstract fun drafts(): DraftDao
 }
 
-suspend fun storeProfile(context: Context, vault: Vault, settings: ServerSettings, id: String, profile: JSONObject) {
-    val scope = digest("${settings.scope}:$id")
-    System.loadLibrary("sqlcipher")
-    val passphrase = vault.roomPassphrase(scope)
-    val db = Room.databaseBuilder(context, ProfileDatabase::class.java, "profile-$scope.db")
-        .openHelperFactory(SupportOpenHelperFactory(passphrase)).build()
-    try {
-        db.profiles().save(LocalProfile(id, profile.toString()))
-    } finally {
-        db.close()
-        passphrase.fill(0)
+private val draftMigration = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE local_drafts (id TEXT NOT NULL PRIMARY KEY, eventId TEXT NOT NULL, revision INTEGER NOT NULL, updatedAt TEXT NOT NULL, spec TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE draft_originals (ordinal INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, eventId TEXT NOT NULL, original TEXT NOT NULL)")
+        db.execSQL("CREATE UNIQUE INDEX index_draft_originals_eventId ON draft_originals (eventId)")
+        db.execSQL("CREATE TABLE draft_outbox (eventId TEXT NOT NULL PRIMARY KEY, delivery TEXT NOT NULL, processing TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE confirmed_drafts (id TEXT NOT NULL PRIMARY KEY, revision INTEGER NOT NULL, json TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE sync_cursors (stream TEXT NOT NULL PRIMARY KEY, cursor TEXT NOT NULL)")
+    }
+}
+
+class ProfileStore(context: Context, private val vault: Vault, settings: ServerSettings, val employeeId: String) {
+    private val context = context.applicationContext
+    private val scope = digest("${settings.scope}:$employeeId")
+
+    suspend fun <T> use(block: suspend (ProfileDatabase) -> T): T = withContext(Dispatchers.IO) {
+        System.loadLibrary("sqlcipher")
+        val passphrase = vault.roomPassphrase(scope)
+        val db = Room.databaseBuilder(context, ProfileDatabase::class.java, "profile-$scope.db")
+            .openHelperFactory(SupportOpenHelperFactory(passphrase)).addMigrations(draftMigration).build()
+        try {
+            block(db)
+        } finally {
+            db.close()
+            passphrase.fill(0)
+        }
     }
 }

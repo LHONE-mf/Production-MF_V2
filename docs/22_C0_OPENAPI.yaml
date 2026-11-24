@@ -261,6 +261,16 @@ paths:
           type: string
           minLength: 1
         description: Обязателен при аутентификации веб-cookie.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                bootMarker:
+                  type: string
+                  pattern: '^[0-9]{1,12}$'
+                  description: Android C1.2 передаёт номер текущей загрузки при получении допуска для записи.
       security:
       - bearerSession: []
   /devices:
@@ -774,7 +784,8 @@ paths:
       tags:
       - production-orders
       description: Начальник сохраняет приватную копию неполного черновика; сверяется исходная ревизия. Разногласие не
-        стирает ни одной копии.
+        стирает ни одной копии. В C1.2 PUT предназначен для личной веб-сессии. Android отправляет
+        подписанный оригинал через sync/events. Idempotency-Key веб-команды сопоставляется с eventId.
       responses:
         '200':
           description: Успешный ответ
@@ -824,8 +835,8 @@ paths:
                   type: integer
                   minimum: 0
                 spec:
-                  type: object
-                  properties: {}
+                  $ref: '#/components/schemas/DraftSpec'
+              x-c1-2-required-spec-fields: [title, description]
               required:
               - baseRevision
               - spec
@@ -834,7 +845,7 @@ paths:
       tags:
       - production-orders
       description: Явное ручное восстановление ранее сохранённого черновика его автором после личного онлайн-входа на
-        одобренном Android.
+        одобренном Android. После явного восстановления черновик включается в поток этой пары автор/устройство.
       responses:
         '200':
           description: Успешный ответ
@@ -1549,7 +1560,9 @@ paths:
         под прежним ID сохраняется как вариант, 409 idempotency_mismatch с conflictId. Коллизия физического действия
         по новому eventId отражается в квитанции processingStatus=conflict. Узкая сессия устройства доставляет только
         ранее авторизованные подписанные оригиналы, включая ручное рассмотрение A6.8/A6.10. Полномочия автора проверяются
-        по типу, объекту и стадии, включая матрицу ниже и docs/24.
+        по типу, объекту и стадии, включая матрицу ниже и docs/24. В C1.2 поддерживается только draft_saved.
+        Первый POST возвращает 202 после фиксации оригинала. Сервер проверяет ожидающие оригиналы в фоне;
+        повтор POST также может продвинуть обработку. GET квитанции отображает текущее состояние и не меняет его.
       responses:
         '202':
           description: Новый оригинал долговечно получен; обработка ещё не завершена.
@@ -1623,6 +1636,7 @@ paths:
           minLength: 1
         description: Обязателен при аутентификации веб-cookie.
       x-event-access:
+        draft_saved: Только автор с ролью начальника. Android подписывает конверт с выданным сервером допуском.
         inventory_inbound, material_issue, material_return: Кладовщик в полномочиях склада. Подтверждения фактического
           движения и выдачи по правилам объекта.
         dispatch, receipt, transfer_discrepancy_resolved: Отправитель в полномочиях, оператор/мастер принимающего участка
@@ -1831,7 +1845,7 @@ paths:
       operationId: compatibility
       tags:
       - sync
-      description: Проверка версии клиента и конверта. 426 означает отложить обмен, сохранив данные.
+      description: Проверка версии клиента и конверта. 426 означает отложить обмен, сохранив данные. Для среза C1.2 значение clientVersion равно c1.2.
       responses:
         '200':
           description: Успешный ответ
@@ -3019,7 +3033,8 @@ components:
       type: http
       scheme: bearer
       description: Узкий серверный токен для ранее созданной очереди с доказательством одобренного устройства. Без чтения
-        производственного состояния.
+        производственного состояния. В C1.2 bearer имеет префикс draft-delivery. и содержит signedPermit.
+        POST требует подпись исходного устройства. GET читает только квитанции оригиналов пары автор/устройство.
   responses:
     E400:
       description: Неверная форма запроса
@@ -3337,6 +3352,16 @@ components:
         expiresAt:
           type: string
           format: date-time
+        instanceId:
+          type: string
+          format: uuid
+        scopes:
+          type: array
+          items:
+            type: string
+          description: C1.2 использует profile.read и drafts.write.
+        bootMarker:
+          type: string
         signedPermit:
           type: string
           minLength: 1
@@ -3430,6 +3455,28 @@ components:
       - status
       - priority
       - plannedResult
+    DraftSpec:
+      type: object
+      properties:
+        title:
+          type: string
+          maxLength: 160
+        description:
+          type: string
+          maxLength: 4000
+        projectParameters:
+          type: object
+          additionalProperties: false
+          required: [version]
+          properties:
+            version:
+              const: 1
+            projectCode:
+              type: string
+              maxLength: 120
+            notes:
+              type: string
+              maxLength: 500
     Draft:
       type: object
       properties:
@@ -3439,13 +3486,39 @@ components:
         revision:
           type: integer
           minimum: 1
+        ownerId:
+          type: string
+          format: uuid
+        updatedAt:
+          type: string
+          format: date-time
         spec:
-          type: object
-          properties: {}
+          $ref: '#/components/schemas/DraftSpec'
       required:
       - draftId
       - revision
       - spec
+    DraftSaved:
+      type: object
+      additionalProperties: false
+      properties:
+        draftId:
+          type: string
+          format: uuid
+        baseRevision:
+          type: integer
+          minimum: 0
+          maximum: 2147483646
+        spec:
+          allOf:
+          - $ref: '#/components/schemas/DraftSpec'
+          - required: [title, description]
+            additionalProperties: false
+            properties:
+              title: {}
+              description: {}
+              projectParameters: {}
+      required: [draftId, baseRevision, spec]
     DocumentEdit:
       type: object
       properties:
@@ -4283,6 +4356,7 @@ components:
           - retest_program_approved
           - conflict_reviewed
           - accounting_adjusted
+          - draft_saved
         physicalActionId:
           type: string
           format: uuid
@@ -4339,6 +4413,23 @@ components:
         - deviceId
         - offlineProof
       allOf:
+      - if:
+          properties:
+            type:
+              const: draft_saved
+        then:
+          not:
+            anyOf:
+            - required: [physicalActionId]
+            - required: [versionId]
+            - required: [startAuthorizationId]
+          properties:
+            payload:
+              $ref: '#/components/schemas/DraftSaved'
+            files:
+              maxItems: 0
+            dependencies:
+              maxItems: 1
       - if:
           properties:
             type:
@@ -4683,6 +4774,7 @@ components:
           - event_status
           - reservation
           - tech_card
+          - draft
         action:
           type: string
           enum:
