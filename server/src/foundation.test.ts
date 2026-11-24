@@ -5,7 +5,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import { buildApp } from './app.js'
 import { signedDraftFields } from './drafts.js'
-import { bootstrap, connect, hashPassword, migrate, required } from './db.js'
+import { manifestHash } from './private-backups.js'
+import { bootstrap, connect, hashPassword, hashSecret, migrate, required } from './db.js'
 
 const browserOrigin = 'https://mf-test.example'
 const path = (segment: string) => '/api/v1' + segment
@@ -18,7 +19,7 @@ function expect(response: LightMyRequestResponse, status: number, code?: string)
   return response.body ? response.json() : undefined
 }
 
-test('C1.1–C1.2 using a fresh synthetic PostgreSQL database and the restricted runtime role', async t => {
+test('C1.1–C1.3 using a fresh synthetic PostgreSQL database and the restricted runtime role', async t => {
   const owner = connect(required('C11_TEST_OWNER_URL'))
   const db = connect(required('C11_TEST_APP_URL'))
   t.after(async () => { await db.end(); await owner.end() })
@@ -28,7 +29,7 @@ test('C1.1–C1.2 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 2)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 3)
   assert.equal((await owner.query("SELECT to_regclass('production_orders')")).rows[0].to_regclass, null)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -196,8 +197,9 @@ test('C1.1–C1.2 using a fresh synthetic PostgreSQL database and the restricted
   type DraftEvent = Parameters<typeof signedDraftFields>[0]
   let oldDelivery: ReturnType<typeof bearer>
   let heldOriginal: DraftEvent
+  let restoredAfterRevoke: () => Promise<LightMyRequestResponse>
 
-  await t.test('private draft permissions, two-phase commits, replay, cursor and reconstruction', async () => {
+  await t.test('private draft permissions, two-phase commits, replay, cursor and reconstruction', async t => {
     const mobile = bearer(androidChief)
     const draftId = randomUUID()
     const draftPath = '/production-orders/drafts/' + draftId
@@ -327,6 +329,112 @@ test('C1.1–C1.2 using a fresh synthetic PostgreSQL database and the restricted
       (c: { data: unknown }) => c.data), [webSaved])
     expect(await request('GET', '/sync/regular?cursor=' + regular.cursor, undefined, fresh), 409, 'snapshot_required')
 
+    await t.test('encrypted archives, idempotency, private recovery and destination device proof', async () => {
+      const backup = (original: DraftEvent) => {
+        const fields = { sourceDeviceId: deviceId, originals: [JSON.stringify(original, null, 2)],
+          queue: [{ eventId: original.eventId, state: 'pending' }], files: [] }
+        return { ...fields, formatVersion: 1, events: [original], manifestSha256: manifestHash(fields).toString('hex') }
+      }
+      const source = event(0, 'Частная резервная копия')
+      const copy = signEvent({ ...source, payload: { ...source.payload, draftId: randomUUID() } })
+      const body = backup(copy)
+      const route = '/sync/private-backups/' + copy.eventId
+      expect(await request('GET', '/sync/compatibility?clientVersion=c1.3', undefined, mobile), 200)
+      expect(await request('PUT', route, { ...body, manifestSha256: '0'.repeat(64) }, mobile), 400, 'checksum_mismatch')
+      expect(await request('PUT', route, { ...body, queue: [] }, mobile), 400)
+      expect(await request('PUT', route, body, chief), 403)
+      expect(await request('PUT', route, body, fresh), 403)
+      const [firstUpload, secondUpload] = await Promise.all([
+        request('PUT', route, body, mobile), request('PUT', route, body, mobile),
+      ])
+      const verified = expect(firstUpload, 200)
+      assert.equal(verified.status, 'verified')
+      assert.deepEqual(expect(secondUpload, 200), verified)
+      // Simulate the response being lost after the transaction committed.
+      assert.deepEqual(expect(await request('PUT', route, body, mobile), 200), verified)
+      expect(await request('GET', '/sync/events/' + copy.eventId, undefined, mobile), 404)
+      const changed = backup(signEvent({ ...copy, payload: { ...copy.payload, spec: { title: 'Другой оригинал', description: '' } } }))
+      expect(await request('PUT', route, changed, mobile), 409, 'idempotency_mismatch')
+      const stored = (await owner.query('SELECT ciphertext FROM private_device_backups WHERE id=$1', [copy.eventId])).rows[0]
+      assert.equal(stored.ciphertext.includes(Buffer.from(body.originals[0])), false)
+      await assert.rejects(db.query('UPDATE private_device_backups SET ciphertext=nonce'), { code: '42501' })
+      expect(await request('GET', route, undefined, bearer(operator)), 403)
+      expect(await request('GET', '/sync/private-backups', undefined, bearer(operator)), 403)
+      expect(await request('GET', route, undefined, other), 403)
+      assert.deepEqual(expect(await request('GET', '/sync/private-backups', undefined, fresh), 200).items, [verified])
+      const neighbour = randomUUID()
+      const neighbourKeys = keys()
+      expect(await request('POST', '/devices',
+        { organizationId: otherOrg, deviceId: neighbour, publicKey: publicKey(neighbourKeys) }, header({})), 201)
+      expect(await request('POST', '/devices/' + neighbour + '/decision',
+        { status: 'approved', reason: 'Синтетическое устройство другой организации' }, header(other)), 200)
+      const foreign = bearer(expect(await androidRequest(await challenge(neighbour), otherPassword, 'chief',
+        neighbourKeys, otherOrg, neighbour), 200).sessionToken)
+      expect(await request('GET', route, undefined, foreign), 404)
+      assert.deepEqual(expect(await request('GET', '/sync/private-backups', undefined, foreign), 200).items, [])
+
+      const file = { fileId: randomUUID(), sizeBytes: 123, sha256: '1'.repeat(64), mediaType: 'application/octet-stream', required: true }
+      const incomplete = { ...body, files: [file] }
+      const incompleteRoute = '/sync/private-backups/' + randomUUID()
+      const staged = expect(await request('PUT', incompleteRoute,
+        { ...incomplete, manifestSha256: manifestHash(incomplete).toString('hex') }, mobile), 200)
+      assert.equal(staged.status, 'pending_files')
+      expect(await request('GET', incompleteRoute, undefined, fresh), 409, 'file_required')
+
+      const recovered = expect(await request('GET', route, undefined, fresh), 200)
+      assert.deepEqual(recovered.events, [copy])
+      assert.deepEqual(recovered.originals, body.originals)
+      assert.equal(recovered.manifestSha256, body.manifestSha256)
+      const deliveryHeader = (token: string, destination: typeof pair, raw: string) => ({
+        ...bearer('restored-delivery.' + token), 'content-type': 'application/json',
+        'x-restored-device-proof': sign('sha256', Buffer.from(['mf-restore-v1', token, JSON.parse(raw).eventId, hashSecret(raw).toString('hex')].join('\0')), destination.privateKey).toString('base64'),
+      })
+      const send = (original: string, headers: Record<string, string>) =>
+        app.inject({ method: 'POST', url: path('/sync/events'), payload: original, headers })
+      const delivery = deliveryHeader(recovered.deliveryTicket, pair, recovered.originals[0])
+      expect(await request('GET', route, undefined, delivery), 401)
+      expect(await request('GET', '/sync/regular', undefined, delivery), 401)
+      expect(await send(recovered.originals[0], deliveryHeader(recovered.deliveryTicket, deviceKey, recovered.originals[0])), 403)
+      expect(await send(JSON.stringify(copy), deliveryHeader(recovered.deliveryTicket, pair, JSON.stringify(copy))), 403)
+      expect(await send(recovered.originals[0], delivery), 202)
+      assert.equal(expect(await send(recovered.originals[0], delivery), 200).processingStatus, 'applied')
+      assert.equal(expect(await send(recovered.originals[0], delivery), 200).processingStatus, 'applied')
+      assert.equal((await owner.query('SELECT original FROM server_events WHERE event_id=$1', [copy.eventId])).rows[0].original,
+        recovered.originals[0])
+
+      await owner.query("UPDATE app_installation SET sync_epoch=gen_random_uuid()")
+      const rotated = await buildApp({ ...appOptions, environment: 'test' })
+      try {
+        expect(await rotated.inject({ method: 'GET', url: path('/sync/regular?cursor=' + regular.cursor), headers: mobile }),
+          409, 'snapshot_required')
+        assert.deepEqual(expect(await rotated.inject({ method: 'GET', url: path(route), headers: fresh }), 200).originals,
+          body.originals)
+      } finally {
+        await rotated.close()
+        await owner.query("UPDATE app_installation SET sync_epoch=$1", [installation.rows[0].sync_epoch])
+      }
+
+      const otherInstanceId = randomUUID()
+      await owner.query("UPDATE app_installation SET environment='production',id=$1", [otherInstanceId])
+      const production = await buildApp({ ...appOptions, environment: 'production' })
+      try {
+        expect(await production.inject({ method: 'GET', url: path(route), headers: fresh }), 503, 'checksum_mismatch')
+        expect(await production.inject({ method: 'POST', url: path('/sync/events'), payload: recovered.originals[0], headers: delivery }),
+          403, 'permission_denied')
+      } finally {
+        await production.close()
+        await owner.query("UPDATE app_installation SET environment='test',id=$1", [permit.instanceId])
+      }
+      const held = event(0, 'Копия до отзыва исходного устройства')
+      const heldCopy = signEvent({ ...held, payload: { ...held.payload, draftId: randomUUID() } })
+      const heldPath = '/sync/private-backups/' + heldCopy.eventId
+      expect(await request('PUT', heldPath, backup(heldCopy), mobile), 200)
+      restoredAfterRevoke = async () => {
+        const recovered = expect(await request('GET', heldPath, undefined, fresh), 200)
+        return send(recovered.originals[0], deliveryHeader(recovered.deliveryTicket, pair, recovered.originals[0]))
+      }
+    })
+
     oldDelivery = bearer('draft-delivery.' + permit.signedPermit)
     expect(await request('GET', draftPath, undefined, oldDelivery), 401)
     expect(await request('GET', '/sync/regular', undefined, oldDelivery), 401)
@@ -390,6 +498,10 @@ test('C1.1–C1.2 using a fresh synthetic PostgreSQL database and the restricted
     const revoked = expect(await request('POST', `/devices/${deviceId}/decision`, { status: 'revoked', reason: 'Синтетическая утрата устройства' }, header(chief)), 200)
     assert.equal(revoked.approvalEpoch, 2)
     expect(await request('POST', '/sync/events', heldOriginal, oldDelivery), 403, 'device_not_approved')
+    expect(await restoredAfterRevoke(), 202)
+    const review = expect(await restoredAfterRevoke(), 200)
+    assert.equal(review.processingStatus, 'conflict')
+    assert.ok(['device_not_approved', 'permission_denied'].includes(review.reasonCode))
     expect(await request('GET', '/me', undefined, bearer(androidChief)), 401)
     expect(await request('POST', `/devices/${deviceId}/challenge`, {}), 403, 'device_not_approved')
     const reapproved = expect(await request('POST', `/devices/${deviceId}/decision`, { status: 'approved', reason: 'Устройство найдено' }, header(chief)), 200)

@@ -1,4 +1,4 @@
-import { createHmac, createPublicKey, randomBytes, randomUUID, timingSafeEqual, verify } from 'node:crypto'
+import { createHmac, createPublicKey, hkdfSync, randomBytes, randomUUID, timingSafeEqual, verify } from 'node:crypto'
 import { readFile, readdir } from 'node:fs/promises'
 import type { ServerOptions } from 'node:https'
 import { join } from 'node:path'
@@ -385,7 +385,8 @@ export async function buildApp(options: {
     })
 
     api.get('/me', request => withAccess(request, 'read', 'active', ownProfile))
-    registerDraftSync(api, { db, environment, instanceId: instance.id, mac, fail, withAccess, command, profile: ownProfile })
+    const backupKey = Buffer.from(hkdfSync('sha256', signingSecret, instance.id, `mf-private-backup:${environment}:v1`, 32))
+    registerDraftSync(api, { db, environment, instanceId: instance.id, syncEpoch: instance.sync_epoch, backupKey, mac, fail, withAccess, command, profile: ownProfile })
 
     api.get('/workshops', async request => withAccess(request, 'read', 'chief', workshops))
 

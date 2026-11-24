@@ -138,7 +138,7 @@ internal class DraftSync(
     suspend fun confirm() = api.confirm(settings)
 
     suspend fun compatibility() {
-        val result = api.request(settings.origin, "/sync/compatibility?clientVersion=c1.2", token = sessionToken)
+        val result = api.request(settings.origin, "/sync/compatibility?clientVersion=c1.3", token = sessionToken)
         require(result.getString("environment") == settings.environment &&
             (0 until result.getJSONArray("envelopeVersions").length()).any { result.getJSONArray("envelopeVersions").get(it) == 1 })
     }
@@ -176,38 +176,8 @@ internal class DraftSync(
         api.request(settings.origin, "/sync/ack", "POST", JSONObject().put("stream", stream).put("cursor", cursor), sessionToken)
     }
 
-    suspend fun push(store: ProfileStore, deliveryOnly: Boolean = false, changed: suspend () -> Unit) {
-        val pending = store.use { it.drafts().pending(25) }
-        for (original in pending) {
-            val token = if (deliveryOnly) {
-                "draft-delivery." + JSONObject(original.original).getJSONObject("offlineProof").getString("signedPermit")
-            } else sessionToken
-            // A fresh POST is a durable receipt. Replay makes the same stored original eligible for processing.
-            for (attempt in 1..2) {
-                val processing = try {
-                    val receipt = api.request(settings.origin, "/sync/events", "POST", token = token, rawBody = original.original)
-                    require(receipt.get("eventId") == original.eventId && receipt.get("deliveryStatus") == "received" &&
-                        receipt.whole("revision") > 0)
-                    Instant.parse(receipt.get("receivedAt") as String)
-                    (receipt.get("processingStatus") as String).also { status ->
-                        require(status in setOf("received", "waiting_dependency", "applied", "conflict", "rejected"))
-                        if (status in setOf("waiting_dependency", "conflict", "rejected")) require(receipt.getString("reasonCode").isNotBlank())
-                    }
-                } catch (error: ApiRejected) {
-                    if (error.code == "invalid_offline_proof") {
-                        store.use { it.drafts().status(original.eventId, null, "rejected") }
-                        changed()
-                        break
-                    }
-                    if (error.code != "idempotency_mismatch") throw error
-                    "conflict"
-                }
-                store.use { it.drafts().status(original.eventId, "received", processing) }
-                changed()
-                if (processing != "received") break
-            }
-        }
-    }
+    suspend fun push(store: ProfileStore, deliveryOnly: Boolean = false, changed: suspend () -> Unit) =
+        pushDraftOriginals(store, api, settings, sessionToken.takeUnless { deliveryOnly }, changed = changed)
 
     suspend fun regular(store: ProfileStore, criticalCursor: String, permit: OfflinePermit) {
         repeat(5) {
