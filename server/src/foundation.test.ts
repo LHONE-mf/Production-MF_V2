@@ -6,7 +6,7 @@ import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import { buildApp } from './app.js'
 import { signedDraftFields } from './drafts.js'
 import { manifestHash } from './private-backups.js'
-import { bootstrap, connect, hashPassword, hashSecret, migrate, required } from './db.js'
+import { bootstrap, connect, hashPassword, hashSecret, migrate, required, roles } from './db.js'
 
 const browserOrigin = 'https://mf-test.example'
 const path = (segment: string) => '/api/v1' + segment
@@ -57,8 +57,8 @@ test('C1.1–C1.3 using a fresh synthetic PostgreSQL database and the restricted
   t.after(() => app.close())
   const request = (method: InjectOptions['method'], segment: string, payload?: object, headers?: Record<string, string>,
     remoteAddress = '192.0.2.1') => app.inject({ method, url: path(segment), payload, headers, remoteAddress })
-  const browserLogin = (org: string, login: string, password: string, origin = browserOrigin) =>
-    request('POST', '/auth/login', { organizationId: org, login, password }, { origin })
+  const browserLogin = (org: string, login: string, password: string, origin = browserOrigin, remoteAddress?: string) =>
+    request('POST', '/auth/login', { organizationId: org, login, password }, { origin }, remoteAddress)
   function webSession(response: LightMyRequestResponse) {
     const session = expect(response, 200)
     assert.equal(session.sessionToken, undefined)
@@ -81,15 +81,15 @@ test('C1.1–C1.3 using a fresh synthetic PostgreSQL database and the restricted
   const deviceKey = keys()
   const registration = { organizationId, deviceId, publicKey: publicKey(deviceKey) }
 
-  async function challenge(id = deviceId) {
-    return expect(await request('POST', `/devices/${id}/challenge`, {}), 200)
+  async function challenge(id = deviceId, remoteAddress?: string) {
+    return expect(await request('POST', `/devices/${id}/challenge`, {}, {}, remoteAddress), 200)
   }
   function androidRequest(nonce: { challengeId: string; nonce: string }, password: string, login = 'operator',
-    pair = deviceKey, org = organizationId, id = deviceId) {
+    pair = deviceKey, org = organizationId, id = deviceId, remoteAddress = '192.0.2.2') {
     return request('POST', '/auth/login', {
       organizationId: org, login, password, deviceId: id, challengeId: nonce.challengeId,
       deviceSignature: sign('sha256', Buffer.from(nonce.nonce, 'base64url'), pair.privateKey).toString('base64'),
-    }, {}, '192.0.2.2')
+    }, {}, remoteAddress)
   }
 
   await t.test('chief bootstrap and cookie protections, mandatory rotation', async () => {
@@ -493,6 +493,11 @@ test('C1.1–C1.3 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal(blocked.blocked, true)
     expect(await request('GET', '/me', undefined, bearer(active.sessionToken)), 401)
     expect(await androidRequest(await challenge(), 'Synthetic-Changed-Again'), 403, 'account_blocked')
+    const unblocked = expect(await request('PATCH', `/employees/${operatorId}`, { blocked: false }, header(chief)), 200)
+    assert.equal(unblocked.blocked, false)
+    expect(await request('GET', '/me', undefined, bearer(active.sessionToken)), 401)
+    const unlocked = expect(await androidRequest(await challenge(), 'Synthetic-Changed-Again'), 200)
+    expect(await request('GET', '/me', undefined, bearer(unlocked.sessionToken)), 200)
     expect(await request('GET', '/me', undefined, bearer(androidChief)), 200)
     const beforeRevoke = await challenge()
     const revoked = expect(await request('POST', `/devices/${deviceId}/decision`, { status: 'revoked', reason: 'Синтетическая утрата устройства' }, header(chief)), 200)
@@ -560,6 +565,41 @@ test('C1.1–C1.3 using a fresh synthetic PostgreSQL database and the restricted
       assert.equal(expect(await request('GET', '/production-orders/drafts/' + draftId, undefined, session), 200).revision, 2)
     } finally {
       await restarted.close()
+    }
+  })
+
+  await t.test('all roles on a shared device, workshop changes and rejected enrollment', async () => {
+    const session = webSession(await browserLogin(organizationId, 'chief', 'Chief-Locally-Set', browserOrigin, '192.0.2.4'))
+    const replacementWorkshop = expect(await request('GET', '/workshops', undefined, session), 200)
+      .find((row: { workshopId: string }) => row.workshopId !== workshopId).workshopId
+    const rejectedId = randomUUID()
+    const rejectedDevice = { organizationId, deviceId: rejectedId, publicKey: publicKey(keys()) }
+    assert.equal(expect(await request('POST', '/devices', rejectedDevice, header({})), 201).status, 'pending')
+    const denial = { status: 'revoked', reason: 'Отклонён тестовый запрос регистрации' }
+    expect(await request('POST', `/devices/${rejectedId}/decision`, denial, header({})), 401)
+    assert.equal(expect(await request('POST', `/devices/${rejectedId}/decision`, denial, header(session)), 200).status, 'revoked')
+    expect(await request('POST', `/devices/${rejectedId}/challenge`, {}), 403, 'device_not_approved')
+    assert.equal(expect(await request('POST', '/devices', rejectedDevice, header({})), 201).status, 'revoked')
+
+    for (const role of roles.filter(value => value !== 'chief')) {
+      const password = 'Synthetic-Role-' + role
+      const initial = expect(await request('POST', '/employees', {
+        login: `test-${role}`, name: `Test ${role}`, temporaryPassword: password, role, workshopIds: [workshopId],
+      }, header(session)), 201)
+      expect(await browserLogin(organizationId, `test-${role}`, password, browserOrigin, '192.0.2.4'), 403, 'permission_denied')
+      const temporary = expect(await androidRequest(await challenge(deviceId, '192.0.2.4'), password, `test-${role}`,
+        deviceKey, organizationId, deviceId, '192.0.2.4'), 200)
+      assert.equal(temporary.status, 'password_change_required')
+      const active = expect(await request('POST', '/auth/password', { newPassword: password + '-Changed' },
+        bearer(temporary.sessionToken), '192.0.2.4'), 200)
+      const mobile = bearer(active.sessionToken)
+      const profile = expect(await request('GET', '/me', undefined, mobile), 200).employee
+      assert.deepEqual([profile.employeeId, profile.role, profile.workshopIds], [initial.employeeId, role, [workshopId]])
+      expect(await request('POST', `/devices/${rejectedId}/decision`, denial, header(mobile)), 403, 'permission_denied')
+      const changed = { workshopIds: [replacementWorkshop] }
+      expect(await request('PATCH', `/employees/${initial.employeeId}`, changed, header(session)), 200)
+      assert.deepEqual(expect(await request('GET', '/me', undefined, mobile), 200).employee.workshopIds, changed.workshopIds)
+      expect(await request('POST', '/auth/logout', {}, mobile), 204)
     }
   })
 })

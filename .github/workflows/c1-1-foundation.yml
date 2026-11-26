@@ -15,6 +15,7 @@ on:
       - 'docs/22_C0_OPENAPI.yaml'
       - 'docs/30_C1_4_TEST_READINESS.md'
       - '.github/checks/c14-test.sh'
+      - '.github/checks/c14-android-server.sh'
       - '.github/workflows/c1-1-foundation.yml'
 
 permissions:
@@ -143,6 +144,40 @@ jobs:
           name: production-mf-c1-4-debug
           path: ${{ runner.temp }}/c14-debug/
           if-no-files-found: error
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run Android instrumentation on the emulator when KVM is available
+        working-directory: android
+        shell: bash
+        run: |
+          if [[ ! -c /dev/kvm ]]; then
+            printf '%s\n' 'Android instrumentation unavailable on this runner (no KVM).' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          sdk_tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          system_image='system-images;android-35;google_apis;x86_64'
+          "$sdk_tools/sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools emulator "$system_image" < <(yes)
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/c14-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'no\n' | "$sdk_tools/avdmanager" create avd --name c14-api35 --package "$system_image"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -qx c14-api35
+          "$ANDROID_HOME/emulator/emulator" -avd c14-api35 -no-window -no-audio -no-boot-anim \
+            -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/c14-emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          if ! timeout 240 bash -c 'adb wait-for-device
+            until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 2; done'; then
+            tail -80 "$RUNNER_TEMP/c14-emulator.log"
+            exit 1
+          fi
+          adb shell input keyevent 82
+          bash "$GITHUB_WORKSPACE/.github/checks/c14-android-server.sh"
+          adb install -r "$RUNNER_TEMP/c14-debug/app-debug.apk"
+          adb shell am start -W -n ru.productionmf.v2/.MainActivity | grep -qx 'Status: ok'
 
   test-installation:
     runs-on: ubuntu-24.04
