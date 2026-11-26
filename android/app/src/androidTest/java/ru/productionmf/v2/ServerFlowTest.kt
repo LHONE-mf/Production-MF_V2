@@ -17,6 +17,7 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -79,13 +80,15 @@ class ServerFlowTest {
             awaitWifi(false)
             act { saveDraft(null, null, DraftSpec("Android CI offline draft", "")) {} }
             val draft = awaitState { it.drafts.size == 1 }.drafts.single()
-            assertEquals("Сохранено локально", draft.status)
+            val original = checkNotNull(draft.outbox)
+            assertTrue(original.delivery in setOf("local", "queued"))
+            assertEquals("pending", original.processing)
 
             withContext(Dispatchers.Main) { store.clear() }
             model = createModel()
             val reopened = awaitState { it.page == Page.Home && it.drafts.size == 1 }.drafts.single()
             assertEquals(draft.version, reopened.version)
-            assertEquals(draft.outbox?.eventId, reopened.outbox?.eventId)
+            assertEquals(original.eventId, reopened.outbox?.eventId)
 
             switchWifi(true)
             awaitWifi(true)

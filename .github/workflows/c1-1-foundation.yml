@@ -161,7 +161,10 @@ jobs:
           system_image='system-images;android-35;google_apis;x86_64'
           "$sdk_tools/sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools emulator "$system_image" < <(yes)
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/c14-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           printf 'no\n' | "$sdk_tools/avdmanager" create avd --name c14-api35 --package "$system_image"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -qx c14-api35
           "$ANDROID_HOME/emulator/emulator" -avd c14-api35 -no-window -no-audio -no-boot-anim \
             -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/c14-emulator.log" 2>&1 &
           emulator_pid=$!
