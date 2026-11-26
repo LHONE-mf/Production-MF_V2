@@ -24,7 +24,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.net.URI
 import java.time.Instant
-import org.json.JSONArray
 import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
 
