@@ -592,7 +592,10 @@ private fun DraftScreen(drafts: List<DraftView>, recoveryNotice: String?, busy: 
                 }
                 TextButton(enabled = !busy, onClick = { editing = null }) { Text("Отменить изменение позиции") }
             } else if (proposed.orEmpty().size < 16) {
-                TextButton(enabled = !busy, onClick = { editing = CatalogItem(UUID.randomUUID().toString(), "", "", "finished", "") }) {
+                TextButton(enabled = !busy, onClick = {
+                    val id = UUID.randomUUID().toString()
+                    editing = CatalogItem(id, "PZ-$id", "", "finished", "")
+                }) {
                     Text("Добавить приватную позицию")
                 }
             }

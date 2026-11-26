@@ -3600,7 +3600,7 @@ components:
           type: array
           maxItems: 16
           items: { $ref: '#/components/schemas/CatalogItem' }
-          description: Приватные позиции черновика. Отсутствующее поле сохраняет позиции предыдущей ревизии, пустой массив явно удаляет их из новой ревизии.
+          description: Приватные позиции черновика. Клиент предлагает редактируемый артикул по UUID позиции. Отсутствующее поле сохраняет позиции предыдущей ревизии, пустой массив явно удаляет их из новой ревизии.
         projectParameters:
           type: object
           additionalProperties: false

@@ -349,7 +349,8 @@ function PersonalDraft({ csrf, busy, submit }: {
         <button type="button" className="secondary" onClick={() => setProposed(proposed.filter(entry => entry.itemId !== item.itemId))}>Убрать позицию</button>
       </fieldset>)}
       {(proposed?.length ?? 0) < 16 && <button type="button" className="secondary" disabled={busy} onClick={() => {
-        setProposed([...(proposed ?? []), { itemId: crypto.randomUUID(), sku: '', name: '', unit: '', kind: 'finished' }])
+        const itemId = crypto.randomUUID()
+        setProposed([...(proposed ?? []), { itemId, sku: 'PZ-' + itemId, name: '', unit: '', kind: 'finished' }])
       }}>Добавить приватную позицию</button>}
       <button disabled={busy}>Сохранить</button>
     </form>}
