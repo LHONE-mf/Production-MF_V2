@@ -113,7 +113,7 @@ jobs:
           printf 'ANDROID_USER_HOME=%s\n' "$RUNNER_TEMP/c14-android-user" >> "$GITHUB_ENV"
       - name: Build and test Android
         working-directory: android
-        run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest :app:assembleDebugAndroidTest
+        run: ./gradlew --no-daemon --info :app:assembleDebug :app:testDebugUnitTest :app:assembleDebugAndroidTest
       - name: Verify APK and record metadata
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -143,6 +143,34 @@ jobs:
           name: production-mf-c1-4-debug
           path: ${{ runner.temp }}/c14-debug/
           if-no-files-found: error
+      - name: Run Android instrumentation on the emulator when KVM is available
+        working-directory: android
+        shell: bash
+        run: |
+          if [[ ! -c /dev/kvm ]]; then
+            printf '%s\n' 'Android instrumentation unavailable on this runner (no KVM).' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          sdk_tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          system_image='system-images;android-35;google_apis;x86_64'
+          "$sdk_tools/sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools emulator "$system_image" < <(yes)
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          printf 'no\n' | "$sdk_tools/avdmanager" create avd --name c14-api35 --package "$system_image"
+          "$ANDROID_HOME/emulator/emulator" -avd c14-api35 -no-window -no-audio -no-boot-anim \
+            -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/c14-emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          if ! timeout 240 bash -c 'adb wait-for-device
+            until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 2; done'; then
+            tail -80 "$RUNNER_TEMP/c14-emulator.log"
+            exit 1
+          fi
+          adb shell input keyevent 82
+          ./gradlew --no-daemon :app:connectedDebugAndroidTest
+          adb install -r app/build/outputs/apk/debug/app-debug.apk
+          adb shell am start -W -n ru.productionmf.v2/.MainActivity | grep -qx 'Status: ok'
 
   test-installation:
     runs-on: ubuntu-24.04
