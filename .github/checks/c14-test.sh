@@ -67,7 +67,7 @@ source_test up -d --wait app
 verified_curl() {
   curl --noproxy '*' --fail --silent --show-error --max-time 5 --cacert "$state/tls/cert.pem" "$@"
 }
-environment() { verified_curl --retry 10 --retry-connrefused --retry-delay 1 "$origin/api/v1/environment"; }
+environment() { verified_curl --retry 10 --retry-all-errors --retry-delay 1 "$origin/api/v1/environment"; }
 instance=$(environment | jq -er 'select(.environment == "test") | .instanceId | strings | select(length == 36)')
 [[ "$(db_query source_test 'SELECT id FROM app_installation')" = "$instance" ]]
 verified_curl "$origin/" | grep 'id="root"' >/dev/null
