@@ -14,6 +14,57 @@ security:
 - bearerSession: []
 - webSession: []
 paths:
+  /items:
+    get:
+      operationId: listCatalogItems
+      tags: [stock]
+      description: Подтверждённая номенклатура организации. Начальник и технолог видят все типы, кладовщик и ОТК — сырьё и вспомогательные материалы. Приватные позиции черновиков видны только в самих черновиках.
+      responses:
+        '200':
+          description: Снимок общего каталога для текущей ревизии полномочий.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scopeRevision, asOf, items]
+                properties:
+                  scopeRevision: { type: integer, minimum: 0 }
+                  asOf: { type: string, format: date-time }
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/CatalogItem' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+    post:
+      operationId: createWarehouseCatalogItem
+      tags: [stock]
+      description: Кладовщик с назначенным участком регистрирует сырьё или вспомогательный материал в общей номенклатуре. Запись не создаёт партии, остатка или ПЗ.
+      security:
+      - bearerSession: []
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - $ref: '#/components/schemas/CatalogItem'
+              - properties:
+                  kind: { enum: [raw, material] }
+      responses:
+        '201':
+          description: Позиция создана или возвращена по безопасному повтору.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CatalogItem' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '409': { $ref: '#/components/responses/E409' }
   /environment:
     get:
       operationId: getEnvironment
@@ -3526,6 +3577,16 @@ components:
       - status
       - priority
       - plannedResult
+    CatalogItem:
+      type: object
+      additionalProperties: false
+      required: [itemId, sku, name, kind, unit]
+      properties:
+        itemId: { type: string, format: uuid }
+        sku: { type: string, minLength: 1, maxLength: 80 }
+        name: { type: string, minLength: 1, maxLength: 160 }
+        kind: { type: string, enum: [raw, material, intermediate, finished] }
+        unit: { type: string, minLength: 1, maxLength: 32 }
     DraftSpec:
       type: object
       properties:
@@ -3535,6 +3596,11 @@ components:
         description:
           type: string
           maxLength: 4000
+        proposedItems:
+          type: array
+          maxItems: 16
+          items: { $ref: '#/components/schemas/CatalogItem' }
+          description: Приватные позиции черновика. Отсутствующее поле сохраняет позиции предыдущей ревизии, пустой массив явно удаляет их из новой ревизии.
         projectParameters:
           type: object
           additionalProperties: false

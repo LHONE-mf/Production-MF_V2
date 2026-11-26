@@ -146,13 +146,26 @@ internal class DraftSync(
     private suspend fun pull(stream: String, cursor: String?) = SyncPackage(api.request(settings.origin,
         "/sync/$stream" + (cursor?.let { "?cursor=$it" } ?: ""), token = sessionToken), stream)
 
+    private suspend fun ProfileDao.saveAccess(access: CriticalAccess) {
+        val confirmed = JSONObject(access.profile.toString()).put("scopeRevision", access.scopeRevision)
+            .put("approvalEpoch", access.approvalEpoch)
+        get(access.author)?.let {
+            val old = JSONObject(it.confirmedJson)
+            if (old.optLong("scopeRevision", -1) == access.scopeRevision &&
+                old.optLong("approvalEpoch", -1) == access.approvalEpoch) {
+                old.optJSONObject("catalog")?.let { catalog -> confirmed.put("catalog", catalog) }
+            }
+        }
+        save(LocalProfile(access.author, confirmed.toString()))
+    }
+
     suspend fun critical(known: OfflinePermit?): Pair<CriticalAccess, String> {
         val pkg = pull("critical", null)
         val access = checkNotNull(pkg.access())
         require(known == null || known.author == access.author)
         store(access.author).use { db ->
             db.withTransaction {
-                db.profiles().save(LocalProfile(access.author, access.profile.toString()))
+                db.profiles().saveAccess(access)
                 db.drafts().cursor(LocalCursor("critical", pkg.cursor))
             }
         }
@@ -198,7 +211,7 @@ internal class DraftSync(
                 val rows = regular.drafts(store.employeeId)
                 require(rows.map { it.id }.distinct().size == rows.size)
                 store.use { db -> db.withTransaction {
-                    db.profiles().save(LocalProfile(access.author, access.profile.toString()))
+                    db.profiles().saveAccess(access)
                     db.drafts().cursor(LocalCursor("critical", critical.cursor))
                     db.drafts().clearConfirmed()
                     for (draft in rows) db.drafts().saveConfirmed(draft)
@@ -220,6 +233,31 @@ internal class DraftSync(
         val draft = confirmedDraft(result, store.employeeId)
         require(draft.id == id)
         store.commitRegular(null, listOf(draft))
+    }
+
+    suspend fun refreshCatalog(store: ProfileStore, permit: OfflinePermit) {
+        val catalog = try {
+            api.request(settings.origin, "/items", token = sessionToken)
+        } catch (error: ApiRejected) {
+            if (error.status != 404) throw error
+            null // Older servers have no catalog endpoint.
+        }
+        if (catalog != null) {
+            if (catalog.whole("scopeRevision") != permit.scopeRevision) {
+                throw ApiRejected(409, "snapshot_required", "Права изменились. Повторите синхронизацию.")
+            }
+            CatalogSnapshot.from(catalog)
+        }
+        store.use { db -> db.withTransaction {
+            val dao = db.profiles()
+            val row = dao.get(store.employeeId) ?: return@withTransaction
+            val profile = JSONObject(row.confirmedJson)
+            if (profile.optLong("scopeRevision", -1) == permit.scopeRevision &&
+                profile.optLong("approvalEpoch", -1) == permit.approvalEpoch) {
+                if (catalog == null) profile.remove("catalog") else profile.put("catalog", catalog)
+                dao.save(row.copy(confirmedJson = profile.toString()))
+            }
+        } }
     }
 }
 

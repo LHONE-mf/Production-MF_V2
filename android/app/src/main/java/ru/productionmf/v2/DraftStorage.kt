@@ -105,9 +105,13 @@ interface DraftDao {
     suspend fun cursor(cursor: LocalCursor)
 }
 
-data class DraftSpec(val title: String, val description: String, val parameters: JSONObject? = null) {
+data class DraftSpec(
+    val title: String, val description: String, val parameters: JSONObject? = null,
+    val proposedItems: List<CatalogItem>? = null,
+) {
     fun json(): JSONObject = JSONObject().put("title", title).put("description", description).apply {
         parameters?.let { put("projectParameters", it) }
+        proposedItems?.let { put("proposedItems", JSONArray(it.map(CatalogItem::json))) }
     }
 
     fun validate() {
@@ -123,12 +127,20 @@ data class DraftSpec(val title: String, val description: String, val parameters:
                 }
             }
         }
+        proposedItems?.let { items ->
+            require(items.size <= 16 && items.all(CatalogItem::valid) &&
+                items.map { it.itemId.lowercase() }.distinct().size == items.size &&
+                items.map { it.sku.trim().lowercase() }.distinct().size == items.size) {
+                "Проверьте артикулы и количество позиций черновика"
+            }
+        }
     }
 
     companion object {
         fun from(json: JSONObject) = DraftSpec(
             json.get("title") as String, json.get("description") as String,
             if (json.has("projectParameters")) json.getJSONObject("projectParameters") else null,
+            if (json.has("proposedItems")) json.getJSONArray("proposedItems").objects().map(CatalogItem::from) else null,
         ).also { it.validate() }
     }
 }
@@ -208,13 +220,19 @@ internal suspend fun ProfileStore.saveDraft(edit: DraftEdit, permit: OfflinePerm
                 .put("offlineProof", proof).put("dependencies", JSONArray(listOfNotNull(edit.dependency)))
                 .put("files", JSONArray()).put("payload", JSONObject().put("draftId", edit.id).put("baseRevision", edit.base).put("spec", spec))
             val parameters = edit.spec.parameters
-            val signed = listOf(
+            val fields = mutableListOf(
                 "mf-draft-event-v1", 1, eventId, "draft_saved", employeeId, permit.deviceId, occurredAt,
                 permit.signature, permit.id, currentTime, permit.anchor.boot, edit.dependency.orEmpty(),
                 edit.id, edit.base, edit.spec.title, edit.spec.description, parameters?.getInt("version") ?: "",
                 if (parameters?.has("projectCode") == true) "1" else "0", parameters?.optString("projectCode").orEmpty(),
                 if (parameters?.has("notes") == true) "1" else "0", parameters?.optString("notes").orEmpty(),
-            ).joinToString("\u0000").toByteArray(Charsets.UTF_8)
+            )
+            edit.spec.proposedItems?.let { items ->
+                fields.add("proposedItems")
+                fields.add(items.size)
+                items.forEach { fields.addAll(it.fields()) }
+            }
+            val signed = fields.joinToString("\u0000").toByteArray(Charsets.UTF_8)
             original.put("deviceSignature", DeviceIdentity.signBytes(permit.deviceId, signed))
             val dao = db.drafts()
             dao.append(DraftOriginal(eventId, original.toString()))

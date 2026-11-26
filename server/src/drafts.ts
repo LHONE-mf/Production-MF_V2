@@ -4,6 +4,8 @@ import type { Pool, PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, lockOrganization, transaction, uuidPattern } from './db.js'
 import type { Environment } from './db.js'
 import { registerPrivateBackups } from './private-backups.js'
+import { normalizeItem, proposedItemsSchema } from './catalog.js'
+import type { CatalogItem } from './catalog.js'
 
 const day = 86_400_000
 const uuid = { type: 'string', pattern: uuidPattern }
@@ -17,6 +19,7 @@ const signedPermitSchema = string(2048, 1)
 const dateTime = { type: 'string', format: 'date-time' }
 const specSchema = object({
   title: string(160), description: string(4000),
+  proposedItems: proposedItemsSchema,
   projectParameters: object({
     version: { const: 1 }, projectCode: string(120), notes: string(500),
   }, ['version']),
@@ -39,7 +42,10 @@ const bootMarkerSchema = proofSchema.properties.bootMarker
 const draftBodyLimit = 48 * 1024
 const writeLimit = { rateLimit: { max: 180, timeWindow: '1 minute' } }
 
-type Spec = { title: string; description: string; projectParameters?: { version: 1; projectCode?: string; notes?: string } }
+type Spec = {
+  title: string; description: string; projectParameters?: { version: 1; projectCode?: string; notes?: string };
+  proposedItems?: CatalogItem[];
+}
 type Edit = { baseRevision: number; spec: Spec }
 type Draft = { draftId: string; revision: number; ownerId: string; updatedAt: string; spec: Spec }
 type Proof = { signedPermit: string; anchorId: string; elapsedMillis: number; bootMarker: string }
@@ -90,13 +96,19 @@ export function signedDraftFields(event: Event): Buffer {
   const proof = event.offlineProof!
   const payload = event.payload
   const parameters = payload.spec.projectParameters
-  return Buffer.from([
+  const fields = [
     'mf-draft-event-v1', event.envelopeVersion, event.eventId, event.type, event.authorId, event.deviceId, event.occurredAt,
     proof.signedPermit, proof.anchorId, proof.elapsedMillis, proof.bootMarker, event.dependencies[0] ?? '',
     payload.draftId, payload.baseRevision, payload.spec.title, payload.spec.description, parameters?.version ?? '',
     parameters?.projectCode === undefined ? '0' : '1', parameters?.projectCode ?? '',
     parameters?.notes === undefined ? '0' : '1', parameters?.notes ?? '',
-  ].join('\0'), 'utf8')
+  ]
+  const items = payload.spec.proposedItems
+  if (items) {
+    fields.push('proposedItems', items.length)
+    for (const item of items) fields.push(item.itemId, item.sku, item.name, item.kind, item.unit)
+  }
+  return Buffer.from(fields.join('\0'), 'utf8')
 }
 
 export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
@@ -256,20 +268,27 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
       }
 
       const { baseRevision, spec } = event.payload
-      const found = (await tx.query<{ org_id: string; owner_id: string; revision: number; event_id: string }>(
-        'SELECT org_id,owner_id,revision,event_id FROM production_order_drafts WHERE id=$1', [row.draft_id],
+      const found = (await tx.query<{ org_id: string; owner_id: string; revision: number; event_id: string; spec: Spec }>(
+        'SELECT org_id,owner_id,revision,event_id,spec FROM production_order_drafts WHERE id=$1', [row.draft_id],
       )).rows[0]
       if (found && (found.org_id !== org || found.owner_id !== author)) return finish('rejected', 'not_found')
       if ((found?.revision ?? 0) !== baseRevision || (dependency && found?.event_id !== dependency)) {
         return finish('conflict', 'version_stale')
       }
+      // A C1 editor omits this field. Explicit [] is the only way to clear it.
+      const proposedItems = spec.proposedItems?.map(normalizeItem) ?? found?.spec.proposedItems
+      if (proposedItems && (new Set(proposedItems.map(item => item.itemId)).size !== proposedItems.length ||
+          new Set(proposedItems.map(item => item.sku.toLowerCase())).size !== proposedItems.length)) {
+        return finish('conflict', 'item_conflict')
+      }
+      const updatedSpec = proposedItems ? { ...spec, proposedItems } : spec
       const persisted = await tx.query<Draft>(`
         INSERT INTO production_order_drafts (org_id,id,owner_id,revision,spec,updated_at,event_id)
         VALUES ($1,$2,$3,$4,$5,clock_timestamp(),$6)
         ON CONFLICT (id) DO UPDATE SET revision=EXCLUDED.revision,spec=EXCLUDED.spec,
           updated_at=EXCLUDED.updated_at,event_id=EXCLUDED.event_id
           WHERE production_order_drafts.org_id=EXCLUDED.org_id AND production_order_drafts.owner_id=EXCLUDED.owner_id
-        RETURNING ${draftColumns}`, [org, row.draft_id, author, baseRevision + 1, spec, id])
+        RETURNING ${draftColumns}`, [org, row.draft_id, author, baseRevision + 1, updatedSpec, id])
       const draft = persisted.rows[0]
       if (!draft) return finish('rejected', 'not_found')
       if (row.device_id) await linkDevice(tx, org, author, draft, row.device_id)

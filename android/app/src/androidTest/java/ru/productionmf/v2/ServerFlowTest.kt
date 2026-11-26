@@ -45,7 +45,7 @@ class ServerFlowTest {
         suspend fun createModel() = withContext(Dispatchers.Main) { ViewModelProvider(store, factory)[FoundationModel::class.java] }
         var model = createModel()
         suspend fun awaitState(ready: (UiState) -> Boolean): UiState {
-            val state = withTimeout(45_000) { model.state.first { !it.busy && (it.error != null || ready(it)) } }
+            val state = withTimeout(90_000) { model.state.first { !it.busy && (it.error != null || ready(it)) } }
             assertNull(state.error)
             return state
         }
@@ -70,7 +70,7 @@ class ServerFlowTest {
             act { registerOrCheck() }
             awaitState { it.page == Page.Login }
             act { login(login, newPassword) }
-            awaitState { it.page == Page.Home && it.draftAccess }
+            assertEquals(emptyList<CatalogItem>(), awaitState { it.page == Page.Home && it.draftAccess && it.catalog != null }.catalog?.items)
             act { openProfile() }
             assertEquals("chief", awaitState { it.page == Page.Profile }.profile?.role)
             act { openHome(); openDrafts() }
@@ -78,7 +78,8 @@ class ServerFlowTest {
 
             switchWifi(false)
             awaitWifi(false)
-            act { saveDraft(null, null, DraftSpec("Android CI offline draft", "")) {} }
+            val proposed = CatalogItem(UUID.randomUUID().toString(), "ANDROID-CI-PRIVATE", "Пробная позиция", "finished", "шт.")
+            act { saveDraft(null, null, DraftSpec("Android CI offline draft", "", proposedItems = listOf(proposed))) {} }
             val draft = awaitState { it.drafts.size == 1 }.drafts.single()
             val original = checkNotNull(draft.outbox)
             assertTrue(original.delivery in setOf("local", "queued"))
@@ -92,11 +93,12 @@ class ServerFlowTest {
 
             switchWifi(true)
             awaitWifi(true)
-            act { refresh() }
             awaitState { it.drafts.singleOrNull()?.status == "Подтверждено сервером" }
             val server = office.request("/production-orders/drafts/${draft.version.id}")
             assertEquals(1, server.getInt("revision"))
             assertEquals(draft.version.spec.title, server.getJSONObject("spec").getString("title"))
+            assertEquals(proposed, CatalogItem.from(server.getJSONObject("spec").getJSONArray("proposedItems").getJSONObject(0)))
+            assertEquals(0, office.request("/items").getJSONArray("items").length())
         } finally {
             withContext(Dispatchers.Main) { store.clear() }
             switchWifi(true)

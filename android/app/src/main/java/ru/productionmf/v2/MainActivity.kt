@@ -70,13 +70,14 @@ private val roleLabels = mapOf(
 )
 private val uuidPattern = Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 
-enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts }
+enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog }
 data class Profile(val name: String, val role: String, val workshops: List<String>)
 data class UiState(
     val page: Page = Page.Loading, val settings: ServerSettings? = null, val profile: Profile? = null,
     val status: String? = null, val busy: Boolean = false, val error: String? = null,
     val drafts: List<DraftView> = emptyList(), val draftAccess: Boolean = false,
     val syncError: String? = null, val otherPending: Int = 0, val recoveryNotice: String? = null,
+    val catalog: CatalogSnapshot? = null,
 )
 
 class FoundationModel(application: Application) : AndroidViewModel(application) {
@@ -197,7 +198,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun hideLocal() {
-        ui.update { it.copy(profile = null, drafts = emptyList(), draftAccess = false, otherPending = 0, recoveryNotice = null) }
+        ui.update { it.copy(profile = null, drafts = emptyList(), draftAccess = false, otherPending = 0, recoveryNotice = null, catalog = null) }
     }
 
     private suspend fun checkPermitClock() {
@@ -222,6 +223,22 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         if (!ui.value.busy && ui.value.draftAccess) ui.update { it.copy(page = Page.Drafts) }
     }
 
+    fun openCatalog() {
+        if (!ui.value.busy && ui.value.catalog != null) ui.update { it.copy(page = Page.Catalog) }
+    }
+
+    fun saveWarehouseItem(item: CatalogItem, onSaved: () -> Unit) = runAction {
+        checkPermitClock()
+        require(ui.value.profile?.role == "warehouse" && ui.value.profile?.workshops?.isNotEmpty() == true &&
+            ui.value.catalog != null && item.valid()) { "Подтвердите складские полномочия по Wi-Fi" }
+        val settings = checkNotNull(ui.value.settings)
+        wifi.confirm(settings)
+        wifi.request(settings.origin, "/items", "POST", item.json(), checkNotNull(token), item.itemId)
+        onSaved()
+        nextSync = 0L
+        startSync()
+    }
+
     fun refresh() = startSync()
 
     private suspend fun showLocal(sync: DraftSync, secret: String) {
@@ -232,18 +249,23 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         }
         val store = sync.store(current.author)
         val profile = store.use { it.profiles().get(current.author) } ?: return
-        val view = profileView(JSONObject(profile.confirmedJson))
+        val confirmed = JSONObject(profile.confirmedJson)
+        val view = profileView(confirmed)
+        val catalog = if (view.role in catalogRoles && confirmed.optLong("scopeRevision", -1) == current.scopeRevision &&
+            confirmed.optLong("approvalEpoch", -1) == current.approvalEpoch) {
+            confirmed.optJSONObject("catalog")?.let(CatalogSnapshot::from)
+        } else null
         val canWrite = current.canWrite && view.role == "chief"
         val drafts = if (canWrite) store.draftViews() else emptyList()
         val settings = ui.value.settings ?: return
         val otherPending = withContext(Dispatchers.IO) { vault.otherQueueCount(settings, current.author) }
         if (token == secret && current == permit && current.time(permitClock(getApplication())) != null) {
-            ui.update { it.copy(profile = view, drafts = drafts, draftAccess = canWrite, otherPending = otherPending) }
+            ui.update { it.copy(profile = view, drafts = drafts, draftAccess = canWrite, otherPending = otherPending, catalog = catalog) }
         }
     }
 
     private fun startSync() {
-        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts)) return
+        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog)) return
         val secret = token ?: return
         val settings = ui.value.settings ?: return
         val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
@@ -278,6 +300,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                         sync.push(store, deliveryOnly = !current.canWrite) { showLocal(sync, secret) }
                     }
                     sync.regular(store, cursor, current)
+                    if (profileView(access.profile).role in catalogRoles) sync.refreshCatalog(store, current)
                     showLocal(sync, secret)
                 }
                 reconnect = false
@@ -481,7 +504,15 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     if (ui.otherPending > 0) Text("Ожидают отправки в других очередях: ${ui.otherPending}")
                     Button(enabled = !ui.busy, onClick = model::openProfile) { Text("Профиль") }
                     if (ui.draftAccess) Button(enabled = !ui.busy, onClick = model::openDrafts) { Text("Личные черновики ПЗ") }
+                    if (ui.catalog != null) Button(enabled = !ui.busy, onClick = model::openCatalog) { Text("Номенклатура") }
                     OutlinedButton(enabled = !ui.busy, onClick = model::logout) { Text("Выйти") }
+                }
+                Page.Catalog -> {
+                    ui.catalog?.let { catalog ->
+                        CatalogScreen(catalog, ui.profile?.role == "warehouse" && ui.profile?.workshops?.isNotEmpty() == true,
+                            ui.busy, model)
+                    } ?: Text("Подтвердите допуск по Wi-Fi")
+                    OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
                 Page.Drafts -> {
                     if (ui.draftAccess) DraftScreen(ui.drafts, ui.recoveryNotice, ui.busy, model)
@@ -507,6 +538,27 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
 private data class DraftForm(val version: DraftVersion?, val dependency: String?, val spec: DraftSpec?)
 
 @Composable
+private fun CatalogScreen(catalog: CatalogSnapshot, canCreate: Boolean, busy: Boolean, model: FoundationModel) {
+    var item by remember { mutableStateOf<CatalogItem?>(null) }
+    Text("Номенклатура", style = MaterialTheme.typography.titleLarge)
+    Text("Подтверждено сервером: ${catalog.asOf}")
+    if (canCreate) {
+        val editing = item
+        if (editing == null) {
+            Button(enabled = !busy, onClick = { item = CatalogItem(UUID.randomUUID().toString(), "", "", "raw", "") }) {
+                Text("Добавить материал")
+            }
+        } else {
+            CatalogItemEditor(editing, warehouse = true, busy = busy) { model.saveWarehouseItem(it) { item = null } }
+            TextButton(enabled = !busy, onClick = { item = null }) { Text("Закрыть редактор") }
+        }
+    }
+    OutlinedButton(enabled = !busy, onClick = model::refresh) { Text("Обновить номенклатуру") }
+    if (catalog.items.isEmpty()) Text("В общей номенклатуре пока нет позиций")
+    for (entry in catalog.items) CatalogItemSummary(entry)
+}
+
+@Composable
 private fun DraftScreen(drafts: List<DraftView>, recoveryNotice: String?, busy: Boolean, model: FoundationModel) {
     var form by remember { mutableStateOf<DraftForm?>(null) }
     var restoreId by remember { mutableStateOf("") }
@@ -516,16 +568,39 @@ private fun DraftScreen(drafts: List<DraftView>, recoveryNotice: String?, busy: 
             var title by remember { mutableStateOf(draft.spec?.title.orEmpty()) }
             var description by remember { mutableStateOf(draft.spec?.description.orEmpty()) }
             var projectCode by remember { mutableStateOf(draft.spec?.parameters?.optString("projectCode").orEmpty()) }
+            var proposed by remember { mutableStateOf(draft.spec?.proposedItems) }
+            var editing by remember { mutableStateOf<CatalogItem?>(null) }
             OutlinedTextField(title, { title = it }, enabled = !busy, label = { Text("Название") }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(description, { description = it }, enabled = !busy,
                 label = { Text("Описание") }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(projectCode, { projectCode = it }, enabled = !busy,
                 label = { Text("Код проекта (необязательно)") }, modifier = Modifier.fillMaxWidth())
-            Button(enabled = !busy, onClick = {
+            for (entry in proposed.orEmpty()) {
+                CatalogItemSummary(entry)
+                TextButton(enabled = !busy && editing == null, onClick = { editing = entry }) { Text("Редактировать позицию") }
+                TextButton(enabled = !busy && editing == null, onClick = { proposed = proposed.orEmpty().filter { it.itemId != entry.itemId } }) {
+                    Text("Убрать позицию")
+                }
+            }
+            val entry = editing
+            if (entry != null) {
+                CatalogItemEditor(entry, warehouse = false, busy = busy) { saved ->
+                    val current = proposed.orEmpty()
+                    proposed = if (current.any { it.itemId == saved.itemId }) current.map { if (it.itemId == saved.itemId) saved else it }
+                        else current + saved
+                    editing = null
+                }
+                TextButton(enabled = !busy, onClick = { editing = null }) { Text("Отменить изменение позиции") }
+            } else if (proposed.orEmpty().size < 16) {
+                TextButton(enabled = !busy, onClick = { editing = CatalogItem(UUID.randomUUID().toString(), "", "", "finished", "") }) {
+                    Text("Добавить приватную позицию")
+                }
+            }
+            Button(enabled = !busy && editing == null, onClick = {
                 val parameters = draft.spec?.parameters?.let { JSONObject(it.toString()) } ?: JSONObject().put("version", 1)
                 if (projectCode.isBlank()) parameters.remove("projectCode") else parameters.put("projectCode", projectCode)
                 model.saveDraft(draft.version, draft.dependency,
-                    DraftSpec(title, description, parameters.takeIf { it.length() > 1 })) { form = null }
+                    DraftSpec(title, description, parameters.takeIf { it.length() > 1 }, proposed)) { form = null }
             }) { Text("Сохранить черновик") }
             TextButton(enabled = !busy, onClick = { form = null }) { Text("Закрыть редактор") }
         }
@@ -537,6 +612,7 @@ private fun DraftScreen(drafts: List<DraftView>, recoveryNotice: String?, busy: 
             HorizontalDivider()
             Text(version.spec.title.ifBlank { "Без названия" }, style = MaterialTheme.typography.titleMedium)
             Text(version.spec.description)
+            version.spec.proposedItems.orEmpty().forEach { CatalogItemSummary(it) }
             version.spec.parameters?.optString("projectCode")?.takeIf { it.isNotBlank() }?.let { Text("Код проекта · $it") }
             Text("${draft.status} · ревизия ${version.revision}")
             draft.outbox?.let { outbox ->
@@ -553,6 +629,7 @@ private fun DraftScreen(drafts: List<DraftView>, recoveryNotice: String?, busy: 
                     "version_stale" -> "Исходная ревизия устарела"
                     "permission_denied" -> "Сервер потребовал повторной проверки полномочий"
                     "idempotency_mismatch" -> "Под этим ID уже сохранён другой оригинал"
+                    "item_conflict" -> "В черновике есть повторяющийся идентификатор или артикул"
                     else -> null
                 }
                 reason?.let { Text(it) }
@@ -565,6 +642,7 @@ private fun DraftScreen(drafts: List<DraftView>, recoveryNotice: String?, busy: 
             } else draft.server?.let { server ->
                 Text("Серверная ревизия ${server.revision} · ${server.spec.title.ifBlank { "Без названия" }}")
                 Text(server.spec.description)
+                server.spec.proposedItems.orEmpty().forEach { CatalogItemSummary(it) }
                 server.spec.parameters?.optString("projectCode")?.takeIf { it.isNotBlank() }?.let { Text("Код проекта · $it") }
                 TextButton(enabled = !busy, onClick = { form = DraftForm(server, null, version.spec) }) {
                     Text("Подготовить правку от серверной ревизии")

@@ -19,7 +19,7 @@ function expect(response: LightMyRequestResponse, status: number, code?: string)
   return response.body ? response.json() : undefined
 }
 
-test('C1.1–C1.3 using a fresh synthetic PostgreSQL database and the restricted runtime role', async t => {
+test('C1 and C2.1 catalog using a fresh synthetic PostgreSQL database and the restricted runtime role', async t => {
   const owner = connect(required('C11_TEST_OWNER_URL'))
   const db = connect(required('C11_TEST_APP_URL'))
   t.after(async () => { await db.end(); await owner.end() })
@@ -29,7 +29,7 @@ test('C1.1–C1.3 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 3)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 4)
   assert.equal((await owner.query("SELECT to_regclass('production_orders')")).rows[0].to_regclass, null)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -231,12 +231,16 @@ test('C1.1–C1.3 using a fresh synthetic PostgreSQL database and the restricted
         payload: { draftId, baseRevision, spec: { title, description: 'Неполный черновик\nТолько владельцу' } },
       })
     }
-    const first = event(0, 'Работа без Wi-Fi')
+    const initial = event(0, 'Работа без Wi-Fi')
+    const privateItem = { itemId: randomUUID(), sku: 'DRAFT-ONLY', name: 'Синтетическая позиция', kind: 'finished', unit: 'шт.' } as const
+    const first = signEvent({ ...initial, payload: { ...initial.payload, spec: { ...initial.payload.spec, proposedItems: [privateItem] } } })
     const second = event(1, 'Правка', [first.eventId])
     const submit = (original: DraftEvent, session = mobile) => request('POST', '/sync/events', original, session)
     const readEvent = (id: string, session: Record<string, string> = mobile) => request('GET', '/sync/events/' + id, undefined, session)
     expect(await submit({ ...first, envelopeVersion: 999 }), 426)
     expect(await submit({ ...first, payload: { ...first.payload, spec: { title: 'подмена', description: '' } } }), 403, 'invalid_offline_proof')
+    expect(await submit({ ...first, payload: { ...first.payload, spec: { ...first.payload.spec,
+      proposedItems: [{ ...privateItem, unit: 'г' }] } } }), 403, 'invalid_offline_proof')
     expect(await submit(first, bearer(operator)), 403, 'permission_denied')
     const original = JSON.stringify(first, null, 2)
     const received = expect(await app.inject({ method: 'POST', url: path('/sync/events'),
@@ -265,7 +269,10 @@ test('C1.1–C1.3 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal(replay.processingStatus, 'applied')
     assert.equal(replay.revision, 2)
     assert.equal(expect(await submit(second), 200).processingStatus, 'applied')
-    assert.equal(expect(await request('GET', draftPath, undefined, mobile), 200).revision, 2)
+    const confirmed = expect(await request('GET', draftPath, undefined, mobile), 200)
+    assert.equal(confirmed.revision, 2)
+    assert.deepEqual(confirmed.spec.proposedItems, [privateItem])
+    assert.deepEqual(expect(await request('GET', '/items', undefined, chief), 200).items, [])
     assert.equal((await owner.query('SELECT original FROM server_events WHERE event_id=$1', [first.eventId])).rows[0].original, original)
     await assert.rejects(db.query("UPDATE server_events SET original='modified'"), { code: '42501' })
     await assert.rejects(db.query('DELETE FROM event_variants'), { code: '42501' })
@@ -281,6 +288,8 @@ test('C1.1–C1.3 using a fresh synthetic PostgreSQL database and the restricted
     const webSaved = expect(await request('PUT', draftPath, webEdit, webHeaders), 200)
     assert.deepEqual(expect(await request('PUT', draftPath, webEdit, webHeaders), 200), webSaved)
     assert.equal(webSaved.revision, 3)
+    assert.deepEqual(webSaved.spec.proposedItems, [privateItem], 'C1 editor omissions preserve private items')
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM items')).rows[0].count, 0)
     const stale = event(2, 'Конкурирующая копия')
     assert.equal(expect(await submit(stale), 202).processingStatus, 'received')
     const conflict = expect(await submit(stale), 200)
@@ -300,6 +309,7 @@ test('C1.1–C1.3 using a fresh synthetic PostgreSQL database and the restricted
 
     const other = webSession(await browserLogin(otherOrg, 'chief', otherPassword))
     expect(await request('GET', draftPath, undefined, other), 404)
+    assert.deepEqual(expect(await request('GET', '/items', undefined, other), 200).items, [])
     expect(await readEvent(first.eventId, other), 404)
     expect(await request('PUT', draftPath, webEdit, header(other)), 404)
     expect(await request('GET', draftPath, undefined, bearer(operator)), 403)
@@ -596,10 +606,55 @@ test('C1.1–C1.3 using a fresh synthetic PostgreSQL database and the restricted
       const profile = expect(await request('GET', '/me', undefined, mobile), 200).employee
       assert.deepEqual([profile.employeeId, profile.role, profile.workshopIds], [initial.employeeId, role, [workshopId]])
       expect(await request('POST', `/devices/${rejectedId}/decision`, denial, header(mobile)), 403, 'permission_denied')
+      const item = { itemId: randomUUID(), sku: ' TEST-RAW ', name: 'Синтетическое сырьё', kind: 'raw', unit: 'г' }
+      if (role === 'warehouse') {
+        assert.equal((await owner.query("SELECT to_regclass('production_orders') AS orders")).rows[0].orders, null)
+        const once = header(mobile)
+        const [first, duplicate] = await Promise.all([
+          request('POST', '/items', item, once),
+          request('POST', '/items', item, once),
+        ])
+        const published = expect(first, 201)
+        assert.deepEqual(published, { ...item, sku: item.sku.trim() })
+        assert.deepEqual(expect(duplicate, 201), published)
+        assert.deepEqual(expect(await request('POST', '/items', item, header(mobile)), 201), published)
+        expect(await request('POST', '/items', { ...item, unit: 'кг' }, once), 409, 'idempotency_mismatch')
+        expect(await request('POST', '/items', { ...item, sku: 'test-raw', itemId: randomUUID() }, header(mobile)), 409, 'item_conflict')
+        expect(await request('POST', '/items', { ...item, kind: 'finished' }, header(mobile)), 400)
+        assert.deepEqual(expect(await request('GET', '/items', undefined, session), 200).items, [published])
+        assert.deepEqual(expect(await request('GET', '/items', undefined, mobile), 200).items, [published])
+        const otherSession = webSession(await browserLogin(otherOrg, 'chief', otherPassword, browserOrigin, '192.0.2.5'))
+        assert.deepEqual(expect(await request('GET', '/items', undefined, otherSession), 200).items, [])
+        const stored = (await owner.query('SELECT org_id, id, sku, created_by FROM items')).rows
+        assert.deepEqual(stored, [{ org_id: organizationId, id: item.itemId, sku: published.sku, created_by: initial.employeeId }])
+        assert.equal((await owner.query("SELECT count(*)::int AS count FROM security_audit WHERE action='warehouse_item_created'")).rows[0].count, 1)
+        await assert.rejects(db.query('UPDATE items SET unit=\'кг\''), { code: '42501' })
+        expect(await request('PATCH', `/employees/${initial.employeeId}`, { workshopIds: [] }, header(session)), 200)
+        expect(await request('POST', '/items', { ...item, itemId: randomUUID() }, header(mobile)), 403)
+      } else {
+        expect(await request('POST', '/items', item, header(mobile)), 403, 'permission_denied')
+        expect(await request('GET', '/items', undefined, mobile), ['technologist', 'qa'].includes(role) ? 200 : 403)
+      }
       const changed = { workshopIds: [replacementWorkshop] }
       expect(await request('PATCH', `/employees/${initial.employeeId}`, changed, header(session)), 200)
       assert.deepEqual(expect(await request('GET', '/me', undefined, mobile), 200).employee.workshopIds, changed.workshopIds)
       expect(await request('POST', '/auth/logout', {}, mobile), 204)
     }
+  })
+
+  await t.test('explicit removal and duplicate private positions preserve originals', async () => {
+    const session = webSession(await browserLogin(organizationId, 'chief', 'Chief-Locally-Set', browserOrigin, '192.0.2.6'))
+    const draftPath = '/production-orders/drafts/' + randomUUID()
+    const item = { itemId: randomUUID(), sku: 'PRIVATE', name: 'Пробная позиция', kind: 'finished', unit: 'шт.' }
+    const spec = { title: '', description: '', proposedItems: [item] }
+    const saved = expect(await request('PUT', draftPath, { baseRevision: 0, spec }, header(session)), 200)
+    assert.deepEqual(saved.spec, spec)
+    const duplicate = { ...spec, proposedItems: [item, { ...item, itemId: randomUUID(), sku: 'private' }] }
+    const conflictKey = randomUUID()
+    expect(await request('PUT', draftPath, { baseRevision: 1, spec: duplicate }, header(session, conflictKey)), 409, 'item_conflict')
+    assert.equal((await owner.query('SELECT status FROM event_processing WHERE event_id=$1', [conflictKey])).rows[0].status, 'conflict')
+    assert.deepEqual(expect(await request('GET', draftPath, undefined, session), 200), saved)
+    const cleared = expect(await request('PUT', draftPath, { baseRevision: 1, spec: { ...spec, proposedItems: [] } }, header(session)), 200)
+    assert.deepEqual(cleared.spec.proposedItems, [])
   })
 })

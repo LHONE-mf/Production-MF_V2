@@ -118,6 +118,7 @@ export async function migrate(pool: Pool, environment: Environment, runtimeRole:
       GRANT UPDATE (status, approval_epoch) ON devices TO ${roleName};
       GRANT UPDATE (revoked_at) ON sessions TO ${roleName};
       GRANT DELETE ON employee_workshops, device_challenges TO ${roleName};
+      GRANT SELECT, INSERT ON items TO ${roleName};
     `)
   })
 }
