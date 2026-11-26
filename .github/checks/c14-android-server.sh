@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
+
+state=$(mktemp -d)
+database="mf-android-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+debug_config=android/app/src/debug/res/xml/network_security_config.xml
+debug_ca=android/app/src/debug/res/raw/mf_c14_test_ca.pem
+fixture=android/app/src/androidTest/assets/mf-c14-server.json
+cp "$debug_config" "$state/network_security_config.xml"
+server_pid=
+cleanup() {
+  if [[ -n $server_pid ]]; then kill "$server_pid" 2>/dev/null || true; fi
+  docker stop "$database" >/dev/null 2>&1 || true
+  cp "$state/network_security_config.xml" "$debug_config"
+  rm -f "$debug_ca" "$fixture"
+}
+trap cleanup EXIT
+
+owner_password=$(openssl rand -hex 24)
+app_password=$(openssl rand -hex 24)
+docker run -d --name "$database" --mount "source=$database,target=/var/lib/postgresql/data" \
+  -p 127.0.0.1::5432 -e "POSTGRES_PASSWORD=$owner_password" -e POSTGRES_DB=mf_android postgres:15 >/dev/null
+for attempt in {1..30}; do
+  if docker exec "$database" pg_isready -h 127.0.0.1 -U postgres -d mf_android >/dev/null; then break; fi
+  sleep 1
+done
+printf "CREATE ROLE mf_android_app LOGIN PASSWORD '%s'\n" "$app_password" |
+  docker exec -i "$database" psql -X -U postgres -d mf_android -v ON_ERROR_STOP=1 >/dev/null
+endpoint=$(docker port "$database" 5432/tcp)
+export APP_ENV=test APP_DB_ROLE=mf_android_app HOST=127.0.0.1 PORT=3443
+export DATABASE_URL="postgres://mf_android_app:$app_password@$endpoint/mf_android"
+export MIGRATION_DATABASE_URL="postgres://postgres:$owner_password@$endpoint/mf_android"
+export APP_SECRET=$(openssl rand -base64 48)
+export WEB_ORIGIN="https://10.0.2.2:$PORT"
+export TLS_CERT_FILE="$state/server.pem" TLS_KEY_FILE="$state/server.key"
+mkdir -p "$(dirname "$debug_ca")" "$(dirname "$fixture")"
+openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=Android emulator Test CA' \
+  -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+  -keyout "$state/ca.key" -out "$debug_ca" 2>/dev/null
+openssl req -new -newkey rsa:2048 -noenc -subj '/CN=Android emulator Test' \
+  -keyout "$TLS_KEY_FILE" -out "$state/server.csr" 2>/dev/null
+printf '%s\n' 'subjectAltName=IP:10.0.2.2' 'extendedKeyUsage=serverAuth' > "$state/server.ext"
+openssl x509 -req -in "$state/server.csr" -CA "$debug_ca" -CAkey "$state/ca.key" -CAcreateserial \
+  -CAserial "$state/ca.srl" -days 1 -extfile "$state/server.ext" -out "$TLS_CERT_FILE" 2>/dev/null
+# Trust the ephemeral CA only in the emulator run, after building the unchanged artifact.
+sed -i '/<certificates src="user"/a\        <certificates src="@raw/mf_c14_test_ca" />' "$debug_config"
+npm ci --no-audit --no-fund
+npm run build
+node server/dist/admin.js migrate
+node --input-type=module - <<'JS' > "$fixture"
+import { bootstrap, connect, required } from './server/dist/db.js'
+const db = connect(required('MIGRATION_DATABASE_URL'))
+try {
+  const result = await bootstrap(db, 'test', 'Android CI', 'chief', 'Android CI Chief', ['Test'])
+  process.stdout.write(JSON.stringify({ ...result, origin: required('WEB_ORIGIN') }))
+} finally {
+  await db.end()
+}
+JS
+node server/dist/main.js > "$state/server.log" 2>&1 &
+server_pid=$!
+curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
+  --cacert "$debug_ca" --connect-to "10.0.2.2:$PORT:127.0.0.1:$PORT" "$WEB_ORIGIN/api/v1/environment" |
+  jq -e '.environment == "test"' >/dev/null
+adb shell svc wifi enable
+(cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest)
