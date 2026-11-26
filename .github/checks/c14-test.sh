@@ -41,7 +41,7 @@ source_test build app
 source_test up -d --wait db
 source_test run --rm -T admin migrate
 source_test run --rm -T admin migrate
-source_test run --rm -T --entrypoint node admin --input-type=module - <<'JS'
+bootstrap_result=$(source_test run --rm -T --entrypoint node admin --input-type=module - <<'JS'
 import assert from 'node:assert/strict'
 import { bootstrap, connect, required } from './server/dist/db.js'
 const db = connect(required('MIGRATION_DATABASE_URL'))
@@ -49,10 +49,12 @@ try {
   const result = await bootstrap(db, 'test', 'Smoke TEST', 'chief', 'Chief TEST', ['Workshop TEST'])
   assert.equal(result.login, 'chief')
   await assert.rejects(bootstrap(db, 'test', 'Other TEST', 'chief', 'Chief TEST', ['Workshop TEST']), /empty installation/)
+  process.stdout.write(JSON.stringify(result))
 } finally {
   await db.end()
 }
 JS
+)
 db_query() { "$1" exec -T db psql -X -U postgres -d mf_test -At -v ON_ERROR_STOP=1 -c "$2"; }
 [[ "$(db_query source_test 'SELECT count(*) FROM c11_migrations')" = 3 ]]
 [[ "$(db_query source_test "SELECT role || ':' || must_change_password FROM employees")" = chief:true ]]
@@ -83,6 +85,45 @@ else
 fi
 printf '%s\n' 'TEST HTTPS and web, restricted role, migrations and single-chief bootstrap passed.'
 
+cookie_jar="$state/session.cookies"
+json_request() {
+  verified_curl --cookie "$cookie_jar" --cookie-jar "$cookie_jar" \
+    --header "Origin: $origin" --header 'Content-Type: application/json' "$@"
+}
+temporary_csrf=$(jq -c '{organizationId, login, password: .temporaryPassword}' <<< "$bootstrap_result" |
+  json_request --data-binary @- "$origin/api/v1/auth/login" |
+  jq -er 'select(.status == "password_change_required").csrfToken')
+password=$(openssl rand -hex 24)
+csrf=$(jq -cn --arg password "$password" '{newPassword: $password}' |
+  json_request --header "X-CSRF-Token: $temporary_csrf" --data-binary @- "$origin/api/v1/auth/password" |
+  jq -er 'select(.status == "active").csrfToken')
+draft_id=$(db_query source_test 'SELECT gen_random_uuid()')
+event_id=$(db_query source_test 'SELECT gen_random_uuid()')
+draft_url="$origin/api/v1/production-orders/drafts/$draft_id"
+draft_body='{"baseRevision":0,"spec":{"title":"Synthetic restart check","description":""}}'
+save_draft() {
+  printf '%s' "$draft_body" | json_request --request PUT --header "X-CSRF-Token: $csrf" \
+    --header "Idempotency-Key: $event_id" --data-binary @- "$draft_url" | jq -cS .
+}
+saved=$(save_draft)
+jq -e '.revision == 1 and .spec.title == "Synthetic restart check"' <<< "$saved" >/dev/null
+source_test stop app db
+source_test up -d --wait db app
+environment >/dev/null
+[[ "$(verified_curl --cookie "$cookie_jar" "$draft_url" | jq -cS .)" = "$saved" ]]
+[[ "$(save_draft)" = "$saved" ]]
+[[ "$(db_query source_test 'SELECT count(*) FROM server_events')" = 1 ]]
+[[ "$(db_query source_test 'SELECT count(*) FROM server_changes')" = 1 ]]
+source_test logs --no-color app db > "$state/service.log"
+if { printf '%s\n' "$password" "$csrf" "$temporary_csrf"; jq -r .temporaryPassword <<< "$bootstrap_result";
+  awk '$6 == "mf_session" {print $7}' "$cookie_jar";
+  sed -nE 's/^(TEST_DB_OWNER_PASSWORD|TEST_DB_APP_PASSWORD|TEST_APP_SECRET)=//p' "$state/test.env";
+} | grep -qFf - "$state/service.log"; then
+  printf '%s\n' 'Unexpected synthetic credential in service logs' >&2
+  exit 1
+fi
+printf '%s\n' 'TEST login, password change, persisted draft, idempotent replay and log redaction passed.'
+
 source_test stop app
 snapshot=$(source_test exec -T -e PGUSER=postgres -e PGDATABASE=mf_test db bash /usr/local/bin/mf-test-backup create /test-backups)
 source_test exec -T db bash /usr/local/bin/mf-test-backup verify "$snapshot"
@@ -94,7 +135,11 @@ restore_test run --rm -T admin migrate
 restored_epoch=$(db_query restore_test "WITH updated AS (UPDATE app_installation SET sync_epoch=gen_random_uuid()
   WHERE environment='test' RETURNING sync_epoch) SELECT sync_epoch FROM updated")
 [[ -n "$restored_epoch" && "$restored_epoch" != "$epoch" ]]
-[[ "$(db_query restore_test "SELECT role || ':' || must_change_password FROM employees")" = chief:true ]]
+[[ "$(db_query restore_test "SELECT role || ':' || must_change_password FROM employees")" = chief:false ]]
 restore_test up -d --wait app
 [[ "$(environment | jq -er 'select(.environment == "test") | .instanceId')" = "$instance" ]]
+[[ "$(verified_curl --cookie "$cookie_jar" "$draft_url" | jq -cS .)" = "$saved" ]]
+[[ "$(save_draft)" = "$saved" ]]
+[[ "$(db_query restore_test 'SELECT count(*) FROM server_events')" = 1 ]]
+[[ "$(db_query restore_test 'SELECT count(*) FROM server_changes')" = 1 ]]
 printf '%s\n' 'TEST backup and fresh-volume restore passed. Installation ID preserved and cursor epoch changed.'

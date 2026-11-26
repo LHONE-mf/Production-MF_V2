@@ -7,7 +7,7 @@ const roleLabels = {
   chief: 'Начальник производства', technologist: 'Технолог', supervisor: 'Мастер',
   operator: 'Оператор', warehouse: 'Кладовщик', qa: 'ОТК',
 }
-const deviceLabels = { pending: 'Ожидает одобрения', approved: 'Одобрено', revoked: 'Отозвано' }
+const deviceLabels = { pending: 'Ожидает одобрения', approved: 'Одобрено', revoked: 'Доступ закрыт' }
 const employeeRoles = Object.entries(roleLabels).filter(([role]) => role !== 'chief')
 type Role = keyof typeof roleLabels
 type Employee = { employeeId: string; name: string; role: Role; workshopIds: string[]; blocked: boolean }
@@ -52,7 +52,7 @@ function App() {
   const [tab, setTab] = useState<'employees' | 'devices' | 'drafts'>('employees')
   const [edit, setEdit] = useState<string>()
   const [reset, setReset] = useState<string>()
-  const [decide, setDecide] = useState<string>()
+  const [decide, setDecide] = useState<{ deviceId: string; status: 'approved' | 'revoked' }>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -242,21 +242,31 @@ function App() {
           {devices.length === 0 && <p className="muted">Запросов на регистрацию пока нет.</p>}
           <ul className="records">{devices.map(device => {
             const approved = device.status === 'approved'
-            const action = approved ? 'Отозвать' : device.status === 'revoked' ? 'Одобрить повторно' : 'Одобрить'
+            const pending = device.status === 'pending'
+            const decision = decide?.deviceId === device.deviceId ? decide.status : undefined
+            const selectDecision = (status: 'approved' | 'revoked') =>
+              setDecide(decision === status ? undefined : { deviceId: device.deviceId, status })
             return <li key={device.deviceId}>
               <div className="record-heading">
                 <code>{device.deviceId}</code>
                 <span className={approved ? 'badge' : 'badge warning'}>{deviceLabels[device.status]}</span>
               </div>
-              <button className={approved ? 'danger' : 'secondary'} disabled={busy} onClick={() => setDecide(decide === device.deviceId ? undefined : device.deviceId)}>{action}</button>
-              {decide === device.deviceId && <form className="inline-form" onSubmit={submit(async data => {
+              <div className="actions">
+                {!approved && <button className="secondary" disabled={busy} onClick={() => selectDecision('approved')}>
+                  {pending ? 'Одобрить' : 'Одобрить повторно'}
+                </button>}
+                {(pending || approved) && <button className="danger" disabled={busy} onClick={() => selectDecision('revoked')}>
+                  {pending ? 'Отклонить' : 'Отозвать'}
+                </button>}
+              </div>
+              {decision && <form key={decision} className="inline-form" onSubmit={submit(async data => {
                 await mutate(`/devices/${device.deviceId}/decision`, 'POST', {
-                  status: approved ? 'revoked' : 'approved', reason: data.get('reason'),
+                  status: decision, reason: data.get('reason'),
                 })
                 setDecide(undefined)
-              }, approved ? 'Устройство отозвано' : 'Устройство одобрено')}>
-                <label>Причина<textarea name="reason" required maxLength={300} />{approved && <small>При утрате укажите, какие данные могли остаться на устройстве.</small>}</label>
-                <button disabled={busy}>Подтвердить</button>
+              }, decision === 'approved' ? 'Устройство одобрено' : pending ? 'Запрос отклонён' : 'Разрешение устройства отозвано')}>
+                <label>Причина<textarea name="reason" required maxLength={300} />{approved && decision === 'revoked' && <small>При утрате укажите, какие данные могли остаться на устройстве.</small>}</label>
+                <button disabled={busy}>{decision === 'approved' ? 'Подтвердить одобрение' : pending ? 'Подтвердить отклонение' : 'Подтвердить отзыв'}</button>
               </form>}
             </li>
           })}</ul>
