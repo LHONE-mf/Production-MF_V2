@@ -40,6 +40,7 @@ export function registerPrivateBackups(
   const { db, withAccess, fail, backupKey, instanceId, environment, mac } = hooks
   const missing = () => fail(404, 'not_found', 'Копия не найдена')
   const denied = () => fail(403, 'permission_denied', 'Требуется личный вход на одобренном Android')
+  const canBackup = (role: string) => role === 'chief' || role === 'warehouse'
   const broken = () => fail(400, 'checksum_mismatch', 'Манифест или оригинал не прошёл проверку')
   const params = object({ backupId: uuid })
   const queue = object({ eventId: uuid, state: text(50) })
@@ -83,7 +84,8 @@ export function registerPrivateBackups(
   api.put<{ Params: { backupId: string }; Body: BackupInput }>(path, {
     bodyLimit: 3 * 1024 * 1024, config: { rateLimit: { max: 180, timeWindow: '1 minute' } },
     schema: { params, body },
-  }, request => withAccess(request, 'write', 'chief', async (tx, access) => {
+  }, request => withAccess(request, 'write', 'active', async (tx, access) => {
+    if (!canBackup(access.role)) return denied()
     const input = request.body
     const deviceId = access.device_id ?? denied()
     if (input.sourceDeviceId !== deviceId) return denied()
@@ -129,8 +131,8 @@ export function registerPrivateBackups(
 
   api.get<{ Querystring: { after?: string } }>('/sync/private-backups', {
     schema: { querystring: object({ after: uuid }, []) },
-  }, request => withAccess(request, 'read', 'chief', async (tx, access) => {
-    if (!access.device_id) return denied()
+  }, request => withAccess(request, 'read', 'active', async (tx, access) => {
+    if (!access.device_id || !canBackup(access.role)) return denied()
     const { rows } = await tx.query<BackupRow>(`
       SELECT id,status,accepted_at,manifest_hash,format_version FROM private_device_backups
       WHERE org_id=$1 AND owner_id=$2 AND ($3::uuid IS NULL OR id>$3)
@@ -140,7 +142,8 @@ export function registerPrivateBackups(
   }))
 
   api.get<{ Params: { backupId: string } }>(path, { schema: { params } }, request =>
-    withAccess(request, 'read', 'chief', async (tx, access) => {
+    withAccess(request, 'read', 'active', async (tx, access) => {
+      if (!canBackup(access.role)) return denied()
       const device = access.device_id ?? denied()
       const row = await lookup(tx, access.org_id, access.employee_id, request.params.backupId)
       if (row.status !== 'verified') return fail(409, 'file_required', 'Копия ожидает обязательных файлов')

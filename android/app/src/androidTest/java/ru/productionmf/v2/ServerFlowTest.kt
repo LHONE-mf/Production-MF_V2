@@ -22,6 +22,8 @@ import org.junit.Assume.assumeNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.net.URI
+import java.time.Instant
+import org.json.JSONArray
 import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
 
@@ -45,7 +47,7 @@ class ServerFlowTest {
         suspend fun createModel() = withContext(Dispatchers.Main) { ViewModelProvider(store, factory)[FoundationModel::class.java] }
         var model = createModel()
         suspend fun awaitState(ready: (UiState) -> Boolean): UiState {
-            val state = withTimeout(45_000) { model.state.first { !it.busy && (it.error != null || ready(it)) } }
+            val state = withTimeout(90_000) { model.state.first { !it.busy && (it.error != null || ready(it)) } }
             assertNull(state.error)
             return state
         }
@@ -70,7 +72,7 @@ class ServerFlowTest {
             act { registerOrCheck() }
             awaitState { it.page == Page.Login }
             act { login(login, newPassword) }
-            awaitState { it.page == Page.Home && it.draftAccess }
+            assertEquals(emptyList<CatalogItem>(), awaitState { it.page == Page.Home && it.draftAccess && it.catalog != null }.catalog?.items)
             act { openProfile() }
             assertEquals("chief", awaitState { it.page == Page.Profile }.profile?.role)
             act { openHome(); openDrafts() }
@@ -78,7 +80,8 @@ class ServerFlowTest {
 
             switchWifi(false)
             awaitWifi(false)
-            act { saveDraft(null, null, DraftSpec("Android CI offline draft", "")) {} }
+            val proposed = CatalogItem(UUID.randomUUID().toString(), "ANDROID-CI-PRIVATE", "Пробная позиция", "finished", "шт.")
+            act { saveDraft(null, null, DraftSpec("Android CI offline draft", "", proposedItems = listOf(proposed))) {} }
             val draft = awaitState { it.drafts.size == 1 }.drafts.single()
             val original = checkNotNull(draft.outbox)
             assertTrue(original.delivery in setOf("local", "queued"))
@@ -92,11 +95,60 @@ class ServerFlowTest {
 
             switchWifi(true)
             awaitWifi(true)
-            act { refresh() }
             awaitState { it.drafts.singleOrNull()?.status == "Подтверждено сервером" }
             val server = office.request("/production-orders/drafts/${draft.version.id}")
             assertEquals(1, server.getInt("revision"))
             assertEquals(draft.version.spec.title, server.getJSONObject("spec").getString("title"))
+            assertEquals(proposed, CatalogItem.from(server.getJSONObject("spec").getJSONArray("proposedItems").getJSONObject(0)))
+            assertEquals(0, office.request("/items").getJSONArray("items").length())
+
+            val workshop = settings.getString("workshopId")
+            val warehouseLogin = "warehouse-ci"
+            val warehouseTemporary = UUID.randomUUID().toString()
+            office.request("/employees", JSONObject().put("login", warehouseLogin).put("name", "Warehouse CI")
+                .put("role", "warehouse").put("temporaryPassword", warehouseTemporary)
+                .put("workshopIds", JSONArray(listOf(workshop))), expected = 201)
+            val shelf = office.request("/inventory/locations", JSONObject().put("workshopId", workshop).put("code", "Shelf CI"),
+                expected = 201).getString("locationId")
+            act { logout() }
+            awaitState { it.page == Page.Login }
+            act { login(warehouseLogin, warehouseTemporary) }
+            awaitState { it.page == Page.Password }
+            val warehousePassword = UUID.randomUUID().toString()
+            act { changePassword(warehousePassword, warehousePassword) }
+            val warehouse = awaitState { it.inventory != null && it.catalog != null && it.inboundAccess }
+            assertEquals(shelf, warehouse.inventory?.locations?.single()?.locationId)
+            assertTrue(warehouse.drafts.isEmpty())
+            val material = CatalogItem(UUID.randomUUID().toString(), "ANDROID-CI-RAW", "Материал CI", "raw", "г")
+            act { saveWarehouseItem(material) {} }
+            awaitState { it.catalog?.items?.contains(material) == true }
+            val receiptId = UUID.randomUUID().toString()
+            val inbound = InboundReceipt(UUID.randomUUID().toString(), UUID.randomUUID().toString(), material.itemId,
+                "Лот CI", null, "Производитель CI", "Поставщик CI", shelf, "3.5", true,
+                Instant.now().minusSeconds(60).toString(), null, null, listOf(
+                    InboundPackage(UUID.randomUUID().toString(), "A", "Пакет", "1.5"),
+                    InboundPackage(UUID.randomUUID().toString(), "B", "Пакет", "2"),
+                ))
+            switchWifi(false)
+            awaitWifi(false)
+            act { saveInbound(receiptId, inbound) {} }
+            val received = awaitState { it.pendingInbound.size == 1 }.pendingInbound.single()
+            assertEquals("pending", received.status.processing)
+            assertEquals(inbound, received.receipt)
+            withContext(Dispatchers.Main) { store.clear() }
+            model = createModel()
+            val cached = awaitState { it.pendingInbound.size == 1 }
+            assertEquals(received.eventId, cached.pendingInbound.single().eventId)
+            assertTrue(checkNotNull(cached.inventory).positions.isEmpty())
+            switchWifi(true)
+            awaitWifi(true)
+            awaitState { it.pendingInbound.isEmpty() && it.inventory?.positions?.size == 2 }
+            val confirmed = office.request("/inventory/snapshot")
+            val positions = confirmed.getJSONArray("positions").objects()
+            assertEquals(listOf("1.5", "2"), positions.map { it.getString("physicalQuantity") })
+            assertTrue(positions.all { it.getString("availableQuantity") == "0" })
+            val movements = confirmed.getJSONArray("movements").objects()
+            assertEquals(listOf(receiptId, receiptId), movements.map { it.getString("physicalActionId") })
         } finally {
             withContext(Dispatchers.Main) { store.clear() }
             switchWifi(true)
@@ -121,7 +173,7 @@ class ServerFlowTest {
         private var cookie: String? = null
         private var csrf: String? = null
 
-        suspend fun request(path: String, body: JSONObject? = null) = withContext(Dispatchers.IO) {
+        suspend fun request(path: String, body: JSONObject? = null, expected: Int = 200) = withContext(Dispatchers.IO) {
             val connection = URI("$origin/api/v1$path").toURL().openConnection() as HttpsURLConnection
             try {
                 connection.connectTimeout = 5_000
@@ -137,7 +189,7 @@ class ServerFlowTest {
                     connection.doOutput = true
                     connection.outputStream.use { it.write(body.toString().toByteArray()) }
                 }
-                assertEquals("Request $path", 200, connection.responseCode)
+                assertEquals("Request $path", expected, connection.responseCode)
                 connection.getHeaderField("Set-Cookie")?.let { cookie = it.substringBefore(';') }
                 JSONObject(connection.inputStream.bufferedReader().use { it.readText() }).also { response ->
                     if (response.has("csrfToken")) csrf = response.getString("csrfToken")

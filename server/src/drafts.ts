@@ -4,6 +4,10 @@ import type { Pool, PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, lockOrganization, transaction, uuidPattern } from './db.js'
 import type { Environment } from './db.js'
 import { registerPrivateBackups } from './private-backups.js'
+import { normalizeItem, proposedItemsSchema } from './catalog.js'
+import type { CatalogItem } from './catalog.js'
+import { applyInbound, inboundPayloadSchema, signedInboundFields } from './inventory.js'
+import type { Inbound } from './inventory.js'
 
 const day = 86_400_000
 const uuid = { type: 'string', pattern: uuidPattern }
@@ -17,6 +21,7 @@ const signedPermitSchema = string(2048, 1)
 const dateTime = { type: 'string', format: 'date-time' }
 const specSchema = object({
   title: string(160), description: string(4000),
+  proposedItems: proposedItemsSchema,
   projectParameters: object({
     version: { const: 1 }, projectCode: string(120), notes: string(500),
   }, ['version']),
@@ -28,26 +33,41 @@ const proofSchema = object({
   signedPermit: signedPermitSchema, anchorId: uuid, elapsedMillis: integer(Number.MAX_SAFE_INTEGER),
   bootMarker: { type: 'string', pattern: '^[0-9]{1,12}$' },
 })
-const eventSchema = object({
-  envelopeVersion: { ...integer(), minimum: 1 }, eventId: uuid, type: { const: 'draft_saved' },
+const eventFields = {
+  envelopeVersion: { ...integer(), minimum: 1 }, eventId: uuid,
   authorId: uuid, deviceId: uuid, occurredAt: dateTime, offlineProof: proofSchema, deviceSignature: deviceString,
-  dependencies: { type: 'array', items: uuid, maxItems: 1 },
-  files: { type: 'array', maxItems: 0 }, payload: payloadSchema,
-}, ['envelopeVersion', 'eventId', 'type', 'authorId', 'occurredAt', 'dependencies', 'files', 'payload'])
+  files: { type: 'array', maxItems: 0 },
+}
+const eventSchema = { oneOf: [
+  object({
+    ...eventFields, type: { const: 'draft_saved' }, dependencies: { type: 'array', items: uuid, maxItems: 1 },
+    payload: payloadSchema,
+  }, ['envelopeVersion', 'eventId', 'type', 'authorId', 'occurredAt', 'dependencies', 'files', 'payload']),
+  object({
+    ...eventFields, type: { const: 'inventory_inbound' }, dependencies: { type: 'array', maxItems: 0 },
+    physicalActionId: uuid, payload: inboundPayloadSchema,
+  }),
+] }
 const cursorSchema = string(1024, 1)
 const bootMarkerSchema = proofSchema.properties.bootMarker
 const draftBodyLimit = 48 * 1024
 const writeLimit = { rateLimit: { max: 180, timeWindow: '1 minute' } }
 
-type Spec = { title: string; description: string; projectParameters?: { version: 1; projectCode?: string; notes?: string } }
+type Spec = {
+  title: string; description: string; projectParameters?: { version: 1; projectCode?: string; notes?: string };
+  proposedItems?: CatalogItem[];
+}
 type Edit = { baseRevision: number; spec: Spec }
 type Draft = { draftId: string; revision: number; ownerId: string; updatedAt: string; spec: Spec }
 type Proof = { signedPermit: string; anchorId: string; elapsedMillis: number; bootMarker: string }
-export type Event = {
-  envelopeVersion: number; eventId: string; type: 'draft_saved'; authorId: string; occurredAt: string;
+type Envelope = {
+  envelopeVersion: number; eventId: string; authorId: string; occurredAt: string;
   deviceId?: string; deviceSignature?: string; offlineProof?: Proof;
-  dependencies: string[]; files: []; payload: Edit & { draftId: string };
+  dependencies: string[]; files: [];
 }
+type DraftEvent = Envelope & { type: 'draft_saved'; payload: Edit & { draftId: string } }
+type InboundEvent = Envelope & { type: 'inventory_inbound'; physicalActionId: string; payload: Inbound }
+export type Event = DraftEvent | InboundEvent
 type Permit = {
   permitId: string; authorId: string; deviceId: string; environment: Environment; instanceId: string;
   organizationId: string; approvalEpoch: number; scopeRevision: number; issuedAt: string; expiresAt: string;
@@ -64,7 +84,7 @@ type Receipt = {
 }
 type Change = { kind: 'permission' | 'draft'; action: 'upsert'; id: string; data: unknown }
 type EventRow = {
-  author_id: string; device_id: string | null; draft_id: string; original: string;
+  author_id: string; device_id: string | null; draft_id: string | null; original: string;
   original_hash: Buffer; scope_revision: string; received_at: Date;
 }
 export type Hooks = {
@@ -84,18 +104,37 @@ const receiptColumns = `e.event_id AS "eventId", 'received' AS "deliveryStatus",
 const draftPath = '/production-orders/drafts/:draftId'
 const deliveryPrefix = 'draft-delivery.'
 const scope = 'drafts.write'
+const inboundScope = 'inventory.inbound'
+const permissionFor = (event: Event) => event.type === 'draft_saved' ? scope : inboundScope
+export const mayWriteEvent = (role: string, event: Event) => role === (event.type === 'draft_saved' ? 'chief' : 'warehouse')
 
 // The fixed field order and NUL separator are shared with Android. Text schemas exclude NUL.
-export function signedDraftFields(event: Event): Buffer {
+export function signedDraftFields(event: DraftEvent): Buffer {
   const proof = event.offlineProof!
   const payload = event.payload
   const parameters = payload.spec.projectParameters
-  return Buffer.from([
+  const fields = [
     'mf-draft-event-v1', event.envelopeVersion, event.eventId, event.type, event.authorId, event.deviceId, event.occurredAt,
     proof.signedPermit, proof.anchorId, proof.elapsedMillis, proof.bootMarker, event.dependencies[0] ?? '',
     payload.draftId, payload.baseRevision, payload.spec.title, payload.spec.description, parameters?.version ?? '',
     parameters?.projectCode === undefined ? '0' : '1', parameters?.projectCode ?? '',
     parameters?.notes === undefined ? '0' : '1', parameters?.notes ?? '',
+  ]
+  const items = payload.spec.proposedItems
+  if (items) {
+    fields.push('proposedItems', items.length)
+    for (const item of items) fields.push(item.itemId, item.sku, item.name, item.kind, item.unit)
+  }
+  return Buffer.from(fields.join('\0'), 'utf8')
+}
+
+export function signedEventFields(event: Event): Buffer {
+  if (event.type === 'draft_saved') return signedDraftFields(event)
+  const proof = event.offlineProof!
+  return Buffer.from([
+    'mf-inventory-inbound-v1', event.envelopeVersion, event.eventId, event.type, event.authorId, event.deviceId,
+    event.occurredAt, proof.signedPermit, proof.anchorId, proof.elapsedMillis, proof.bootMarker,
+    event.physicalActionId, ...signedInboundFields(event.payload),
   ].join('\0'), 'utf8')
 }
 
@@ -129,7 +168,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
     const permit = signedValue<Permit>('draft-permit', proof.signedPermit) ?? badProof()
     if (permit.environment !== environment || permit.instanceId !== instanceId ||
         permit.authorId !== event.authorId || permit.deviceId !== event.deviceId ||
-        !permit.scopes.includes(scope) || (permitToken && permitToken !== proof.signedPermit)) badProof()
+        !permit.scopes.includes(permissionFor(event)) || (permitToken && permitToken !== proof.signedPermit)) badProof()
     return permit
   }
 
@@ -141,7 +180,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
     if (!found || (!allowRevoked && found.status !== 'approved')) return notApproved()
     const signature = Buffer.from(event.deviceSignature ?? '', 'base64')
     if (signature.toString('base64') !== event.deviceSignature ||
-        !verify('sha256', signedDraftFields(event), { key: found.public_key, type: 'spki', format: 'der' }, signature)) badProof()
+        !verify('sha256', signedEventFields(event), { key: found.public_key, type: 'spki', format: 'der' }, signature)) badProof()
   }
 
   const readDraft = async (tx: PoolClient, org: string, owner: string, id: string) =>
@@ -159,11 +198,12 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
     return { ...rest, ...(reasonCode ? { reasonCode } : {}), ...(conflictId ? { conflictId } : {}) }
   }
 
-  async function receipt(tx: PoolClient, org: string, author: string, eventId: string, deliveryDevice?: string) {
+  async function receipt(tx: PoolClient, org: string, author: string, eventId: string, deliveryDevice?: string, kinds?: Event['type'][]) {
     const row = (await tx.query<Receipt>(`
       SELECT ${receiptColumns} FROM server_events e JOIN event_processing p USING (event_id)
-      WHERE e.org_id=$1 AND e.author_id=$2 AND e.event_id=$3 AND ($4::uuid IS NULL OR e.device_id=$4)`,
-    [org, author, eventId, deliveryDevice ?? null])).rows[0]
+      WHERE e.org_id=$1 AND e.author_id=$2 AND e.event_id=$3 AND ($4::uuid IS NULL OR e.device_id=$4)
+        AND ($5::text[] IS NULL OR e.kind=ANY($5))`,
+    [org, author, eventId, deliveryDevice ?? null, kinds ?? null])).rows[0]
     return row ? cleanReceipt(row) : notFound()
   }
 
@@ -172,12 +212,14 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
     const author = event.authorId
     const fingerprint = hashSecret(canonicalJson(event))
     const inserted = await tx.query(`
-      INSERT INTO server_events (org_id,event_id,author_id,device_id,draft_id,dependency_id,original,original_hash,scope_revision)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING`,
-    [org, id, author, event.deviceId ?? null, event.payload.draftId, event.dependencies[0] ?? null, original, fingerprint, scopeRevision])
+      INSERT INTO server_events (org_id,event_id,author_id,device_id,draft_id,dependency_id,original,original_hash,scope_revision,kind)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`,
+    [org, id, author, event.deviceId ?? null, event.type === 'draft_saved' ? event.payload.draftId : null,
+      event.dependencies[0] ?? null, original, fingerprint, scopeRevision, event.type])
     if (inserted.rowCount) {
       await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'received')", [id])
-      await audit(tx, org, 'draft_event_received', { actor: author, device: event.deviceId, detail: { eventId: id } })
+      await audit(tx, org, event.type === 'draft_saved' ? 'draft_event_received' : 'inventory_inbound_received',
+        { actor: author, device: event.deviceId, detail: { eventId: id } })
       return { status: 202, body: await receipt(tx, org, author, id) }
     }
 
@@ -194,7 +236,8 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
       const conflictId = rows[0]?.id ?? (await tx.query<{ id: string }>(
         'SELECT id FROM event_variants WHERE event_id=$1 AND original_hash=$2', [id, fingerprint],
       )).rows[0].id
-      if (rows[0]) await audit(tx, org, 'draft_event_variant', { actor: author, device: event.deviceId, detail: { eventId: id, conflictId } })
+      if (rows[0]) await audit(tx, org, event.type === 'draft_saved' ? 'draft_event_variant' : 'inventory_inbound_variant',
+        { actor: author, device: event.deviceId, detail: { eventId: id, conflictId } })
       return { status: 409, body: { code: 'idempotency_mismatch', message: 'Сохранён вариант исходного события', conflictId } }
     }
     return { status: 200, body: await receipt(tx, org, author, id) }
@@ -220,13 +263,20 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
         const conflictId = status === 'conflict' ? id : null
         await tx.query(`UPDATE event_processing SET status=$2, revision=revision+1, reason_code=$3, conflict_id=$4
           WHERE event_id=$1`, [id, status, reason ?? null, conflictId])
-        await audit(tx, org, 'draft_event_' + status, { actor: author, device: event.deviceId, reason, detail: { eventId: id } })
+        const auditKind = event.type === 'draft_saved' ? 'draft_event_' : 'inventory_inbound_'
+        await audit(tx, org, auditKind + status, { actor: author, device: event.deviceId, reason, detail: { eventId: id } })
         return receipt(tx, org, author, id)
       }
 
       if (current.blocked_at) return finish('conflict', 'account_blocked')
-      if (current.role !== 'chief' || current.must_change_password || current.access_revision !== row.scope_revision) {
+      if (!mayWriteEvent(current.role, event) || current.must_change_password || current.access_revision !== row.scope_revision) {
         return finish('conflict', 'permission_denied')
+      }
+
+      if (event.type === 'inventory_inbound') {
+        if (Date.parse(event.payload.arrivedAt) > Date.parse(event.occurredAt)) return finish('conflict', 'invalid_quantity_or_date')
+        const conflict = await applyInbound(tx, event.payload, org, author, id, event.physicalActionId)
+        return conflict ? finish('conflict', conflict) : finish('applied')
       }
       if (row.device_id) {
         const permit = deviceProof(event)
@@ -250,26 +300,33 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
         if (!prior || prior.status === 'received' || prior.status === 'waiting_dependency') {
           return finish('waiting_dependency', 'dependency_missing')
         }
-        if (prior.status !== 'applied' || (JSON.parse(prior.original) as Event).payload.baseRevision + 1 !== event.payload.baseRevision) {
+        if (prior.status !== 'applied' || (JSON.parse(prior.original) as DraftEvent).payload.baseRevision + 1 !== event.payload.baseRevision) {
           return finish('conflict', 'version_stale')
         }
       }
 
       const { baseRevision, spec } = event.payload
-      const found = (await tx.query<{ org_id: string; owner_id: string; revision: number; event_id: string }>(
-        'SELECT org_id,owner_id,revision,event_id FROM production_order_drafts WHERE id=$1', [row.draft_id],
+      const found = (await tx.query<{ org_id: string; owner_id: string; revision: number; event_id: string; spec: Spec }>(
+        'SELECT org_id,owner_id,revision,event_id,spec FROM production_order_drafts WHERE id=$1', [row.draft_id],
       )).rows[0]
       if (found && (found.org_id !== org || found.owner_id !== author)) return finish('rejected', 'not_found')
       if ((found?.revision ?? 0) !== baseRevision || (dependency && found?.event_id !== dependency)) {
         return finish('conflict', 'version_stale')
       }
+      // A C1 editor omits this field. Explicit [] is the only way to clear it.
+      const proposedItems = spec.proposedItems?.map(normalizeItem) ?? found?.spec.proposedItems
+      if (proposedItems && (new Set(proposedItems.map(item => item.itemId)).size !== proposedItems.length ||
+          new Set(proposedItems.map(item => item.sku.toLowerCase())).size !== proposedItems.length)) {
+        return finish('conflict', 'item_conflict')
+      }
+      const updatedSpec = proposedItems ? { ...spec, proposedItems } : spec
       const persisted = await tx.query<Draft>(`
         INSERT INTO production_order_drafts (org_id,id,owner_id,revision,spec,updated_at,event_id)
         VALUES ($1,$2,$3,$4,$5,clock_timestamp(),$6)
         ON CONFLICT (id) DO UPDATE SET revision=EXCLUDED.revision,spec=EXCLUDED.spec,
           updated_at=EXCLUDED.updated_at,event_id=EXCLUDED.event_id
           WHERE production_order_drafts.org_id=EXCLUDED.org_id AND production_order_drafts.owner_id=EXCLUDED.owner_id
-        RETURNING ${draftColumns}`, [org, row.draft_id, author, baseRevision + 1, spec, id])
+        RETURNING ${draftColumns}`, [org, row.draft_id, author, baseRevision + 1, updatedSpec, id])
       const draft = persisted.rows[0]
       if (!draft) return finish('rejected', 'not_found')
       if (row.device_id) await linkDevice(tx, org, author, draft, row.device_id)
@@ -359,8 +416,9 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
           return receive(tx, org, event, String(permit.scopeRevision), originals.get(request))
         })
       } else {
-        const accepted = await withAccess(request, 'write', 'chief', async (tx, access) => {
-          if (event.authorId !== access.employee_id || (event.deviceId ?? null) !== access.device_id) return denied()
+        const accepted = await withAccess(request, 'write', 'active', async (tx, access) => {
+          if (!mayWriteEvent(access.role, event) || event.authorId !== access.employee_id ||
+              (event.deviceId ?? null) !== access.device_id) return denied()
           let revision = access.access_revision
           if (access.device_id) {
             const permit = deviceProof(event)
@@ -382,15 +440,22 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
     const delivery = deliveryToken(request)
     if (delivery) {
       const permit = signedValue<Permit>('draft-permit', delivery) ?? badProof()
-      if (!permit.scopes.includes(scope)) return badProof()
+      const kinds: Event['type'][] = []
+      if (permit.scopes.includes(scope)) kinds.push('draft_saved')
+      if (permit.scopes.includes(inboundScope)) kinds.push('inventory_inbound')
+      if (!kinds.length) return badProof()
       return transaction(db, async tx => {
         const current = await tx.query("SELECT 1 FROM devices WHERE org_id=$1 AND id=$2 AND status='approved'",
           [permit.organizationId, permit.deviceId])
         if (!current.rowCount) return notApproved()
-        return receipt(tx, permit.organizationId, permit.authorId, request.params.eventId, permit.deviceId)
+        return receipt(tx, permit.organizationId, permit.authorId, request.params.eventId, permit.deviceId, kinds)
       }, true)
     }
-    return withAccess(request, 'read', 'chief', (tx, access) => receipt(tx, access.org_id, access.employee_id, request.params.eventId))
+    return withAccess(request, 'read', 'active', (tx, access) => {
+      if (access.role !== 'chief' && access.role !== 'warehouse') return denied()
+      return receipt(tx, access.org_id, access.employee_id, request.params.eventId, undefined,
+        [access.role === 'chief' ? 'draft_saved' : 'inventory_inbound'])
+    })
   })
 
   api.post<{ Body: { bootMarker?: string } }>('/auth/offline-permit', {
@@ -405,7 +470,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
           permitId: randomUUID(), organizationId: access.org_id, authorId: access.employee_id, deviceId, environment, instanceId,
           approvalEpoch: Number(access.approval_epoch), scopeRevision: Number(access.access_revision),
           issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + day).toISOString(), bootMarker,
-          scopes: access.role === 'chief' ? ['profile.read', scope] : ['profile.read'],
+          scopes: ['profile.read', ...(access.role === 'chief' ? [scope] : access.role === 'warehouse' ? [inboundScope] : [])],
         }
         return { status: 200, body: { ...permit, signedPermit: signValue('draft-permit', permit) } }
       })
@@ -434,7 +499,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
       const old = (await tx.query<{ original: string }>(`
         SELECT original FROM server_events WHERE org_id=$1 AND author_id=$2 AND event_id=$3 AND device_id IS NULL`,
       [access.org_id, access.employee_id, eventId])).rows[0]
-      const event: Event = {
+      const event: DraftEvent = {
         envelopeVersion: 1, eventId, type: 'draft_saved', authorId: access.employee_id,
         occurredAt: old ? (JSON.parse(old.original) as Event).occurredAt : new Date().toISOString(),
         dependencies: [], files: [], payload: { draftId, ...request.body },
@@ -473,7 +538,8 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
       if (!cursor || snapshot) changes.push({
         kind: 'permission', action: 'upsert', id: access.employee_id,
         data: { profile: await profile(tx, access), scopeRevision: Number(access.access_revision),
-          approvalEpoch: Number(access.approval_epoch), canWriteDrafts: access.role === 'chief' },
+          approvalEpoch: Number(access.approval_epoch), canWriteDrafts: access.role === 'chief',
+          canRecordInbound: access.role === 'warehouse' },
       })
       end = '1'
     } else if (access.role === 'chief') {

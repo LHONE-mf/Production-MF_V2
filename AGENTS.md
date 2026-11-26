@@ -2,7 +2,7 @@
 
 - **Requirements source:** `docs/01_BUSINESS_LOGIC_APPROVED_1-83.md` is the business-level source of truth. Preserve labels `[СОГЛАСОВАНО]`, `[НЕ ДЕТАЛИЗИРОВАНО]`, `[ТЕХНИЧЕСКАЯ РЕКОМЕНДАЦИЯ]`.
 - **Approved decisions:** A1–A8 are fully approved in `docs/05_DECISION_LOG.md`; C0.1–C0.10 are approved in `docs/10_C0_TECHNICAL_DESIGN_DECISIONS.md`. Earlier questions/options in docs/03 and docs/04 are archival and must not override approved contracts.
-- A production task (ПЗ) is the central entity. Plan, actual event, material transfer, receipt, reserve, QA disposition and final release are distinct facts.
+- A production task (ПЗ) is the central production entity. The warehouse, inbound receipts, supplier lots, packages, storage and incoming quality control work with zero production tasks. Plan, actual event, material transfer, receipt, reserve, QA disposition and final release are distinct facts.
 - Android offline-first: never drop local drafts, events, attachments or pending outbox changes on update/retry. No false sync success, phantom stock or duplicate operation on replay.
 - Critical start requires fresh online server approval; later offline completion cannot exceed authorized quantity. QA/quality restrictions never silently bypassed.
 - Preserve original observations; corrections are appended with actor, reason and traceability.
@@ -10,3 +10,7 @@
 - Keep changes small; add targeted tests; no broad abstractions, placeholder buttons or additional features outside approved scope.
 - The user explicitly authorized C1.4 test readiness for C1.1–C1.3, including the isolated TEST startup kit, debug APK Actions artifacts, and acceptance instructions. Branches, commits, targeted checks, and one PR are permitted. Use synthetic data in isolated development and test environments. Do not start C2 or later work, merge into main, deploy server/web, publish an APK release, or touch production data without explicit user authorization.
 - Legacy `LHONE-mf/production_mf` is read-only reference, not the new architecture or source of truth.
+
+## C2.1 work authorized on 2026-11-26
+
+The owner authorized C2.1 development in a branch from current main while C1 physical acceptance remains open. Follow the order in [the delivery plan](docs/25_C0_ACCEPTANCE_AND_DELIVERY.md). This authorizes the scoped code, synthetic tests, commits and review PRs. C1 physical acceptance (M1–M8 and L1–L4), merge, updating Windows Test, release, pilot and Production require their own decisions. Keep existing data, queues, keys, settings and Android network/TLS controls.

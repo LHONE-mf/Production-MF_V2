@@ -14,6 +14,57 @@ security:
 - bearerSession: []
 - webSession: []
 paths:
+  /items:
+    get:
+      operationId: listCatalogItems
+      tags: [stock]
+      description: Подтверждённая номенклатура организации. Начальник и технолог видят все типы, кладовщик и ОТК — сырьё и вспомогательные материалы. Приватные позиции черновиков видны только в самих черновиках.
+      responses:
+        '200':
+          description: Снимок общего каталога для текущей ревизии полномочий.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scopeRevision, asOf, items]
+                properties:
+                  scopeRevision: { type: integer, minimum: 0 }
+                  asOf: { type: string, format: date-time }
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/CatalogItem' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+    post:
+      operationId: createWarehouseCatalogItem
+      tags: [stock]
+      description: Кладовщик с назначенным участком регистрирует сырьё или вспомогательный материал в общей номенклатуре. Запись не создаёт партии, остатка или ПЗ.
+      security:
+      - bearerSession: []
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - $ref: '#/components/schemas/CatalogItem'
+              - properties:
+                  kind: { enum: [raw, material] }
+      responses:
+        '201':
+          description: Позиция создана или возвращена по безопасному повтору.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CatalogItem' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '409': { $ref: '#/components/responses/E409' }
   /environment:
     get:
       operationId: getEnvironment
@@ -1354,6 +1405,78 @@ paths:
         schema:
           type: string
           format: uuid
+  /inventory/snapshot:
+    get:
+      operationId: readIndependentInventorySnapshot
+      tags: [inventory]
+      description: Остатки, места и 200 последних движений. Начальник видит склад организации, кладовщик и ОТК — назначенные участки. Снимок доступен при нуле ПЗ.
+      responses:
+        '200':
+          description: Подтверждённый снимок склада.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scopeRevision, asOf, locations, positions, movements]
+                properties:
+                  scopeRevision: { type: integer, minimum: 0 }
+                  asOf: { type: string, format: date-time }
+                  locations:
+                    type: array
+                    items: { $ref: '#/components/schemas/StorageLocation' }
+                  positions:
+                    type: array
+                    items: { $ref: '#/components/schemas/Position' }
+                  movements:
+                    type: array
+                    items:
+                      type: object
+                      required: [movementId, kind, quantity, supplier, arrivedAt, authorId, eventId, physicalActionId, locationCode, packageCode]
+                      properties:
+                        movementId: { type: string, format: uuid }
+                        kind: { const: inventory_inbound }
+                        quantity: { type: string }
+                        supplier: { type: string }
+                        arrivedAt: { type: string, format: date-time }
+                        authorId: { type: string, format: uuid }
+                        eventId: { type: string, format: uuid }
+                        physicalActionId: { type: string, format: uuid }
+                        locationCode: { type: string }
+                        packageCode: { type: string }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+  /inventory/locations:
+    post:
+      operationId: createWarehouseLocation
+      tags: [inventory]
+      description: Начальник добавляет место хранения на участке своей организации. Для cookie обязателен CSRF-токен.
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: { type: string, format: uuid }
+      - name: X-CSRF-Token
+        in: header
+        schema: { type: string, minLength: 1 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workshopId, code]
+              properties:
+                workshopId: { type: string, format: uuid }
+                code: { type: string, minLength: 1, maxLength: 120 }
+      responses:
+        '201':
+          description: Зарегистрировано место хранения.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StorageLocation' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
   /inventory/lots/{lotId}/genealogy:
     get:
       operationId: lotGenealogy
@@ -3526,6 +3649,16 @@ components:
       - status
       - priority
       - plannedResult
+    CatalogItem:
+      type: object
+      additionalProperties: false
+      required: [itemId, sku, name, kind, unit]
+      properties:
+        itemId: { type: string, format: uuid }
+        sku: { type: string, minLength: 1, maxLength: 80 }
+        name: { type: string, minLength: 1, maxLength: 160 }
+        kind: { type: string, enum: [raw, material, intermediate, finished] }
+        unit: { type: string, minLength: 1, maxLength: 32 }
     DraftSpec:
       type: object
       properties:
@@ -3535,6 +3668,11 @@ components:
         description:
           type: string
           maxLength: 4000
+        proposedItems:
+          type: array
+          maxItems: 16
+          items: { $ref: '#/components/schemas/CatalogItem' }
+          description: Приватные позиции черновика. Клиент предлагает редактируемый артикул по UUID позиции. Отсутствующее поле сохраняет позиции предыдущей ревизии, пустой массив явно удаляет их из новой ревизии.
         projectParameters:
           type: object
           additionalProperties: false
@@ -4057,6 +4195,13 @@ components:
         требует ссылки на предыдущее решение и подтверждённой повторной проверки. final_release принадлежит ОТК и требует
         положительного протокола. Решение о браке оставляет физический остаток. Отдельное утверждение writeoff проводит
         уменьшение в той же транзакции.
+    StorageLocation:
+      type: object
+      required: [locationId, workshopId, code]
+      properties:
+        locationId: { type: string, format: uuid }
+        workshopId: { type: string, format: uuid }
+        code: { type: string, minLength: 1, maxLength: 120 }
     InventoryInbound:
       type: object
       properties:
@@ -4100,6 +4245,8 @@ components:
           format: date-time
         packaging:
           type: array
+          minItems: 1
+          maxItems: 40
           items:
             type: object
             properties:
@@ -4509,6 +4656,8 @@ components:
           properties:
             payload:
               $ref: '#/components/schemas/InventoryInbound'
+            dependencies: { maxItems: 0 }
+            files: { maxItems: 0 }
           required:
           - physicalActionId
       - if:

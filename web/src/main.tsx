@@ -14,7 +14,24 @@ type Employee = { employeeId: string; name: string; role: Role; workshopIds: str
 type Device = { deviceId: string; status: keyof typeof deviceLabels; approvalEpoch: number }
 type Workshop = { workshopId: string; code: string }
 type Session = { status: 'active' | 'password_change_required'; csrfToken: string }
-type DraftSpec = { title: string; description: string; projectParameters?: { version: 1; projectCode?: string; notes?: string } }
+const itemKinds = { raw: 'Сырьё', material: 'Вспомогательный материал', intermediate: 'Полуфабрикат', finished: 'Готовое изделие' }
+type CatalogItem = { itemId: string; sku: string; name: string; kind: keyof typeof itemKinds; unit: string }
+type Inventory = {
+  asOf: string;
+  locations: { locationId: string; code: string; workshopId: string }[];
+  positions: {
+    positionId: string; name: string; sku: string; lotNumber: string; packageCode: string; locationCode: string;
+    physicalQuantity: string; reservedQuantity: string; availableQuantity: string; unit: string;
+    qualityState: 'unknown' | 'eligible' | 'restricted';
+  }[];
+  movements: {
+    movementId: string; packageCode: string; locationCode: string; supplier: string; quantity: string; arrivedAt: string;
+  }[];
+}
+type DraftSpec = {
+  title: string; description: string; proposedItems?: CatalogItem[];
+  projectParameters?: { version: 1; projectCode?: string; notes?: string };
+}
 type Draft = { draftId: string; revision: number; spec: DraftSpec }
 type Environment = { environment: 'test' | 'production' }
 
@@ -49,7 +66,9 @@ function App() {
   const [employees, setEmployees] = useState<Employee[]>([])
   const [workshops, setWorkshops] = useState<Workshop[]>([])
   const [devices, setDevices] = useState<Device[]>([])
-  const [tab, setTab] = useState<'employees' | 'devices' | 'drafts'>('employees')
+  const [catalog, setCatalog] = useState<CatalogItem[]>()
+  const [inventory, setInventory] = useState<Inventory>()
+  const [tab, setTab] = useState<'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory'>('employees')
   const [edit, setEdit] = useState<string>()
   const [reset, setReset] = useState<string>()
   const [decide, setDecide] = useState<{ deviceId: string; status: 'approved' | 'revoked' }>()
@@ -62,6 +81,8 @@ function App() {
     setEmployees([])
     setWorkshops([])
     setDevices([])
+    setCatalog(undefined)
+    setInventory(undefined)
     setEdit(undefined)
     setReset(undefined)
     setDecide(undefined)
@@ -90,6 +111,14 @@ function App() {
     setEmployees(nextEmployees)
     setWorkshops(nextWorkshops)
     setDevices(nextDevices)
+  }
+
+  async function loadCatalog() {
+    setCatalog((await request<{ items: CatalogItem[] }>('/items')).items)
+  }
+
+  async function loadInventory() {
+    setInventory(await request<Inventory>('/inventory/snapshot'))
   }
 
   useEffect(() => { void loadSession().catch(handleError) }, [])
@@ -177,10 +206,64 @@ function App() {
             <button className={tab === 'employees' ? 'selected' : 'secondary'} aria-pressed={tab === 'employees'} onClick={() => setTab('employees')}>Сотрудники</button>
             <button className={tab === 'devices' ? 'selected' : 'secondary'} aria-pressed={tab === 'devices'} onClick={() => setTab('devices')}>Устройства</button>
             <button className={tab === 'drafts' ? 'selected' : 'secondary'} aria-pressed={tab === 'drafts'} onClick={() => setTab('drafts')}>Личные черновики ПЗ</button>
+            <button className={tab === 'catalog' ? 'selected' : 'secondary'} aria-pressed={tab === 'catalog'} onClick={() => {
+              setTab('catalog')
+              void run(loadCatalog)
+            }} disabled={busy}>Номенклатура</button>
+            <button className={tab === 'inventory' ? 'selected' : 'secondary'} aria-pressed={tab === 'inventory'} onClick={() => {
+              setTab('inventory')
+              void run(loadInventory)
+            }} disabled={busy}>Склад</button>
           </nav>
-          {tab !== 'drafts' && <button className="secondary" onClick={() => void run(refresh)} disabled={busy}>Обновить</button>}
+          {tab !== 'drafts' && <button className="secondary" onClick={() => void run(
+            tab === 'catalog' ? loadCatalog : tab === 'inventory' ? loadInventory : refresh,
+          )} disabled={busy}>Обновить</button>}
         </div>
         {tab === 'drafts' && <PersonalDraft csrf={session.csrfToken} busy={busy} submit={submit} />}
+        {tab === 'catalog' && <Card title="Номенклатура">
+          {catalog?.length === 0 && <p className="muted">В общей номенклатуре пока нет позиций.</p>}
+          {catalog && <ul className="records">{catalog.map(item => <li key={item.itemId}>
+            <strong>{item.name}</strong>
+            <p className="muted">{item.sku} · {itemKinds[item.kind]} · {item.unit}</p>
+          </li>)}</ul>}
+        </Card>}
+        {tab === 'inventory' && inventory && <>
+          <Card title="Остатки по упаковкам">
+            <p className="muted">Снимок на {new Date(inventory.asOf).toLocaleString('ru-RU')}</p>
+            {inventory.positions.length === 0 && <p>Подтверждённых остатков пока нет.</p>}
+            <ul className="records">{inventory.positions.map(row => <li key={row.positionId}>
+              <strong>{row.name} · {row.sku}</strong>
+              <p className="muted">{row.lotNumber} · {row.packageCode} · {row.locationCode}</p>
+              <p>Физически {row.physicalQuantity} · Зарезервировано {row.reservedQuantity} · Доступно {row.availableQuantity} {row.unit}</p>
+              {row.qualityState === 'unknown' && <span className="badge warning">Ожидает входного ОТК</span>}
+              {row.qualityState === 'restricted' && <span className="badge warning">Выдача заблокирована</span>}
+            </li>)}</ul>
+          </Card>
+          <Card title="Места хранения">
+            <ul className="records">{inventory.locations.map(location => <li key={location.locationId}>
+              {location.code} · {workshopLabel(location.workshopId)}
+            </li>)}</ul>
+            <form onSubmit={submit(async (data, form) => {
+              await request('/inventory/locations', { method: 'POST', csrf: session.csrfToken, idempotent: true,
+                body: { workshopId: data.get('workshopId'), code: data.get('code') } })
+              form.reset()
+              await loadInventory()
+            }, 'Место хранения создано')}>
+              <label>Участок<select name="workshopId" required>
+                {workshops.map(workshop => <option key={workshop.workshopId} value={workshop.workshopId}>{workshop.code}</option>)}
+              </select></label>
+              <label>Место хранения<input name="code" required maxLength={120} /></label>
+              <button disabled={busy || workshops.length === 0}>Добавить место хранения</button>
+            </form>
+          </Card>
+          <Card title="Последние движения">
+            {inventory.movements.length === 0 && <p>Подтверждённых движений пока нет.</p>}
+            <ul className="records">{inventory.movements.map(row => <li key={row.movementId}>
+              <strong>Поступление · {row.packageCode} · {row.quantity}</strong>
+              <p className="muted">{new Date(row.arrivedAt).toLocaleString('ru-RU')} · {row.supplier} · {row.locationCode}</p>
+            </li>)}</ul>
+          </Card>
+        </>}
         {tab === 'employees' && <div className="employee-layout">
           <Card title="Сотрудники">
             {employees.length === 0 && <p className="muted">Список пока пуст.</p>}
@@ -282,23 +365,33 @@ function PersonalDraft({ csrf, busy, submit }: {
   submit: (action: (data: FormData, form: HTMLFormElement) => Promise<unknown>, success?: string) => (event: FormEvent<HTMLFormElement>) => void
 }) {
   const [draft, setDraft] = useState<Draft>()
+  const [proposed, setProposed] = useState<CatalogItem[]>()
   const pending = useRef<{ fingerprint: string; key: string }>(undefined)
   const route = (id: string) => '/production-orders/drafts/' + encodeURIComponent(id)
+  function useDraft(next: Draft) {
+    setDraft(next)
+    setProposed(next.spec.proposedItems)
+  }
+  function editItem(item: CatalogItem) {
+    setProposed(items => items?.map(current => current.itemId === item.itemId ? item : current))
+  }
   return <Card title="Личные черновики ПЗ">
     <form onSubmit={submit(async data => {
       const id = String(data.get('draftId')).trim().toLowerCase()
-      setDraft(await request<Draft>(route(id)))
+      useDraft(await request<Draft>(route(id)))
       pending.current = undefined
     })}>
       <label>UUID черновика<input name="draftId" required spellCheck={false} autoCapitalize="none" /></label>
       <button disabled={busy}>Открыть</button>
     </form>
     {draft && <form key={draft.draftId + ':' + draft.revision} className="inline-form" onSubmit={submit(async data => {
-      const spec = { ...draft.spec, title: String(data.get('title')), description: String(data.get('description')) }
+      const spec = { ...draft.spec, title: String(data.get('title')), description: String(data.get('description')),
+        proposedItems: proposed?.map(item => ({ ...item, sku: item.sku.trim(), name: item.name.trim(), unit: item.unit.trim() })),
+      }
       const body = { baseRevision: draft.revision, spec }
       const fingerprint = JSON.stringify(body)
       if (pending.current?.fingerprint !== fingerprint) pending.current = { fingerprint, key: crypto.randomUUID() }
-      setDraft(await request<Draft>(route(draft.draftId), {
+      useDraft(await request<Draft>(route(draft.draftId), {
         method: 'PUT', body, csrf, idempotencyKey: pending.current.key,
       }))
       pending.current = undefined
@@ -306,6 +399,20 @@ function PersonalDraft({ csrf, busy, submit }: {
       <p className="muted">Ревизия {draft.revision}</p>
       <label>Название<input name="title" maxLength={160} defaultValue={draft.spec.title} /></label>
       <label>Описание<textarea name="description" maxLength={4000} defaultValue={draft.spec.description} /></label>
+      {proposed?.map(item => <fieldset key={item.itemId} disabled={busy}>
+        <legend>Приватная позиция</legend>
+        <label>Артикул<input required maxLength={80} value={item.sku} onChange={event => editItem({ ...item, sku: event.target.value })} /></label>
+        <label>Наименование<input required maxLength={160} value={item.name} onChange={event => editItem({ ...item, name: event.target.value })} /></label>
+        <label>Тип<select value={item.kind} onChange={event => editItem({ ...item, kind: event.target.value as CatalogItem['kind'] })}>
+          {Object.entries(itemKinds).map(([kind, label]) => <option value={kind} key={kind}>{label}</option>)}
+        </select></label>
+        <label>Единица учёта<input required maxLength={32} value={item.unit} onChange={event => editItem({ ...item, unit: event.target.value })} /></label>
+        <button type="button" className="secondary" onClick={() => setProposed(proposed.filter(entry => entry.itemId !== item.itemId))}>Убрать позицию</button>
+      </fieldset>)}
+      {(proposed?.length ?? 0) < 16 && <button type="button" className="secondary" disabled={busy} onClick={() => {
+        const itemId = crypto.randomUUID()
+        setProposed([...(proposed ?? []), { itemId, sku: 'PZ-' + itemId, name: '', unit: '', kind: 'finished' }])
+      }}>Добавить приватную позицию</button>}
       <button disabled={busy}>Сохранить</button>
     </form>}
   </Card>

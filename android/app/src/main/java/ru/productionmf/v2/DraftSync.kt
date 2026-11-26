@@ -40,9 +40,13 @@ internal class OfflinePermit private constructor(
     val canWrite = claims.getJSONArray("scopes").let { scopes ->
         (0 until scopes.length()).any { scopes.getString(it) == "drafts.write" }
     }
+    val canInbound = claims.getJSONArray("scopes").let { scopes ->
+        (0 until scopes.length()).any { scopes.getString(it) == "inventory.inbound" }
+    }
+    val canQueue get() = canWrite || canInbound
 
     fun matches(access: CriticalAccess) = author == access.author && scopeRevision == access.scopeRevision &&
-        approvalEpoch == access.approvalEpoch && canWrite == access.canWrite
+        approvalEpoch == access.approvalEpoch && canWrite == access.canWrite && canInbound == access.canInbound
 
     fun time(now: PermitClock) = if (invalidated) null else permitElapsed(anchor, now, duration)
 
@@ -76,6 +80,7 @@ internal class OfflinePermit private constructor(
 
 internal data class CriticalAccess(
     val author: String, val profile: JSONObject, val scopeRevision: Long, val approvalEpoch: Long, val canWrite: Boolean,
+    val canInbound: Boolean,
 ) {
     companion object {
         fun from(change: JSONObject): CriticalAccess {
@@ -87,7 +92,10 @@ internal data class CriticalAccess(
                 change.get("action") == "upsert" && data.whole("scopeRevision") >= 0 && data.whole("approvalEpoch") >= 0 &&
                 data.get("canWriteDrafts") == (employee.get("role") == "chief"))
             profileView(profile)
-            return CriticalAccess(author, profile, data.whole("scopeRevision"), data.whole("approvalEpoch"), data.get("canWriteDrafts") as Boolean)
+            val inbound = data.optBoolean("canRecordInbound")
+            require(!inbound || employee.get("role") == "warehouse")
+            return CriticalAccess(author, profile, data.whole("scopeRevision"), data.whole("approvalEpoch"),
+                data.get("canWriteDrafts") as Boolean, inbound)
         }
     }
 }
@@ -146,13 +154,28 @@ internal class DraftSync(
     private suspend fun pull(stream: String, cursor: String?) = SyncPackage(api.request(settings.origin,
         "/sync/$stream" + (cursor?.let { "?cursor=$it" } ?: ""), token = sessionToken), stream)
 
+    private suspend fun ProfileDao.saveAccess(access: CriticalAccess) {
+        val confirmed = JSONObject(access.profile.toString()).put("scopeRevision", access.scopeRevision)
+            .put("approvalEpoch", access.approvalEpoch)
+        get(access.author)?.let {
+            val old = JSONObject(it.confirmedJson)
+            if (old.optLong("scopeRevision", -1) == access.scopeRevision &&
+                old.optLong("approvalEpoch", -1) == access.approvalEpoch) {
+                for (view in listOf("catalog", "inventory")) {
+                    old.optJSONObject(view)?.let { confirmed.put(view, it) }
+                }
+            }
+        }
+        save(LocalProfile(access.author, confirmed.toString()))
+    }
+
     suspend fun critical(known: OfflinePermit?): Pair<CriticalAccess, String> {
         val pkg = pull("critical", null)
         val access = checkNotNull(pkg.access())
         require(known == null || known.author == access.author)
         store(access.author).use { db ->
             db.withTransaction {
-                db.profiles().save(LocalProfile(access.author, access.profile.toString()))
+                db.profiles().saveAccess(access)
                 db.drafts().cursor(LocalCursor("critical", pkg.cursor))
             }
         }
@@ -191,14 +214,13 @@ internal class DraftSync(
                 val regular = SyncPackage(snapshot.getJSONObject("regular"), "regular")
                 val access = checkNotNull(critical.access())
                 require(access.author == permit.author && !regular.more && critical.asOf == regular.asOf)
-                if (critical.cursor != criticalCursor || access.scopeRevision != permit.scopeRevision ||
-                    access.approvalEpoch != permit.approvalEpoch || access.canWrite != permit.canWrite) {
+                if (critical.cursor != criticalCursor || !permit.matches(access)) {
                     throw ApiRejected(409, "snapshot_required", "Права изменились. Повторите синхронизацию.")
                 }
                 val rows = regular.drafts(store.employeeId)
                 require(rows.map { it.id }.distinct().size == rows.size)
                 store.use { db -> db.withTransaction {
-                    db.profiles().save(LocalProfile(access.author, access.profile.toString()))
+                    db.profiles().saveAccess(access)
                     db.drafts().cursor(LocalCursor("critical", critical.cursor))
                     db.drafts().clearConfirmed()
                     for (draft in rows) db.drafts().saveConfirmed(draft)
@@ -220,6 +242,37 @@ internal class DraftSync(
         val draft = confirmedDraft(result, store.employeeId)
         require(draft.id == id)
         store.commitRegular(null, listOf(draft))
+    }
+
+    suspend fun refreshCatalog(store: ProfileStore, permit: OfflinePermit) =
+        refreshView(store, permit, "catalog", "/items") { CatalogSnapshot.from(it) }
+
+    suspend fun refreshInventory(store: ProfileStore, permit: OfflinePermit) =
+        refreshView(store, permit, "inventory", "/inventory/snapshot") { InventorySnapshot.from(it) }
+
+    private suspend fun refreshView(store: ProfileStore, permit: OfflinePermit, key: String, path: String, validate: (JSONObject) -> Unit) {
+        val view = try {
+            api.request(settings.origin, path, token = sessionToken)
+        } catch (error: ApiRejected) {
+            if (error.status != 404) throw error
+            null // Older servers have no endpoint for this view.
+        }
+        if (view != null) {
+            if (view.whole("scopeRevision") != permit.scopeRevision) {
+                throw ApiRejected(409, "snapshot_required", "Права изменились. Повторите синхронизацию.")
+            }
+            validate(view)
+        }
+        store.use { db -> db.withTransaction {
+            val dao = db.profiles()
+            val row = dao.get(store.employeeId) ?: return@withTransaction
+            val profile = JSONObject(row.confirmedJson)
+            if (profile.optLong("scopeRevision", -1) == permit.scopeRevision &&
+                profile.optLong("approvalEpoch", -1) == permit.approvalEpoch) {
+                if (view == null) profile.remove(key) else profile.put(key, view)
+                dao.save(row.copy(confirmedJson = profile.toString()))
+            }
+        } }
     }
 }
 
