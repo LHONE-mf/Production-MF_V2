@@ -15,6 +15,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -99,6 +100,30 @@ class ServerFlowTest {
             assertEquals(draft.version.spec.title, server.getJSONObject("spec").getString("title"))
             assertEquals(proposed, CatalogItem.from(server.getJSONObject("spec").getJSONArray("proposedItems").getJSONObject(0)))
             assertEquals(0, office.request("/items").getJSONArray("items").length())
+
+            awaitState { it.techCards != null }
+            act { openTechCards() }
+            awaitState { it.page == Page.TechCards }
+            val cardId = UUID.randomUUID().toString()
+            val requirements = JSONObject()
+                .put("applicability", JSONObject().put("product", "Синтетический объект")
+                    .put("format", "Условный").put("resultKind", "intermediate"))
+                .put("operations", JSONArray(listOf(JSONObject().put("stage", "Учёт результата")
+                    .put("critical", true).put("requirements", "Фиксировать пробное значение"))))
+            act { writeTechCard(techCardsPath, JSONObject().put("cardId", cardId).put("code", "ANDROID-CI-CARD")
+                .put("reason", "Проверка Android").put("requirements", requirements), UUID.randomUUID().toString()) {} }
+            val version = checkNotNull(awaitState { it.techCards?.cards?.size == 1 }.techCards).cards.single()
+                .getString("headVersionId")
+            val decisionPath = "$techCardsPath/$cardId/versions/$version/decision"
+            act { writeTechCard(decisionPath, JSONObject().put("action", "publish").put("reason", "Проверка утверждения"),
+                UUID.randomUUID().toString()) {} }
+            awaitState { it.techCards?.cards?.singleOrNull()?.optString("defaultPublishedVersionId") == version }
+            act { writeTechCard(decisionPath, JSONObject().put("action", "withdraw").put("severity", "critical")
+                .put("reason", "Проверка отзыва"), UUID.randomUUID().toString()) {} }
+            val withdrawn = awaitState {
+                it.techCards?.cards?.singleOrNull()?.getJSONArray("versions")?.getJSONObject(0)?.getString("status") == "withdrawn"
+            }
+            assertTrue(checkNotNull(withdrawn.techCards).cards.single().isNull("defaultPublishedVersionId"))
         } finally {
             withContext(Dispatchers.Main) { store.clear() }
             switchWifi(true)

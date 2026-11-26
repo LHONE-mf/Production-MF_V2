@@ -153,7 +153,9 @@ internal class DraftSync(
             val old = JSONObject(it.confirmedJson)
             if (old.optLong("scopeRevision", -1) == access.scopeRevision &&
                 old.optLong("approvalEpoch", -1) == access.approvalEpoch) {
-                old.optJSONObject("catalog")?.let { catalog -> confirmed.put("catalog", catalog) }
+                for (view in listOf("catalog", "cards")) {
+                    old.optJSONObject(view)?.let { confirmed.put(view, it) }
+                }
             }
         }
         save(LocalProfile(access.author, confirmed.toString()))
@@ -235,18 +237,24 @@ internal class DraftSync(
         store.commitRegular(null, listOf(draft))
     }
 
-    suspend fun refreshCatalog(store: ProfileStore, permit: OfflinePermit) {
-        val catalog = try {
-            api.request(settings.origin, "/items", token = sessionToken)
+    suspend fun refreshCatalog(store: ProfileStore, permit: OfflinePermit) =
+        refreshView(store, permit, "catalog", "/items") { CatalogSnapshot.from(it) }
+
+    suspend fun refreshCards(store: ProfileStore, permit: OfflinePermit) =
+        refreshView(store, permit, "cards", techCardsPath) { TechCardsSnapshot.from(it) }
+
+    private suspend fun refreshView(store: ProfileStore, permit: OfflinePermit, key: String, path: String, validate: (JSONObject) -> Unit) {
+        val view = try {
+            api.request(settings.origin, path, token = sessionToken)
         } catch (error: ApiRejected) {
             if (error.status != 404) throw error
-            null // Older servers have no catalog endpoint.
+            null // Older servers have no endpoint for this view.
         }
-        if (catalog != null) {
-            if (catalog.whole("scopeRevision") != permit.scopeRevision) {
+        if (view != null) {
+            if (view.whole("scopeRevision") != permit.scopeRevision) {
                 throw ApiRejected(409, "snapshot_required", "Права изменились. Повторите синхронизацию.")
             }
-            CatalogSnapshot.from(catalog)
+            validate(view)
         }
         store.use { db -> db.withTransaction {
             val dao = db.profiles()
@@ -254,7 +262,7 @@ internal class DraftSync(
             val profile = JSONObject(row.confirmedJson)
             if (profile.optLong("scopeRevision", -1) == permit.scopeRevision &&
                 profile.optLong("approvalEpoch", -1) == permit.approvalEpoch) {
-                if (catalog == null) profile.remove("catalog") else profile.put("catalog", catalog)
+                if (view == null) profile.remove(key) else profile.put(key, view)
                 dao.save(row.copy(confirmedJson = profile.toString()))
             }
         } }

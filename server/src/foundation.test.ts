@@ -29,7 +29,7 @@ test('C1 and C2.1 catalog using a fresh synthetic PostgreSQL database and the re
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 4)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 5)
   assert.equal((await owner.query("SELECT to_regclass('production_orders')")).rows[0].to_regclass, null)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -656,5 +656,57 @@ test('C1 and C2.1 catalog using a fresh synthetic PostgreSQL database and the re
     assert.deepEqual(expect(await request('GET', draftPath, undefined, session), 200), saved)
     const cleared = expect(await request('PUT', draftPath, { baseRevision: 1, spec: { ...spec, proposedItems: [] } }, header(session)), 200)
     assert.deepEqual(cleared.spec.proposedItems, [])
+  })
+
+  await t.test('immutable tech card versions, concurrent proposals, approval and withdrawal', async () => {
+    const remote = '192.0.2.7'
+    const session = webSession(await browserLogin(organizationId, 'chief', 'Chief-Locally-Set', browserOrigin, remote))
+    const loginRole = async (role: string) => bearer(expect(await androidRequest(await challenge(deviceId, remote),
+      'Synthetic-Role-' + role + '-Changed', 'test-' + role, deviceKey, organizationId, deviceId, remote), 200).sessionToken)
+    const tech = await loginRole('technologist')
+    const warehouse = await loginRole('warehouse')
+    const foreign = webSession(await browserLogin(otherOrg, 'chief', otherPassword, browserOrigin, remote))
+    const cardId = randomUUID()
+    const root = '/production-orders/tech-cards'
+    const versions = `${root}/${cardId}/versions`
+    const requirements = { applicability: { product: 'Синтетический учебный объект', format: 'Условный', resultKind: 'intermediate' },
+      operations: [{ stage: 'Учёт результата', critical: true, requirements: 'Фиксировать условный показатель' }] }
+    const create = { cardId, code: 'TEST-CARD', reason: 'Инициация', requirements }
+    expect(await request('POST', root, create, header(warehouse)), 403)
+    expect(await request('GET', root, undefined, warehouse), 403)
+    const createKey = header(tech)
+    const draft = expect(await request('POST', root, create, createKey), 201)
+    assert.deepEqual(expect(await request('POST', root, create, createKey), 201), draft)
+    assert.deepEqual(expect(await request('GET', root, undefined, foreign), 200).cards, [])
+    const decision = (id: string, action: string, context: Record<string, string>, severity?: string) =>
+      request('POST', `${versions}/${id}/decision`, { action, reason: 'Синтетическое решение', severity }, header(context))
+    expect(await decision(draft.versionId, 'publish', foreign), 404)
+    expect(await decision(draft.versionId, 'publish', session), 204)
+    assert.equal(expect(await request('GET', root, undefined, tech), 200).cards[0].defaultPublishedVersionId, draft.versionId)
+    const [left, right] = await Promise.all([
+      request('POST', versions, { baseVersionId: draft.versionId, reason: 'Левая правка', requirements }, header(tech)),
+      request('POST', versions, { baseVersionId: draft.versionId, reason: 'Правая правка',
+        requirements: { ...requirements, operations: [{ stage: 'Явная правка', critical: false, requirements: 'Новое требование' }] } }, header(session)),
+    ])
+    const applied = expect(left.statusCode === 200 ? left : right, 200)
+    const proposed = expect(left.statusCode === 409 ? left : right, 409, 'version_stale')
+    assert.equal(proposed.currentVersionId, applied.versionId)
+    expect(await decision(proposed.versionId, 'publish', session), 409)
+    expect(await decision(applied.versionId, 'publish', tech), 204)
+    assert.equal(expect(await request('GET', root, undefined, tech), 200).cards[0].defaultPublishedVersionId, applied.versionId)
+    expect(await decision(applied.versionId, 'withdraw', session), 400)
+    expect(await decision(applied.versionId, 'withdraw', session, 'critical'), 204)
+    const [card] = expect(await request('GET', root, undefined, tech), 200).cards
+    assert.equal(card.defaultPublishedVersionId, draft.versionId)
+    assert.equal(card.headVersionId, applied.versionId)
+    assert.deepEqual(card.versions.map((version: { status: string }) => version.status), ['proposal', 'withdrawn', 'published'])
+    assert.deepEqual(card.versions[2].requirements, requirements)
+    assert.equal(card.versions[1].decisions.find((entry: { status: string }) => entry.status === 'withdrawn').severity, 'critical')
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM tech_card_versions')).rows[0].count, 3)
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM tech_card_version_decisions')).rows[0].count, 3)
+    await assert.rejects(db.query("UPDATE tech_card_versions SET reason='Перезаписано'"), { code: '42501' })
+    await assert.rejects(db.query('DELETE FROM tech_card_version_decisions'), { code: '42501' })
+    const badMaterial = { ...requirements, materials: [{ itemId: randomUUID(), quantityPerBatch: '2' }] }
+    expect(await request('POST', versions, { baseVersionId: applied.versionId, reason: 'Чужой материал', requirements: badMaterial }, header(tech)), 400)
   })
 })

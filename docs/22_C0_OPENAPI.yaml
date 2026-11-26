@@ -1115,8 +1115,7 @@ paths:
                   type: string
                   minLength: 1
                 requirements:
-                  type: object
-                  properties: {}
+                  $ref: '#/components/schemas/TechCardRequirements'
               required:
               - reason
               - requirements
@@ -2526,6 +2525,41 @@ paths:
               - deviceSignature
       security: []
   /production-orders/tech-cards:
+    get:
+      operationId: listTechCards
+      tags: [production-orders]
+      description: Начальник и технолог видят историю техкарт организации. Версия по умолчанию для нового ПЗ — последняя утверждённая неотозванная версия.
+      responses:
+        '200':
+          description: Снимок версий и решений.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scopeRevision, asOf, cards]
+                properties:
+                  scopeRevision: { type: integer, minimum: 0 }
+                  asOf: { type: string, format: date-time }
+                  cards:
+                    type: array
+                    items:
+                      type: object
+                      required: [cardId, code, headVersionId, defaultPublishedVersionId, versions]
+                      properties:
+                        cardId: { type: string, format: uuid }
+                        code: { type: string }
+                        headVersionId: { type: string, format: uuid }
+                        defaultPublishedVersionId: { type: [string, 'null'], format: uuid }
+                        versions:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              versionId: { type: string, format: uuid }
+                              version: { type: integer, minimum: 1 }
+                              status: { enum: [draft, proposal, published, withdrawn] }
+                              requirements: { $ref: '#/components/schemas/TechCardRequirements' }
+        '403': { $ref: '#/components/responses/E403' }
     post:
       operationId: createTechCard
       tags:
@@ -2587,8 +2621,7 @@ paths:
                   type: string
                   minLength: 1
                 requirements:
-                  type: object
-                  properties: {}
+                  $ref: '#/components/schemas/TechCardRequirements'
                 reason:
                   type: string
                   minLength: 1
@@ -3577,6 +3610,43 @@ components:
       - status
       - priority
       - plannedResult
+    TechCardRequirements:
+      type: object
+      additionalProperties: false
+      properties:
+        applicability:
+          type: object
+          additionalProperties: false
+          required: [product, format, resultKind]
+          properties:
+            product: { type: string, minLength: 1, maxLength: 160 }
+            format: { type: string, minLength: 1, maxLength: 80 }
+            resultKind: { enum: [intermediate, finished] }
+            itemId: { type: string, format: uuid }
+        operations:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            additionalProperties: false
+            required: [stage, critical, requirements]
+            properties:
+              stage: { type: string, minLength: 1, maxLength: 80 }
+              critical: { type: boolean }
+              requirements: { type: string, minLength: 1, maxLength: 2500 }
+        materials:
+          type: array
+          maxItems: 30
+          items:
+            type: object
+            additionalProperties: false
+            required: [itemId, quantityPerBatch]
+            properties:
+              itemId: { type: string, format: uuid }
+              quantityPerBatch:
+                type: string
+                maxLength: 36
+                pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
     CatalogItem:
       type: object
       additionalProperties: false
