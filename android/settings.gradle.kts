@@ -7,7 +7,8 @@ pluginManagement {
                 includeGroup("com.google.testing.platform")
             }
         }
-        mavenCentral()
+        // Use Maven Central's repo1 endpoint because the default endpoint rate-limited CI runners.
+        mavenCentral { url = uri("https://repo1.maven.org/maven2/") }
         gradlePluginPortal()
     }
 }
@@ -15,7 +16,7 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
-        mavenCentral()
+        mavenCentral { url = uri("https://repo1.maven.org/maven2/") }
     }
 }
 rootProject.name = "ProductionMFV2"
