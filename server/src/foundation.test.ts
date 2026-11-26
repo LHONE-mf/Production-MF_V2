@@ -4,7 +4,8 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import { buildApp } from './app.js'
-import { signedDraftFields } from './drafts.js'
+import { signedDraftFields, signedEventFields } from './drafts.js'
+import type { Event } from './drafts.js'
 import { manifestHash } from './private-backups.js'
 import { bootstrap, connect, hashPassword, hashSecret, migrate, required, roles } from './db.js'
 
@@ -29,7 +30,7 @@ test('C1 and C2.1 catalog using a fresh synthetic PostgreSQL database and the re
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 4)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 5)
   assert.equal((await owner.query("SELECT to_regclass('production_orders')")).rows[0].to_regclass, null)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -578,7 +579,7 @@ test('C1 and C2.1 catalog using a fresh synthetic PostgreSQL database and the re
     }
   })
 
-  await t.test('all roles on a shared device, workshop changes and rejected enrollment', async () => {
+  await t.test('all roles on a shared device, workshop changes and rejected enrollment', async rolesTest => {
     const session = webSession(await browserLogin(organizationId, 'chief', 'Chief-Locally-Set', browserOrigin, '192.0.2.4'))
     const replacementWorkshop = expect(await request('GET', '/workshops', undefined, session), 200)
       .find((row: { workshopId: string }) => row.workshopId !== workshopId).workshopId
@@ -629,6 +630,96 @@ test('C1 and C2.1 catalog using a fresh synthetic PostgreSQL database and the re
         assert.deepEqual(stored, [{ org_id: organizationId, id: item.itemId, sku: published.sku, created_by: initial.employeeId }])
         assert.equal((await owner.query("SELECT count(*)::int AS count FROM security_audit WHERE action='warehouse_item_created'")).rows[0].count, 1)
         await assert.rejects(db.query('UPDATE items SET unit=\'кг\''), { code: '42501' })
+        await rolesTest.test('independent inbound receipts, physical actions, stock and site scope', async () => {
+          const addLocation = (workshopId: string, code: string) =>
+            request('POST', '/inventory/locations', { workshopId, code }, header(session))
+          const store = expect(await addLocation(workshopId, 'Синтетический склад'), 201).locationId
+          const outside = expect(await addLocation(replacementWorkshop, 'Другой участок'), 201).locationId
+          expect(await addLocation(otherWorkshop, 'Чужой участок'), 404)
+          expect(await request('POST', '/inventory/locations', { workshopId, code: 'Несогласованное место' }, header(mobile)), 403)
+          assert.deepEqual(expect(await request('GET', '/inventory/snapshot', undefined, mobile), 200).locations.map(
+            (location: { locationId: string }) => location.locationId), [store])
+
+          const permit = expect(await request('POST', '/auth/offline-permit', { bootMarker: '42' }, header(mobile)), 200)
+          assert.equal(permit.scopes.includes('inventory.inbound'), true)
+          const date = new Date(Date.parse(permit.issuedAt) - 60000).toISOString()
+          const unit = (code: string, quantity: string) => ({ handlingUnitId: randomUUID(), code, kind: 'Пакет', quantity })
+          const newReceipt = () => ({ positionId: randomUUID(), lotId: randomUUID(), itemId: item.itemId,
+            inputCheckRequired: true, lotNumber: 'Партия A', manufacturer: 'Синтетический производитель',
+            supplier: 'Синтетический поставщик', arrivedAt: date, locationId: store,
+            quantity: '2.5', packaging: [unit('A1', '1'), unit('A2', '1.5')] })
+          const signed = (payload: Extract<Event, { type: 'inventory_inbound' }>['payload'], actionId: string = randomUUID()) => {
+            const event: Event = { envelopeVersion: 1, eventId: randomUUID(), type: 'inventory_inbound',
+              authorId: initial.employeeId, deviceId, occurredAt: permit.issuedAt, files: [], dependencies: [],
+              physicalActionId: actionId, offlineProof: { signedPermit: permit.signedPermit, anchorId: permit.permitId,
+                bootMarker: '42', elapsedMillis: 0 }, payload }
+            return { ...event, deviceSignature: sign('sha256', signedEventFields(event), deviceKey.privateKey).toString('base64') }
+          }
+          const post = (event: ReturnType<typeof signed>, headers: Record<string, string> = mobile) =>
+            request('POST', '/sync/events', event, headers)
+          const deliver = async (event: ReturnType<typeof signed>, status: string, reason?: string,
+            headers = mobile) => {
+            assert.equal(expect(await post(event, headers), 202).processingStatus, 'received')
+            const result = expect(await post(event, headers), 200)
+            assert.equal(result.processingStatus, status)
+            assert.equal(result.reasonCode, reason)
+          }
+          const input = newReceipt()
+          const event = signed(input)
+          expect(await post(event, session), 403)
+          expect(await post({ ...event, payload: { ...input, inputCheckRequired: false } }), 403, 'invalid_offline_proof')
+          const backupQueue = [{ eventId: event.eventId, state: 'pending' }]
+          const archive = { sourceDeviceId: deviceId, originals: [JSON.stringify(event)], queue: backupQueue, files: [] }
+          const verified = expect(await request('PUT', '/sync/private-backups/' + event.eventId,
+            { ...archive, events: [event], manifestSha256: manifestHash(archive).toString('hex') }, mobile), 200)
+          assert.equal(verified.status, 'verified')
+          const narrow = bearer('draft-delivery.' + permit.signedPermit)
+          await deliver(event, 'applied', undefined, narrow)
+          assert.equal(expect(await post(event), 200).processingStatus, 'applied')
+          assert.equal(expect(await request('GET', '/sync/events/' + event.eventId, undefined, mobile), 200).processingStatus, 'applied')
+          await deliver(signed(input, event.physicalActionId), 'applied')
+          await deliver(signed({ ...input, inputCheckRequired: false }, event.physicalActionId), 'conflict', 'physical_action_mismatch')
+          expect(await post({ ...signed({ ...input, quantity: '4' }), eventId: event.eventId }), 403, 'invalid_offline_proof')
+          const variant = { ...event, payload: { ...input, quantity: '4' } }
+          variant.deviceSignature = sign('sha256', signedEventFields(variant), deviceKey.privateKey).toString('base64')
+          expect(await post(variant), 409, 'idempotency_mismatch')
+          await deliver(signed({ ...newReceipt(), locationId: outside }), 'conflict', 'permission_denied')
+          await deliver(signed({ ...newReceipt(), quantity: '11' }), 'conflict', 'invalid_quantity_or_date')
+          await deliver(signed({ ...newReceipt(), lotNumber: 'Конфликт упаковок', packaging: [unit('A1', '2.5')] }),
+            'conflict', 'inventory_conflict')
+          await deliver(signed({ ...newReceipt(), inputCheckRequired: false, packaging: [unit('A3', '2.5')] }), 'applied')
+          await deliver(signed({ ...newReceipt(), lotNumber: 'Партия Б', inputCheckRequired: false,
+            packaging: [unit('B1', '2.5')] }), 'applied')
+          await deliver(signed({ ...newReceipt(), lotNumber: 'Партия В', inputCheckRequired: false,
+            originalExpiresAt: '2000-01-01T00:00:00Z', packaging: [unit('C1', '2.5')] }), 'applied')
+          const results = expect(await request('GET', '/inventory', undefined, mobile), 200)
+          assert.deepEqual(results.map((row: { packageCode: string; physicalQuantity: string; availableQuantity: string;
+            reservedQuantity: string; qualityState: string }) =>
+            [row.packageCode, row.physicalQuantity, row.availableQuantity, row.reservedQuantity, row.qualityState]), [
+            ['A1', '1', '0', '0', 'unknown'], ['A2', '1.5', '0', '0', 'unknown'], ['A3', '2.5', '0', '0', 'unknown'],
+            ['B1', '2.5', '2.5', '0', 'eligible'], ['C1', '2.5', '0', '0', 'restricted'],
+          ])
+          assert.equal(results.filter((row: { lotId: string }) => row.lotId === input.lotId).length, 3)
+          assert.deepEqual(expect(await request('GET', '/inventory?locationId=' + outside, undefined, mobile), 200), [])
+          assert.deepEqual(expect(await request('GET', '/inventory', undefined, otherSession), 200), [])
+          const facts = (await owner.query(`SELECT (SELECT count(*)::int FROM lots) AS lots,
+            (SELECT count(*)::int FROM stock_movements) AS movements,
+            (SELECT SUM(physical_quantity)::text FROM stock_positions) AS physical,
+            (SELECT count(*)::int FROM physical_actions) AS actions,
+            (SELECT count(*)::int FROM event_variants WHERE event_id=$1) AS variants`, [event.eventId])).rows[0]
+          assert.deepEqual(facts, { lots: 3, movements: 5, physical: '10.0', actions: 4, variants: 1 })
+          const journal = expect(await request('GET', '/inventory/snapshot', undefined, session), 200).movements
+          assert.equal(journal.length, 5)
+          assert.ok(journal.every((row: { authorId: string }) => row.authorId === initial.employeeId))
+
+          const delayed = signed({ ...newReceipt(), lotNumber: 'Позднее поступление', packaging: [unit('D1', '2.5')] })
+          expect(await post(delayed), 202)
+          expect(await request('PATCH', `/employees/${initial.employeeId}`, { workshopIds: [] }, header(session)), 200)
+          assert.equal(expect(await post(delayed, narrow), 200).reasonCode, 'permission_denied')
+          assert.equal((await owner.query('SELECT count(*)::int AS count FROM stock_movements')).rows[0].count, 5)
+          assert.deepEqual(expect(await request('GET', '/inventory', undefined, mobile), 200), [])
+          assert.equal((await owner.query(`SELECT draft_id FROM server_events WHERE event_id=$1`, [event.eventId])).rows[0].draft_id, null)
+        })
         expect(await request('PATCH', `/employees/${initial.employeeId}`, { workshopIds: [] }, header(session)), 200)
         expect(await request('POST', '/items', { ...item, itemId: randomUUID() }, header(mobile)), 403)
       } else {

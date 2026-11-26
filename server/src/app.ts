@@ -14,6 +14,7 @@ import {
 import type { Environment } from './db.js'
 import { registerDraftSync } from './drafts.js'
 import { registerCatalog } from './catalog.js'
+import { registerInventory } from './inventory.js'
 
 type Role = typeof roles[number]
 type DeviceStatus = 'pending' | 'approved' | 'revoked'
@@ -389,6 +390,7 @@ export async function buildApp(options: {
     const backupKey = Buffer.from(hkdfSync('sha256', signingSecret, instance.id, `mf-private-backup:${environment}:v1`, 32))
     registerDraftSync(api, { db, environment, instanceId: instance.id, syncEpoch: instance.sync_epoch, backupKey, mac, fail, withAccess, command, profile: ownProfile })
     registerCatalog(api, { fail, withAccess, command })
+    registerInventory(api, { fail, withAccess, command })
 
     api.get('/workshops', async request => withAccess(request, 'read', 'chief', workshops))
 

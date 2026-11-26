@@ -70,7 +70,7 @@ private val roleLabels = mapOf(
 )
 private val uuidPattern = Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 
-enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog }
+enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory }
 data class Profile(val name: String, val role: String, val workshops: List<String>)
 data class UiState(
     val page: Page = Page.Loading, val settings: ServerSettings? = null, val profile: Profile? = null,
@@ -78,6 +78,8 @@ data class UiState(
     val drafts: List<DraftView> = emptyList(), val draftAccess: Boolean = false,
     val syncError: String? = null, val otherPending: Int = 0, val recoveryNotice: String? = null,
     val catalog: CatalogSnapshot? = null,
+    val inventory: InventorySnapshot? = null, val pendingInbound: List<PendingInbound> = emptyList(),
+    val inboundAccess: Boolean = false,
 )
 
 class FoundationModel(application: Application) : AndroidViewModel(application) {
@@ -118,7 +120,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
             val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
             permit = withContext(Dispatchers.IO) {
                 runCatching { sync.savedPermit() }.getOrNull()?.also {
-                    if (it.canWrite) vault.registerQueue(settings, it.author)
+                    if (it.canQueue) vault.registerQueue(settings, it.author)
                 }
             }
             checkPermitClock()
@@ -198,7 +200,8 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun hideLocal() {
-        ui.update { it.copy(profile = null, drafts = emptyList(), draftAccess = false, otherPending = 0, recoveryNotice = null, catalog = null) }
+        ui.update { it.copy(profile = null, drafts = emptyList(), draftAccess = false, otherPending = 0, recoveryNotice = null,
+            catalog = null, inventory = null, pendingInbound = emptyList(), inboundAccess = false) }
     }
 
     private suspend fun checkPermitClock() {
@@ -227,6 +230,10 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         if (!ui.value.busy && ui.value.catalog != null) ui.update { it.copy(page = Page.Catalog) }
     }
 
+    fun openInventory() {
+        if (!ui.value.busy && ui.value.inventory != null) ui.update { it.copy(page = Page.Inventory) }
+    }
+
     fun saveWarehouseItem(item: CatalogItem, onSaved: () -> Unit) = runAction {
         checkPermitClock()
         require(ui.value.profile?.role == "warehouse" && ui.value.profile?.workshops?.isNotEmpty() == true &&
@@ -251,28 +258,31 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         val profile = store.use { it.profiles().get(current.author) } ?: return
         val confirmed = JSONObject(profile.confirmedJson)
         val view = profileView(confirmed)
-        val catalog = if (view.role in catalogRoles && confirmed.optLong("scopeRevision", -1) == current.scopeRevision &&
-            confirmed.optLong("approvalEpoch", -1) == current.approvalEpoch) {
-            confirmed.optJSONObject("catalog")?.let(CatalogSnapshot::from)
-        } else null
+        val matching = confirmed.optLong("scopeRevision", -1) == current.scopeRevision &&
+            confirmed.optLong("approvalEpoch", -1) == current.approvalEpoch
+        val catalog = if (matching && view.role in catalogRoles) confirmed.optJSONObject("catalog")?.let(CatalogSnapshot::from) else null
+        val inventory = if (matching && view.role in inventoryRoles) confirmed.optJSONObject("inventory")?.let(InventorySnapshot::from) else null
+        val canInbound = current.canInbound && view.role == "warehouse"
+        val inbound = if (canInbound) store.inboundViews() else emptyList()
         val canWrite = current.canWrite && view.role == "chief"
         val drafts = if (canWrite) store.draftViews() else emptyList()
         val settings = ui.value.settings ?: return
         val otherPending = withContext(Dispatchers.IO) { vault.otherQueueCount(settings, current.author) }
         if (token == secret && current == permit && current.time(permitClock(getApplication())) != null) {
-            ui.update { it.copy(profile = view, drafts = drafts, draftAccess = canWrite, otherPending = otherPending, catalog = catalog) }
+            ui.update { it.copy(profile = view, drafts = drafts, draftAccess = canWrite, otherPending = otherPending, catalog = catalog,
+                inventory = inventory, pendingInbound = inbound, inboundAccess = canInbound) }
         }
     }
 
     private fun startSync() {
-        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog)) return
+        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory)) return
         val secret = token ?: return
         val settings = ui.value.settings ?: return
         val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
         syncJob = viewModelScope.launch {
             val known = permit
             try {
-                if (known?.canWrite == true) {
+                if (known?.canQueue == true) {
                     sync.store(known.author).use { it.drafts().markQueued() }
                     showLocal(sync, secret)
                 }
@@ -292,15 +302,17 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                 sync.ack("critical", cursor)
                 if (current != null) {
                     val store = sync.store(current.author)
-                    if (current.canWrite) {
+                    if (current.canQueue) {
                         withContext(Dispatchers.IO) { vault.registerQueue(settings, current.author) }
                         PrivateBackup(wifi, settings, secret).upload(store)
                     }
-                    if (current.canWrite || known?.canWrite == true) {
-                        sync.push(store, deliveryOnly = !current.canWrite) { showLocal(sync, secret) }
+                    if (current.canQueue || known?.canQueue == true || store.use { it.drafts().pendingCount() > 0 }) {
+                        sync.push(store, deliveryOnly = !current.canQueue) { showLocal(sync, secret) }
                     }
                     sync.regular(store, cursor, current)
-                    if (profileView(access.profile).role in catalogRoles) sync.refreshCatalog(store, current)
+                    val role = profileView(access.profile).role
+                    if (role in catalogRoles) sync.refreshCatalog(store, current)
+                    if (role in inventoryRoles) sync.refreshInventory(store, current)
                     showLocal(sync, secret)
                 }
                 reconnect = false
@@ -326,7 +338,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                     token = null
                     withContext(Dispatchers.IO) { vault.clearSession() }
                     QueueDeliveryWorker.schedule(getApplication())
-                    if (known?.canWrite == true && error is ApiRejected && error.code != "device_not_approved") {
+                    if (known?.canQueue == true && error is ApiRejected && error.code != "device_not_approved") {
                         try {
                             sync.push(sync.store(known.author), deliveryOnly = true) {}
                         } catch (cancelled: CancellationException) {
@@ -371,6 +383,29 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         showLocal(sync, secret)
     }
 
+    fun saveInbound(actionId: String, input: InboundReceipt, onSaved: () -> Unit) = runAction {
+        checkPermitClock()
+        val current = permit
+        val state = ui.value
+        require(current?.canInbound == true && state.inboundAccess &&
+            state.inventory?.locations?.any { it.locationId == input.locationId } == true &&
+            state.catalog?.items?.any { it.itemId == input.itemId && it.kind in setOf("raw", "material") } == true) {
+            "Подтвердите складские полномочия по Wi-Fi"
+        }
+        val secret = checkNotNull(token)
+        val settings = checkNotNull(state.settings)
+        val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
+        withContext(Dispatchers.IO) { vault.registerQueue(settings, current.author) }
+        QueueDeliveryWorker.schedule(getApplication())
+        sync.store(current.author).saveInbound(actionId, input, current) {
+            require(current == permit && token == secret) { "Подтвердите допуск по Wi-Fi" }
+            permitClock(getApplication())
+        }
+        onSaved()
+        showLocal(sync, secret)
+        nextSync = 0L
+    }
+
     fun restoreDraft(input: String) = runAction {
         val id = input.trim().lowercase()
         require(validUuid(id)) { "Укажите UUID черновика" }
@@ -381,9 +416,12 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun restorePrivateBackups() = runAction {
-        val (current, sync) = requireDraftAccess()
+        checkPermitClock()
+        val current = permit
+        require(current?.canQueue == true) { "Подтвердите допуск по Wi-Fi" }
         val secret = checkNotNull(token)
         val settings = checkNotNull(ui.value.settings)
+        val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
         ui.update { it.copy(recoveryNotice = null) }
         val result = PrivateBackup(wifi, settings, secret).restore(sync.store(current.author))
         showLocal(sync, secret)
@@ -400,7 +438,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         syncJob?.cancel()
         val current = permit
         val id = withContext(Dispatchers.IO) {
-            if (current?.canWrite == true) {
+            if (current?.canQueue == true) {
                 val store = ProfileStore(getApplication(), vault, settings, current.author)
                 // A failed count must not prevent the employee from closing the session.
                 try {
@@ -505,12 +543,20 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     Button(enabled = !ui.busy, onClick = model::openProfile) { Text("Профиль") }
                     if (ui.draftAccess) Button(enabled = !ui.busy, onClick = model::openDrafts) { Text("Личные черновики ПЗ") }
                     if (ui.catalog != null) Button(enabled = !ui.busy, onClick = model::openCatalog) { Text("Номенклатура") }
+                    if (ui.inventory != null) Button(enabled = !ui.busy, onClick = model::openInventory) { Text("Склад") }
                     OutlinedButton(enabled = !ui.busy, onClick = model::logout) { Text("Выйти") }
                 }
                 Page.Catalog -> {
                     ui.catalog?.let { catalog ->
                         CatalogScreen(catalog, ui.profile?.role == "warehouse" && ui.profile?.workshops?.isNotEmpty() == true,
                             ui.busy, model)
+                    } ?: Text("Подтвердите допуск по Wi-Fi")
+                    OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
+                }
+                Page.Inventory -> {
+                    ui.inventory?.let { inventory ->
+                        InventoryScreen(inventory, ui.catalog?.items.orEmpty(), ui.pendingInbound, ui.inboundAccess,
+                            ui.busy, ui.recoveryNotice, model)
                     } ?: Text("Подтвердите допуск по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }

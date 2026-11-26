@@ -59,6 +59,10 @@ interface DraftDao {
         WHERE o.processing IN ('pending', 'received', 'waiting_dependency') ORDER BY (o.processing = 'waiting_dependency'), e.ordinal LIMIT :limit""")
     suspend fun pending(limit: Int): List<DraftOriginal>
 
+    @Query("""SELECT e.* FROM draft_originals e JOIN draft_outbox o ON o.eventId=e.eventId
+        WHERE o.processing <> 'applied' ORDER BY e.ordinal""")
+    suspend fun outstanding(): List<DraftOriginal>
+
     @Query("SELECT COUNT(*) FROM draft_outbox WHERE delivery IN ('local', 'queued')")
     suspend fun awaitingDelivery(): Int
 

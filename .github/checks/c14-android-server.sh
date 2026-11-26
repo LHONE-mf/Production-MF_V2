@@ -54,7 +54,8 @@ import { bootstrap, connect, required } from './server/dist/db.js'
 const db = connect(required('MIGRATION_DATABASE_URL'))
 try {
   const result = await bootstrap(db, 'test', 'Android CI', 'chief', 'Android CI Chief', ['Test'])
-  process.stdout.write(JSON.stringify({ ...result, origin: required('WEB_ORIGIN') }))
+  const workshopId = (await db.query('SELECT id FROM workshops')).rows[0].id
+  process.stdout.write(JSON.stringify({ ...result, workshopId, origin: required('WEB_ORIGIN') }))
 } finally {
   await db.end()
 }

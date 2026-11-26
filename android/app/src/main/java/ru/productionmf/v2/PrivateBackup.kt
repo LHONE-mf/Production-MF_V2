@@ -108,18 +108,29 @@ internal suspend fun ProfileStore.mergeBackup(id: String, archive: JSONObject, d
         val event = JSONObject(raw)
         val eventId = event.get("eventId") as String
         val payload = event.getJSONObject("payload")
-        val draftId = payload.get("draftId") as String
-        val baseRevision = payload.whole("baseRevision")
         val occurred = event.get("occurredAt") as String
         val dependencies = event.getJSONArray("dependencies")
-        require(event.whole("envelopeVersion") == 1L && event.get("type") == "draft_saved" &&
+        require(event.whole("envelopeVersion") == 1L &&
             event.get("deviceId") == source && event.get("authorId") == employeeId && eventId == queue[index].first &&
-            validUuid(eventId) && validUuid(draftId) && baseRevision in 0 until Int.MAX_VALUE &&
-            event.getJSONArray("files").length() == 0 && dependencies.length() <= 1 &&
+            validUuid(eventId) && event.getJSONArray("files").length() == 0 &&
             event.getString("deviceSignature").isNotBlank() && event.getJSONObject("offlineProof").getString("signedPermit").isNotBlank())
         Instant.parse(occurred)
-        val spec = DraftSpec.from(payload.getJSONObject("spec")).json().toString()
-        Triple(DraftOriginal(eventId, raw), LocalDraft(draftId, eventId, baseRevision.toInt() + 1, occurred, spec),
+        val draft = when (event.get("type")) {
+            "draft_saved" -> {
+                val draftId = payload.get("draftId") as String
+                val baseRevision = payload.whole("baseRevision")
+                require(validUuid(draftId) && baseRevision in 0 until Int.MAX_VALUE && dependencies.length() <= 1)
+                val spec = DraftSpec.from(payload.getJSONObject("spec")).json().toString()
+                LocalDraft(draftId, eventId, baseRevision.toInt() + 1, occurred, spec)
+            }
+            "inventory_inbound" -> {
+                require(dependencies.length() == 0 && validUuid(event.getString("physicalActionId")))
+                InboundReceipt.from(payload)
+                null
+            }
+            else -> error("Неизвестный тип оригинала")
+        }
+        Triple(DraftOriginal(eventId, raw), draft,
             if (dependencies.length() == 0) null else (dependencies.get(0) as String).also { require(validUuid(it)) })
     }
     return use { db ->
@@ -139,6 +150,10 @@ internal suspend fun ProfileStore.mergeBackup(id: String, archive: JSONObject, d
                 }
                 dao.append(original)
                 dao.queue(DraftOutbox(original.eventId, "queued", "pending", id, deliveryTicket))
+                if (draft == null) {
+                    result += RestoreResult(added = 1)
+                    continue
+                }
                 val local = dao.local(draft.id)
                 val higherRestoredRevision = local != null && draft.revision > local.revision &&
                     dao.outbox(local.eventId)?.restoreTicket != null &&
