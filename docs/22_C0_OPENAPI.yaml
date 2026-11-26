@@ -1051,7 +1051,7 @@ paths:
       tags:
       - production-orders
       description: Начальник/технолог создаёт черновик версии карты/рецептуры. Устаревшая база сохраняется как предложение.
-        baseVersionId отсутствует только для первой версии.
+        Первая версия создаётся отдельным запросом createTechCard.
       responses:
         '200':
           description: Успешный ответ
@@ -1076,8 +1076,18 @@ paths:
           $ref: '#/components/responses/E401'
         '403':
           $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
         '409':
-          $ref: '#/components/responses/E409'
+          description: Общий конфликт или сохранённое предложение с его versionId и текущим currentVersionId.
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/Error'
+                - type: object
+                  properties:
+                    versionId: { type: string, format: uuid }
         '429':
           $ref: '#/components/responses/E429'
         '503':
@@ -1114,9 +1124,11 @@ paths:
                 reason:
                   type: string
                   minLength: 1
+                  maxLength: 500
                 requirements:
                   $ref: '#/components/schemas/TechCardRequirements'
               required:
+              - baseVersionId
               - reason
               - requirements
   /production-orders/tech-cards/{cardId}/versions/{versionId}/decision:
@@ -1124,8 +1136,8 @@ paths:
       operationId: decideTechCard
       tags:
       - production-orders
-      description: Начальник/технолог публикует или отзывает с обоснованием критичности. Для затронутых действующих ПЗ
-        оформляется явное решение.
+      description: Начальник/технолог публикует или отзывает версию. Критичность обязательна при отзыве.
+        Явное решение для затронутых действующих ПЗ предусмотрено в срезе ПЗ.
       responses:
         '204':
           description: Успешный ответ
@@ -1135,6 +1147,8 @@ paths:
           $ref: '#/components/responses/E401'
         '403':
           $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
         '409':
           $ref: '#/components/responses/E409'
         '429':
@@ -1186,6 +1200,14 @@ paths:
                 reason:
                   type: string
                   minLength: 1
+                  maxLength: 500
+              if:
+                properties:
+                  action: { const: withdraw }
+              then:
+                required: [severity]
+              else:
+                not: { required: [severity] }
               required:
               - action
               - reason
@@ -2626,11 +2648,28 @@ paths:
                           type: array
                           items:
                             type: object
+                            required: [versionId, version, baseVersionId, authorId, reason, at, status, requirements, decisions]
                             properties:
                               versionId: { type: string, format: uuid }
                               version: { type: integer, minimum: 1 }
+                              baseVersionId: { type: [string, 'null'], format: uuid }
+                              authorId: { type: string, format: uuid }
+                              reason: { type: string }
+                              at: { type: string, format: date-time }
                               status: { enum: [draft, proposal, published, withdrawn] }
                               requirements: { $ref: '#/components/schemas/TechCardRequirements' }
+                              decisions:
+                                type: array
+                                items:
+                                  type: object
+                                  required: [status, severity, reason, authorId, at]
+                                  properties:
+                                    status: { enum: [published, withdrawn] }
+                                    severity: { enum: [critical, noncritical, null] }
+                                    reason: { type: string }
+                                    authorId: { type: string, format: uuid }
+                                    at: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/E401' }
         '403': { $ref: '#/components/responses/E403' }
     post:
       operationId: createTechCard
@@ -2651,9 +2690,11 @@ paths:
                   versionId:
                     type: string
                     format: uuid
+                  status: { const: draft }
                 required:
                 - cardId
                 - versionId
+                - status
         '400':
           $ref: '#/components/responses/E400'
         '401':
@@ -2692,11 +2733,13 @@ paths:
                 code:
                   type: string
                   minLength: 1
+                  maxLength: 80
                 requirements:
                   $ref: '#/components/schemas/TechCardRequirements'
                 reason:
                   type: string
                   minLength: 1
+                  maxLength: 500
               required:
               - cardId
               - code
