@@ -70,7 +70,7 @@ private val roleLabels = mapOf(
 )
 private val uuidPattern = Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 
-enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory }
+enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards }
 data class Profile(val name: String, val role: String, val workshops: List<String>)
 data class UiState(
     val page: Page = Page.Loading, val settings: ServerSettings? = null, val profile: Profile? = null,
@@ -80,6 +80,7 @@ data class UiState(
     val catalog: CatalogSnapshot? = null,
     val inventory: InventorySnapshot? = null, val pendingInbound: List<PendingInbound> = emptyList(),
     val inboundAccess: Boolean = false,
+    val techCards: TechCardsSnapshot? = null,
 )
 
 class FoundationModel(application: Application) : AndroidViewModel(application) {
@@ -201,7 +202,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
 
     private fun hideLocal() {
         ui.update { it.copy(profile = null, drafts = emptyList(), draftAccess = false, otherPending = 0, recoveryNotice = null,
-            catalog = null, inventory = null, pendingInbound = emptyList(), inboundAccess = false) }
+            catalog = null, inventory = null, pendingInbound = emptyList(), inboundAccess = false, techCards = null) }
     }
 
     private suspend fun checkPermitClock() {
@@ -234,6 +235,23 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         if (!ui.value.busy && ui.value.inventory != null) ui.update { it.copy(page = Page.Inventory) }
     }
 
+    fun openTechCards() {
+        if (!ui.value.busy && ui.value.techCards != null) ui.update { it.copy(page = Page.TechCards) }
+    }
+
+    fun writeTechCard(path: String, body: JSONObject, key: String, onSaved: () -> Unit) = runAction {
+        checkPermitClock()
+        require(ui.value.profile?.role in techCardRoles && ui.value.techCards != null) { "Подтвердите полномочия по Wi-Fi" }
+        val settings = checkNotNull(ui.value.settings)
+        wifi.confirm(settings)
+        try {
+            wifi.request(settings.origin, path, "POST", body, checkNotNull(token), key)
+            onSaved()
+        } finally {
+            nextSync = 0L
+        }
+    }
+
     fun saveWarehouseItem(item: CatalogItem, onSaved: () -> Unit) = runAction {
         checkPermitClock()
         require(ui.value.profile?.role == "warehouse" && ui.value.profile?.workshops?.isNotEmpty() == true &&
@@ -264,18 +282,19 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         val inventory = if (matching && view.role in inventoryRoles) confirmed.optJSONObject("inventory")?.let(InventorySnapshot::from) else null
         val canInbound = current.canInbound && view.role == "warehouse"
         val inbound = if (canInbound) store.inboundViews() else emptyList()
+        val cards = if (matching && view.role in techCardRoles) confirmed.optJSONObject("cards")?.let(TechCardsSnapshot::from) else null
         val canWrite = current.canWrite && view.role == "chief"
         val drafts = if (canWrite) store.draftViews() else emptyList()
         val settings = ui.value.settings ?: return
         val otherPending = withContext(Dispatchers.IO) { vault.otherQueueCount(settings, current.author) }
         if (token == secret && current == permit && current.time(permitClock(getApplication())) != null) {
             ui.update { it.copy(profile = view, drafts = drafts, draftAccess = canWrite, otherPending = otherPending, catalog = catalog,
-                inventory = inventory, pendingInbound = inbound, inboundAccess = canInbound) }
+                inventory = inventory, pendingInbound = inbound, inboundAccess = canInbound, techCards = cards) }
         }
     }
 
     private fun startSync() {
-        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory)) return
+        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards)) return
         val secret = token ?: return
         val settings = ui.value.settings ?: return
         val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
@@ -313,6 +332,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                     val role = profileView(access.profile).role
                     if (role in catalogRoles) sync.refreshCatalog(store, current)
                     if (role in inventoryRoles) sync.refreshInventory(store, current)
+                    if (role in techCardRoles) sync.refreshCards(store, current)
                     showLocal(sync, secret)
                 }
                 reconnect = false
@@ -544,6 +564,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     if (ui.draftAccess) Button(enabled = !ui.busy, onClick = model::openDrafts) { Text("Личные черновики ПЗ") }
                     if (ui.catalog != null) Button(enabled = !ui.busy, onClick = model::openCatalog) { Text("Номенклатура") }
                     if (ui.inventory != null) Button(enabled = !ui.busy, onClick = model::openInventory) { Text("Склад") }
+                    if (ui.techCards != null) Button(enabled = !ui.busy, onClick = model::openTechCards) { Text("Техкарты") }
                     OutlinedButton(enabled = !ui.busy, onClick = model::logout) { Text("Выйти") }
                 }
                 Page.Catalog -> {
@@ -557,6 +578,12 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     ui.inventory?.let { inventory ->
                         InventoryScreen(inventory, ui.catalog?.items.orEmpty(), ui.pendingInbound, ui.inboundAccess,
                             ui.busy, ui.recoveryNotice, model)
+                    } ?: Text("Подтвердите допуск по Wi-Fi")
+                    OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
+                }
+                Page.TechCards -> {
+                    ui.techCards?.let { cards ->
+                        TechCardsScreen(cards, ui.catalog?.items.orEmpty().filter { it.kind != "finished" }, ui.busy, model)
                     } ?: Text("Подтвердите допуск по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }

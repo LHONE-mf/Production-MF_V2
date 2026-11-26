@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
+import { TechCards } from './TechCards'
 import './style.css'
 
 const roleLabels = {
@@ -68,7 +69,7 @@ function App() {
   const [devices, setDevices] = useState<Device[]>([])
   const [catalog, setCatalog] = useState<CatalogItem[]>()
   const [inventory, setInventory] = useState<Inventory>()
-  const [tab, setTab] = useState<'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory'>('employees')
+  const [tab, setTab] = useState<'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory' | 'cards'>('employees')
   const [edit, setEdit] = useState<string>()
   const [reset, setReset] = useState<string>()
   const [decide, setDecide] = useState<{ deviceId: string; status: 'approved' | 'revoked' }>()
@@ -214,12 +215,16 @@ function App() {
               setTab('inventory')
               void run(loadInventory)
             }} disabled={busy}>Склад</button>
+            <button className={tab === 'cards' ? 'selected' : 'secondary'} aria-pressed={tab === 'cards'}
+              onClick={() => setTab('cards')} disabled={busy}>Техкарты</button>
           </nav>
-          {tab !== 'drafts' && <button className="secondary" onClick={() => void run(
+          {tab !== 'drafts' && tab !== 'cards' && <button className="secondary" onClick={() => void run(
             tab === 'catalog' ? loadCatalog : tab === 'inventory' ? loadInventory : refresh,
           )} disabled={busy}>Обновить</button>}
         </div>
         {tab === 'drafts' && <PersonalDraft csrf={session.csrfToken} busy={busy} submit={submit} />}
+        {tab === 'cards' && <TechCards busy={busy} read={request} run={run} submit={submit} write={(path, body, idempotencyKey) =>
+          request(path, { method: 'POST', body, csrf: session.csrfToken, idempotencyKey })} />}
         {tab === 'catalog' && <Card title="Номенклатура">
           {catalog?.length === 0 && <p className="muted">В общей номенклатуре пока нет позиций.</p>}
           {catalog && <ul className="records">{catalog.map(item => <li key={item.itemId}>

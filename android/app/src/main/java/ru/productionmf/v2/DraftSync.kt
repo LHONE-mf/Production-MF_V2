@@ -161,7 +161,7 @@ internal class DraftSync(
             val old = JSONObject(it.confirmedJson)
             if (old.optLong("scopeRevision", -1) == access.scopeRevision &&
                 old.optLong("approvalEpoch", -1) == access.approvalEpoch) {
-                for (view in listOf("catalog", "inventory")) {
+                for (view in listOf("catalog", "inventory", "cards")) {
                     old.optJSONObject(view)?.let { confirmed.put(view, it) }
                 }
             }
@@ -249,6 +249,9 @@ internal class DraftSync(
 
     suspend fun refreshInventory(store: ProfileStore, permit: OfflinePermit) =
         refreshView(store, permit, "inventory", "/inventory/snapshot") { InventorySnapshot.from(it) }
+
+    suspend fun refreshCards(store: ProfileStore, permit: OfflinePermit) =
+        refreshView(store, permit, "cards", techCardsPath) { TechCardsSnapshot.from(it) }
 
     private suspend fun refreshView(store: ProfileStore, permit: OfflinePermit, key: String, path: String, validate: (JSONObject) -> Unit) {
         val view = try {
