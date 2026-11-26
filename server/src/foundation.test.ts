@@ -674,10 +674,13 @@ test('C1 and C2.1 catalog using a fresh synthetic PostgreSQL database and the re
             { ...archive, events: [event], manifestSha256: manifestHash(archive).toString('hex') }, mobile), 200)
           assert.equal(verified.status, 'verified')
           const narrow = bearer('draft-delivery.' + permit.signedPermit)
-          await deliver(event, 'applied', undefined, narrow)
+          const sameAction = signed(input, event.physicalActionId)
+          await Promise.all([
+            deliver(event, 'applied', undefined, narrow),
+            deliver(sameAction, 'applied'),
+          ])
           assert.equal(expect(await post(event), 200).processingStatus, 'applied')
           assert.equal(expect(await request('GET', '/sync/events/' + event.eventId, undefined, mobile), 200).processingStatus, 'applied')
-          await deliver(signed(input, event.physicalActionId), 'applied')
           await deliver(signed({ ...input, inputCheckRequired: false }, event.physicalActionId), 'conflict', 'physical_action_mismatch')
           expect(await post({ ...signed({ ...input, quantity: '4' }), eventId: event.eventId }), 403, 'invalid_offline_proof')
           const variant = { ...event, payload: { ...input, quantity: '4' } }
@@ -688,8 +691,21 @@ test('C1 and C2.1 catalog using a fresh synthetic PostgreSQL database and the re
           await deliver(signed({ ...newReceipt(), lotNumber: 'Конфликт упаковок', packaging: [unit('A1', '2.5')] }),
             'conflict', 'inventory_conflict')
           await deliver(signed({ ...newReceipt(), inputCheckRequired: false, packaging: [unit('A3', '2.5')] }), 'applied')
-          await deliver(signed({ ...newReceipt(), lotNumber: 'Партия Б', inputCheckRequired: false,
-            packaging: [unit('B1', '2.5')] }), 'applied')
+          const pendingOnRestart = signed({ ...newReceipt(), lotNumber: 'Партия Б', inputCheckRequired: false,
+            packaging: [unit('B1', '2.5')] })
+          assert.equal(expect(await post(pendingOnRestart), 202).processingStatus, 'received')
+          const restarted = await buildApp({ ...appOptions, environment: 'test' })
+          try {
+            await restarted.listen({ port: 0, host: '127.0.0.1' })
+            for (let attempt = 0; attempt < 40; attempt++) {
+              const row = (await owner.query('SELECT status FROM event_processing WHERE event_id=$1', [pendingOnRestart.eventId])).rows[0]
+              if (row.status === 'applied') break
+              await delay(125)
+            }
+            assert.equal((await owner.query('SELECT status FROM event_processing WHERE event_id=$1', [pendingOnRestart.eventId])).rows[0].status, 'applied')
+          } finally {
+            await restarted.close()
+          }
           await deliver(signed({ ...newReceipt(), lotNumber: 'Партия В', inputCheckRequired: false,
             originalExpiresAt: '2000-01-01T00:00:00Z', packaging: [unit('C1', '2.5')] }), 'applied')
           const results = expect(await request('GET', '/inventory', undefined, mobile), 200)
