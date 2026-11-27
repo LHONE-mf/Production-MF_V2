@@ -1,0 +1,52 @@
+name: One-time approved test APK cleanup
+on:
+  push:
+    branches: [chore/one-time-apk-cleanup]
+    paths: ['.github/workflows/one-time-apk-cleanup.yml']
+permissions:
+  actions: write
+  contents: read
+concurrency:
+  group: approved-test-apk-cleanup
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    if: github.repository == 'LHONE-mf/Production-MF_V2' && github.ref == 'refs/heads/chore/one-time-apk-cleanup'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Remove owner-approved existing disposable debug APKs only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, os, subprocess
+          repo = os.environ['GITHUB_REPOSITORY']
+          approved = {15150753867, 15151281355, 15149923876, 15151715502, 15149789294,
+                      15149662474, 15135985884, 15134379283, 15135051269, 15134650173,
+                      14919571592, 14900426788, 14894031253}
+          names = {'production-mf-c1-2-debug', 'production-mf-c1-3-debug', 'production-mf-c1-4-debug'}
+          def inventory():
+              pages = json.loads(subprocess.check_output(
+                  ['gh', 'api', f'repos/{repo}/actions/artifacts?per_page=100', '--paginate', '--slurp'], text=True))
+              return [a for page in pages for a in page['artifacts']]
+          before = inventory()
+          targets = [a for a in before if a['id'] in approved]
+          if any(a['name'] not in names for a in targets):
+              raise SystemExit('Unexpected artifact name; aborted before deletion')
+          deleted = []
+          for a in targets:
+              subprocess.run(['gh', 'api', '-X', 'DELETE', f'repos/{repo}/actions/artifacts/{a["id"]}'], check=True)
+              deleted.append({'id': a['id'], 'name': a['name'], 'bytes': a['size_in_bytes']})
+          after = inventory()
+          report = {'deleted': deleted, 'deleted_bytes': sum(a['bytes'] for a in deleted),
+                    'already_absent': sorted(approved - {a['id'] for a in targets}),
+                    'remaining_approved': [a['id'] for a in after if a['id'] in approved],
+                    'remaining_artifacts': [{'id': a['id'], 'name': a['name'], 'bytes': a['size_in_bytes']} for a in after]}
+          print(json.dumps(report, indent=2))
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write('## One-time owner-approved APK cleanup\n\n```json\n'+json.dumps(report, indent=2)+'\n```\n')
+          if report['remaining_approved']:
+              raise SystemExit('Some approved artifacts remain')
+          PY
