@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { TechCards } from './TechCards'
+import { Originals } from './Originals'
+import { IncomingQuality, ReceiptForm, qualityReasons } from './IncomingQuality'
 import './style.css'
 
 const roleLabels = {
@@ -14,19 +16,21 @@ type Role = keyof typeof roleLabels
 type Employee = { employeeId: string; name: string; role: Role; workshopIds: string[]; blocked: boolean }
 type Device = { deviceId: string; status: keyof typeof deviceLabels; approvalEpoch: number }
 type Workshop = { workshopId: string; code: string }
-type Session = { status: 'active' | 'password_change_required'; csrfToken: string }
+type Session = { status: 'active' | 'password_change_required'; csrfToken: string; role: Role }
 const itemKinds = { raw: 'Сырьё', material: 'Вспомогательный материал', intermediate: 'Полуфабрикат', finished: 'Готовое изделие' }
-type CatalogItem = { itemId: string; sku: string; name: string; kind: keyof typeof itemKinds; unit: string }
-type Inventory = {
+export type CatalogItem = { itemId: string; sku: string; name: string; kind: keyof typeof itemKinds; unit: string }
+export type Inventory = {
   asOf: string;
   locations: { locationId: string; code: string; workshopId: string }[];
   positions: {
-    positionId: string; name: string; sku: string; lotNumber: string; packageCode: string; locationCode: string;
+    positionId: string; itemId: string; lotId: string; name: string; sku: string; lotNumber: string; packageCode: string; locationCode: string;
     physicalQuantity: string; reservedQuantity: string; availableQuantity: string; unit: string;
-    qualityState: 'unknown' | 'eligible' | 'restricted';
+    qualityState: 'unknown' | 'eligible' | 'restricted'; qualityReason: string | null;
   }[];
   movements: {
-    movementId: string; packageCode: string; locationCode: string; supplier: string; quantity: string; arrivedAt: string;
+    movementId: string; incomingCaseId: string | null;
+    supplierCharacteristics: { name: string; unit?: string; value?: string }[] | null;
+    packageCode: string; locationCode: string; supplier: string; quantity: string; arrivedAt: string;
   }[];
 }
 type DraftSpec = {
@@ -69,7 +73,8 @@ function App() {
   const [devices, setDevices] = useState<Device[]>([])
   const [catalog, setCatalog] = useState<CatalogItem[]>()
   const [inventory, setInventory] = useState<Inventory>()
-  const [tab, setTab] = useState<'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory' | 'cards'>('employees')
+  const [tab, setTab] = useState<'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory' | 'cards' | 'quality'>('employees')
+  const [receiptFiles, setReceiptFiles] = useState<string>()
   const [edit, setEdit] = useState<string>()
   const [reset, setReset] = useState<string>()
   const [decide, setDecide] = useState<{ deviceId: string; status: 'approved' | 'revoked' }>()
@@ -84,6 +89,7 @@ function App() {
     setDevices([])
     setCatalog(undefined)
     setInventory(undefined)
+    setReceiptFiles(undefined)
     setEdit(undefined)
     setReset(undefined)
     setDecide(undefined)
@@ -124,7 +130,12 @@ function App() {
 
   useEffect(() => { void loadSession().catch(handleError) }, [])
   useEffect(() => {
-    if (session?.status === 'active') void refresh().catch(handleError)
+    if (session?.status !== 'active') return
+    if (session.role === 'chief') void refresh().catch(handleError)
+    else {
+      setTab(session.role === 'qa' ? 'quality' : 'inventory')
+      void Promise.all([loadInventory(), loadCatalog()]).catch(handleError)
+    }
   }, [session])
 
   async function run(action: () => Promise<unknown>, success = '') {
@@ -177,7 +188,7 @@ function App() {
       {session === undefined && (error
         ? <button onClick={() => void run(loadSession)} disabled={busy}>Повторить подключение</button>
         : <p role="status">Подключение к серверу…</p>)}
-      {session === null && <Card title="Вход начальника производства">
+      {session === null && <Card title="Вход в Production MF V2">
         <form onSubmit={submit(async (data, form) => {
           setSession(await request<Session>('/auth/login', { method: 'POST', body: Object.fromEntries(data) }))
           form.reset()
@@ -204,6 +215,7 @@ function App() {
       {session?.status === 'active' && <>
         <div className="section-bar">
           <nav aria-label="Управление">
+            {session.role === 'chief' && <>
             <button className={tab === 'employees' ? 'selected' : 'secondary'} aria-pressed={tab === 'employees'} onClick={() => setTab('employees')}>Сотрудники</button>
             <button className={tab === 'devices' ? 'selected' : 'secondary'} aria-pressed={tab === 'devices'} onClick={() => setTab('devices')}>Устройства</button>
             <button className={tab === 'drafts' ? 'selected' : 'secondary'} aria-pressed={tab === 'drafts'} onClick={() => setTab('drafts')}>Личные черновики ПЗ</button>
@@ -211,14 +223,20 @@ function App() {
               setTab('catalog')
               void run(loadCatalog)
             }} disabled={busy}>Номенклатура</button>
+            </>}
             <button className={tab === 'inventory' ? 'selected' : 'secondary'} aria-pressed={tab === 'inventory'} onClick={() => {
               setTab('inventory')
               void run(loadInventory)
             }} disabled={busy}>Склад</button>
-            <button className={tab === 'cards' ? 'selected' : 'secondary'} aria-pressed={tab === 'cards'}
-              onClick={() => setTab('cards')} disabled={busy}>Техкарты</button>
+            {session.role === 'chief' && <button className={tab === 'cards' ? 'selected' : 'secondary'} aria-pressed={tab === 'cards'}
+              onClick={() => setTab('cards')} disabled={busy}>Техкарты</button>}
+            {session.role !== 'warehouse' && <button className={tab === 'quality' ? 'selected' : 'secondary'}
+              aria-pressed={tab === 'quality'} disabled={busy} onClick={() => {
+                setTab('quality')
+                void run(async () => Promise.all([loadCatalog(), loadInventory()]))
+              }}>Входной контроль</button>}
           </nav>
-          {tab !== 'drafts' && tab !== 'cards' && <button className="secondary" onClick={() => void run(
+          {tab !== 'drafts' && tab !== 'cards' && tab !== 'quality' && <button className="secondary" onClick={() => void run(
             tab === 'catalog' ? loadCatalog : tab === 'inventory' ? loadInventory : refresh,
           )} disabled={busy}>Обновить</button>}
         </div>
@@ -232,7 +250,22 @@ function App() {
             <p className="muted">{item.sku} · {itemKinds[item.kind]} · {item.unit}</p>
           </li>)}</ul>}
         </Card>}
+        {tab === 'quality' && <IncomingQuality key={session.role} isQa={session.role === 'qa'} busy={busy} read={request}
+          run={run} submit={submit} items={catalog ?? []} positions={inventory?.positions ?? []}
+          send={(method, path, body) => request(path, { method, body, csrf: session.csrfToken })}
+          write={(path, body, idempotencyKey) => request(path, { method: 'POST', body, csrf: session.csrfToken, idempotencyKey })} />}
         {tab === 'inventory' && inventory && <>
+          {session.role === 'warehouse' && <ReceiptForm items={catalog ?? []} locations={inventory.locations} busy={busy}
+            submit={submit} write={async (body, key) => {
+              await request('/inventory/receipts', { method: 'POST', body, csrf: session.csrfToken, idempotencyKey: key })
+              setReceiptFiles(key)
+              await loadInventory()
+            }} />}
+          {receiptFiles && <Card title="Документы поступления">
+            <Originals key={receiptFiles} caseId={receiptFiles} canUpload={session.role === 'warehouse'} busy={busy}
+              run={run} read={request} send={(method, path, body) => request(path, { method, body, csrf: session.csrfToken })} />
+            <button className="secondary" disabled={busy} onClick={() => setReceiptFiles(undefined)}>Закрыть документы</button>
+          </Card>}
           <Card title="Остатки по упаковкам">
             <p className="muted">Снимок на {new Date(inventory.asOf).toLocaleString('ru-RU')}</p>
             {inventory.positions.length === 0 && <p>Подтверждённых остатков пока нет.</p>}
@@ -240,15 +273,14 @@ function App() {
               <strong>{row.name} · {row.sku}</strong>
               <p className="muted">{row.lotNumber} · {row.packageCode} · {row.locationCode}</p>
               <p>Физически {row.physicalQuantity} · Зарезервировано {row.reservedQuantity} · Доступно {row.availableQuantity} {row.unit}</p>
-              {row.qualityState === 'unknown' && <span className="badge warning">Ожидает входного ОТК</span>}
-              {row.qualityState === 'restricted' && <span className="badge warning">Выдача заблокирована</span>}
+              {row.qualityReason && <span className="badge warning">{qualityReasons[row.qualityReason] ?? 'Выдача заблокирована'}</span>}
             </li>)}</ul>
           </Card>
           <Card title="Места хранения">
             <ul className="records">{inventory.locations.map(location => <li key={location.locationId}>
-              {location.code} · {workshopLabel(location.workshopId)}
+              {location.code}{session.role === 'chief' && ' · ' + workshopLabel(location.workshopId)}
             </li>)}</ul>
-            <form onSubmit={submit(async (data, form) => {
+            {session.role === 'chief' && <form onSubmit={submit(async (data, form) => {
               await request('/inventory/locations', { method: 'POST', csrf: session.csrfToken, idempotent: true,
                 body: { workshopId: data.get('workshopId'), code: data.get('code') } })
               form.reset()
@@ -259,17 +291,20 @@ function App() {
               </select></label>
               <label>Место хранения<input name="code" required maxLength={120} /></label>
               <button disabled={busy || workshops.length === 0}>Добавить место хранения</button>
-            </form>
+            </form>}
           </Card>
           <Card title="Последние движения">
             {inventory.movements.length === 0 && <p>Подтверждённых движений пока нет.</p>}
             <ul className="records">{inventory.movements.map(row => <li key={row.movementId}>
               <strong>Поступление · {row.packageCode} · {row.quantity}</strong>
               <p className="muted">{new Date(row.arrivedAt).toLocaleString('ru-RU')} · {row.supplier} · {row.locationCode}</p>
+              {row.supplierCharacteristics?.map((fact, index) => <p key={index}>{fact.name} · {fact.value ?? 'Нет значения'} {fact.unit}</p>)}
+              {row.incomingCaseId && <button className="secondary" disabled={busy}
+                onClick={() => setReceiptFiles(row.incomingCaseId ?? undefined)}>Документы поступления</button>}
             </li>)}</ul>
           </Card>
         </>}
-        {tab === 'employees' && <div className="employee-layout">
+        {tab === 'employees' && session.role === 'chief' && <div className="employee-layout">
           <Card title="Сотрудники">
             {employees.length === 0 && <p className="muted">Список пока пуст.</p>}
             <ul className="records">{employees.map(employee => {

@@ -56,3 +56,9 @@ button.danger { background: #fdf3f2; color: #972921; border-color: #efcac7; }
   .employee-layout { grid-template-columns: 1fr; }
   main { margin-top: 1rem; }
 }
+
+.quality-table { overflow-x: auto; }
+.quality-table table { width: 100%; border-collapse: collapse; text-align: left; }
+.quality-table th, .quality-table td { padding: .65rem; border-bottom: 1px solid #d5dde5; }
+.quality-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .65rem 1rem; align-items: end; }
+.quality-fields fieldset { min-width: 0; }

@@ -30,7 +30,7 @@ const catalogRoles = ['chief', 'technologist', 'warehouse', 'qa']
 
 export function registerCatalog(api: FastifyInstance, { withAccess, command, fail }: Pick<Hooks, 'withAccess' | 'command' | 'fail'>) {
   const denied = () => fail(403, 'permission_denied', 'Недостаточно полномочий')
-  api.get('/items', request => withAccess(request, 'read', 'active', async (tx, access) => {
+  api.get('/items', request => withAccess(request, 'read', 'inventory', async (tx, access) => {
     if (!catalogRoles.includes(access.role)) return denied()
     const limited = access.role === 'warehouse' || access.role === 'qa'
     const items = await tx.query<CatalogItem>(`

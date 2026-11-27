@@ -66,6 +66,19 @@ draft = {
 assert event_validator.is_valid(draft)
 assert not event_validator.is_valid({**draft, "physicalActionId": receipt["physicalActionId"]})
 assert not event_validator.is_valid({**draft, "payload": {**draft["payload"], "spec": {"title": ""}}})
+inbound_fields = {
+    "positionId": receipt["eventId"], "lotId": receipt["eventId"], "itemId": receipt["eventId"],
+    "lotNumber": "Synthetic", "locationId": receipt["eventId"], "quantity": "2",
+    "supplier": "Synthetic", "arrivedAt": receipt["occurredAt"],
+    "packaging": [{"handlingUnitId": receipt["eventId"], "code": "test", "kind": "bag", "quantity": "2"}],
+}
+v2 = {**receipt, "type": "inventory_inbound", "envelopeVersion": 2, "dependencies": [], "files": [],
+      "payload": {**inbound_fields, "arrivalAtCapture": True, "anchorUncertaintyMillis": 100}}
+assert event_validator.is_valid(v2)
+assert not event_validator.is_valid({**v2, "envelopeVersion": 1})
+assert not event_validator.is_valid({**v2, "payload": {**v2["payload"], "inputCheckRequired": False}})
+assert event_validator.is_valid({**v2, "envelopeVersion": 1, "payload": {**inbound_fields, "inputCheckRequired": False}})
+assert not event_validator.is_valid({**draft, "envelopeVersion": 2})
 counts = schemas["ReceiptStatus"]["properties"]
 status_enum = set(counts["processingStatus"]["enum"])
 assert counts["deliveryStatus"]["enum"] == ["received"]
@@ -90,4 +103,4 @@ for number in range(20, 27):
     for link in re.findall(r"\]\((\d[^)#]+)", text) if path.suffix == ".md" else []:
         assert (docs / link).is_file(), link
 
-print(f"OpenAPI 3.1, {len(operations)} operations, {examples} examples, 8 event and receipt schema checks and 83 trace rows: OK")
+print(f"OpenAPI 3.1, {len(operations)} operations, {examples} examples, 13 event and receipt schema checks and 83 trace rows: OK")

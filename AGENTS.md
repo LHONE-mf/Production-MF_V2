@@ -14,3 +14,7 @@
 ## C2.1 work authorized on 2026-11-26
 
 The owner authorized C2.1 development in a branch from current main while C1 physical acceptance remains open. Follow the order in [the delivery plan](docs/25_C0_ACCEPTANCE_AND_DELIVERY.md). This authorizes the scoped code, synthetic tests, commits and review PRs. C1 physical acceptance (M1–M8 and L1–L4), merge, updating Windows Test, release, pilot and Production require their own decisions. Keep existing data, queues, keys, settings and Android network/TLS controls.
+
+## C2.1.3 authorized on 2026-11-27
+
+The owner authorizes C2.1.3 code, isolated synthetic migrations and tests, commits, and one PR from current main. Apply the three approved incoming quality decisions in [docs/35](docs/35_C2_1_3_INCOMING_QA_AND_INTEGRATION.md). Stop at C2.1.3. C1 physical acceptance M1–M8/L1–L4 remains open. Merge, Windows Test/Production, APK releases, pilot and real production data require separate authorization.

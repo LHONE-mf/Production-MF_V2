@@ -70,7 +70,7 @@ private val roleLabels = mapOf(
 )
 private val uuidPattern = Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 
-enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards }
+enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards, IncomingQuality }
 data class Profile(val name: String, val role: String, val workshops: List<String>)
 data class UiState(
     val page: Page = Page.Loading, val settings: ServerSettings? = null, val profile: Profile? = null,
@@ -235,6 +235,29 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         if (!ui.value.busy && ui.value.inventory != null) ui.update { it.copy(page = Page.Inventory) }
     }
 
+    fun openIncomingQuality() {
+        if (!ui.value.busy && ui.value.profile?.role in setOf("qa", "chief")) {
+            ui.update { it.copy(page = Page.IncomingQuality) }
+        }
+    }
+
+    internal fun qualityAction(action: suspend (QualityRequest) -> Unit) = runAction {
+        checkPermitClock()
+        val state = ui.value
+        val secret = checkNotNull(token)
+        val settings = checkNotNull(state.settings)
+        require(state.profile?.role in inventoryRoles && permit != null) { "Подтвердите полномочия по Wi-Fi" }
+        wifi.confirm(settings)
+        try {
+            action(QualityRequest { path, body, key, method ->
+                require(token == secret) { "Войдите повторно" }
+                wifi.request(settings.origin, path, method, body, secret, key)
+            })
+        } finally {
+            nextSync = 0L
+        }
+    }
+
     fun openTechCards() {
         if (!ui.value.busy && ui.value.techCards != null) ui.update { it.copy(page = Page.TechCards) }
     }
@@ -294,7 +317,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun startSync() {
-        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards)) return
+        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.IncomingQuality)) return
         val secret = token ?: return
         val settings = ui.value.settings ?: return
         val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
@@ -321,17 +344,18 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                 sync.ack("critical", cursor)
                 if (current != null) {
                     val store = sync.store(current.author)
+                    val role = profileView(access.profile).role
+                    if (role in inventoryRoles) sync.refreshInventory(store, current)
                     if (current.canQueue) {
                         withContext(Dispatchers.IO) { vault.registerQueue(settings, current.author) }
                         PrivateBackup(wifi, settings, secret).upload(store)
                     }
                     if (current.canQueue || known?.canQueue == true || store.use { it.drafts().pendingCount() > 0 }) {
                         sync.push(store, deliveryOnly = !current.canQueue) { showLocal(sync, secret) }
+                        if (role in inventoryRoles) sync.refreshInventory(store, current)
                     }
                     sync.regular(store, cursor, current)
-                    val role = profileView(access.profile).role
                     if (role in catalogRoles) sync.refreshCatalog(store, current)
-                    if (role in inventoryRoles) sync.refreshInventory(store, current)
                     if (role in techCardRoles) sync.refreshCards(store, current)
                     showLocal(sync, secret)
                 }
@@ -564,6 +588,9 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     if (ui.draftAccess) Button(enabled = !ui.busy, onClick = model::openDrafts) { Text("Личные черновики ПЗ") }
                     if (ui.catalog != null) Button(enabled = !ui.busy, onClick = model::openCatalog) { Text("Номенклатура") }
                     if (ui.inventory != null) Button(enabled = !ui.busy, onClick = model::openInventory) { Text("Склад") }
+                    if (ui.profile?.role in setOf("qa", "chief") && ui.inventory != null) {
+                        Button(enabled = !ui.busy, onClick = model::openIncomingQuality) { Text("Входной контроль") }
+                    }
                     if (ui.techCards != null) Button(enabled = !ui.busy, onClick = model::openTechCards) { Text("Техкарты") }
                     OutlinedButton(enabled = !ui.busy, onClick = model::logout) { Text("Выйти") }
                 }
@@ -579,6 +606,14 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                         InventoryScreen(inventory, ui.catalog?.items.orEmpty(), ui.pendingInbound, ui.inboundAccess,
                             ui.busy, ui.recoveryNotice, model)
                     } ?: Text("Подтвердите допуск по Wi-Fi")
+                    OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
+                }
+                Page.IncomingQuality -> {
+                    val inventory = ui.inventory
+                    if (ui.profile?.role in setOf("qa", "chief") && inventory != null) {
+                        IncomingQualityScreen(ui.profile?.role == "qa", ui.catalog?.items.orEmpty(), inventory.positions,
+                            ui.busy, model::qualityAction)
+                    } else Text("Подтвердите полномочия по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
                 Page.TechCards -> {

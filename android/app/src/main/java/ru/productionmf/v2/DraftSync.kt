@@ -26,7 +26,7 @@ internal fun permitClock(context: Context) = PermitClock(
 )
 
 internal class OfflinePermit private constructor(
-    private val claims: JSONObject, val anchor: PermitClock, invalidated: Boolean,
+    private val claims: JSONObject, val anchor: PermitClock, invalidated: Boolean, val anchorUncertaintyMillis: Long?,
 ) {
     @Volatile private var invalidated = invalidated
     val signature = claims.getString("signedPermit")
@@ -43,6 +43,9 @@ internal class OfflinePermit private constructor(
     val canInbound = claims.getJSONArray("scopes").let { scopes ->
         (0 until scopes.length()).any { scopes.getString(it) == "inventory.inbound" }
     }
+    val canCaptureInbound = claims.getJSONArray("scopes").let { scopes ->
+        (0 until scopes.length()).any { scopes.getString(it) == "inventory.inbound.v2" }
+    }
     val canQueue get() = canWrite || canInbound
 
     fun matches(access: CriticalAccess) = author == access.author && scopeRevision == access.scopeRevision &&
@@ -57,11 +60,13 @@ internal class OfflinePermit private constructor(
     }
 
     fun stored() = JSONObject().put("claims", claims).put("boot", anchor.boot)
-        .put("elapsed", anchor.elapsed).put("wall", anchor.wall).put("invalidated", invalidated)
+        .put("elapsed", anchor.elapsed).put("wall", anchor.wall).put("invalidated", invalidated).put("anchorUncertaintyMillis", anchorUncertaintyMillis)
 
     companion object {
-        fun bind(settings: ServerSettings, claims: JSONObject, anchor: PermitClock, invalidated: Boolean = false): OfflinePermit {
-            val permit = OfflinePermit(claims, anchor, invalidated)
+        fun bind(settings: ServerSettings, claims: JSONObject, anchor: PermitClock, invalidated: Boolean = false,
+            anchorUncertaintyMillis: Long? = null,
+        ): OfflinePermit {
+            val permit = OfflinePermit(claims, anchor, invalidated, anchorUncertaintyMillis)
             require(permit.deviceId == settings.deviceId && claims.getString("instanceId") == settings.instanceId &&
                 claims.getString("organizationId") == settings.organizationId && claims.getString("environment") == settings.environment &&
                 validUuid(permit.id) && validUuid(permit.author) && permit.signature.isNotBlank() &&
@@ -74,6 +79,7 @@ internal class OfflinePermit private constructor(
             settings, stored.getJSONObject("claims"),
             PermitClock(stored.getString("boot"), stored.whole("elapsed"), stored.whole("wall")),
             stored.optBoolean("invalidated"),
+            stored.optLong("anchorUncertaintyMillis", -1).takeIf { it in 1..30_000 },
         )
     }
 }
@@ -188,7 +194,9 @@ internal class DraftSync(
         if (!reconnected && known != null && known.matches(access) && (known.time(anchor) ?: permitDay) < permitDay - 600_000) return known
         val claims = api.request(settings.origin, "/auth/offline-permit", "POST", JSONObject().put("bootMarker", anchor.boot),
             sessionToken, UUID.randomUUID().toString())
-        val permit = OfflinePermit.bind(settings, claims, anchor)
+        val received = permitClock(context)
+        val uncertainty = (received.elapsed - anchor.elapsed + 2).takeIf { received.boot == anchor.boot && it in 1..30_000 }
+        val permit = OfflinePermit.bind(settings, claims, anchor, anchorUncertaintyMillis = uncertainty)
         require(permit.matches(access) && permit.time(permitClock(context)) != null)
         check(permit.id != known?.id)
         withContext(Dispatchers.IO) { vault.savePermit(sessionToken, permit.stored()) }

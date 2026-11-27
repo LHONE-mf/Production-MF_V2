@@ -132,6 +132,11 @@ class ServerFlowTest {
             office.request("/employees", JSONObject().put("login", warehouseLogin).put("name", "Warehouse CI")
                 .put("role", "warehouse").put("temporaryPassword", warehouseTemporary)
                 .put("workshopIds", JSONArray(listOf(workshop))), expected = 201)
+            val qaLogin = "qa-ci"
+            val qaTemporary = UUID.randomUUID().toString()
+            office.request("/employees", JSONObject().put("login", qaLogin).put("name", "QA CI")
+                .put("role", "qa").put("temporaryPassword", qaTemporary)
+                .put("workshopIds", JSONArray(listOf(workshop))), expected = 201)
             val shelf = office.request("/inventory/locations", JSONObject().put("workshopId", workshop).put("code", "Shelf CI"),
                 expected = 201).getString("locationId")
             act { logout() }
@@ -147,19 +152,30 @@ class ServerFlowTest {
             val material = CatalogItem(UUID.randomUUID().toString(), "ANDROID-CI-RAW", "Материал CI", "raw", "г")
             act { saveWarehouseItem(material) {} }
             awaitState { it.catalog?.items?.contains(material) == true }
+            val qaOffice = Office(origin)
+            qaOffice.request("/auth/login", JSONObject().put("organizationId", organizationId)
+                .put("login", qaLogin).put("password", qaTemporary))
+            val qaPassword = UUID.randomUUID().toString()
+            qaOffice.request("/auth/password", JSONObject().put("newPassword", qaPassword))
+            val requirementsPath = "/incoming-quality/items/${material.itemId}/versions"
+            val qaVersion = qaOffice.request(requirementsPath, JSONObject().put("baseRevision", 0).put("required", true)
+                .put("program", "TEST-PROGRAM").put("reason", "CI synthetic")
+                .put("criteria", JSONArray(listOf(JSONObject().put("field", "Synthetic observation").put("unit", "category")
+                    .put("criterion", "TEST-CRITERION").put("method", "TEST-METHOD")))), expected = 201)
             val receiptId = UUID.randomUUID().toString()
             val inbound = InboundReceipt(UUID.randomUUID().toString(), UUID.randomUUID().toString(), material.itemId,
                 "Лот CI", null, "Производитель CI", "Поставщик CI", shelf, "3.5", true,
-                Instant.now().minusSeconds(60).toString(), null, null, listOf(
+                Instant.now().toString(), null, null, listOf(
                     InboundPackage(UUID.randomUUID().toString(), "A", "Пакет", "1.5"),
                     InboundPackage(UUID.randomUUID().toString(), "B", "Пакет", "2"),
-                ))
+                ), arrivalAtCapture = true)
             switchWifi(false)
             awaitWifi(false)
             act { saveInbound(receiptId, inbound) {} }
             val received = awaitState { it.pendingInbound.size == 1 }.pendingInbound.single()
             assertEquals("pending", received.status.processing)
-            assertEquals(inbound, received.receipt)
+            assertTrue(received.receipt.anchorUncertaintyMillis > 0)
+            assertEquals(inbound, received.receipt.copy(arrivedAt = inbound.arrivedAt, anchorUncertaintyMillis = 0))
             withContext(Dispatchers.Main) { store.clear() }
             model = createModel()
             val cached = awaitState { it.pendingInbound.size == 1 }
@@ -174,6 +190,32 @@ class ServerFlowTest {
             assertTrue(positions.all { it.getString("availableQuantity") == "0" })
             val movements = confirmed.getJSONArray("movements").objects()
             assertEquals(listOf(receiptId, receiptId), movements.map { it.getString("physicalActionId") })
+            assertTrue(positions.all { it.getString("qualityReason") == "incoming_pending" })
+
+            act { logout() }
+            awaitState { it.page == Page.Login }
+            act { login(qaLogin, qaPassword) }
+            awaitState { it.inventory != null && it.profile?.role == "qa" }
+            act { openIncomingQuality() }
+            awaitState { it.page == Page.IncomingQuality }
+            val qaPath = "/incoming-quality/cases/$receiptId"
+            act { qualityAction { api ->
+                val selected = api(qaPath)
+                assertEquals("pending", selected.getString("state"))
+                assertEquals(qaVersion.getString("versionId"), selected.getString("versionId"))
+                val payload = JSONObject().put("number", "ANDROID-QA-CI").put("inspectedOn", Instant.now().toString().take(10))
+                    .put("expectedAttempt", 0).put("conclusion", "positive").put("reason", "CI synthetic")
+                    .put("observations", JSONArray(listOf(JSONObject().put("field", "Synthetic observation")
+                        .put("value", "Synthetic value").put("observedAt", Instant.now().toString()))))
+                    .put("results", JSONArray(listOf(JSONObject().put("field", "Synthetic observation").put("result", "conforms"))))
+                val report = api("$qaPath/reports", payload, UUID.randomUUID().toString())
+                assertEquals("positive", report.getString("conclusion"))
+                assertEquals(qaVersion.getString("versionId"), report.getString("versionId"))
+            } }
+            awaitState { it.page == Page.IncomingQuality }
+            val after = office.request("/inventory/snapshot").getJSONArray("positions").objects()
+            assertEquals(listOf("1.5", "2"), after.map { it.getString("availableQuantity") })
+            assertEquals(1, qaOffice.request(qaPath).getJSONArray("reports").length())
         } finally {
             withContext(Dispatchers.Main) { store.clear() }
             switchWifi(true)

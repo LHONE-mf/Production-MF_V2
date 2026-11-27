@@ -120,7 +120,11 @@ export async function migrate(pool: Pool, environment: Environment, runtimeRole:
       GRANT DELETE ON employee_workshops, device_challenges TO ${roleName};
       GRANT SELECT, INSERT ON items TO ${roleName};
       GRANT SELECT, INSERT ON locations, lots, handling_units, stock_positions, physical_actions, stock_movements TO ${roleName};
-      GRANT UPDATE (input_check_required) ON lots TO ${roleName};
+      REVOKE UPDATE (input_check_required) ON lots FROM ${roleName};
+      GRANT SELECT, INSERT ON incoming_quality_versions, incoming_quality_cases, incoming_quality_reviews,
+        quality_holds, quality_reports, quality_decisions, file_attachments, file_chunks, quality_report_files TO ${roleName};
+      GRANT UPDATE (verified_at) ON file_attachments TO ${roleName};
+      GRANT SELECT ON active_quality_holds, reservations TO ${roleName};
       GRANT SELECT, INSERT ON tech_cards, tech_card_versions, tech_card_version_decisions TO ${roleName};
     `)
   })
