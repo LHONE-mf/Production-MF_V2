@@ -25,11 +25,23 @@ on:
       - '.github/checks/c14-test.sh'
       - '.github/checks/c14-android-server.sh'
       - '.github/workflows/c1-1-foundation.yml'
+      - '.github/workflows/artifact-maintenance.yml'
+      - '.github/checks/artifact_policy.py'
+      - '.github/checks/test_artifact_policy.py'
 
 permissions:
   contents: read
 
 jobs:
+  artifact-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 .github/checks/test_artifact_policy.py
+
   server-web:
     runs-on: ubuntu-24.04
     timeout-minutes: 8

@@ -11,18 +11,9 @@ on:
         description: 'Preview only (default)'
         type: boolean
         default: true
-      legacy_ids:
-        description: 'Comma-separated explicitly confirmed unused legacy artifact IDs'
-        type: string
-        default: ''
-      confirm_unused:
-        description: 'I checked requested legacy APKs are not installed, needed for migration or acceptance'
-        type: boolean
-        default: false
 permissions:
   contents: read
   actions: write
-  pull-requests: read
 concurrency:
   group: artifact-maintenance
   cancel-in-progress: false
@@ -32,93 +23,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Preview or clean disposable artifacts only
+      # Use only trusted default-branch code, never a PR or workflow_run head.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Test retention policy
+        run: python3 .github/checks/test_artifact_policy.py
+      - name: Preview or remove superseded disposable APKs
         env:
           GH_TOKEN: ${{ github.token }}
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
-          LEGACY_IDS: ${{ inputs.legacy_ids }}
-          CONFIRM_UNUSED: ${{ inputs.confirm_unused }}
+          PROTECTED_IDS: ${{ vars.MF_PROTECTED_ARTIFACT_IDS }}
         shell: bash
         run: |
-          python - <<'PY'
-          import collections, datetime as dt, json, os, subprocess
-
-          repo = os.environ['GITHUB_REPOSITORY']
-          root = f'repos/{repo}'
-          # Only these six historic debug artifacts are candidates after device-owner confirmation.
-          legacy = {15135051269, 15134650173, 15149923876, 15149662474, 14900426788, 14894031253}
-          # All other legacy APKs and acceptance/review artifacts are excluded from automatic deletion.
-          pinned = {15150753867, 15151281355, 15151715502, 15149789294, 15135985884, 15134379283, 14919571592}
-          dry = os.environ['DRY_RUN'] == 'true'
-          raw = os.environ.get('LEGACY_IDS', '').strip()
-          requested = {int(v.strip()) for v in raw.split(',')} if raw else set()
-          if not requested <= legacy or requested & pinned:
-              raise SystemExit('Unknown/protected legacy ID; no deletions performed')
-          if requested and not dry and os.environ.get('CONFIRM_UNUSED') != 'true':
-              raise SystemExit('Confirm the requested legacy APKs are unused before deletion')
-
-          def api(path, paged=False):
-              args = ['gh', 'api', path]
-              if paged:
-                  args += ['--paginate', '--slurp']
-              return json.loads(subprocess.check_output(args, text=True))
-
-          artifacts = [a for page in api(root+'/actions/artifacts?per_page=100', True) for a in page['artifacts']]
-          prs = [p for page in api(root+'/pulls?state=open&per_page=100', True) for p in page]
-          active = [a for a in artifacts if not a.get('expired')]
-          runs = {}
-          def run_for(a):
-              rid = (a.get('workflow_run') or {}).get('id')
-              if not rid:
-                  return None
-              if rid not in runs:
-                  runs[rid] = api(f'{root}/actions/runs/{rid}')
-              return runs[rid]
-          def trusted(run):
-              return (run and run.get('status') == 'completed' and run.get('head_sha')
-                      and run.get('head_branch')
-                      and (run.get('head_repository') or {}).get('full_name', '').lower() == repo.lower())
-
-          # Only new explicitly disposable CI APKs enter automatic cleanup.
-          # Keep the latest successful disposable APK for each branch; review/acceptance builds
-          # expire under their explicit GitHub retention policy, not this script.
-          groups = collections.defaultdict(list)
-          for a in active:
-              if a['name'] != 'production-mf-debug-ci' or a['id'] in pinned:
-                  continue
-              run = run_for(a)
-              if trusted(run):
-                  groups[run['head_branch']].append((a, run))
-          candidates = []
-          for branch, group in groups.items():
-              ordered = sorted(group, key=lambda pair: pair[0]['created_at'], reverse=True)
-              newest_good = next((a['id'] for a, run in ordered if run.get('conclusion') == 'success'), None)
-              newest = ordered[0][0]['id']
-              for a, run in ordered:
-                  if a['id'] not in {newest, newest_good}:
-                      candidates.append(a)
-          # A manual request may delete only the six enumerated legacy APKs, after confirmation.
-          for a in active:
-              if a['id'] not in requested:
-                  continue
-              if a['name'] not in {'production-mf-c1-2-debug', 'production-mf-c1-3-debug', 'production-mf-c1-4-debug'} or not trusted(run_for(a)):
-                  raise SystemExit(f'Unexpected legacy artifact metadata: {a["id"]}')
-              candidates.append(a)
-
-          report = {'dry_run': dry, 'active_count': len(active),
-                    'active_bytes': sum(a.get('size_in_bytes', 0) for a in active),
-                    'candidate_ids': [a['id'] for a in candidates],
-                    'candidate_bytes': sum(a.get('size_in_bytes', 0) for a in candidates),
-                    'requested_missing': sorted(requested - {a['id'] for a in active}),
-                    'open_prs': [p['number'] for p in prs], 'deleted_ids': [], 'deleted_bytes': 0}
-          try:
-              for a in candidates:
-                  if not dry:
-                      subprocess.run(['gh', 'api', '-X', 'DELETE', f"{root}/actions/artifacts/{a['id']}"], check=True)
-                      report['deleted_ids'].append(a['id'])
-                      report['deleted_bytes'] += a.get('size_in_bytes', 0)
-          finally:
-              print(json.dumps(report, indent=2))
-              with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
-                  f.write('## Artifact maintenance\n\n```json\n'+json.dumps(report, indent=2)+'\n```\n')
-          PY
+          if [[ "$DRY_RUN" == true ]]; then
+            python3 .github/checks/artifact_policy.py --dry-run
+          else
+            python3 .github/checks/artifact_policy.py
+          fi
