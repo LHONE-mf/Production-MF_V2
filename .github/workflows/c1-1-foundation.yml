@@ -1,7 +1,15 @@
 name: C1 foundation, private drafts and recovery
 
 on:
+  workflow_dispatch:
+    inputs:
+      apk_kind:
+        description: 'Test APK retention (archive acceptance APK separately)'
+        type: choice
+        options: [ci, review, acceptance]
+        default: review
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'server/**'
       - 'scripts/c13-server-backup.sh'
@@ -117,7 +125,7 @@ jobs:
         run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest :app:assembleDebugAndroidTest
       - name: Verify APK and record metadata
         env:
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         shell: bash
         run: |
           apk_dir="$RUNNER_TEMP/c14-debug"
@@ -142,6 +150,7 @@ jobs:
         with:
           node-version: 22
       - name: Run Android instrumentation on the emulator when KVM is available
+        id: instrumentation
         working-directory: android
         shell: bash
         run: |
@@ -176,10 +185,18 @@ jobs:
           bash "$GITHUB_WORKSPACE/.github/checks/c14-android-server.sh"
           adb install -r "$RUNNER_TEMP/c14-debug/app-debug.apk"
           adb shell am start -W -n ru.productionmf.v2/.MainActivity | grep -qx 'Status: ok'
-      - name: Upload Production MF C1.4 debug APK
+          echo 'passed=true' >> "$GITHUB_OUTPUT"
+      - name: Require instrumentation for requested APK
+        if: github.event_name == 'workflow_dispatch' || github.event.action == 'ready_for_review'
+        env:
+          PASSED: ${{ steps.instrumentation.outputs.passed }}
+        run: test "$PASSED" = true
+      - name: Upload requested Production MF debug APK
+        if: github.event_name == 'workflow_dispatch' || github.event.action == 'ready_for_review'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: production-mf-c1-4-debug
+          name: production-mf-debug-${{ github.event_name == 'workflow_dispatch' && inputs.apk_kind || 'review' }}
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && inputs.apk_kind == 'acceptance' && 30 || github.event_name == 'workflow_dispatch' && inputs.apk_kind == 'ci' && 2 || 7 }}
           path: ${{ runner.temp }}/c14-debug/
           if-no-files-found: error
 
