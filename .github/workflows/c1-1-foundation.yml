@@ -178,7 +178,8 @@ jobs:
           sudo chgrp "$(id -gn)" /dev/kvm
           sudo chmod g+rw /dev/kvm
           sdk_tools="$ANDROID_HOME/cmdline-tools/latest/bin"
-          system_image='system-images;android-35;google_apis;x86_64'
+          # The server scenarios use Android framework APIs and need no Google apps.
+          system_image='system-images;android-35;default;x86_64'
           "$sdk_tools/sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools emulator "$system_image" < <(yes)
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           export ANDROID_AVD_HOME="$RUNNER_TEMP/c14-avd"
@@ -190,11 +191,14 @@ jobs:
           printf '%s\n' 'disk.dataPartition.size=2G' >> "$avd_config"
           "$ANDROID_HOME/emulator/emulator" -list-avds | grep -qx c14-api35
           "$ANDROID_HOME/emulator/emulator" -avd c14-api35 -no-window -no-audio -no-boot-anim \
-            -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/c14-emulator.log" 2>&1 &
+            -no-snapshot -partition-size 2048 -gpu swiftshader_indirect > "$RUNNER_TEMP/c14-emulator.log" 2>&1 &
           emulator_pid=$!
           trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
-          if ! timeout 240 bash -c 'adb wait-for-device
-            until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 2; done'; then
+          if ! timeout 240 bash -c '
+            until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do
+              kill -0 "$1" 2>/dev/null || exit 1
+              sleep 2
+            done' _ "$emulator_pid"; then
             tail -80 "$RUNNER_TEMP/c14-emulator.log"
             exit 1
           fi
