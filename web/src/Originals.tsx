@@ -25,20 +25,36 @@ export function Originals({ caseId, canUpload, busy, read, send, run, filesChang
   const path = '/incoming-quality/cases/' + caseId + '/files'
   const [files, setFiles] = useState<Original[]>([])
   const [selected, setSelected] = useState<File>()
+  const [loadError, setLoadError] = useState('')
+
+  function show(list: Original[]) {
+    setFiles(list)
+    filesChanged?.(list.filter(row => row.verifiedAt))
+    setLoadError('')
+  }
 
   async function load() {
     const list = (await read<{ files: Original[] }>(path)).files
-    setFiles(list)
-    filesChanged?.(list.filter(row => row.verifiedAt))
+    show(list)
     return list
   }
 
   useEffect(() => {
-    void run(load)
+    let active = true
+    void read<{ files: Original[] }>(path).then(result => {
+      if (active) show(result.files)
+    }).catch(error => {
+      if (active) setLoadError(error instanceof Error ? error.message : 'Документы недоступны.')
+    })
+    return () => { active = false }
   }, [caseId])
 
   return <section>
     <h3>Оригиналы документов</h3>
+    {loadError && <>
+      <p role="alert">{loadError}</p>
+      <button type="button" className="secondary" disabled={busy} onClick={() => void run(load)}>Повторить загрузку списка</button>
+    </>}
     <ul className="records">{files.map(file => <li key={file.fileId}>
       {file.name} · {file.source === 'supplier' ? 'Поставщик' : 'ОТК'}
       {file.verifiedAt ? <button type="button" className="secondary" disabled={busy} onClick={() => void run(async () => {
