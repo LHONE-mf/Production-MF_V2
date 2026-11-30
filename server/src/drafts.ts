@@ -1,81 +1,31 @@
 import { randomUUID, timingSafeEqual, verify } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
-import type { Pool, PoolClient } from 'pg'
+import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, lockOrganization, transaction, uuidPattern } from './db.js'
 import type { Environment } from './db.js'
 import { registerPrivateBackups } from './private-backups.js'
-import { normalizeItem, proposedItemsSchema } from './catalog.js'
-import type { CatalogItem } from './catalog.js'
-import { applyInbound, inboundPayloadSchema, signedInboundFields } from './inventory.js'
-import type { Inbound } from './inventory.js'
+import type { PrivateBackupOptions } from './private-backups.js'
+import { normalizeItem } from './catalog.js'
+import { applyInbound } from './inventory.js'
+import type { AuthorizedActor, RouteAccess } from './route-access.js'
+import { bootMarkerSchema, editSchema, eventSchema, signedEventFields } from './sync-event.js'
+import type { DraftEvent, Edit, Event, Spec } from './sync-event.js'
 
 const day = 86_400_000
 const uuid = { type: 'string', pattern: uuidPattern }
 const string = (maxLength: number, minLength = 0) => ({ type: 'string', maxLength, minLength, pattern: '^[^\\u0000\\uD800-\\uDFFF]*$' })
-const integer = (maximum = 2_147_483_647) => ({ type: 'integer', minimum: 0, maximum })
 const object = <T extends object>(properties: T, required = Object.keys(properties)) => ({
   type: 'object', properties, required, additionalProperties: false,
 })
-const deviceString = string(120, 1)
-const signedPermitSchema = string(2048, 1)
-const dateTime = { type: 'string', format: 'date-time' }
-const specSchema = object({
-  title: string(160), description: string(4000),
-  proposedItems: proposedItemsSchema,
-  projectParameters: object({
-    version: { const: 1 }, projectCode: string(120), notes: string(500),
-  }, ['version']),
-}, ['title', 'description'])
-const editProperties = { baseRevision: integer(2_147_483_646), spec: specSchema }
-const editSchema = object(editProperties)
-const payloadSchema = object({ draftId: uuid, ...editProperties })
-const proofSchema = object({
-  signedPermit: signedPermitSchema, anchorId: uuid, elapsedMillis: integer(Number.MAX_SAFE_INTEGER),
-  bootMarker: { type: 'string', pattern: '^[0-9]{1,12}$' },
-})
-const eventFields = {
-  envelopeVersion: { ...integer(), minimum: 1 }, eventId: uuid,
-  authorId: uuid, deviceId: uuid, occurredAt: dateTime, offlineProof: proofSchema, deviceSignature: deviceString,
-  files: { type: 'array', maxItems: 0 },
-}
-const eventSchema = { oneOf: [
-  object({
-    ...eventFields, type: { const: 'draft_saved' }, dependencies: { type: 'array', items: uuid, maxItems: 1 },
-    payload: payloadSchema,
-  }, ['envelopeVersion', 'eventId', 'type', 'authorId', 'occurredAt', 'dependencies', 'files', 'payload']),
-  object({
-    ...eventFields, type: { const: 'inventory_inbound' }, dependencies: { type: 'array', maxItems: 0 },
-    physicalActionId: uuid, payload: inboundPayloadSchema,
-  }),
-] }
 const cursorSchema = string(1024, 1)
-const bootMarkerSchema = proofSchema.properties.bootMarker
 const draftBodyLimit = 48 * 1024
 const writeLimit = { rateLimit: { max: 180, timeWindow: '1 minute' } }
 
-type Spec = {
-  title: string; description: string; projectParameters?: { version: 1; projectCode?: string; notes?: string };
-  proposedItems?: CatalogItem[];
-}
-type Edit = { baseRevision: number; spec: Spec }
 type Draft = { draftId: string; revision: number; ownerId: string; updatedAt: string; spec: Spec }
-type Proof = { signedPermit: string; anchorId: string; elapsedMillis: number; bootMarker: string }
-type Envelope = {
-  envelopeVersion: number; eventId: string; authorId: string; occurredAt: string;
-  deviceId?: string; deviceSignature?: string; offlineProof?: Proof;
-  dependencies: string[]; files: [];
-}
-type DraftEvent = Envelope & { type: 'draft_saved'; payload: Edit & { draftId: string } }
-type InboundEvent = Envelope & { type: 'inventory_inbound'; physicalActionId: string; payload: Inbound }
-export type Event = DraftEvent | InboundEvent
 type Permit = {
   permitId: string; authorId: string; deviceId: string; environment: Environment; instanceId: string;
   organizationId: string; approvalEpoch: number; scopeRevision: number; issuedAt: string; expiresAt: string;
   bootMarker: string; scopes: string[];
-}
-export type Access = {
-  org_id: string; employee_id: string; role: string; device_id: string | null;
-  access_revision: string; approval_epoch: string | null;
 }
 type Stream = 'regular' | 'critical'
 type Receipt = {
@@ -87,15 +37,9 @@ type EventRow = {
   author_id: string; device_id: string | null; draft_id: string | null; original: string;
   original_hash: Buffer; scope_revision: string; received_at: Date;
 }
-export type Hooks = {
-  db: Pool; environment: Environment; instanceId: string; syncEpoch: string; backupKey: Buffer;
-  mac: (purpose: string, data: string) => Buffer;
-  fail: (status: number, code: string, message: string, detail?: object) => never;
-  withAccess: <T>(request: FastifyRequest, mode: 'read' | 'write', requirement: 'active' | 'chief',
-    run: (tx: PoolClient, access: Access) => Promise<T>) => Promise<T>;
-  command: (tx: PoolClient, request: FastifyRequest, org: string, actor: string, operation: string,
-    input: unknown[], run: () => Promise<{ status: number; body?: unknown }>) => Promise<{ status: number; body?: unknown }>;
-  profile: (tx: PoolClient, access: Access) => Promise<unknown>;
+type DraftSyncOptions = RouteAccess & PrivateBackupOptions & {
+  syncEpoch: string;
+  profile: (tx: PoolClient, access: AuthorizedActor) => Promise<unknown>;
 }
 
 const draftColumns = 'id AS "draftId", owner_id AS "ownerId", revision, spec, updated_at AS "updatedAt"'
@@ -106,39 +50,9 @@ const deliveryPrefix = 'draft-delivery.'
 const scope = 'drafts.write'
 const inboundScope = 'inventory.inbound'
 const permissionFor = (event: Event) => event.type === 'draft_saved' ? scope : inboundScope
-export const mayWriteEvent = (role: string, event: Event) => role === (event.type === 'draft_saved' ? 'chief' : 'warehouse')
+const mayWriteEvent = (role: string, event: Event) => role === (event.type === 'draft_saved' ? 'chief' : 'warehouse')
 
-// The fixed field order and NUL separator are shared with Android. Text schemas exclude NUL.
-export function signedDraftFields(event: DraftEvent): Buffer {
-  const proof = event.offlineProof!
-  const payload = event.payload
-  const parameters = payload.spec.projectParameters
-  const fields = [
-    'mf-draft-event-v1', event.envelopeVersion, event.eventId, event.type, event.authorId, event.deviceId, event.occurredAt,
-    proof.signedPermit, proof.anchorId, proof.elapsedMillis, proof.bootMarker, event.dependencies[0] ?? '',
-    payload.draftId, payload.baseRevision, payload.spec.title, payload.spec.description, parameters?.version ?? '',
-    parameters?.projectCode === undefined ? '0' : '1', parameters?.projectCode ?? '',
-    parameters?.notes === undefined ? '0' : '1', parameters?.notes ?? '',
-  ]
-  const items = payload.spec.proposedItems
-  if (items) {
-    fields.push('proposedItems', items.length)
-    for (const item of items) fields.push(item.itemId, item.sku, item.name, item.kind, item.unit)
-  }
-  return Buffer.from(fields.join('\0'), 'utf8')
-}
-
-export function signedEventFields(event: Event): Buffer {
-  if (event.type === 'draft_saved') return signedDraftFields(event)
-  const proof = event.offlineProof!
-  return Buffer.from([
-    'mf-inventory-inbound-v1', event.envelopeVersion, event.eventId, event.type, event.authorId, event.deviceId,
-    event.occurredAt, proof.signedPermit, proof.anchorId, proof.elapsedMillis, proof.bootMarker,
-    event.physicalActionId, ...signedInboundFields(event.payload),
-  ].join('\0'), 'utf8')
-}
-
-export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
+export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions) {
   const { db, environment, instanceId, mac, fail, withAccess, command, profile } = hooks
   const denied = () => fail(403, 'permission_denied', 'Недостаточно полномочий')
   const notApproved = () => fail(403, 'device_not_approved', 'Требуется одобрение устройства')
@@ -159,7 +73,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
     return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as T
   }
 
-  function device(access: Access): string {
+  function device(access: AuthorizedActor): string {
     return access.device_id ?? denied()
   }
 
@@ -374,7 +288,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
     await sweep
   })
 
-  const restoredDelivery = registerPrivateBackups(api, hooks, eventSchema, async (tx, event, org, allowRevoked) => {
+  const restoredDelivery = registerPrivateBackups(api, hooks, async (tx, event, org, allowRevoked) => {
     const permit = deviceProof(event)
     if (permit.organizationId !== org) return badProof()
     await verifyOrigin(tx, event, permit, allowRevoked)
@@ -518,17 +432,17 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
     return applied ?? notFound()
   })
 
-  function cursorScope(access: Access) {
+  function cursorScope(access: AuthorizedActor) {
     return [hooks.syncEpoch, access.org_id, access.employee_id, device(access), access.access_revision, access.approval_epoch].join(':')
   }
 
-  function sequence(access: Access, stream: Stream, cursor?: string) {
+  function sequence(access: AuthorizedActor, stream: Stream, cursor?: string) {
     if (!cursor) return '0'
     const claims = signedValue<[string, Stream, string]>('sync-cursor', cursor)
     return claims && claims[0] === cursorScope(access) && claims[1] === stream ? claims[2] : snapshotRequired()
   }
 
-  async function packageFor(tx: PoolClient, access: Access, stream: Stream, cursor?: string, snapshot = false, asOf = new Date().toISOString()) {
+  async function packageFor(tx: PoolClient, access: AuthorizedActor, stream: Stream, cursor?: string, snapshot = false, asOf = new Date().toISOString()) {
     const start = sequence(access, stream, cursor)
     let end = start
     let hasMore = false

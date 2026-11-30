@@ -1,8 +1,11 @@
 import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual, verify } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
-import type { PoolClient } from 'pg'
+import type { Pool, PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, lockOrganization, transaction, uuidPattern } from './db.js'
-import type { Event, Hooks } from './drafts.js'
+import type { Environment } from './db.js'
+import type { RouteAccess } from './route-access.js'
+import { eventSchema } from './sync-event.js'
+import type { Event } from './sync-event.js'
 
 type FileRef = { fileId: string; sizeBytes: number; sha256: string; mediaType: string; required: boolean }
 type BackupInput = {
@@ -33,11 +36,16 @@ export function manifestHash(data: Pick<Archive, 'sourceDeviceId' | 'originals' 
   ].join('\0'))
 }
 
+export type PrivateBackupOptions = Pick<RouteAccess, 'withAccess' | 'fail'> & {
+  db: Pool; environment: Environment; instanceId: string; backupKey: Buffer;
+  mac: (purpose: string, data: string) => Buffer;
+}
+
 export function registerPrivateBackups(
-  api: FastifyInstance, hooks: Hooks, eventSchema: object,
+  api: FastifyInstance, options: PrivateBackupOptions,
   checkOrigin: (tx: PoolClient, event: Event, org: string, allowRevoked?: boolean) => Promise<string>,
 ) {
-  const { db, withAccess, fail, backupKey, instanceId, environment, mac } = hooks
+  const { db, withAccess, fail, backupKey, instanceId, environment, mac } = options
   const missing = () => fail(404, 'not_found', 'Копия не найдена')
   const denied = () => fail(403, 'permission_denied', 'Требуется личный вход на одобренном Android')
   const canBackup = (role: string) => role === 'chief' || role === 'warehouse'

@@ -1,0 +1,90 @@
+import type { CatalogItem } from './catalog.js'
+import { proposedItemsSchema } from './catalog.js'
+import { uuidPattern } from './db.js'
+import type { Inbound } from './inventory.js'
+import { inboundPayloadSchema, signedInboundFields } from './inventory.js'
+
+const uuid = { type: 'string', pattern: uuidPattern }
+const string = (maxLength: number, minLength = 0) => ({ type: 'string', maxLength, minLength, pattern: '^[^\\u0000\\uD800-\\uDFFF]*$' })
+const integer = (maximum = 2_147_483_647) => ({ type: 'integer', minimum: 0, maximum })
+const object = <T extends object>(properties: T, required = Object.keys(properties)) => ({
+  type: 'object', properties, required, additionalProperties: false,
+})
+const deviceString = string(120, 1)
+const signedPermitSchema = string(2048, 1)
+const dateTime = { type: 'string', format: 'date-time' }
+const specSchema = object({
+  title: string(160), description: string(4000),
+  proposedItems: proposedItemsSchema,
+  projectParameters: object({
+    version: { const: 1 }, projectCode: string(120), notes: string(500),
+  }, ['version']),
+}, ['title', 'description'])
+const editProperties = { baseRevision: integer(2_147_483_646), spec: specSchema }
+export const editSchema = object(editProperties)
+const payloadSchema = object({ draftId: uuid, ...editProperties })
+const proofSchema = object({
+  signedPermit: signedPermitSchema, anchorId: uuid, elapsedMillis: integer(Number.MAX_SAFE_INTEGER),
+  bootMarker: { type: 'string', pattern: '^[0-9]{1,12}$' },
+})
+const eventFields = {
+  envelopeVersion: { ...integer(), minimum: 1 }, eventId: uuid,
+  authorId: uuid, deviceId: uuid, occurredAt: dateTime, offlineProof: proofSchema, deviceSignature: deviceString,
+  files: { type: 'array', maxItems: 0 },
+}
+export const eventSchema = { oneOf: [
+  object({
+    ...eventFields, type: { const: 'draft_saved' }, dependencies: { type: 'array', items: uuid, maxItems: 1 },
+    payload: payloadSchema,
+  }, ['envelopeVersion', 'eventId', 'type', 'authorId', 'occurredAt', 'dependencies', 'files', 'payload']),
+  object({
+    ...eventFields, type: { const: 'inventory_inbound' }, dependencies: { type: 'array', maxItems: 0 },
+    physicalActionId: uuid, payload: inboundPayloadSchema,
+  }),
+] }
+export const bootMarkerSchema = proofSchema.properties.bootMarker
+
+export type Spec = {
+  title: string; description: string; projectParameters?: { version: 1; projectCode?: string; notes?: string };
+  proposedItems?: CatalogItem[];
+}
+export type Edit = { baseRevision: number; spec: Spec }
+type Proof = { signedPermit: string; anchorId: string; elapsedMillis: number; bootMarker: string }
+type Envelope = {
+  envelopeVersion: number; eventId: string; authorId: string; occurredAt: string;
+  deviceId?: string; deviceSignature?: string; offlineProof?: Proof;
+  dependencies: string[]; files: [];
+}
+export type DraftEvent = Envelope & { type: 'draft_saved'; payload: Edit & { draftId: string } }
+type InboundEvent = Envelope & { type: 'inventory_inbound'; physicalActionId: string; payload: Inbound }
+export type Event = DraftEvent | InboundEvent
+
+// The fixed field order and NUL separator are shared with Android. Text schemas exclude NUL.
+export function signedDraftFields(event: DraftEvent): Buffer {
+  const proof = event.offlineProof!
+  const payload = event.payload
+  const parameters = payload.spec.projectParameters
+  const fields = [
+    'mf-draft-event-v1', event.envelopeVersion, event.eventId, event.type, event.authorId, event.deviceId, event.occurredAt,
+    proof.signedPermit, proof.anchorId, proof.elapsedMillis, proof.bootMarker, event.dependencies[0] ?? '',
+    payload.draftId, payload.baseRevision, payload.spec.title, payload.spec.description, parameters?.version ?? '',
+    parameters?.projectCode === undefined ? '0' : '1', parameters?.projectCode ?? '',
+    parameters?.notes === undefined ? '0' : '1', parameters?.notes ?? '',
+  ]
+  const items = payload.spec.proposedItems
+  if (items) {
+    fields.push('proposedItems', items.length)
+    for (const item of items) fields.push(item.itemId, item.sku, item.name, item.kind, item.unit)
+  }
+  return Buffer.from(fields.join('\0'), 'utf8')
+}
+
+export function signedEventFields(event: Event): Buffer {
+  if (event.type === 'draft_saved') return signedDraftFields(event)
+  const proof = event.offlineProof!
+  return Buffer.from([
+    'mf-inventory-inbound-v1', event.envelopeVersion, event.eventId, event.type, event.authorId, event.deviceId,
+    event.occurredAt, proof.signedPermit, proof.anchorId, proof.elapsedMillis, proof.bootMarker,
+    event.physicalActionId, ...signedInboundFields(event.payload),
+  ].join('\0'), 'utf8')
+}

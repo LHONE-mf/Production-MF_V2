@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, uuidPattern } from './db.js'
-import type { Access, Hooks } from './drafts.js'
+import type { AuthorizedActor, RouteAccess } from './route-access.js'
 
 const uuid = { type: 'string', pattern: uuidPattern }
 const text = (maxLength: number) => ({
@@ -39,7 +39,7 @@ export function signedInboundFields(payload: Inbound) {
 const allowedLocation = `l.org_id=$1 AND ($2::boolean OR EXISTS (
   SELECT 1 FROM employee_workshops ew WHERE ew.org_id=l.org_id AND ew.workshop_id=l.workshop_id AND ew.employee_id=$3
 ))`
-const locationScope = (access: Access) => [access.org_id, access.role === 'chief', access.employee_id] as const
+const locationScope = (access: AuthorizedActor) => [access.org_id, access.role === 'chief', access.employee_id] as const
 
 export async function applyInbound(
   tx: PoolClient, input: Inbound, org: string, author: string, eventId: string, actionId: string,
@@ -106,16 +106,16 @@ export async function applyInbound(
   }
 }
 
-export function registerInventory(api: FastifyInstance, { withAccess, command, fail }: Pick<Hooks, 'withAccess' | 'command' | 'fail'>) {
-  function canRead(access: Access) {
+export function registerInventory(api: FastifyInstance, { withAccess, command, fail }: RouteAccess) {
+  function canRead(access: AuthorizedActor) {
     if (!['chief', 'warehouse', 'qa'].includes(access.role)) fail(403, 'permission_denied', 'Недостаточно полномочий')
   }
   const columns = 'l.id AS "locationId", l.code, l.workshop_id AS "workshopId"'
-  async function locations(tx: PoolClient, access: Access) {
+  async function locations(tx: PoolClient, access: AuthorizedActor) {
     return (await tx.query(`SELECT ${columns} FROM locations l WHERE ${allowedLocation} ORDER BY l.code, l.id`,
       [...locationScope(access)])).rows
   }
-  async function stock(tx: PoolClient, access: Access, filter: { lotId?: string; locationId?: string } = {}) {
+  async function stock(tx: PoolClient, access: AuthorizedActor, filter: { lotId?: string; locationId?: string } = {}) {
     const { rows } = await tx.query(`
       SELECT p.id AS "positionId", p.lot_id AS "lotId", p.handling_unit_id AS "handlingUnitId", p.location_id AS "locationId",
         p.physical_quantity::text AS "physicalQuantity", '0' AS "reservedQuantity",
