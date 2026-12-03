@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, uuidPattern } from './db.js'
 import type { Access, Hooks } from './drafts.js'
+import { recordIncomingCase } from './incoming-quality.js'
 
 const uuid = { type: 'string', pattern: uuidPattern }
 const text = (maxLength: number) => ({
@@ -13,26 +14,42 @@ const object = (properties: object, required = Object.keys(properties)) =>
 const quantity = { type: 'string', maxLength: 36, pattern: '^([1-9][0-9]*(\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)$' }
 const dateTime = { type: 'string', format: 'date-time' }
 const packaging = object({ handlingUnitId: uuid, code: text(120), kind: text(80), quantity })
-export const inboundPayloadSchema = object({
+const supplierCharacteristics = { type: 'array', maxItems: 40, items: object({
+  name: text(120), unit: text(40), value: text(400),
+}, ['name']) }
+const inboundFields = {
   positionId: uuid, lotId: uuid, itemId: uuid, lotNumber: text(120), supplierLot: text(120),
   manufacturer: text(160), supplier: text(160), locationId: uuid, quantity,
-  inputCheckRequired: { type: 'boolean' }, arrivedAt: dateTime, manufacturedOn: { type: 'string', format: 'date' },
+  arrivedAt: dateTime, manufacturedOn: { type: 'string', format: 'date' },
   originalExpiresAt: dateTime, packaging: { type: 'array', items: packaging, minItems: 1, maxItems: 40 },
-}, ['positionId', 'lotId', 'itemId', 'lotNumber', 'supplier', 'locationId', 'quantity', 'inputCheckRequired', 'arrivedAt', 'packaging'])
+}
+const requiredInbound = ['positionId', 'lotId', 'itemId', 'lotNumber', 'supplier', 'locationId', 'quantity', 'arrivedAt', 'packaging']
+const uncertainty = { type: 'integer', minimum: 0, maximum: 30_000 }
+export const inboundPayloadSchema = { oneOf: [
+  object({ ...inboundFields, inputCheckRequired: { type: 'boolean' } }, [...requiredInbound, 'inputCheckRequired']),
+  object({ ...inboundFields, anchorUncertaintyMillis: uncertainty, arrivalAtCapture: { type: 'boolean' }, supplierCharacteristics },
+    [...requiredInbound, 'arrivalAtCapture', 'anchorUncertaintyMillis']),
+] }
+export const webInboundSchema = object({ ...inboundFields, supplierCharacteristics }, requiredInbound.filter(key => key !== 'arrivedAt'))
 
 export type Inbound = {
   positionId: string; lotId: string; itemId: string; lotNumber: string; supplierLot?: string; manufacturer?: string;
-  supplier: string; locationId: string; quantity: string; inputCheckRequired: boolean; arrivedAt: string;
+  supplier: string; locationId: string; quantity: string; inputCheckRequired?: boolean; arrivedAt: string;
+  arrivalAtCapture?: boolean; anchorUncertaintyMillis?: number;
+  supplierCharacteristics?: { name: string; unit?: string; value?: string }[];
   manufacturedOn?: string; originalExpiresAt?: string;
   packaging: { handlingUnitId: string; code: string; kind: string; quantity: string }[];
 }
 
-export function signedInboundFields(payload: Inbound) {
+export function signedInboundFields(payload: Inbound, version: number) {
   return [
     payload.positionId, payload.lotId, payload.itemId, payload.lotNumber, payload.supplierLot ?? '',
-    payload.manufacturer ?? '', payload.supplier, payload.locationId, payload.quantity, payload.inputCheckRequired ? '1' : '0',
+    payload.manufacturer ?? '', payload.supplier, payload.locationId, payload.quantity,
+    version === 1 ? (payload.inputCheckRequired ? '1' : '0') : (payload.arrivalAtCapture ? '1' : '0'),
     payload.arrivedAt, payload.manufacturedOn ?? '', payload.originalExpiresAt ?? '', payload.packaging.length,
     ...payload.packaging.flatMap(unit => [unit.handlingUnitId, unit.code, unit.kind, unit.quantity]),
+    ...(version === 2 ? [payload.anchorUncertaintyMillis!, payload.supplierCharacteristics?.length ?? 0,
+      ...payload.supplierCharacteristics?.flatMap(row => [row.name, row.unit ?? '', row.value ?? '']) ?? []] : []),
   ]
 }
 
@@ -43,6 +60,7 @@ const locationScope = (access: Access) => [access.org_id, access.role === 'chief
 
 export async function applyInbound(
   tx: PoolClient, input: Inbound, org: string, author: string, eventId: string, actionId: string,
+  arrivedAt?: Date | string, latestArrival?: Date | string,
 ): Promise<string | undefined> {
   const location = await tx.query(
     `SELECT 1 FROM locations l WHERE ${allowedLocation} AND l.id=$4`, [org, false, author, input.locationId],
@@ -79,7 +97,7 @@ export async function applyInbound(
         (org_id,id,item_id,manufacturer,number,manufactured_on,original_expires_at,input_check_required,created_event_id)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
       [org, lotId, input.itemId, manufacturer, number, input.manufacturedOn ?? null, input.originalExpiresAt ?? null,
-        input.inputCheckRequired, eventId])
+        false, eventId])
     }
     await tx.query('INSERT INTO physical_actions (org_id,action_id,event_id,input_hash) VALUES ($1,$2,$3,$4)',
       [org, actionId, eventId, fingerprint])
@@ -93,9 +111,7 @@ export async function applyInbound(
         VALUES ($1,$2,$3,$4,'inventory_inbound',$5,$6,$7)`,
       [org, randomUUID(), position, actionId, unit.quantity, input.supplier.trim(), input.arrivedAt])
     }
-    if (existing && input.inputCheckRequired) {
-      await tx.query('UPDATE lots SET input_check_required=true WHERE org_id=$1 AND id=$2 AND NOT input_check_required', [org, lotId])
-    }
+    await recordIncomingCase(tx, { org, itemId: input.itemId, lotId, actionId, author, arrivedAt, latestArrival })
     await tx.query('RELEASE SAVEPOINT inbound_projection')
   } catch (error) {
     const code = (error as { code?: string }).code
@@ -118,40 +134,54 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
   async function stock(tx: PoolClient, access: Access, filter: { lotId?: string; locationId?: string } = {}) {
     const { rows } = await tx.query(`
       SELECT p.id AS "positionId", p.lot_id AS "lotId", p.handling_unit_id AS "handlingUnitId", p.location_id AS "locationId",
-        p.physical_quantity::text AS "physicalQuantity", '0' AS "reservedQuantity",
-        CASE WHEN q.state='eligible' THEN p.physical_quantity::text ELSE '0' END AS "availableQuantity",
+        p.physical_quantity::text AS "physicalQuantity", reserved.quantity::text AS "reservedQuantity",
+        CASE WHEN q.state='eligible' THEN GREATEST(p.physical_quantity-reserved.quantity,0)::text ELSE '0' END AS "availableQuantity",
         q.state AS "qualityState", i.unit, i.sku, i.name, i.id AS "itemId", l.code AS "locationCode",
         hu.code AS "packageCode", lot.number AS "lotNumber", lot.manufacturer,
         lot.manufactured_on::text AS "manufacturedOn", lot.original_expires_at AS "originalExpiresAt",
-        lot.input_check_required AS "inputCheckRequired", statement_timestamp() AS "asOf"
+        q.reason IS NOT NULL AND q.reason LIKE 'incoming_%' AS "inputCheckRequired", q.reason AS "qualityReason",
+        statement_timestamp() AS "asOf"
       FROM stock_positions p JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id)
       JOIN lots lot ON (lot.org_id,lot.id)=(p.org_id,p.lot_id)
       JOIN handling_units hu ON (hu.org_id,hu.lot_id,hu.id)=(p.org_id,p.lot_id,p.handling_unit_id)
       JOIN items i ON (i.org_id,i.id)=(lot.org_id,lot.item_id)
+      CROSS JOIN LATERAL (
+        SELECT COALESCE(sum(remaining),0) AS quantity FROM reservations r
+        WHERE (r.org_id,r.position_id)=(p.org_id,p.id) AND r.remaining>0
+      ) reserved
+      LEFT JOIN LATERAL (
+        SELECT reason FROM active_quality_holds h WHERE (h.org_id,h.position_id)=(p.org_id,p.id)
+        ORDER BY CASE reason WHEN 'incoming_negative' THEN 1 WHEN 'incoming_time_review' THEN 2
+          WHEN 'incoming_legacy_review' THEN 3 WHEN 'incoming_pending' THEN 4 ELSE 0 END, reason LIMIT 1
+      ) h ON true
       CROSS JOIN LATERAL (SELECT CASE
         WHEN lot.original_expires_at <= statement_timestamp() THEN 'restricted'
-        WHEN lot.input_check_required THEN 'unknown' ELSE 'eligible' END AS state) q
+        WHEN h.reason IN ('incoming_pending','incoming_time_review','incoming_legacy_review') THEN 'unknown'
+        WHEN h.reason IS NOT NULL THEN 'restricted' ELSE 'eligible' END AS state,
+        CASE WHEN lot.original_expires_at <= statement_timestamp() THEN 'expired' ELSE h.reason END AS reason) q
       WHERE ${allowedLocation} AND ($4::uuid IS NULL OR p.lot_id=$4) AND ($5::uuid IS NULL OR p.location_id=$5)
       ORDER BY i.sku, lot.number, hu.code, p.id`, [...locationScope(access), filter.lotId ?? null, filter.locationId ?? null])
     return rows
   }
   api.get<{ Querystring: { lotId?: string; locationId?: string } }>('/inventory', {
     schema: { querystring: object({ lotId: uuid, locationId: uuid }, []) },
-  }, request => withAccess(request, 'read', 'active', async (tx, access) => {
+  }, request => withAccess(request, 'read', 'inventory', async (tx, access) => {
     canRead(access)
     return stock(tx, access, request.query)
   }))
-  api.get('/inventory/snapshot', request => withAccess(request, 'read', 'active', async (tx, access) => {
+  api.get('/inventory/snapshot', request => withAccess(request, 'read', 'inventory', async (tx, access) => {
     canRead(access)
     const movements = (await tx.query(`
       SELECT m.id AS "movementId", m.kind, m.quantity::text, m.supplier, m.arrived_at AS "arrivedAt",
         e.author_id AS "authorId", e.event_id AS "eventId", m.action_id AS "physicalActionId",
-        l.code AS "locationCode", hu.code AS "packageCode"
+        l.code AS "locationCode", hu.code AS "packageCode", c.id AS "incomingCaseId",
+        e.original::jsonb #> '{payload,supplierCharacteristics}' AS "supplierCharacteristics"
       FROM stock_movements m JOIN stock_positions p ON (p.org_id,p.id)=(m.org_id,m.position_id)
       JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id)
       JOIN handling_units hu ON (hu.org_id,hu.lot_id,hu.id)=(p.org_id,p.lot_id,p.handling_unit_id)
       JOIN physical_actions a ON (a.org_id,a.action_id)=(m.org_id,m.action_id)
       JOIN server_events e ON (e.org_id,e.event_id)=(a.org_id,a.event_id)
+      LEFT JOIN incoming_quality_cases c ON (c.org_id,c.action_id)=(a.org_id,a.action_id)
       WHERE ${allowedLocation} ORDER BY m.arrived_at DESC, m.id LIMIT 200`, [...locationScope(access)])).rows
     return { scopeRevision: Number(access.access_revision), asOf: new Date().toISOString(),
       locations: await locations(tx, access), positions: await stock(tx, access), movements }

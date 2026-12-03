@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { readdir, readFile } from 'node:fs/promises'
+import test from 'node:test'
+import { bootstrap, connect, hashSecret, migrate, required, transaction } from './db.js'
+
+test('upgrade 001–006 preserves flags, stock, originals and restricted privileges', async t => {
+  const owner = connect(required('C213_TEST_UPGRADE_OWNER_URL'))
+  const runtime = connect(required('C213_TEST_UPGRADE_APP_URL'))
+  t.after(async () => { await owner.end(); await runtime.end() })
+  const role = required('APP_DB_ROLE')
+  const installation = randomUUID()
+  const dir = new URL('../migrations/', import.meta.url)
+  const baseline = (await readdir(dir)).filter(name => /^00[1-6]_/.test(name)).sort()
+  assert.equal(baseline.length, 6)
+  await transaction(owner, async tx => {
+    await tx.query(`CREATE TABLE c11_migrations
+      (filename text PRIMARY KEY, checksum bytea NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`)
+    for (const file of baseline) {
+      const sql = await readFile(new URL(file, dir), 'utf8')
+      await tx.query(sql)
+      await tx.query('INSERT INTO c11_migrations (filename,checksum) VALUES ($1,$2)', [file, hashSecret(sql)])
+    }
+    await tx.query("INSERT INTO app_installation (singleton,environment,id) VALUES (true,'test',$1)", [installation])
+  })
+
+  const { organizationId: org, login } = await bootstrap(owner, 'test', 'Synthetic migration', 'chief', 'Migration CI', ['A'])
+  const actor = (await owner.query('SELECT id FROM employees WHERE org_id=$1 AND login=$2', [org, login])).rows[0].id
+  const workshop = (await owner.query('SELECT id FROM workshops WHERE org_id=$1', [org])).rows[0].id
+  const location = randomUUID()
+  const item = randomUUID()
+  await owner.query("INSERT INTO items (org_id,id,sku,name,kind,unit,created_by) VALUES ($1,$2,'TEST','Material','raw','g',$3)",
+    [org, item, actor])
+  await owner.query("INSERT INTO locations (org_id,id,workshop_id,code) VALUES ($1,$2,$3,'Shelf')", [org, location, workshop])
+  const figures = []
+  for (const required of [true, false]) {
+    const [event, action, lot, position, packaging, movement] = Array.from({ length: 6 }, () => randomUUID())
+    const original = JSON.stringify({ type: 'inventory_inbound', envelopeVersion: 1,
+      eventId: event, authorId: actor, payload: { inputCheckRequired: required }, physicalActionId: action }, null, 2)
+    const checksum = hashSecret(original)
+    await transaction(owner, async tx => {
+      await tx.query(`INSERT INTO server_events (org_id,event_id,author_id,original,original_hash,scope_revision,kind)
+        VALUES ($1,$2,$3,$4,$5,0,'inventory_inbound')`, [org, event, actor, original, checksum])
+      await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [event])
+      await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
+        VALUES ($1,$2,$3,$4,'TEST',$5,$6)`, [org, lot, item, required ? 'required' : 'ordinary', required, event])
+      await tx.query("INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,$4,'Bag')", [org, packaging, lot, packaging])
+      await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
+        VALUES ($1,$2,$3,$4,$5,5)`, [org, position, lot, packaging, location])
+      await tx.query('INSERT INTO physical_actions (org_id,action_id,event_id,input_hash) VALUES ($1,$2,$3,$4)', [org, action, event, checksum])
+      await tx.query(`INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity,supplier,arrived_at)
+        VALUES ($1,$2,$3,$4,'inventory_inbound',5,'TEST','2026-01-02T03:04:05Z')`, [org, movement, position, action])
+    })
+    figures.push({ required, event, action, lot, position, original, checksum })
+  }
+  const before = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
+  await migrate(owner, 'test', role)
+  await migrate(owner, 'test', role)
+  const after = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
+  assert.equal(after.rows.length, 7)
+  assert.deepEqual(after.rows.slice(0, 6), before.rows)
+  assert.equal((await runtime.query('SELECT id FROM app_installation')).rows[0].id, installation)
+
+  for (const expected of figures) {
+    assert.deepEqual((await runtime.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [expected.event])).rows[0],
+      { original: expected.original, original_hash: expected.checksum })
+    assert.deepEqual((await runtime.query(`SELECT physical_quantity::text, input_check_required FROM stock_positions
+      JOIN lots ON (lots.org_id,lots.id)=(stock_positions.org_id,stock_positions.lot_id) WHERE stock_positions.id=$1`, [expected.position])).rows[0],
+    { physical_quantity: '5', input_check_required: expected.required })
+    assert.deepEqual((await runtime.query('SELECT reason FROM active_quality_holds WHERE position_id=$1', [expected.position])).rows,
+      expected.required ? [{ reason: 'incoming_legacy_review' }] : [])
+  }
+  assert.equal((await runtime.query('SELECT count(*)::int AS count FROM stock_movements')).rows[0].count, 2)
+  assert.deepEqual((await runtime.query('SELECT id,kind,version_id FROM incoming_quality_cases')).rows,
+    [{ id: figures[0].action, kind: 'legacy', version_id: null }])
+  await assert.rejects(runtime.query('UPDATE lots SET input_check_required=false'), { code: '42501' })
+  await assert.rejects(runtime.query('DELETE FROM server_events'), { code: '42501' })
+  await assert.rejects(runtime.query('ALTER TABLE incoming_quality_cases ADD COLUMN unsafe text'), { code: '42501' })
+})

@@ -14,6 +14,7 @@ import {
 import type { Environment } from './db.js'
 import { registerDraftSync } from './drafts.js'
 import { registerCatalog } from './catalog.js'
+import { registerIncomingQuality } from './incoming-quality.js'
 import { registerInventory } from './inventory.js'
 import { registerTechCards } from './tech-cards.js'
 
@@ -52,6 +53,7 @@ const notFound = (): never => fail(404, 'not_found', 'Запись не найд
 
 const sessionCookie = 'mf_session'
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/
+const inventoryWebRoles = new Set(['warehouse', 'qa'])
 const cookieOptions = { path: '/', httpOnly: true, secure: true, sameSite: 'strict' } as const
 const uuid = { type: 'string', pattern: uuidPattern }
 const text = (maxLength: number, minLength = 1) => ({ type: 'string', minLength, maxLength })
@@ -165,7 +167,7 @@ export async function buildApp(options: {
   async function withAccess<T>(
     request: FastifyRequest,
     mode: 'read' | 'write',
-    requirement: 'session' | 'active' | 'chief',
+    requirement: 'session' | 'active' | 'chief' | 'inventory',
     run: (tx: PoolClient, access: Access) => Promise<T>,
   ) {
     const authorization = request.headers.authorization
@@ -190,7 +192,8 @@ export async function buildApp(options: {
       if (!access || Boolean(access.device_id) !== bearer) return unauthenticated()
       if (access.blocked_at) fail(403, 'account_blocked', 'Учётная запись заблокирована')
       if (bearer && access.device_status !== 'approved') notApproved()
-      if (!bearer && access.role !== 'chief') denied()
+      if (!bearer && access.role !== 'chief' &&
+          !(inventoryWebRoles.has(access.role) && (requirement === 'session' || requirement === 'inventory'))) denied()
       if (requirement !== 'session' && access.must_change_password) {
         fail(403, 'password_change_required', 'Сначала установите новый пароль')
       }
@@ -199,22 +202,22 @@ export async function buildApp(options: {
     }, mode === 'read')
   }
 
-  async function issue(tx: PoolClient, org: string, employeeId: string, device: string | null, temporary: boolean) {
+  async function issue(tx: PoolClient, org: string, employeeId: string, device: string | null, temporary: boolean, role: string) {
     const secret = randomSecret()
     const seconds = temporary ? 15 * 60 : device ? 30 * 86400 : 12 * 3600
     await tx.query(`
       INSERT INTO sessions (org_id,id,employee_id,device_id,token_hash,expires_at)
       VALUES ($1,$2,$3,$4,$5,clock_timestamp()+make_interval(secs => $6))`,
     [org, randomUUID(), employeeId, device, hashSecret(secret), seconds])
-    return { secret, seconds, device, temporary }
+    return { secret, seconds, device, temporary, role }
   }
 
   function sessionResult(reply: FastifyReply, session: Awaited<ReturnType<typeof issue>>) {
-    const { secret, seconds, device, temporary } = session
+    const { secret, seconds, device, temporary, role } = session
     const result = { serverTime: new Date().toISOString(), status: temporary ? 'password_change_required' : 'active' }
     if (device) return { ...result, sessionToken: secret }
     reply.setCookie(sessionCookie, secret, { ...cookieOptions, maxAge: seconds })
-    return { ...result, csrfToken: csrf(secret) }
+    return { ...result, csrfToken: csrf(secret), role }
   }
 
   async function command(
@@ -338,13 +341,13 @@ export async function buildApp(options: {
           )
           if (!current.rowCount) return { error: 'device' } as const
         }
-        const reason = account.blocked_at ? 'blocked' : !device && account.role !== 'chief' ? 'web_role' : null
+        const reason = account.blocked_at ? 'blocked' : !device && account.role !== 'chief' && !inventoryWebRoles.has(account.role) ? 'web_role' : null
         if (reason) {
           await audit(tx, org, 'login_denied', { employee: account.id, device, reason })
           return { error: reason } as const
         }
         await audit(tx, org, 'login', { actor: account.id, employee: account.id, device })
-        return { session: await issue(tx, org, account.id, device, account.must_change_password) }
+        return { session: await issue(tx, org, account.id, device, account.must_change_password, account.role) }
       })
       if (result.session) return sessionResult(reply, result.session)
       if (result.error === 'device') notApproved()
@@ -355,7 +358,7 @@ export async function buildApp(options: {
 
     api.get('/auth/session', async request => withAccess(request, 'read', 'session', async (_tx, access) => {
       if (access.device_id) denied()
-      return { status: access.must_change_password ? 'password_change_required' : 'active', csrfToken: csrf(access.secret) }
+      return { status: access.must_change_password ? 'password_change_required' : 'active', csrfToken: csrf(access.secret), role: access.role }
     }))
 
     api.post<{ Body: { newPassword: string } }>('/auth/password', {
@@ -372,7 +375,7 @@ export async function buildApp(options: {
           [access.org_id, access.employee_id, await hashPassword(request.body.newPassword)])
         await revokeEmployee(tx, access.org_id, access.employee_id)
         await audit(tx, access.org_id, 'password_changed', { actor: access.employee_id, employee: access.employee_id, device: access.device_id })
-        return issue(tx, access.org_id, access.employee_id, access.device_id, false)
+        return issue(tx, access.org_id, access.employee_id, access.device_id, false, access.role)
       })
       return sessionResult(reply, session)
     })
@@ -392,6 +395,7 @@ export async function buildApp(options: {
     registerDraftSync(api, { db, environment, instanceId: instance.id, syncEpoch: instance.sync_epoch, backupKey, mac, fail, withAccess, command, profile: ownProfile })
     registerCatalog(api, { fail, withAccess, command })
     registerInventory(api, { fail, withAccess, command })
+    registerIncomingQuality(api, { fail, withAccess, command })
     registerTechCards(api, { fail, withAccess, command })
 
     api.get('/workshops', async request => withAccess(request, 'read', 'chief', workshops))

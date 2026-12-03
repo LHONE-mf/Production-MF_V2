@@ -15,8 +15,8 @@ android {
         minSdk = 26
         targetSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        versionCode = 8
-        versionName = "0.5.0-debug-c21-integration"
+        versionCode = 9
+        versionName = "0.5.1-debug-c213"
     }
 
     buildFeatures {

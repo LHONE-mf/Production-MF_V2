@@ -6,7 +6,7 @@ import type { Environment } from './db.js'
 import { registerPrivateBackups } from './private-backups.js'
 import { normalizeItem, proposedItemsSchema } from './catalog.js'
 import type { CatalogItem } from './catalog.js'
-import { applyInbound, inboundPayloadSchema, signedInboundFields } from './inventory.js'
+import { applyInbound, inboundPayloadSchema, signedInboundFields, webInboundSchema } from './inventory.js'
 import type { Inbound } from './inventory.js'
 
 const day = 86_400_000
@@ -46,7 +46,8 @@ const eventSchema = { oneOf: [
   object({
     ...eventFields, type: { const: 'inventory_inbound' }, dependencies: { type: 'array', maxItems: 0 },
     physicalActionId: uuid, payload: inboundPayloadSchema,
-  }),
+  }, ['envelopeVersion', 'eventId', 'type', 'authorId', 'deviceId', 'occurredAt', 'offlineProof',
+    'deviceSignature', 'dependencies', 'files', 'physicalActionId', 'payload']),
 ] }
 const cursorSchema = string(1024, 1)
 const bootMarkerSchema = proofSchema.properties.bootMarker
@@ -91,7 +92,7 @@ export type Hooks = {
   db: Pool; environment: Environment; instanceId: string; syncEpoch: string; backupKey: Buffer;
   mac: (purpose: string, data: string) => Buffer;
   fail: (status: number, code: string, message: string, detail?: object) => never;
-  withAccess: <T>(request: FastifyRequest, mode: 'read' | 'write', requirement: 'active' | 'chief',
+  withAccess: <T>(request: FastifyRequest, mode: 'read' | 'write', requirement: 'active' | 'chief' | 'inventory',
     run: (tx: PoolClient, access: Access) => Promise<T>) => Promise<T>;
   command: (tx: PoolClient, request: FastifyRequest, org: string, actor: string, operation: string,
     input: unknown[], run: () => Promise<{ status: number; body?: unknown }>) => Promise<{ status: number; body?: unknown }>;
@@ -105,6 +106,7 @@ const draftPath = '/production-orders/drafts/:draftId'
 const deliveryPrefix = 'draft-delivery.'
 const scope = 'drafts.write'
 const inboundScope = 'inventory.inbound'
+const capturedInboundScope = 'inventory.inbound.v2'
 const permissionFor = (event: Event) => event.type === 'draft_saved' ? scope : inboundScope
 export const mayWriteEvent = (role: string, event: Event) => role === (event.type === 'draft_saved' ? 'chief' : 'warehouse')
 
@@ -132,9 +134,9 @@ export function signedEventFields(event: Event): Buffer {
   if (event.type === 'draft_saved') return signedDraftFields(event)
   const proof = event.offlineProof!
   return Buffer.from([
-    'mf-inventory-inbound-v1', event.envelopeVersion, event.eventId, event.type, event.authorId, event.deviceId,
+    `mf-inventory-inbound-v${event.envelopeVersion}`, event.envelopeVersion, event.eventId, event.type, event.authorId, event.deviceId,
     event.occurredAt, proof.signedPermit, proof.anchorId, proof.elapsedMillis, proof.bootMarker,
-    event.physicalActionId, ...signedInboundFields(event.payload),
+    event.physicalActionId, ...signedInboundFields(event.payload, event.envelopeVersion),
   ].join('\0'), 'utf8')
 }
 
@@ -273,22 +275,34 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
         return finish('conflict', 'permission_denied')
       }
 
-      if (event.type === 'inventory_inbound') {
-        if (Date.parse(event.payload.arrivedAt) > Date.parse(event.occurredAt)) return finish('conflict', 'invalid_quantity_or_date')
-        const conflict = await applyInbound(tx, event.payload, org, author, id, event.physicalActionId)
-        return conflict ? finish('conflict', conflict) : finish('applied')
-      }
+      let estimatedTime: number | undefined
+      let issuedAt: number | undefined
+      let capturedInbound = false
       if (row.device_id) {
         const permit = deviceProof(event)
         const proof = event.offlineProof!
         if (current.status !== 'approved' || Number(current.approval_epoch) !== permit.approvalEpoch) {
           return finish('conflict', 'device_not_approved')
         }
-        const estimatedTime = Date.parse(permit.issuedAt) + proof.elapsedMillis
+        capturedInbound = permit.scopes.includes(capturedInboundScope)
+        issuedAt = Date.parse(permit.issuedAt)
+        estimatedTime = issuedAt + proof.elapsedMillis
         if (proof.anchorId !== permit.permitId || proof.bootMarker !== permit.bootMarker || proof.elapsedMillis >= day ||
             Date.parse(event.occurredAt) !== estimatedTime || estimatedTime > row.received_at.getTime() + 15_000) {
           return finish('conflict', 'invalid_offline_proof')
         }
+      }
+      if (event.type === 'inventory_inbound') {
+        const arrival = Date.parse(event.payload.arrivedAt)
+        const occurred = Date.parse(event.occurredAt)
+        const uncertainty = event.payload.anchorUncertaintyMillis ?? 0
+        const earliestBound = Math.max(issuedAt ?? occurred, occurred - uncertainty)
+        const captured = event.envelopeVersion === 2 && event.payload.arrivalAtCapture && arrival === occurred &&
+          (!row.device_id || capturedInbound && estimatedTime === occurred && uncertainty > 0 && earliestBound <= +row.received_at)
+        const earliest = !captured ? undefined : row.device_id ? new Date(earliestBound) : event.payload.arrivedAt
+        const latest = row.device_id && captured ? new Date(Math.min(+row.received_at, occurred + 1)) : earliest
+        const conflict = await applyInbound(tx, event.payload, org, author, id, event.physicalActionId, earliest, latest)
+        return conflict ? finish('conflict', conflict) : finish('applied')
       }
       const dependency = event.dependencies[0]?.toLowerCase()
       if (dependency) {
@@ -398,7 +412,11 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
     })
     events.post<{ Body: Event }>('/sync/events', { config: writeLimit, bodyLimit: draftBodyLimit, schema: { body: eventSchema } }, async (request, reply) => {
       const event = request.body
-      if (event.envelopeVersion !== 1) return incompatible()
+      if (event.envelopeVersion !== 1 && (event.type !== 'inventory_inbound' || event.envelopeVersion !== 2)) return incompatible()
+      if (event.type === 'inventory_inbound' &&
+          (event.envelopeVersion === 1) !== (typeof event.payload.inputCheckRequired === 'boolean')) {
+        return fail(400, 'invalid_request', 'Формат поступления не соответствует версии события.')
+      }
       const delivery = deliveryToken(request)
       let org: string
       let result: Awaited<ReturnType<typeof receive>>
@@ -436,6 +454,35 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
     })
   })
 
+  api.post<{ Body: Omit<Inbound, 'arrivedAt'> & { arrivedAt?: string } }>('/inventory/receipts', {
+    config: writeLimit, bodyLimit: draftBodyLimit, schema: { body: webInboundSchema },
+  }, async (request, reply) => {
+    const key = request.headers['idempotency-key']
+    if (typeof key !== 'string' || !new RegExp(uuidPattern).test(key)) {
+      return fail(400, 'invalid_request', 'Требуется Idempotency-Key (UUID)')
+    }
+    const eventId = key.toLowerCase()
+    const { access, accepted } = await withAccess(request, 'write', 'inventory', async (tx, access) => {
+      if (access.role !== 'warehouse' || access.device_id) return denied()
+      const old = (await tx.query<{ original: string }>(`
+        SELECT original FROM server_events WHERE org_id=$1 AND author_id=$2 AND event_id=$3 AND device_id IS NULL`,
+      [access.org_id, access.employee_id, eventId])).rows[0]
+      const occurredAt = old ? (JSON.parse(old.original) as Event).occurredAt : (await tx.query<{ at: string }>(
+        `SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at`,
+      )).rows[0].at
+      const event: InboundEvent = {
+        envelopeVersion: 2, eventId, type: 'inventory_inbound', authorId: access.employee_id,
+        occurredAt, physicalActionId: eventId, dependencies: [], files: [],
+        payload: { ...request.body, arrivedAt: request.body.arrivedAt ?? occurredAt,
+          arrivalAtCapture: request.body.arrivedAt === undefined, anchorUncertaintyMillis: 0 },
+      }
+      return { access, accepted: await receive(tx, access.org_id, event, access.access_revision) }
+    })
+    if (accepted.status === 409) return reply.code(409).send(accepted.body)
+    const result = await process(access.org_id, access.employee_id, eventId)
+    return reply.code(result.processingStatus === 'applied' ? 200 : 409).send(result)
+  })
+
   api.get<{ Params: { eventId: string } }>('/sync/events/:eventId', { schema: { params: object({ eventId: uuid }) } }, async request => {
     const delivery = deliveryToken(request)
     if (delivery) {
@@ -470,7 +517,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
           permitId: randomUUID(), organizationId: access.org_id, authorId: access.employee_id, deviceId, environment, instanceId,
           approvalEpoch: Number(access.approval_epoch), scopeRevision: Number(access.access_revision),
           issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + day).toISOString(), bootMarker,
-          scopes: ['profile.read', ...(access.role === 'chief' ? [scope] : access.role === 'warehouse' ? [inboundScope] : [])],
+          scopes: ['profile.read', ...(access.role === 'chief' ? [scope] : access.role === 'warehouse' ? [inboundScope, capturedInboundScope] : [])],
         }
         return { status: 200, body: { ...permit, signedPermit: signValue('draft-permit', permit) } }
       })
@@ -598,6 +645,6 @@ export function registerDraftSync(api: FastifyInstance, hooks: Hooks) {
     schema: { querystring: object({ clientVersion: string(40, 1) }, []) },
   }, request => withAccess(request, 'read', 'active', async () => {
     if (request.query.clientVersion && !['c1.2', 'c1.3'].includes(request.query.clientVersion)) return incompatible()
-    return { envelopeVersions: [1], environment }
+    return { envelopeVersions: [1, 2], environment }
   }))
 }

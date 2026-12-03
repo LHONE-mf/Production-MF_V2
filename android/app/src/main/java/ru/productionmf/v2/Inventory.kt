@@ -13,6 +13,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,18 +53,29 @@ data class InboundReceipt(
     val positionId: String, val lotId: String, val itemId: String, val lotNumber: String, val supplierLot: String?,
     val manufacturer: String?, val supplier: String, val locationId: String, val quantity: String,
     val inputCheckRequired: Boolean, val arrivedAt: String, val manufacturedOn: String?, val originalExpiresAt: String?,
-    val packaging: List<InboundPackage>,
+    val packaging: List<InboundPackage>, val arrivalAtCapture: Boolean = false, val anchorUncertaintyMillis: Long = 0,
+    val supplierCharacteristics: List<SupplierCharacteristic> = emptyList(),
 ) {
-    fun fields() = listOf(
+    fun fields(version: Int) = listOf(
         positionId, lotId, itemId, lotNumber, supplierLot.orEmpty(), manufacturer.orEmpty(), supplier, locationId, quantity,
-        if (inputCheckRequired) "1" else "0", arrivedAt, manufacturedOn.orEmpty(), originalExpiresAt.orEmpty(), packaging.size,
-    ) + packaging.flatMap(InboundPackage::fields)
+        if (if (version == 1) inputCheckRequired else arrivalAtCapture) "1" else "0", arrivedAt, manufacturedOn.orEmpty(), originalExpiresAt.orEmpty(), packaging.size,
+    ) + packaging.flatMap(InboundPackage::fields) + if (version == 2) {
+        listOf(anchorUncertaintyMillis, supplierCharacteristics.size) + supplierCharacteristics.flatMap(SupplierCharacteristic::fields)
+    } else emptyList()
 
-    fun json() = JSONObject().put("positionId", positionId).put("lotId", lotId).put("itemId", itemId)
+    fun json(version: Int) = JSONObject().put("positionId", positionId).put("lotId", lotId).put("itemId", itemId)
         .put("lotNumber", lotNumber).put("supplierLot", supplierLot).put("manufacturer", manufacturer).put("supplier", supplier)
-        .put("locationId", locationId).put("quantity", quantity).put("inputCheckRequired", inputCheckRequired)
+        .put("locationId", locationId).put("quantity", quantity)
         .put("arrivedAt", arrivedAt).put("manufacturedOn", manufacturedOn).put("originalExpiresAt", originalExpiresAt)
         .put("packaging", JSONArray(packaging.map(InboundPackage::json)))
+        .apply {
+            if (version == 1) put("inputCheckRequired", inputCheckRequired)
+            else {
+                put("arrivalAtCapture", arrivalAtCapture)
+                put("anchorUncertaintyMillis", anchorUncertaintyMillis)
+                if (supplierCharacteristics.isNotEmpty()) put("supplierCharacteristics", JSONArray(supplierCharacteristics.map(SupplierCharacteristic::json)))
+            }
+        }
 
     fun validate() {
         require(listOf(positionId, lotId, itemId, locationId).all(::validUuid))
@@ -73,6 +85,11 @@ data class InboundReceipt(
         manufacturedOn?.let { require(!LocalDate.parse(it).isAfter(LocalDate.parse(arrivedAt.take(10)))) }
         originalExpiresAt?.let { Instant.parse(it) }
         require(arrival.toString() == arrivedAt)
+        require(anchorUncertaintyMillis in 0..30_000 && supplierCharacteristics.size <= 40)
+        supplierCharacteristics.forEach {
+            require(validField(it.name, 120) && (it.unit == null || validField(it.unit, 40)) &&
+                (it.value == null || validField(it.value, 400)))
+        }
         require(packaging.size in 1..40 && packaging.all {
             validUuid(it.handlingUnitId) && validField(it.code, 120) && validField(it.kind, 80) && quantityPattern.matches(it.quantity)
         } && packaging.map { it.handlingUnitId }.distinct().size == packaging.size &&
@@ -85,10 +102,21 @@ data class InboundReceipt(
             fun optional(key: String) = json.optString(key).takeIf { it.isNotEmpty() }
             return InboundReceipt(json.getString("positionId"), json.getString("lotId"), json.getString("itemId"),
                 json.getString("lotNumber"), optional("supplierLot"), optional("manufacturer"), json.getString("supplier"),
-                json.getString("locationId"), json.getString("quantity"), json.getBoolean("inputCheckRequired"), json.getString("arrivedAt"),
-                optional("manufacturedOn"), optional("originalExpiresAt"), json.getJSONArray("packaging").objects().map(InboundPackage::from))
+                json.getString("locationId"), json.getString("quantity"), json.optBoolean("inputCheckRequired", true), json.getString("arrivedAt"),
+                optional("manufacturedOn"), optional("originalExpiresAt"), json.getJSONArray("packaging").objects().map(InboundPackage::from),
+                json.optBoolean("arrivalAtCapture"), json.optLong("anchorUncertaintyMillis"),
+                json.optJSONArray("supplierCharacteristics")?.objects()?.map(SupplierCharacteristic::from).orEmpty())
                 .also { it.validate() }
         }
+    }
+}
+
+data class SupplierCharacteristic(val name: String, val unit: String?, val value: String?) {
+    fun fields() = listOf(name, unit.orEmpty(), value.orEmpty())
+    fun json() = JSONObject().put("name", name).put("unit", unit).put("value", value)
+    companion object {
+        fun from(json: JSONObject) = SupplierCharacteristic(json.getString("name"),
+            json.optString("unit").ifBlank { null }, json.optString("value").ifBlank { null })
     }
 }
 
@@ -118,16 +146,23 @@ internal suspend fun ProfileStore.saveInbound(actionId: String, input: InboundRe
         require(permit.canInbound && permit.author == employeeId)
         val eventId = UUID.randomUUID().toString()
         val occurredAt = Instant.ofEpochMilli(permit.issuedAt + elapsed).toString()
+        val version = if (permit.canCaptureInbound) 2 else 1
+        require(version == 2 || input.supplierCharacteristics.isEmpty()) { "Чтобы сохранить характеристики, обновите допуск по Wi-Fi" }
+        val recorded = input.copy(
+            arrivedAt = if (input.arrivalAtCapture) occurredAt else input.arrivedAt,
+            arrivalAtCapture = input.arrivalAtCapture && permit.anchorUncertaintyMillis != null,
+            anchorUncertaintyMillis = permit.anchorUncertaintyMillis ?: 0,
+        ).also(InboundReceipt::validate)
         val proof = JSONObject().put("signedPermit", permit.signature).put("anchorId", permit.id)
             .put("elapsedMillis", elapsed).put("bootMarker", permit.anchor.boot)
         val fields = listOf(
-            "mf-inventory-inbound-v1", 1, eventId, "inventory_inbound", employeeId, permit.deviceId, occurredAt,
+            "mf-inventory-inbound-v$version", version, eventId, "inventory_inbound", employeeId, permit.deviceId, occurredAt,
             permit.signature, permit.id, elapsed, permit.anchor.boot, actionId,
-        ) + input.fields()
-        val original = JSONObject().put("envelopeVersion", 1).put("eventId", eventId).put("type", "inventory_inbound")
+        ) + recorded.fields(version)
+        val original = JSONObject().put("envelopeVersion", version).put("eventId", eventId).put("type", "inventory_inbound")
             .put("authorId", employeeId).put("deviceId", permit.deviceId).put("occurredAt", occurredAt)
             .put("physicalActionId", actionId).put("offlineProof", proof).put("dependencies", JSONArray())
-            .put("files", JSONArray()).put("payload", input.json())
+            .put("files", JSONArray()).put("payload", recorded.json(version))
             .put("deviceSignature", DeviceIdentity.signBytes(permit.deviceId, fields.joinToString("\u0000").toByteArray()))
         val dao = db.drafts()
         dao.append(DraftOriginal(eventId, original.toString()))
@@ -136,7 +171,7 @@ internal suspend fun ProfileStore.saveInbound(actionId: String, input: InboundRe
 }
 
 @Composable
-private fun <T> InventoryChoice(label: String, value: T?, choices: List<T>, busy: Boolean, caption: (T) -> String, select: (T) -> Unit) {
+internal fun <T> InventoryChoice(label: String, value: T?, choices: List<T>, busy: Boolean, caption: (T) -> String, select: (T) -> Unit) {
     var open by remember { mutableStateOf(false) }
     Box {
         OutlinedButton(enabled = !busy, onClick = { open = true }) { Text(value?.let(caption) ?: label) }
@@ -154,6 +189,7 @@ internal fun InventoryScreen(
     busy: Boolean, recoveryNotice: String?, model: FoundationModel,
 ) {
     var actionId by remember { mutableStateOf<String?>(null) }
+    var documents by remember { mutableStateOf<String?>(null) }
     Text("Склад", style = MaterialTheme.typography.titleLarge)
     Text("Подтверждённый склад на ${snapshot.asOf}")
     if (canRecord && actionId == null && items.isNotEmpty() && snapshot.locations.isNotEmpty()) {
@@ -190,15 +226,28 @@ internal fun InventoryScreen(
     snapshot.positions.forEach { row ->
         Text("${row.getString("sku")} · ${row.getString("lotNumber")} · ${row.getString("packageCode")} · ${row.getString("locationCode")}")
         Text("Физически ${row.getString("physicalQuantity")} · Доступно ${row.getString("availableQuantity")} ${row.getString("unit")}")
-        when (row.getString("qualityState")) {
-            "unknown" -> Text("Ожидает входного ОТК")
-            "restricted" -> Text("Выдача заблокирована")
+        val reason = row.optString("qualityReason")
+        when {
+            reason.isNotBlank() -> Text(qualityReasonLabel(reason))
+            row.getString("qualityState") == "unknown" -> Text("Ожидает входного ОТК")
+            row.getString("qualityState") == "restricted" -> Text("Выдача заблокирована")
         }
     }
     HorizontalDivider()
     Text("Последние движения", style = MaterialTheme.typography.titleMedium)
+    documents?.let { caseId -> key(caseId) {
+        OriginalControls(caseId, canRecord, busy, model::qualityAction)
+        TextButton(enabled = !busy, onClick = { documents = null }) { Text("Закрыть документы") }
+    } }
     snapshot.movements.forEach { row ->
         Text("${row.getString("arrivedAt")} · Поступление · ${row.getString("packageCode")} · ${row.getString("quantity")}")
+        row.optJSONArray("supplierCharacteristics")?.objects()?.forEach { fact ->
+            val value = if (fact.isNull("value")) "Нет значения" else fact.getString("value")
+            Text("${fact.getString("name")} · $value ${fact.optString("unit")}")
+        }
+        if (!row.isNull("incomingCaseId")) TextButton(enabled = !busy, onClick = { documents = row.getString("incomingCaseId") }) {
+            Text("Документы поступления")
+        }
     }
 }
 
@@ -210,11 +259,12 @@ private fun InboundEditor(
     var item by remember { mutableStateOf<CatalogItem?>(items.singleOrNull()) }
     var lotNumber by remember { mutableStateOf("") }
     var supplier by remember { mutableStateOf("") }
+    var supplierLot by remember { mutableStateOf("") }
     var manufacturer by remember { mutableStateOf("") }
-    var arrived by remember { mutableStateOf(Instant.now().toString()) }
+    var arrived by remember { mutableStateOf("") }
     var manufactured by remember { mutableStateOf("") }
     var expires by remember { mutableStateOf("") }
-    var check by remember { mutableStateOf(true) }
+    var facts by remember { mutableStateOf(emptyList<SupplierCharacteristic>()) }
     var packages by remember { mutableStateOf(listOf(InboundPackage(UUID.randomUUID().toString()))) }
     val ids = remember { UUID.randomUUID().toString() to UUID.randomUUID().toString() }
     var error by remember { mutableStateOf(false) }
@@ -222,12 +272,24 @@ private fun InboundEditor(
     InventoryChoice("Выберите место хранения", location, locations, busy, StorageLocation::code) { location = it }
     OutlinedTextField(lotNumber, { lotNumber = it }, enabled = !busy, label = { Text("Номер партии производителя") }, modifier = Modifier.fillMaxWidth())
     OutlinedTextField(supplier, { supplier = it }, enabled = !busy, label = { Text("Поставщик") }, modifier = Modifier.fillMaxWidth())
+    OutlinedTextField(supplierLot, { supplierLot = it }, enabled = !busy, label = { Text("Номер в документах поставщика") }, modifier = Modifier.fillMaxWidth())
     OutlinedTextField(manufacturer, { manufacturer = it }, enabled = !busy, label = { Text("Производитель, если отличается от поставщика") }, modifier = Modifier.fillMaxWidth())
-    OutlinedTextField(arrived, { arrived = it }, enabled = !busy, label = { Text("Дата и время прихода (UTC)") }, modifier = Modifier.fillMaxWidth())
+    OutlinedTextField(arrived, { arrived = it }, enabled = !busy, label = { Text("Время предыдущего прихода (UTC)") }, modifier = Modifier.fillMaxWidth())
     OutlinedTextField(manufactured, { manufactured = it }, enabled = !busy, label = { Text("Изготовлено (ГГГГ-ММ-ДД)") }, modifier = Modifier.fillMaxWidth())
     OutlinedTextField(expires, { expires = it }, enabled = !busy, label = { Text("Срок годности (ГГГГ-ММ-ДД)") }, modifier = Modifier.fillMaxWidth())
-    OutlinedButton(enabled = !busy, onClick = { check = !check }) {
-        Text(if (check) "Входной ОТК обязателен" else "Входной ОТК не требуется")
+    Text("Для текущего прихода оставьте время пустым. Обязательность контроля определит сервер.")
+    facts.forEachIndexed { index, fact ->
+        fun update(value: SupplierCharacteristic) { facts = facts.toMutableList().also { it[index] = value } }
+        OutlinedTextField(fact.name, { update(fact.copy(name = it)) }, enabled = !busy,
+            label = { Text("Характеристика поставщика") }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(fact.value.orEmpty(), { update(fact.copy(value = it)) }, enabled = !busy,
+            label = { Text("Значение поставщика") }, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(fact.unit.orEmpty(), { update(fact.copy(unit = it)) }, enabled = !busy,
+            label = { Text("Единица характеристики") }, modifier = Modifier.fillMaxWidth())
+        TextButton(enabled = !busy, onClick = { facts = facts.toMutableList().also { it.removeAt(index) } }) { Text("Убрать характеристику") }
+    }
+    if (facts.size < 40) TextButton(enabled = !busy, onClick = { facts = facts + SupplierCharacteristic("", null, null) }) {
+        Text("Добавить характеристику поставщика")
     }
     packages.forEachIndexed { index, row ->
         HorizontalDivider()
@@ -253,10 +315,14 @@ private fun InboundEditor(
                 it.copy(code = it.code.trim(), kind = it.kind.trim(), quantity = BigDecimal(quantity).stripTrailingZeros().toPlainString())
             }
             val expiry = expires.trim().takeIf(String::isNotEmpty)?.let { LocalDate.parse(it).plusDays(1).toString() + "T00:00:00Z" }
-            InboundReceipt(ids.first, ids.second, requireNotNull(item).itemId, lotNumber.trim(), null,
+            InboundReceipt(ids.first, ids.second, requireNotNull(item).itemId, lotNumber.trim(), supplierLot.trim().ifBlank { null },
                 manufacturer.trim().takeIf(String::isNotEmpty), supplier.trim(), requireNotNull(location).locationId,
-                normalized.sumOf { it.quantity.toBigDecimal() }.stripTrailingZeros().toPlainString(), check,
-                Instant.parse(arrived.trim()).toString(), manufactured.trim().takeIf(String::isNotEmpty), expiry, normalized)
+                normalized.sumOf { it.quantity.toBigDecimal() }.stripTrailingZeros().toPlainString(), true,
+                arrived.trim().takeIf(String::isNotEmpty)?.let { Instant.parse(it).toString() } ?: Instant.now().toString(),
+                manufactured.trim().takeIf(String::isNotEmpty), expiry, normalized, arrivalAtCapture = arrived.isBlank(),
+                supplierCharacteristics = facts.map {
+                    SupplierCharacteristic(it.name.trim(), it.unit?.trim()?.ifBlank { null }, it.value?.trim()?.ifBlank { null })
+                })
                 .also(InboundReceipt::validate)
         }.getOrNull()
         error = input == null

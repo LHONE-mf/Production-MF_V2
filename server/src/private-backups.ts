@@ -99,7 +99,7 @@ export function registerPrivateBackups(
     const org = access.org_id
     const owner = access.employee_id
     for (const [i, event] of input.events.entries()) {
-      if (event.authorId !== owner || event.deviceId !== deviceId || event.envelopeVersion !== 1) return denied()
+      if (event.authorId !== owner || event.deviceId !== deviceId || (event.envelopeVersion !== 1 && (event.type !== 'inventory_inbound' || event.envelopeVersion !== 2))) return denied()
       if (input.queue[i].eventId !== event.eventId || Buffer.byteLength(originals[i]) > 49_152) return broken()
       let parsed: unknown
       try { parsed = JSON.parse(originals[i]) } catch { return broken() }

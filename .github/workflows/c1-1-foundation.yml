@@ -62,6 +62,8 @@ jobs:
       C11_TEST_OWNER_URL: postgres://postgres:c11_ci_owner@localhost:5432/c11_specs
       C11_TEST_APP_URL: postgres://c11_app:c11_ci_app@localhost:5432/c11_specs
       APP_DB_ROLE: c11_app
+      C213_TEST_UPGRADE_OWNER_URL: postgres://postgres:c11_ci_owner@localhost:5432/c213_upgrade
+      C213_TEST_UPGRADE_APP_URL: postgres://c11_app:c11_ci_app@localhost:5432/c213_upgrade
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: actions/setup-node@v4
@@ -76,7 +78,8 @@ jobs:
           C11_POSTGRES: ${{ job.services.postgres.id }}
         run: |
           docker exec "$C11_POSTGRES" psql -X -U postgres -d c11_specs -v ON_ERROR_STOP=1 -c "CREATE ROLE c11_app LOGIN PASSWORD 'c11_ci_app'"
-          node --test server/dist/foundation.test.js
+          docker exec "$C11_POSTGRES" createdb -U postgres c213_upgrade
+          node --test server/dist/foundation.test.js server/dist/incoming-migration.test.js
       - name: Verify the second-disk recovery procedure in temporary directories
         env:
           C11_POSTGRES: ${{ job.services.postgres.id }}
@@ -102,6 +105,8 @@ jobs:
           docker exec "$C11_POSTGRES" createdb -U postgres c13_restored
           docker exec -i "$C11_POSTGRES" pg_restore --exit-on-error -U postgres -d c13_restored < "$c13_snapshot/database.dump"
           docker exec "$C11_POSTGRES" psql -X -U postgres -d c13_restored -At -c             "SELECT count(*) FROM private_device_backups WHERE status='verified'" | grep -Eq '^[1-9][0-9]*$'
+          docker exec "$C11_POSTGRES" psql -X -U postgres -d c13_restored -At -v ON_ERROR_STOP=1 -c             "SELECT count(*) FROM file_attachments f JOIN file_chunks p ON (p.org_id,p.file_id)=(f.org_id,f.id) WHERE f.verified_at IS NOT NULL AND encode(sha256(p.contents),'hex')=f.sha256" | grep -qx '1'
+          docker exec "$C11_POSTGRES" psql -X -U postgres -d c13_restored -At -v ON_ERROR_STOP=1 -c             'SELECT count(*) FROM quality_decisions' | grep -qx '4'
           printf 'broken' >> "$c13_snapshot/files.tar"
           if scripts/c13-server-backup.sh verify "$c13_snapshot"; then exit 1; fi
 
@@ -173,7 +178,8 @@ jobs:
           sudo chgrp "$(id -gn)" /dev/kvm
           sudo chmod g+rw /dev/kvm
           sdk_tools="$ANDROID_HOME/cmdline-tools/latest/bin"
-          system_image='system-images;android-35;google_apis;x86_64'
+          # The server scenarios use Android framework APIs and need no Google apps.
+          system_image='system-images;android-35;default;x86_64'
           "$sdk_tools/sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools emulator "$system_image" < <(yes)
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           export ANDROID_AVD_HOME="$RUNNER_TEMP/c14-avd"
@@ -185,11 +191,14 @@ jobs:
           printf '%s\n' 'disk.dataPartition.size=2G' >> "$avd_config"
           "$ANDROID_HOME/emulator/emulator" -list-avds | grep -qx c14-api35
           "$ANDROID_HOME/emulator/emulator" -avd c14-api35 -no-window -no-audio -no-boot-anim \
-            -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/c14-emulator.log" 2>&1 &
+            -no-snapshot -partition-size 2048 -gpu swiftshader_indirect > "$RUNNER_TEMP/c14-emulator.log" 2>&1 &
           emulator_pid=$!
           trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
-          if ! timeout 240 bash -c 'adb wait-for-device
-            until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 2; done'; then
+          if ! timeout 240 bash -c '
+            until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do
+              kill -0 "$1" 2>/dev/null || exit 1
+              sleep 2
+            done' _ "$emulator_pid"; then
             tail -80 "$RUNNER_TEMP/c14-emulator.log"
             exit 1
           fi
