@@ -1,4 +1,4 @@
-import { createHmac, createPublicKey, hkdfSync, randomBytes, randomUUID, timingSafeEqual, verify } from 'node:crypto'
+import { createHmac, hkdfSync, randomUUID, timingSafeEqual, verify } from 'node:crypto'
 import { readFile, readdir } from 'node:fs/promises'
 import type { ServerOptions } from 'node:https'
 import { join } from 'node:path'
@@ -9,7 +9,7 @@ import rateLimit from '@fastify/rate-limit'
 import type { Pool, PoolClient } from 'pg'
 import {
   audit, hashPassword, hashSecret, installation, lockOrganization, maxPassword,
-  minPassword, randomSecret, roles, transaction, uuidPattern, verifyPassword,
+  randomSecret, roles, transaction, uuidPattern, verifyPassword,
 } from './db.js'
 import type { Environment } from './db.js'
 import { registerDraftSync } from './drafts.js'
@@ -17,21 +17,16 @@ import { registerCatalog } from './catalog.js'
 import { registerIncomingQuality } from './incoming-quality.js'
 import { registerInventory } from './inventory.js'
 import { registerTechCards } from './tech-cards.js'
-import type { AuthorizedActor } from './route-access.js'
+import { decodeBase64, login, ownProfile, password, registerIdentityRoutes, revokeEmployee } from './identity/routes.js'
+import type { DeviceStatus } from './identity/routes.js'
+import type { AuthorizedActor } from './identity/route-access.js'
 
 type Role = typeof roles[number]
-type DeviceStatus = 'pending' | 'approved' | 'revoked'
-type Employee = { employeeId: string; name: string; role: Role; workshopIds: string[] }
-type Device = { deviceId: string; status: DeviceStatus; approvalEpoch: number }
 type Access = AuthorizedActor & {
   role: Role; must_change_password: boolean; id: string; secret: string;
 }
 type Credentials = { organizationId: string; login: string; password: string }
 type Login = Credentials & { deviceId?: string; challengeId?: string; deviceSignature?: string }
-type EmployeeCreate = { name: string; login: string; role: Role; workshopIds: string[]; temporaryPassword: string }
-type EmployeeUpdate = { role?: Role; workshopIds?: string[]; blocked?: boolean }
-type DeviceRegistration = { organizationId: string; deviceId: string; publicKey: string }
-type DeviceDecision = { status: 'approved' | 'revoked'; reason: string }
 type Outcome = { status: number; body?: unknown }
 
 class ApiError extends Error {
@@ -48,7 +43,6 @@ const invalid = (message: string): never => fail(400, 'invalid_request', message
 const denied = (): never => fail(403, 'permission_denied', 'Недостаточно полномочий')
 const unauthenticated = (): never => fail(401, 'authentication_required', 'Требуется личный вход')
 const notApproved = (): never => fail(403, 'device_not_approved', 'Требуется одобрение устройства')
-const notFound = (): never => fail(404, 'not_found', 'Запись не найдена')
 
 const sessionCookie = 'mf_session'
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/
@@ -56,81 +50,10 @@ const inventoryWebRoles = new Set(['warehouse', 'qa'])
 const cookieOptions = { path: '/', httpOnly: true, secure: true, sameSite: 'strict' } as const
 const uuid = { type: 'string', pattern: uuidPattern }
 const text = (maxLength: number, minLength = 1) => ({ type: 'string', minLength, maxLength })
-const nonBlank = (maxLength: number) => ({ ...text(maxLength), pattern: '^(?=[\\s\\S]*\\S)[^\\u0000]+$' })
-const password = text(maxPassword, minPassword)
-const login = nonBlank(64)
-const role = { type: 'string', enum: roles }
-const workshopIds = { type: 'array', items: uuid, uniqueItems: true, maxItems: 100 }
 const object = (properties: object, required: string[] = Object.keys(properties)) => ({
   type: 'object', properties, required, additionalProperties: false,
 })
-const deviceParams = object({ deviceId: uuid })
-const employeeParams = object({ employeeId: uuid })
 const limited = (max: number) => ({ rateLimit: { max, timeWindow: '1 minute' } })
-
-const employeeColumns = `e.id AS "employeeId", e.name, e.role,
-  ARRAY(SELECT ew.workshop_id FROM employee_workshops ew
-    WHERE ew.org_id=e.org_id AND ew.employee_id=e.id ORDER BY ew.workshop_id) AS "workshopIds"`
-const deviceColumns = 'id AS "deviceId", status, approval_epoch::integer AS "approvalEpoch"'
-
-async function employee(db: PoolClient, org: string, id: string) {
-  const result = await db.query<Employee & { blocked: boolean }>(`
-    SELECT ${employeeColumns}, e.blocked_at IS NOT NULL AS blocked FROM employees e WHERE e.org_id=$1 AND e.id=$2`, [org, id])
-  return result.rows[0] ?? notFound()
-}
-
-async function workshops(db: PoolClient, access: Pick<Access, 'org_id' | 'employee_id'> & { role: string }) {
-  const filter = access.role === 'chief' ? '' : `
-    AND EXISTS (SELECT 1 FROM employee_workshops ew
-      WHERE ew.org_id=w.org_id AND ew.workshop_id=w.id AND ew.employee_id=$2)`
-  return (await db.query<{ workshopId: string; code: string }>(
-    `SELECT w.id AS "workshopId", w.code FROM workshops w WHERE w.org_id=$1 ${filter} ORDER BY w.code, w.id`,
-    access.role === 'chief' ? [access.org_id] : [access.org_id, access.employee_id],
-  )).rows
-}
-
-async function ownProfile(tx: PoolClient, access: Pick<Access, 'org_id' | 'employee_id'> & { role: string }) {
-  const { employeeId, name, role, workshopIds } = await employee(tx, access.org_id, access.employee_id)
-  const assigned = (await workshops(tx, access)).filter(workshop => workshopIds.includes(workshop.workshopId))
-  return { employee: { employeeId, name, role, workshopIds }, workshops: assigned }
-}
-
-async function setWorkshops(db: PoolClient, org: string, id: string, ids: string[]) {
-  const found = await db.query('SELECT id FROM workshops WHERE org_id=$1 AND id=ANY($2::uuid[])', [org, ids])
-  if (found.rowCount !== ids.length) invalid('Выберите участки своей организации')
-  await db.query('DELETE FROM employee_workshops WHERE org_id=$1 AND employee_id=$2', [org, id])
-  await db.query(`
-    INSERT INTO employee_workshops (org_id,employee_id,workshop_id)
-    SELECT $1,$2,unnest($3::uuid[])`, [org, id, ids])
-}
-
-async function revokeEmployee(db: PoolClient, org: string, id: string) {
-  await db.query('UPDATE sessions SET revoked_at=now() WHERE org_id=$1 AND employee_id=$2 AND revoked_at IS NULL', [org, id])
-}
-
-function canonicalWorkshopIds(ids: string[]) {
-  const normalized = ids.map(id => id.toLowerCase()).sort()
-  if (new Set(normalized).size !== ids.length) invalid('Повторяющийся участок')
-  return normalized
-}
-
-function decodeBase64(value: string) {
-  const bytes = Buffer.from(value, 'base64')
-  if (!bytes.length || bytes.toString('base64') !== value) invalid('Ожидается Base64')
-  return bytes
-}
-
-function deviceKey(value: string) {
-  try {
-    const key = createPublicKey({ key: decodeBase64(value), format: 'der', type: 'spki' })
-    if (key.asymmetricKeyType === 'ec' && key.asymmetricKeyDetails?.namedCurve === 'prime256v1') {
-      return key.export({ format: 'der', type: 'spki' })
-    }
-  } catch {
-    // Key parsing failures use the same public error.
-  }
-  return invalid('Ожидается открытый ключ EC P-256 в DER SPKI')
-}
 
 export async function buildApp(options: {
   db: Pool; environment: Environment; webOrigin: string; signingSecret: Buffer;
@@ -244,10 +167,6 @@ export async function buildApp(options: {
     return result
   }
 
-  function send(reply: FastifyReply, outcome: Outcome) {
-    return reply.code(outcome.status).send(outcome.body ?? undefined)
-  }
-
   app.addHook('onRequest', async (_request, reply) => {
     reply.header('X-Content-Type-Options', 'nosniff')
     reply.header('Referrer-Policy', 'no-referrer')
@@ -300,7 +219,7 @@ export async function buildApp(options: {
       }
       let epoch: string | undefined
       if (device && body.challengeId && body.deviceSignature) {
-        const signature = decodeBase64(body.deviceSignature)
+        const signature = decodeBase64(body.deviceSignature, fail)
         const result = await db.query<{ nonce: Buffer; public_key: Buffer; approval_epoch: string }>(`
           DELETE FROM device_challenges c USING devices d
           WHERE c.id=$1 AND c.org_id=$2 AND c.device_id=$3 AND c.expires_at>clock_timestamp()
@@ -389,168 +308,16 @@ export async function buildApp(options: {
       return reply.code(204).send()
     })
 
-    api.get('/me', request => withAccess(request, 'read', 'active', ownProfile))
+    const profile = (tx: PoolClient, access: AuthorizedActor) => ownProfile(tx, access, fail)
+    api.get('/me', request => withAccess(request, 'read', 'active', profile))
     const backupKey = Buffer.from(hkdfSync('sha256', signingSecret, instance.id, `mf-private-backup:${environment}:v1`, 32))
-    registerDraftSync(api, { db, environment, instanceId: instance.id, syncEpoch: instance.sync_epoch, backupKey, mac, fail, withAccess, command, profile: ownProfile })
+    registerDraftSync(api, { db, environment, instanceId: instance.id, syncEpoch: instance.sync_epoch, backupKey, mac, fail, withAccess, command, profile })
     registerCatalog(api, { fail, withAccess, command })
     registerInventory(api, { fail, withAccess, command })
     registerIncomingQuality(api, { fail, withAccess, command })
     registerTechCards(api, { fail, withAccess, command })
 
-    api.get('/workshops', async request => withAccess(request, 'read', 'chief', workshops))
-
-    api.get('/employees', async request => withAccess(request, 'read', 'active', async (tx, access) => {
-      const adminFields = !access.device_id && access.role === 'chief' ? ', e.blocked_at IS NOT NULL AS blocked' : ''
-      return (await tx.query(`
-        SELECT ${employeeColumns}${adminFields} FROM employees e WHERE e.org_id=$1 ORDER BY e.name,e.id`, [access.org_id])).rows
-    }))
-
-    api.post<{ Body: EmployeeCreate }>('/employees', {
-      config: limited(30),
-      schema: { body: object({ login, name: nonBlank(120), temporaryPassword: password, role, workshopIds }) },
-    }, async (request, reply) => {
-      const { login, name, temporaryPassword, role, workshopIds } = request.body
-      const ids = canonicalWorkshopIds(workshopIds)
-      const outcome = await withAccess(request, 'write', 'chief', (tx, access) =>
-        command(tx, request, access.org_id, access.employee_id, 'employee_create', [login.trim(), name.trim(), temporaryPassword, role, ids], async () => {
-          if (role === 'chief') denied()
-          const id = randomUUID()
-          await tx.query(`
-            INSERT INTO employees (id,org_id,login,name,role,password_hash,must_change_password)
-            VALUES ($1,$2,$3,$4,$5,$6,true)`, [id, access.org_id, login.trim(), name.trim(), role, await hashPassword(temporaryPassword)])
-          await setWorkshops(tx, access.org_id, id, ids)
-          await audit(tx, access.org_id, 'employee_created', { actor: access.employee_id, employee: id, detail: { role, workshopIds: ids } })
-          return { status: 201, body: await employee(tx, access.org_id, id) }
-        }),
-      )
-      return send(reply, outcome)
-    })
-
-    api.patch<{ Body: EmployeeUpdate; Params: { employeeId: string } }>('/employees/:employeeId', {
-      schema: { params: employeeParams, body: { ...object({ role, workshopIds, blocked: { type: 'boolean' } }, []), minProperties: 1 } },
-    }, async (request, reply) => {
-      const id = request.params.employeeId.toLowerCase()
-      const { role, blocked, workshopIds } = request.body
-      const ids = workshopIds && canonicalWorkshopIds(workshopIds)
-      const outcome = await withAccess(request, 'write', 'chief', (tx, access) =>
-        command(tx, request, access.org_id, access.employee_id, 'employee_update', [id, role, blocked, ids], async () => {
-          const previous = await employee(tx, access.org_id, id)
-          if (role === 'chief' || (previous.role === 'chief' && (role !== undefined || blocked !== undefined))) denied()
-          await tx.query(`
-            UPDATE employees SET role=COALESCE($3,role),
-              blocked_at=CASE WHEN $4 IS TRUE THEN COALESCE(blocked_at,now()) WHEN $4 IS FALSE THEN NULL ELSE blocked_at END
-            WHERE org_id=$1 AND id=$2`, [access.org_id, id, role ?? null, blocked ?? null])
-          if (ids && JSON.stringify(ids) !== JSON.stringify(previous.workshopIds)) {
-            await setWorkshops(tx, access.org_id, id, ids)
-            await tx.query('UPDATE employees SET access_revision=access_revision+1 WHERE org_id=$1 AND id=$2', [access.org_id, id])
-          }
-          if (blocked) await revokeEmployee(tx, access.org_id, id)
-          await audit(tx, access.org_id, 'employee_updated', {
-            actor: access.employee_id, employee: id,
-            detail: { before: { role: previous.role, blocked: previous.blocked, workshopIds: previous.workshopIds },
-              changes: { role, blocked, workshopIds: ids } },
-          })
-          return { status: 200, body: await employee(tx, access.org_id, id) }
-        }),
-      )
-      return send(reply, outcome)
-    })
-
-    api.post<{ Params: { employeeId: string }; Body: { temporaryPassword: string } }>('/employees/:employeeId/password-reset', {
-      config: limited(30),
-      schema: { params: employeeParams, body: object({ temporaryPassword: password }) },
-    }, async (request, reply) => {
-      const id = request.params.employeeId.toLowerCase()
-      const { temporaryPassword } = request.body
-      const outcome = await withAccess(request, 'write', 'chief', (tx, access) =>
-        command(tx, request, access.org_id, access.employee_id, 'employee_password_reset', [id, temporaryPassword], async () => {
-          await employee(tx, access.org_id, id)
-          const previous = await tx.query<{ password_hash: string }>(
-            'SELECT password_hash FROM employees WHERE org_id=$1 AND id=$2', [access.org_id, id],
-          )
-          if (await verifyPassword(previous.rows[0].password_hash, temporaryPassword)) invalid('Задайте другой временный пароль')
-          await tx.query('UPDATE employees SET password_hash=$3,must_change_password=true WHERE org_id=$1 AND id=$2',
-            [access.org_id, id, await hashPassword(temporaryPassword)])
-          await revokeEmployee(tx, access.org_id, id)
-          await audit(tx, access.org_id, 'password_reset', { actor: access.employee_id, employee: id })
-          return { status: 204 }
-        }),
-      )
-      return send(reply, outcome)
-    })
-
-    api.get('/devices', async request => withAccess(request, 'read', 'chief', async (tx, access) =>
-      (await tx.query<Device>(`SELECT ${deviceColumns} FROM devices WHERE org_id=$1 ORDER BY status DESC,id`, [access.org_id])).rows,
-    ))
-
-    api.post<{ Body: DeviceRegistration }>('/devices', {
-      config: limited(30),
-      schema: { body: object({ organizationId: uuid, deviceId: uuid, publicKey: text(256) }) },
-    }, async (request, reply) => {
-      const org = request.body.organizationId.toLowerCase()
-      const id = request.body.deviceId.toLowerCase()
-      const key = deviceKey(request.body.publicKey)
-      const outcome = await transaction(db, async tx => {
-        const found = await tx.query('SELECT 1 FROM organizations WHERE id=$1', [org])
-        if (!found.rowCount) denied()
-        await lockOrganization(tx, org)
-        return command(tx, request, org, `device:${id}`, 'device_register', [id, key.toString('base64')], async () => {
-          const created = await tx.query<Device>(`
-            INSERT INTO devices (id,org_id,public_key,status,approval_epoch) VALUES ($1,$2,$3,'pending',0)
-            ON CONFLICT DO NOTHING RETURNING ${deviceColumns}`, [id, org, key])
-          if (created.rows[0]) {
-            await audit(tx, org, 'device_registered', { device: id })
-            return { status: 201, body: created.rows[0] }
-          }
-          const existing = await tx.query<Device>(
-            `SELECT ${deviceColumns} FROM devices WHERE org_id=$1 AND id=$2 AND public_key=$3`, [org, id, key],
-          )
-          if (!existing.rows[0]) fail(409, 'idempotency_mismatch', 'Невозможно зарегистрировать это устройство')
-          return { status: 201, body: existing.rows[0] }
-        })
-      })
-      return send(reply, outcome)
-    })
-
-    api.post<{ Params: { deviceId: string } }>('/devices/:deviceId/challenge', {
-      config: limited(30), schema: { params: deviceParams },
-    }, async request => {
-      const id = randomUUID()
-      const nonce = randomBytes(32)
-      const outcome = await transaction(db, async tx => {
-        await tx.query('DELETE FROM device_challenges WHERE expires_at<=clock_timestamp()')
-        return tx.query(`
-          INSERT INTO device_challenges (id,org_id,device_id,nonce,approval_epoch,expires_at)
-          SELECT $1,org_id,id,$2,approval_epoch,clock_timestamp()+interval '2 minutes'
-          FROM devices WHERE id=$3 AND status='approved'`, [id, nonce, request.params.deviceId])
-      })
-      if (!outcome.rowCount) notApproved()
-      return { challengeId: id, nonce: nonce.toString('base64url') }
-    })
-
-    api.post<{ Body: DeviceDecision; Params: { deviceId: string } }>('/devices/:deviceId/decision', {
-      schema: { params: deviceParams, body: object({ status: { type: 'string', enum: ['approved', 'revoked'] }, reason: nonBlank(300) }) },
-    }, async (request, reply) => {
-      const id = request.params.deviceId.toLowerCase()
-      const { status, reason } = request.body
-      const outcome = await withAccess(request, 'write', 'chief', (tx, access) =>
-        command(tx, request, access.org_id, access.employee_id, 'device_decision', [id, status, reason], async () => {
-          const result = await tx.query<Device>(`
-            UPDATE devices SET status=$3,approval_epoch=approval_epoch+CASE WHEN status=$3 THEN 0 ELSE 1 END
-            WHERE org_id=$1 AND id=$2 RETURNING ${deviceColumns}`, [access.org_id, id, status])
-          const device = result.rows[0] ?? denied()
-          if (status === 'revoked') {
-            await tx.query('UPDATE sessions SET revoked_at=now() WHERE org_id=$1 AND device_id=$2 AND revoked_at IS NULL', [access.org_id, id])
-            await tx.query('DELETE FROM device_challenges WHERE org_id=$1 AND device_id=$2', [access.org_id, id])
-          }
-          await audit(tx, access.org_id, `device_${status}`, {
-            actor: access.employee_id, device: id, reason: reason.trim(), detail: { approvalEpoch: device.approvalEpoch },
-          })
-          return { status: 200, body: device }
-        }),
-      )
-      return send(reply, outcome)
-    })
+    registerIdentityRoutes(api, db, { fail, withAccess, command })
   }, { prefix: '/api/v1' })
   return app
 }

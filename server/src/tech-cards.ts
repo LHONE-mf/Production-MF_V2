@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
 import { canonicalJson, uuidPattern } from './db.js'
-import type { RouteAccess } from './route-access.js'
+import type { RouteAccess } from './identity/route-access.js'
 
 const readRoles = ['chief', 'technologist']
 const root = '/production-orders/tech-cards'

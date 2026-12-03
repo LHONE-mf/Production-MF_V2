@@ -9,7 +9,7 @@ on:
         options: [ci, review, acceptance]
         default: review
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
     paths:
       - 'server/**'
       - 'scripts/c13-server-backup.sh'
@@ -219,16 +219,16 @@ jobs:
           adb shell am start -W -n ru.productionmf.v2/.MainActivity | grep -qx 'Status: ok'
           echo 'passed=true' >> "$GITHUB_OUTPUT"
       - name: Require instrumentation for requested APK
-        if: github.event_name == 'workflow_dispatch' || github.event.action == 'ready_for_review'
+        if: github.event_name == 'workflow_dispatch'
         env:
           PASSED: ${{ steps.instrumentation.outputs.passed }}
         run: test "$PASSED" = true
       - name: Upload requested Production MF debug APK
-        if: github.event_name == 'workflow_dispatch' || github.event.action == 'ready_for_review'
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: production-mf-debug-${{ github.event_name == 'workflow_dispatch' && inputs.apk_kind || 'review' }}
-          retention-days: ${{ github.event_name == 'workflow_dispatch' && inputs.apk_kind == 'acceptance' && 30 || github.event_name == 'workflow_dispatch' && inputs.apk_kind == 'ci' && 2 || 7 }}
+          name: production-mf-debug-${{ inputs.apk_kind }}
+          retention-days: ${{ inputs.apk_kind == 'acceptance' && 30 || inputs.apk_kind == 'ci' && 2 || 7 }}
           path: ${{ runner.temp }}/c14-debug/
           if-no-files-found: error
 

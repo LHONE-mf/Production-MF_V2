@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
-import type { AuthorizedActor, RouteAccess } from './route-access.js'
+import type { AuthorizedActor, RouteAccess } from './identity/route-access.js'
 import { audit, uuidPattern } from './db.js'
 import { registerIncomingFiles } from './incoming-files.js'
 

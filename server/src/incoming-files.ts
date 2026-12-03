@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
-import type { AuthorizedActor, RouteAccess } from './route-access.js'
+import type { AuthorizedActor, RouteAccess } from './identity/route-access.js'
 import { audit, uuidPattern } from './db.js'
 
 const partSize = 262_144

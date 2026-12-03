@@ -3,7 +3,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { Pool, PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, lockOrganization, transaction, uuidPattern } from './db.js'
 import type { Environment } from './db.js'
-import type { RouteAccess } from './route-access.js'
+import type { RouteAccess } from './identity/route-access.js'
 import { eventSchema } from './sync-event.js'
 import type { Event } from './sync-event.js'
 

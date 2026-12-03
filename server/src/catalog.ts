@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify'
-import type { RouteAccess } from './route-access.js'
+import type { RouteAccess } from './identity/route-access.js'
 import { audit, uuidPattern } from './db.js'
 
 const kinds = ['raw', 'material', 'intermediate', 'finished'] as const

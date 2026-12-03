@@ -7,7 +7,7 @@ import { registerPrivateBackups } from './private-backups.js'
 import type { PrivateBackupOptions } from './private-backups.js'
 import { normalizeItem } from './catalog.js'
 import { applyInbound, webInboundSchema } from './inventory.js'
-import type { AuthorizedActor, RouteAccess } from './route-access.js'
+import type { AuthorizedActor, RouteAccess } from './identity/route-access.js'
 import { bootMarkerSchema, editSchema, eventSchema, signedEventFields } from './sync-event.js'
 import type { DraftEvent, Edit, Event, InboundEvent, Spec } from './sync-event.js'
 
