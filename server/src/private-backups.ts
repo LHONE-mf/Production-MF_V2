@@ -1,8 +1,11 @@
 import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual, verify } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
-import type { PoolClient } from 'pg'
+import type { Pool, PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, lockOrganization, transaction, uuidPattern } from './db.js'
-import type { Event, Hooks } from './drafts.js'
+import type { Environment } from './db.js'
+import type { RouteAccess } from './identity/route-access.js'
+import { eventSchema } from './sync-event.js'
+import type { Event } from './sync-event.js'
 
 type FileRef = { fileId: string; sizeBytes: number; sha256: string; mediaType: string; required: boolean }
 type BackupInput = {
@@ -33,11 +36,16 @@ export function manifestHash(data: Pick<Archive, 'sourceDeviceId' | 'originals' 
   ].join('\0'))
 }
 
+export type PrivateBackupOptions = Pick<RouteAccess, 'withAccess' | 'fail'> & {
+  db: Pool; environment: Environment; instanceId: string; backupKey: Buffer;
+  mac: (purpose: string, data: string) => Buffer;
+}
+
 export function registerPrivateBackups(
-  api: FastifyInstance, hooks: Hooks, eventSchema: object,
+  api: FastifyInstance, options: PrivateBackupOptions,
   checkOrigin: (tx: PoolClient, event: Event, org: string, allowRevoked?: boolean) => Promise<string>,
 ) {
-  const { db, withAccess, fail, backupKey, instanceId, environment, mac } = hooks
+  const { db, withAccess, fail, backupKey, instanceId, environment, mac } = options
   const missing = () => fail(404, 'not_found', 'Копия не найдена')
   const denied = () => fail(403, 'permission_denied', 'Требуется личный вход на одобренном Android')
   const canBackup = (role: string) => role === 'chief' || role === 'warehouse'
@@ -99,7 +107,7 @@ export function registerPrivateBackups(
     const org = access.org_id
     const owner = access.employee_id
     for (const [i, event] of input.events.entries()) {
-      if (event.authorId !== owner || event.deviceId !== deviceId || event.envelopeVersion !== 1) return denied()
+      if (event.authorId !== owner || event.deviceId !== deviceId || (event.envelopeVersion !== 1 && (event.type !== 'inventory_inbound' || event.envelopeVersion !== 2))) return denied()
       if (input.queue[i].eventId !== event.eventId || Buffer.byteLength(originals[i]) > 49_152) return broken()
       let parsed: unknown
       try { parsed = JSON.parse(originals[i]) } catch { return broken() }

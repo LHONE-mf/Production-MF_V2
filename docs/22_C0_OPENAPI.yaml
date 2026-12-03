@@ -110,7 +110,8 @@ paths:
                   csrfToken:
                     type: string
                     minLength: 1
-                required: [status, csrfToken]
+                  role: { type: string, enum: [chief, qa, warehouse] }
+                required: [status, csrfToken, role]
         '401':
           $ref: '#/components/responses/E401'
         '403':
@@ -171,7 +172,7 @@ paths:
       tags:
       - auth
       description: Личный онлайн-вход в указанной организации. Android указывает одобренное устройство этой организации
-        и подписывает challenge. В C1.1 веб-вход предназначен для начальника производства и начинает защищённую cookie-сессию.
+        и подписывает challenge. Веб-вход использует защищённую cookie-сессию. ОТК и кладовщик получают доступ к разрешённым маршрутам входного контроля и склада.
       responses:
         '200':
           description: Успешный ответ
@@ -1464,8 +1465,538 @@ paths:
                         physicalActionId: { type: string, format: uuid }
                         locationCode: { type: string }
                         packageCode: { type: string }
+                        incomingCaseId: { type: [string, 'null'], format: uuid }
+                        supplierCharacteristics:
+                          type: [array, 'null']
+                          items: { $ref: '#/components/schemas/SupplierCharacteristic' }
         '401': { $ref: '#/components/responses/E401' }
         '403': { $ref: '#/components/responses/E403' }
+  /inventory/receipts:
+    post:
+      operationId: recordOnlineInbound
+      tags: [inventory]
+      description: Кладовщик регистрирует поступление на назначенном участке. Текущий приход получает время сервера.
+        Явно указанное время передаётся на разбор ОТК.
+      security:
+      - webSession: []
+      parameters:
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      - {name: X-CSRF-Token, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json: {schema: {$ref: '#/components/schemas/WebInventoryInbound'}}
+      responses:
+        '200':
+          description: Операция подтверждена сервером.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/ReceiptStatus'}}
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
+  /incoming-quality/items/{itemId}/versions:
+    get:
+      operationId: readIncomingQualityVersions
+      tags: [inventory]
+      description: Только ОТК. История версий материала своей организации.
+      security:
+      - webSession: []
+      - bearerSession: []
+      parameters:
+      - {name: itemId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Операция подтверждена сервером.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [versions]
+                properties:
+                  versions: {type: array, items: {$ref: '#/components/schemas/IncomingVersion'}}
+                additionalProperties: false
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
+    post:
+      operationId: publishIncomingQualityVersion
+      tags: [inventory]
+      description: Только ОТК. Атомарная публикация по ожидаемой версии, начало действия назначает сервер.
+      security:
+      - webSession: []
+      - bearerSession: []
+      parameters:
+      - {name: itemId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      - {name: X-CSRF-Token, in: header, required: false, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [baseRevision, required, criteria, reason]
+              properties:
+                baseRevision: {type: integer, minimum: 0, maximum: 2147483646}
+                required: {type: boolean}
+                criteria: {type: array, items: {$ref: '#/components/schemas/IncomingCriterion'}, maxItems: 40}
+                program: {type: string, minLength: 1, maxLength: 500}
+                reason: {type: string, minLength: 1, maxLength: 800}
+              additionalProperties: false
+      responses:
+        '201':
+          description: Операция подтверждена сервером.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/IncomingVersion'}}
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
+  /incoming-quality/cases:
+    get:
+      operationId: listIncomingQualityCases
+      tags: [inventory]
+      description: ОТК видит очередь своего участка, начальник видит очередь организации. Фильтр партии включает историю.
+      security:
+      - webSession: []
+      - bearerSession: []
+      parameters:
+      - {name: lotId, in: query, required: false, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Операция подтверждена сервером.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cases]
+                properties:
+                  cases: {type: array, items: {$ref: '#/components/schemas/IncomingCase'}}
+                additionalProperties: false
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
+  /incoming-quality/cases/{caseId}:
+    get:
+      operationId: readIncomingQualityCase
+      tags: [inventory]
+      description: ОТК и начальник в пределах области доступа. История актов и заключений.
+      security:
+      - webSession: []
+      - bearerSession: []
+      parameters:
+      - {name: caseId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Операция подтверждена сервером.
+          content:
+            application/json:
+              schema:
+                allOf:
+                - {$ref: '#/components/schemas/IncomingCase'}
+                - type: object
+                  required: [reports]
+                  properties:
+                    reports:
+                      type: array
+                      items:
+                        type: object
+                        required: [reportId, number, inspectedOn, versionId, authorId, program, attempt, observations,
+                          results, conclusion, decisionAuthorId, reason, observationNote, fileIds]
+                        properties:
+                          reportId: {type: string, format: uuid}
+                          number: {type: string}
+                          inspectedOn: {type: string, format: date}
+                          versionId: {type: string, format: uuid}
+                          authorId: {type: string, format: uuid}
+                          program: {type: string}
+                          attempt: {type: integer, minimum: 0, maximum: 2147483646}
+                          observations:
+                            type: array
+                            items:
+                              type: object
+                              required: [field, observedAt]
+                              properties:
+                                field: {type: string, minLength: 1, maxLength: 120}
+                                value: {type: string, minLength: 1, maxLength: 400}
+                                observedAt: {type: string, format: date-time}
+                              additionalProperties: false
+                          results:
+                            type: array
+                            items:
+                              type: object
+                              required: [field, result]
+                              properties:
+                                field: {type: string, minLength: 1, maxLength: 120}
+                                result: {type: string, enum: [conforms, does_not_conform, not_evaluated]}
+                                note: {type: string, minLength: 1, maxLength: 400}
+                              additionalProperties: false
+                          conclusion: {type: [string, 'null'], enum: [positive, negative, null]}
+                          decisionAuthorId:
+                            type: [string, 'null']
+                            format: uuid
+                          reason: {type: [string, 'null']}
+                          observationNote: {type: string}
+                          fileIds: {type: array, items: {type: string, format: uuid}}
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
+  /incoming-quality/lots/{lotId}/assign:
+    post:
+      operationId: assignIncomingQualityToLot
+      tags: [inventory]
+      description: ОТК назначает контроль ранее поступившей партии отдельным действием.
+      security:
+      - webSession: []
+      - bearerSession: []
+      parameters:
+      - {name: lotId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      - {name: X-CSRF-Token, in: header, required: false, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [versionId, reason]
+              properties:
+                versionId: {type: string, format: uuid}
+                reason: {type: string, minLength: 1, maxLength: 800}
+              additionalProperties: false
+      responses:
+        '201':
+          description: Операция подтверждена сервером.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/IncomingCase'}}
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
+  /incoming-quality/cases/{caseId}/review:
+    post:
+      operationId: reviewIncomingArrival
+      tags: [inventory]
+      description: ОТК подтверждает время и основание разбора либо выбирает версию для ранее учтённой блокировки.
+      security:
+      - webSession: []
+      - bearerSession: []
+      parameters:
+      - {name: caseId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      - {name: X-CSRF-Token, in: header, required: false, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                confirmedArrivedAt: {type: string, format: date-time}
+                legacyVersionId: {type: string, format: uuid}
+                reason: {type: string, minLength: 1, maxLength: 800}
+              additionalProperties: false
+      responses:
+        '201':
+          description: Операция подтверждена сервером.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/IncomingCase'}}
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
+  /incoming-quality/cases/{caseId}/reports:
+    post:
+      operationId: recordIncomingQualityReport
+      tags: [inventory]
+      description: ОТК фиксирует первичные данные, проверку и заключение. Повтор требует утверждённой программы. Оригиналы
+        передаются до оформления акта.
+      security:
+      - webSession: []
+      - bearerSession: []
+      parameters:
+      - {name: caseId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      - {name: X-CSRF-Token, in: header, required: false, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [number, inspectedOn, expectedAttempt, observations, results, conclusion, reason]
+              properties:
+                number: {type: string, minLength: 1, maxLength: 120}
+                inspectedOn: {type: string, format: date}
+                expectedAttempt: {type: integer, minimum: 0, maximum: 2147483646}
+                repeatProgram: {type: string, minLength: 1, maxLength: 500}
+                observations:
+                  type: array
+                  items:
+                    type: object
+                    required: [field, observedAt]
+                    properties:
+                      field: {type: string, minLength: 1, maxLength: 120}
+                      value: {type: string, minLength: 1, maxLength: 400}
+                      observedAt: {type: string, format: date-time}
+                    additionalProperties: false
+                  minItems: 1
+                  maxItems: 40
+                results:
+                  type: array
+                  items:
+                    type: object
+                    required: [field, result]
+                    properties:
+                      field: {type: string, minLength: 1, maxLength: 120}
+                      result: {type: string, enum: [conforms, does_not_conform, not_evaluated]}
+                      note: {type: string, minLength: 1, maxLength: 400}
+                    additionalProperties: false
+                  minItems: 1
+                  maxItems: 40
+                conclusion: {type: string, enum: [positive, negative, pending_decision]}
+                reason: {type: string, minLength: 1, maxLength: 800}
+                fileIds: {type: array, items: {type: string, format: uuid}, uniqueItems: true, maxItems: 40}
+              additionalProperties: false
+      responses:
+        '201':
+          description: Операция подтверждена сервером.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reportId, caseId, attempt, versionId, conclusion]
+                properties:
+                  reportId: {type: string, format: uuid}
+                  caseId: {type: string, format: uuid}
+                  attempt: {type: integer, minimum: 0, maximum: 2147483646}
+                  versionId: {type: string, format: uuid}
+                  conclusion: {type: string, enum: [positive, negative, pending_decision]}
+                additionalProperties: false
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
+  /incoming-quality/cases/{caseId}/reports/{reportId}/decision:
+    post:
+      operationId: decideIncomingRepeatedCheck
+      tags: [inventory]
+      description: ОТК или начальник оформляет заключение по сохранённым результатам повторного контроля.
+      security:
+      - webSession: []
+      - bearerSession: []
+      parameters:
+      - {name: caseId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: reportId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      - {name: X-CSRF-Token, in: header, required: false, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conclusion, reason]
+              properties:
+                conclusion: {type: string, enum: [positive, negative]}
+                reason: {type: string, minLength: 1, maxLength: 800}
+              additionalProperties: false
+      responses:
+        '201':
+          description: Операция подтверждена сервером.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reportId, caseId, conclusion]
+                properties:
+                  reportId: {type: string, format: uuid}
+                  caseId: {type: string, format: uuid}
+                  conclusion: {type: string, enum: [positive, negative]}
+                additionalProperties: false
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
+  /incoming-quality/cases/{caseId}/files:
+    get:
+      operationId: listIncomingQualityFiles
+      tags: [inventory]
+      description: Список оригиналов в области доступа. Кладовщик видит документы поставщика.
+      security:
+      - webSession: []
+      - bearerSession: []
+      parameters:
+      - {name: caseId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Операция подтверждена сервером.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [files, partSize]
+                properties:
+                  files: {type: array, items: {$ref: '#/components/schemas/IncomingFile'}}
+                  partSize: {const: 262144}
+                additionalProperties: false
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
+  /incoming-quality/cases/{caseId}/files/{fileId}:
+    put:
+      operationId: startIncomingQualityFile
+      tags: [inventory]
+      description: ОТК и кладовщик регистрируют манифест оригинала. UUID повторяется при возобновлении.
+      security:
+      - webSession: []
+      - bearerSession: []
+      parameters:
+      - {name: caseId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: X-CSRF-Token, in: header, required: false, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, mediaType, sizeBytes, sha256]
+              properties:
+                name: {type: string, minLength: 1, maxLength: 255}
+                mediaType: {type: string, minLength: 1, maxLength: 120}
+                sizeBytes: {type: integer, minimum: 1}
+                sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+              additionalProperties: false
+      responses:
+        '200':
+          description: Операция подтверждена сервером.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/IncomingFile'}}
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
+  /incoming-quality/cases/{caseId}/files/{fileId}/parts/{part}:
+    put:
+      operationId: storeIncomingQualityFilePart
+      tags: [inventory]
+      description: Повтор части допустим при совпадении байтов.
+      security:
+      - webSession: []
+      - bearerSession: []
+      parameters:
+      - {name: caseId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: part, in: path, required: true, schema: {type: string, pattern: '^(0|[1-9][0-9]{0,9})$'}}
+      - {name: X-CSRF-Token, in: header, required: false, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [base64]
+              properties:
+                base64: {type: string, minLength: 1, maxLength: 349528, pattern: '^[A-Za-z0-9+/]+={0,2}$'}
+              additionalProperties: false
+      responses:
+        '200':
+          description: Операция подтверждена сервером.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [part, stored]
+                properties:
+                  part: {type: integer, minimum: 0, maximum: 2147483646}
+                  stored: {const: true}
+                additionalProperties: false
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
+    get:
+      operationId: readIncomingQualityFilePart
+      tags: [inventory]
+      description: Скачивание части только подтверждённого оригинала в области доступа.
+      security:
+      - webSession: []
+      - bearerSession: []
+      parameters:
+      - {name: caseId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: part, in: path, required: true, schema: {type: string, pattern: '^(0|[1-9][0-9]{0,9})$'}}
+      responses:
+        '200':
+          description: Операция подтверждена сервером.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [base64]
+                properties:
+                  base64: {type: string, minLength: 1, maxLength: 349528, pattern: '^[A-Za-z0-9+/]+={0,2}$'}
+                additionalProperties: false
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
+  /incoming-quality/cases/{caseId}/files/{fileId}/verify:
+    post:
+      operationId: verifyIncomingQualityFile
+      tags: [inventory]
+      description: Сервер проверяет все части, длину и SHA-256 оригинала.
+      security:
+      - webSession: []
+      - bearerSession: []
+      parameters:
+      - {name: caseId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: fileId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: X-CSRF-Token, in: header, required: false, schema: {type: string}}
+      responses:
+        '200':
+          description: Операция подтверждена сервером.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/IncomingFile'}}
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '503': {$ref: '#/components/responses/E503'}
   /inventory/locations:
     post:
       operationId: createWarehouseLocation
@@ -3586,6 +4117,10 @@ components:
           type: string
           minLength: 1
           description: Токен для заголовка X-CSRF-Token, выдаётся веб-клиенту.
+        role:
+          type: string
+          enum: [chief, qa, warehouse]
+          description: Роль веб-сессии.
         serverTime:
           type: string
           format: date-time
@@ -3962,6 +4497,9 @@ components:
     Position:
       type: object
       properties:
+        qualityReason:
+          type: [string, 'null']
+          description: Действующее основание блокировки позиции. Входной ОТК, разбор времени, срок или независимое ограничение.
         positionId:
           type: string
           format: uuid
@@ -4315,47 +4853,30 @@ components:
         locationId: { type: string, format: uuid }
         workshopId: { type: string, format: uuid }
         code: { type: string, minLength: 1, maxLength: 120 }
-    InventoryInbound:
+    SupplierCharacteristic:
       type: object
+      required: [name]
       properties:
-        positionId:
-          type: string
-          format: uuid
-        lotId:
-          type: string
-          format: uuid
-        itemId:
-          type: string
-          format: uuid
-        lotNumber:
-          type: string
-          minLength: 1
-        supplierLot:
-          type: string
-          minLength: 1
-        manufacturer:
-          type: string
-          minLength: 1
-        locationId:
-          type: string
-          format: uuid
-        quantity:
-          type: string
-          pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
-        supplier:
-          type: string
-          minLength: 1
-        inputCheckRequired:
-          type: boolean
-        arrivedAt:
-          type: string
-          format: date-time
-        manufacturedOn:
-          type: string
-          format: date
-        originalExpiresAt:
-          type: string
-          format: date-time
+        name: {type: string, minLength: 1, maxLength: 120}
+        value: {type: string, minLength: 1, maxLength: 400}
+        unit: {type: string, minLength: 1, maxLength: 40}
+      additionalProperties: false
+    WebInventoryInbound:
+      type: object
+      required: [positionId, lotId, itemId, lotNumber, locationId, quantity, supplier, packaging]
+      properties:
+        positionId: {type: string, format: uuid}
+        lotId: {type: string, format: uuid}
+        itemId: {type: string, format: uuid}
+        lotNumber: {type: string, minLength: 1}
+        supplierLot: {type: string, minLength: 1}
+        manufacturer: {type: string, minLength: 1}
+        locationId: {type: string, format: uuid}
+        quantity: {type: string, pattern: '^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$'}
+        supplier: {type: string, minLength: 1}
+        arrivedAt: {type: string, format: date-time}
+        manufacturedOn: {type: string, format: date}
+        originalExpiresAt: {type: string, format: date-time}
         packaging:
           type: array
           minItems: 1
@@ -4363,34 +4884,139 @@ components:
           items:
             type: object
             properties:
-              handlingUnitId:
-                type: string
-                format: uuid
-              code:
-                type: string
-                minLength: 1
-              kind:
-                type: string
-                minLength: 1
-              quantity:
-                type: string
-                pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
-            required:
-            - handlingUnitId
-            - code
-            - kind
-            - quantity
-      required:
-      - positionId
-      - lotId
-      - itemId
-      - lotNumber
-      - locationId
-      - quantity
-      - supplier
-      - inputCheckRequired
-      - arrivedAt
-      - packaging
+              handlingUnitId: {type: string, format: uuid}
+              code: {type: string, minLength: 1}
+              kind: {type: string, minLength: 1}
+              quantity: {type: string, pattern: '^(0|[1-9][0-9]*)(\.[0-9]+)?$'}
+            required: [handlingUnitId, code, kind, quantity]
+        supplierCharacteristics: {type: array, items: {$ref: '#/components/schemas/SupplierCharacteristic'}, maxItems: 40}
+      additionalProperties: false
+    InventoryInbound:
+      oneOf:
+      - type: object
+        required: [positionId, lotId, itemId, lotNumber, locationId, quantity, supplier, arrivedAt, packaging, inputCheckRequired]
+        properties:
+          positionId: {type: string, format: uuid}
+          lotId: {type: string, format: uuid}
+          itemId: {type: string, format: uuid}
+          lotNumber: {type: string, minLength: 1}
+          supplierLot: {type: string, minLength: 1}
+          manufacturer: {type: string, minLength: 1}
+          locationId: {type: string, format: uuid}
+          quantity: {type: string, pattern: '^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$'}
+          supplier: {type: string, minLength: 1}
+          arrivedAt: {type: string, format: date-time}
+          manufacturedOn: {type: string, format: date}
+          originalExpiresAt: {type: string, format: date-time}
+          packaging:
+            type: array
+            minItems: 1
+            maxItems: 40
+            items:
+              type: object
+              properties:
+                handlingUnitId: {type: string, format: uuid}
+                code: {type: string, minLength: 1}
+                kind: {type: string, minLength: 1}
+                quantity: {type: string, pattern: '^(0|[1-9][0-9]*)(\.[0-9]+)?$'}
+              required: [handlingUnitId, code, kind, quantity]
+          inputCheckRequired: {type: boolean}
+        additionalProperties: false
+      - type: object
+        required: [positionId, lotId, itemId, lotNumber, locationId, quantity, supplier, arrivedAt, packaging, arrivalAtCapture,
+          anchorUncertaintyMillis]
+        properties:
+          positionId: {type: string, format: uuid}
+          lotId: {type: string, format: uuid}
+          itemId: {type: string, format: uuid}
+          lotNumber: {type: string, minLength: 1}
+          supplierLot: {type: string, minLength: 1}
+          manufacturer: {type: string, minLength: 1}
+          locationId: {type: string, format: uuid}
+          quantity: {type: string, pattern: '^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$'}
+          supplier: {type: string, minLength: 1}
+          arrivedAt: {type: string, format: date-time}
+          manufacturedOn: {type: string, format: date}
+          originalExpiresAt: {type: string, format: date-time}
+          packaging:
+            type: array
+            minItems: 1
+            maxItems: 40
+            items:
+              type: object
+              properties:
+                handlingUnitId: {type: string, format: uuid}
+                code: {type: string, minLength: 1}
+                kind: {type: string, minLength: 1}
+                quantity: {type: string, pattern: '^(0|[1-9][0-9]*)(\.[0-9]+)?$'}
+              required: [handlingUnitId, code, kind, quantity]
+          supplierCharacteristics: {type: array, items: {$ref: '#/components/schemas/SupplierCharacteristic'}, maxItems: 40}
+          arrivalAtCapture: {type: boolean}
+          anchorUncertaintyMillis: {type: integer, minimum: 0, maximum: 30000}
+        additionalProperties: false
+      description: v1 сохраняет подписанное поле inputCheckRequired. В v2 сервер определяет обязательность по применимому
+        времени.
+    IncomingCriterion:
+      type: object
+      required: [field, unit, criterion, method]
+      properties:
+        field: {type: string, minLength: 1, maxLength: 120}
+        unit: {type: string, minLength: 1, maxLength: 40}
+        criterion: {type: string, minLength: 1, maxLength: 400}
+        method: {type: string, minLength: 1, maxLength: 400}
+      additionalProperties: false
+    IncomingVersion:
+      type: object
+      required: [versionId, itemId, revision, effectiveAt, authorId, required, criteria, program, reason]
+      properties:
+        versionId: {type: string, format: uuid}
+        itemId: {type: string, format: uuid}
+        revision: {type: integer, minimum: 0, maximum: 2147483646}
+        effectiveAt: {type: string, format: date-time}
+        authorId: {type: string, format: uuid}
+        required: {type: boolean}
+        criteria: {type: array, items: {$ref: '#/components/schemas/IncomingCriterion'}}
+        program: {type: string}
+        reason: {type: string}
+      additionalProperties: false
+    IncomingCase:
+      type: object
+      required: [caseId, lotId, itemId, actionId, kind, sourceReason, createdAt, authorId, lotNumber, sku, name, versionId,
+        attempt, state]
+      properties:
+        caseId: {type: string, format: uuid}
+        lotId: {type: string, format: uuid}
+        itemId: {type: string, format: uuid}
+        actionId:
+          type: [string, 'null']
+          format: uuid
+        kind: {type: string, enum: [none, required, review, legacy, assigned]}
+        sourceReason: {type: string}
+        createdAt: {type: string, format: date-time}
+        authorId: {type: string, format: uuid}
+        lotNumber: {type: string}
+        sku: {type: string}
+        name: {type: string}
+        versionId:
+          type: [string, 'null']
+          format: uuid
+        attempt: {type: integer, minimum: 0, maximum: 2147483646}
+        state: {type: string, enum: [not_required, review, pending, negative, awaiting_decision, positive]}
+    IncomingFile:
+      type: object
+      required: [name, mediaType, sizeBytes, sha256, fileId, authorId, source, verifiedAt]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 255}
+        mediaType: {type: string, minLength: 1, maxLength: 120}
+        sizeBytes: {type: integer, minimum: 1}
+        sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+        fileId: {type: string, format: uuid}
+        authorId: {type: string, format: uuid}
+        source: {type: string, enum: [supplier, qa]}
+        verifiedAt:
+          type: [string, 'null']
+          format: date-time
+      additionalProperties: false
     MaterialIssue:
       type: object
       properties:
@@ -4654,7 +5280,7 @@ components:
       properties:
         envelopeVersion:
           type: integer
-          const: 1
+          enum: [1, 2]
         eventId:
           type: string
           format: uuid
@@ -4746,6 +5372,12 @@ components:
       allOf:
       - if:
           properties:
+            envelopeVersion: { const: 2 }
+        then:
+          properties:
+            type: { const: inventory_inbound }
+      - if:
+          properties:
             type:
               const: draft_saved
         then:
@@ -4755,6 +5387,7 @@ components:
             - required: [versionId]
             - required: [startAuthorizationId]
           properties:
+            envelopeVersion: { const: 1 }
             payload:
               $ref: '#/components/schemas/DraftSaved'
             files:
@@ -4767,12 +5400,21 @@ components:
               const: inventory_inbound
         then:
           properties:
+            envelopeVersion: { enum: [1, 2] }
             payload:
               $ref: '#/components/schemas/InventoryInbound'
             dependencies: { maxItems: 0 }
             files: { maxItems: 0 }
-          required:
-          - physicalActionId
+          required: [physicalActionId, deviceId, offlineProof, deviceSignature]
+          if:
+            properties:
+              envelopeVersion: { const: 1 }
+          then:
+            properties:
+              payload: { required: [inputCheckRequired] }
+          else:
+            properties:
+              payload: { required: [arrivalAtCapture, anchorUncertaintyMillis] }
       - if:
           properties:
             type:

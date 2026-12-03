@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
 import { canonicalJson, uuidPattern } from './db.js'
-import type { Hooks } from './drafts.js'
+import type { RouteAccess } from './identity/route-access.js'
 
 const readRoles = ['chief', 'technologist']
 const root = '/production-orders/tech-cards'
@@ -49,7 +49,7 @@ const versionView = `jsonb_build_object(
   'decisions', COALESCE((${decisionView}), '[]'::jsonb)
 )`
 
-export function registerTechCards(api: FastifyInstance, { withAccess, command, fail }: Pick<Hooks, 'withAccess' | 'command' | 'fail'>) {
+export function registerTechCards(api: FastifyInstance, { withAccess, command, fail }: RouteAccess) {
   function requiredRole(role: string) {
     if (!readRoles.includes(role)) fail(403, 'permission_denied', 'Техкарты доступны начальнику и технологу')
   }

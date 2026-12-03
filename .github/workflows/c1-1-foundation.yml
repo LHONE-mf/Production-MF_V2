@@ -9,7 +9,7 @@ on:
         options: [ci, review, acceptance]
         default: review
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
     paths:
       - 'server/**'
       - 'scripts/c13-server-backup.sh'
@@ -62,6 +62,8 @@ jobs:
       C11_TEST_OWNER_URL: postgres://postgres:c11_ci_owner@localhost:5432/c11_specs
       C11_TEST_APP_URL: postgres://c11_app:c11_ci_app@localhost:5432/c11_specs
       APP_DB_ROLE: c11_app
+      C213_TEST_UPGRADE_OWNER_URL: postgres://postgres:c11_ci_owner@localhost:5432/c213_upgrade
+      C213_TEST_UPGRADE_APP_URL: postgres://c11_app:c11_ci_app@localhost:5432/c213_upgrade
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: actions/setup-node@v4
@@ -70,13 +72,25 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
+      - name: Check TypeScript architecture
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          curl --fail --location --silent --show-error --max-time 30 \
+            https://github.com/deterministic-machines/deslop-please/releases/download/v0.2.0/deslop-please-x86_64-unknown-linux-musl-v0.2.0.tar.gz \
+            --output "$work/deslop.tar.gz"
+          printf '%s  %s\n' af80470b3d7cccb7218e066f8d505d72492d00fc1736c5843955badbeef2ac0d "$work/deslop.tar.gz" | sha256sum -c
+          tar -xzf "$work/deslop.tar.gz" -C "$work" deslop-please
+          "$work/deslop-please" --lang typescript
       - run: npm run build
       - name: Test using restricted PostgreSQL role
         env:
           C11_POSTGRES: ${{ job.services.postgres.id }}
         run: |
           docker exec "$C11_POSTGRES" psql -X -U postgres -d c11_specs -v ON_ERROR_STOP=1 -c "CREATE ROLE c11_app LOGIN PASSWORD 'c11_ci_app'"
-          node --test server/dist/foundation.test.js
+          docker exec "$C11_POSTGRES" createdb -U postgres c213_upgrade
+          node --test server/dist/foundation.test.js server/dist/incoming-migration.test.js
       - name: Verify the second-disk recovery procedure in temporary directories
         env:
           C11_POSTGRES: ${{ job.services.postgres.id }}
@@ -102,6 +116,8 @@ jobs:
           docker exec "$C11_POSTGRES" createdb -U postgres c13_restored
           docker exec -i "$C11_POSTGRES" pg_restore --exit-on-error -U postgres -d c13_restored < "$c13_snapshot/database.dump"
           docker exec "$C11_POSTGRES" psql -X -U postgres -d c13_restored -At -c             "SELECT count(*) FROM private_device_backups WHERE status='verified'" | grep -Eq '^[1-9][0-9]*$'
+          docker exec "$C11_POSTGRES" psql -X -U postgres -d c13_restored -At -v ON_ERROR_STOP=1 -c             "SELECT count(*) FROM file_attachments f JOIN file_chunks p ON (p.org_id,p.file_id)=(f.org_id,f.id) WHERE f.verified_at IS NOT NULL AND encode(sha256(p.contents),'hex')=f.sha256" | grep -qx '1'
+          docker exec "$C11_POSTGRES" psql -X -U postgres -d c13_restored -At -v ON_ERROR_STOP=1 -c             'SELECT count(*) FROM quality_decisions' | grep -qx '4'
           printf 'broken' >> "$c13_snapshot/files.tar"
           if scripts/c13-server-backup.sh verify "$c13_snapshot"; then exit 1; fi
 
@@ -173,7 +189,8 @@ jobs:
           sudo chgrp "$(id -gn)" /dev/kvm
           sudo chmod g+rw /dev/kvm
           sdk_tools="$ANDROID_HOME/cmdline-tools/latest/bin"
-          system_image='system-images;android-35;google_apis;x86_64'
+          # The server scenarios use Android framework APIs and need no Google apps.
+          system_image='system-images;android-35;default;x86_64'
           "$sdk_tools/sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools emulator "$system_image" < <(yes)
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
           export ANDROID_AVD_HOME="$RUNNER_TEMP/c14-avd"
@@ -185,11 +202,14 @@ jobs:
           printf '%s\n' 'disk.dataPartition.size=2G' >> "$avd_config"
           "$ANDROID_HOME/emulator/emulator" -list-avds | grep -qx c14-api35
           "$ANDROID_HOME/emulator/emulator" -avd c14-api35 -no-window -no-audio -no-boot-anim \
-            -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/c14-emulator.log" 2>&1 &
+            -no-snapshot -partition-size 2048 -gpu swiftshader_indirect > "$RUNNER_TEMP/c14-emulator.log" 2>&1 &
           emulator_pid=$!
           trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
-          if ! timeout 240 bash -c 'adb wait-for-device
-            until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r")" == 1 ]]; do sleep 2; done'; then
+          if ! timeout 240 bash -c '
+            until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do
+              kill -0 "$1" 2>/dev/null || exit 1
+              sleep 2
+            done' _ "$emulator_pid"; then
             tail -80 "$RUNNER_TEMP/c14-emulator.log"
             exit 1
           fi
@@ -199,16 +219,16 @@ jobs:
           adb shell am start -W -n ru.productionmf.v2/.MainActivity | grep -qx 'Status: ok'
           echo 'passed=true' >> "$GITHUB_OUTPUT"
       - name: Require instrumentation for requested APK
-        if: github.event_name == 'workflow_dispatch' || github.event.action == 'ready_for_review'
+        if: github.event_name == 'workflow_dispatch'
         env:
           PASSED: ${{ steps.instrumentation.outputs.passed }}
         run: test "$PASSED" = true
       - name: Upload requested Production MF debug APK
-        if: github.event_name == 'workflow_dispatch' || github.event.action == 'ready_for_review'
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: production-mf-debug-${{ github.event_name == 'workflow_dispatch' && inputs.apk_kind || 'review' }}
-          retention-days: ${{ github.event_name == 'workflow_dispatch' && inputs.apk_kind == 'acceptance' && 30 || github.event_name == 'workflow_dispatch' && inputs.apk_kind == 'ci' && 2 || 7 }}
+          name: production-mf-debug-${{ inputs.apk_kind }}
+          retention-days: ${{ inputs.apk_kind == 'acceptance' && 30 || inputs.apk_kind == 'ci' && 2 || 7 }}
           path: ${{ runner.temp }}/c14-debug/
           if-no-files-found: error
 

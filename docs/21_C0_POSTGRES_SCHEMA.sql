@@ -403,11 +403,24 @@ CREATE TABLE measurement_corrections (
   FOREIGN KEY (org_id, permission_event_id) REFERENCES server_events (org_id, event_id),
   UNIQUE (org_id, measurement_id, id)
 );
+-- Independent approved requirements for input inspection, even with no order or card.
+CREATE TABLE incoming_quality_versions (
+  org_id uuid NOT NULL REFERENCES organizations,
+  id uuid PRIMARY KEY, item_id uuid NOT NULL, author_id uuid NOT NULL,
+  revision integer NOT NULL CHECK (revision > 0), effective_at timestamptz NOT NULL,
+  required boolean NOT NULL, program_reference text, reason text NOT NULL,
+  CHECK (required = (program_reference IS NOT NULL)),
+  FOREIGN KEY (org_id, item_id) REFERENCES items (org_id, id),
+  FOREIGN KEY (org_id, author_id) REFERENCES employees (org_id, id),
+  UNIQUE (org_id, id), UNIQUE (org_id, item_id, id), UNIQUE (org_id, item_id, revision),
+  UNIQUE (org_id, item_id, effective_at)
+);
 CREATE TABLE quality_criteria (
   org_id uuid NOT NULL REFERENCES organizations,
-  id uuid PRIMARY KEY, order_version_id uuid, card_version_id uuid,
-  code text NOT NULL, criterion jsonb NOT NULL, CHECK (num_nonnulls(order_version_id, card_version_id) = 1),
-  UNIQUE NULLS NOT DISTINCT (order_version_id, card_version_id, code),
+  id uuid PRIMARY KEY, order_version_id uuid, card_version_id uuid, incoming_version_id uuid,
+  code text NOT NULL, criterion jsonb NOT NULL, CHECK (num_nonnulls(order_version_id, card_version_id, incoming_version_id) = 1),
+  UNIQUE NULLS NOT DISTINCT (order_version_id, card_version_id, incoming_version_id, code),
+  FOREIGN KEY (org_id, incoming_version_id) REFERENCES incoming_quality_versions (org_id, id),
   FOREIGN KEY (org_id, order_version_id) REFERENCES production_order_versions (org_id, id),
   FOREIGN KEY (org_id, card_version_id) REFERENCES tech_card_versions (org_id, id),
   UNIQUE (org_id, id)
@@ -621,10 +634,34 @@ CREATE TABLE lot_inbounds (
   org_id uuid NOT NULL REFERENCES organizations,
   event_id uuid PRIMARY KEY, lot_id uuid NOT NULL,
   source_position_id uuid NOT NULL, supplier text NOT NULL,
-  manufactured_on date, arrived_at timestamptz NOT NULL, input_check_required boolean NOT NULL,
+  manufactured_on date, arrived_at timestamptz NOT NULL, input_check_required boolean,
+  incoming_version_id uuid, supplier_characteristics jsonb,
+  incoming_status text NOT NULL DEFAULT 'ordinary' CHECK (incoming_status IN ('ordinary','required','review','legacy')),
+  CHECK (incoming_status <> 'required' OR (input_check_required IS TRUE AND incoming_version_id IS NOT NULL)),
+  CHECK (incoming_status <> 'review' OR input_check_required IS NULL),
+  UNIQUE (org_id, event_id),
+  FOREIGN KEY (org_id, incoming_version_id) REFERENCES incoming_quality_versions (org_id, id),
   FOREIGN KEY (org_id, event_id) REFERENCES server_events (org_id, event_id),
   FOREIGN KEY (org_id, lot_id) REFERENCES lots (org_id, id),
   FOREIGN KEY (org_id, lot_id, source_position_id) REFERENCES stock_positions (org_id, lot_id, id)
+);
+CREATE TABLE incoming_quality_reviews (
+  org_id uuid NOT NULL REFERENCES organizations,
+  id uuid PRIMARY KEY, inbound_event_id uuid NOT NULL,
+  author_id uuid NOT NULL, version_id uuid, confirmed_arrived_at timestamptz, reason text NOT NULL,
+  reviewed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  FOREIGN KEY (org_id, inbound_event_id) REFERENCES lot_inbounds (org_id, event_id),
+  FOREIGN KEY (org_id, author_id) REFERENCES employees (org_id, id),
+  FOREIGN KEY (org_id, version_id) REFERENCES incoming_quality_versions (org_id, id),
+  UNIQUE (inbound_event_id)
+);
+CREATE TABLE incoming_quality_assignments (
+  org_id uuid NOT NULL REFERENCES organizations,
+  id uuid PRIMARY KEY, lot_id uuid NOT NULL, version_id uuid NOT NULL, author_id uuid NOT NULL,
+  assigned_at timestamptz NOT NULL DEFAULT clock_timestamp(), reason text NOT NULL,
+  FOREIGN KEY (org_id, lot_id) REFERENCES lots (org_id, id),
+  FOREIGN KEY (org_id, version_id) REFERENCES incoming_quality_versions (org_id, id),
+  FOREIGN KEY (org_id, author_id) REFERENCES employees (org_id, id)
 );
 CREATE TABLE lot_expiry_decisions (
   org_id uuid NOT NULL REFERENCES organizations,

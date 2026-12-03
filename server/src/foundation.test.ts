@@ -4,8 +4,8 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import { buildApp } from './app.js'
-import { signedDraftFields, signedEventFields } from './drafts.js'
-import type { Event } from './drafts.js'
+import { signedDraftFields, signedEventFields } from './sync-event.js'
+import type { Event } from './sync-event.js'
 import { manifestHash } from './private-backups.js'
 import { bootstrap, connect, hashPassword, hashSecret, migrate, required, roles } from './db.js'
 
@@ -30,7 +30,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 6)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 7)
   assert.equal((await owner.query("SELECT to_regclass('production_orders')")).rows[0].to_regclass, null)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -597,7 +597,11 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       const initial = expect(await request('POST', '/employees', {
         login: `test-${role}`, name: `Test ${role}`, temporaryPassword: password, role, workshopIds: [workshopId],
       }, header(session)), 201)
-      expect(await browserLogin(organizationId, `test-${role}`, password, browserOrigin, '192.0.2.4'), 403, 'permission_denied')
+      const webLogin = await browserLogin(organizationId, `test-${role}`, password, browserOrigin, '192.0.2.4')
+      if (['warehouse', 'qa'].includes(role)) {
+        assert.equal(expect(webLogin, 200).role, role)
+        expect(await request('GET', '/employees', undefined, webSession(webLogin)), 403)
+      } else expect(webLogin, 403, 'permission_denied')
       const temporary = expect(await androidRequest(await challenge(deviceId, '192.0.2.4'), password, `test-${role}`,
         deviceKey, organizationId, deviceId, '192.0.2.4'), 200)
       assert.equal(temporary.status, 'password_change_required')
@@ -713,7 +717,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
             reservedQuantity: string; qualityState: string }) =>
             [row.packageCode, row.physicalQuantity, row.availableQuantity, row.reservedQuantity, row.qualityState]), [
             ['A1', '1', '0', '0', 'unknown'], ['A2', '1.5', '0', '0', 'unknown'], ['A3', '2.5', '0', '0', 'unknown'],
-            ['B1', '2.5', '2.5', '0', 'eligible'], ['C1', '2.5', '0', '0', 'restricted'],
+            ['B1', '2.5', '0', '0', 'unknown'], ['C1', '2.5', '0', '0', 'restricted'],
           ])
           assert.equal(results.filter((row: { lotId: string }) => row.lotId === input.lotId).length, 3)
           assert.deepEqual(expect(await request('GET', '/inventory?locationId=' + outside, undefined, mobile), 200), [])
@@ -747,6 +751,210 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       assert.deepEqual(expect(await request('GET', '/me', undefined, mobile), 200).employee.workshopIds, changed.workshopIds)
       expect(await request('POST', '/auth/logout', {}, mobile), 204)
     }
+  })
+
+  await t.test('incoming quality versions, signed receipt chronology, disposition and access', async () => {
+    const address = '192.0.2.52'
+    const loginWeb = async (role: string) =>
+      webSession(await browserLogin(organizationId, 'test-' + role, 'Synthetic-Role-' + role + '-Changed', browserOrigin, address))
+    const qa = await loginWeb('qa')
+    const warehouse = await loginWeb('warehouse')
+    const chiefWeb = webSession(await browserLogin(organizationId, 'chief', 'Chief-Locally-Set', browserOrigin, address))
+    const otherChief = webSession(await browserLogin(otherOrg, 'chief', otherPassword, browserOrigin, address))
+    const qaMobile = bearer(expect(await androidRequest(await challenge(deviceId, address), 'Synthetic-Role-qa-Changed',
+      'test-qa', deviceKey, organizationId, deviceId, address), 200).sessionToken)
+    const whMobile = bearer(expect(await androidRequest(await challenge(deviceId, address), 'Synthetic-Role-warehouse-Changed',
+      'test-warehouse', deviceKey, organizationId, deviceId, address), 200).sessionToken)
+    const whId = expect(await request('GET', '/me', undefined, whMobile), 200).employee.employeeId
+    const location = expect(await request('GET', '/inventory/snapshot', undefined, warehouse), 200).locations[0].locationId
+    const itemId = randomUUID()
+    expect(await request('POST', '/items', { itemId, sku: 'QA-C213', name: 'Синтетический материал',
+      kind: 'material', unit: 'шт.' }, header(whMobile)), 201)
+    const versionPath = '/incoming-quality/items/' + itemId + '/versions'
+    const queue = '/incoming-quality/cases'
+    const version = { baseRevision: 0, required: true, program: 'TEST-PROGRAM',
+      criteria: [{ field: 'Признак', unit: 'категория', criterion: 'TEST-CRITERION', method: 'TEST-METHOD' }], reason: 'Синтетическая запись' }
+    for (const session of [warehouse, whMobile, chiefWeb, otherChief]) {
+      expect(await request('POST', versionPath, version, header(session)), 403)
+    }
+    for (const role of ['operator', 'technologist', 'supervisor']) {
+      const mobile = bearer(expect(await androidRequest(await challenge(deviceId, address), 'Synthetic-Role-' + role + '-Changed',
+        'test-' + role, deviceKey, organizationId, deviceId, address), 200).sessionToken)
+      expect(await request('POST', versionPath, version, header(mobile)), 403)
+      expect(await request('GET', queue, undefined, mobile), 403)
+    }
+    expect(await request('GET', '/employees', undefined, qa), 403)
+    expect(await request('GET', '/production-orders/tech-cards', undefined, qa), 403)
+
+    const inbound = (name: string, extra: object = {}) => ({ itemId, positionId: randomUUID(), lotId: randomUUID(),
+      locationId: location, lotNumber: name, supplier: 'TEST-SUPPLIER', quantity: '2.5',
+      packaging: [{ handlingUnitId: randomUUID(), code: 'QC-' + name, kind: 'Пакет', quantity: '2.5' }], ...extra })
+    const stock = async (input: ReturnType<typeof inbound>) =>
+      expect(await request('GET', '/inventory?lotId=' + input.lotId, undefined, warehouse), 200)[0]
+    const webArrival = async (input: ReturnType<typeof inbound>, session = warehouse, id = randomUUID()) => {
+      assert.equal(expect(await request('POST', '/inventory/receipts', input, header(session, id)), 200).processingStatus, 'applied')
+      return id
+    }
+
+    const ordinary = inbound('обычная', { supplierCharacteristics: [{ name: 'Факт без значения' }] })
+    expect(await request('POST', '/inventory/receipts', ordinary, header(qa)), 403)
+    expect(await request('POST', '/inventory/receipts', { ...ordinary, inputCheckRequired: false }, header(warehouse)), 400)
+    const ordinaryId = await webArrival(ordinary)
+    await webArrival(ordinary, warehouse, ordinaryId)
+    assert.equal((await stock(ordinary)).availableQuantity, '2.5')
+    assert.equal(expect(await request('GET', queue + '/' + ordinaryId, undefined, qa), 200).state, 'not_required')
+    const beforePermit = expect(await request('POST', '/auth/offline-permit', { bootMarker: '42' }, header(whMobile)), 200)
+    assert.ok(beforePermit.scopes.includes('inventory.inbound.v2'))
+    await delay(5)
+    const [first, competing] = await Promise.all([request('POST', versionPath, version, header(qa)),
+      request('POST', versionPath, { ...version, reason: 'Конкурентное изменение' }, header(qaMobile))])
+    const accepted = [first, competing].find(row => row.statusCode === 201)!
+    assert.ok(accepted)
+    const initial = accepted.json()
+    expect([first, competing].find(row => row !== accepted)!, 409, 'version_stale')
+    const duringPermit = expect(await request('POST', '/auth/offline-permit', { bootMarker: '42' }, header(whMobile)), 200)
+
+    const offline = (input: ReturnType<typeof inbound>, permit: typeof beforePermit, elapsedMillis: number, anchorUncertaintyMillis = 1) => {
+      const occurredAt = new Date(Date.parse(permit.issuedAt) + elapsedMillis).toISOString()
+      const entry: Event = { envelopeVersion: 2, eventId: randomUUID(), type: 'inventory_inbound', occurredAt,
+        authorId: whId, deviceId, physicalActionId: randomUUID(), files: [], dependencies: [],
+        offlineProof: { signedPermit: permit.signedPermit, anchorId: permit.permitId, bootMarker: '42', elapsedMillis },
+        payload: { ...input, arrivedAt: occurredAt, arrivalAtCapture: true, anchorUncertaintyMillis } }
+      return { ...entry, deviceSignature: sign('sha256', signedEventFields(entry), deviceKey.privateKey).toString('base64') }
+    }
+    const deliver = async (event: ReturnType<typeof offline>, status = 'applied') => {
+      const original = JSON.stringify(event, null, 2)
+      const submit = () => app.inject({ method: 'POST', url: path('/sync/events'), payload: original,
+        headers: { ...whMobile, 'content-type': 'application/json' } })
+      assert.equal(expect(await submit(), 202).processingStatus, 'received')
+      const result = expect(await submit(), 200)
+      assert.equal(result.processingStatus, status)
+      assert.deepEqual(expect(await submit(), 200), result)
+      assert.equal((await owner.query('SELECT original FROM server_events WHERE event_id=$1', [event.eventId])).rows[0].original, original)
+      return result
+    }
+
+    const pending = inbound('обязательная')
+    const caseId = await webArrival(pending)
+    assert.equal((await stock(pending)).qualityReason, 'incoming_pending')
+    assert.equal((await stock(pending)).availableQuantity, '0')
+    expect(await request('GET', queue + '/' + caseId, undefined, otherChief), 404)
+    expect(await request('GET', queue + '/' + caseId, undefined, warehouse), 403)
+    const qaDetails = expect(await request('GET', queue + '/' + caseId, undefined, qa), 200)
+    assert.equal(qaDetails.versionId, initial.versionId)
+
+    const fileId = randomUUID()
+    const filePath = queue + '/' + caseId + '/files/' + fileId
+    const bytes = Buffer.from('синтетический документ')
+    const manifest = { name: 'test.txt', mediaType: 'text/plain', sizeBytes: bytes.length, sha256: hashSecret(bytes.toString()).toString('hex') }
+    expect(await request('PUT', filePath, manifest, warehouse), 200)
+    expect(await request('POST', filePath + '/verify', {}, warehouse), 409, 'file_required')
+    expect(await request('GET', filePath + '/parts/0', undefined, qa), 404)
+    const part = { base64: bytes.toString('base64') }
+    expect(await request('PUT', filePath + '/parts/0', part, warehouse), 200)
+    expect(await request('PUT', filePath + '/parts/0', part, warehouse), 200)
+    assert.ok(expect(await request('POST', filePath + '/verify', {}, warehouse), 200).verifiedAt)
+    assert.deepEqual(expect(await request('GET', filePath + '/parts/0', undefined, qa), 200), part)
+    expect(await request('GET', filePath + '/parts/0', undefined, otherChief), 404)
+
+    const reportPath = queue + '/' + caseId + '/reports'
+    const report = { number: 'SYNTHETIC-NEGATIVE', inspectedOn: new Date().toISOString().slice(0, 10), expectedAttempt: 0,
+      observations: [{ field: 'Признак', value: 'Несоответствие', observedAt: new Date().toISOString() }],
+      results: [{ field: 'Признак', result: 'does_not_conform' }], conclusion: 'negative', reason: 'Тестовое наблюдение', fileIds: [fileId] }
+    expect(await request('POST', reportPath, report, header(warehouse)), 403)
+    expect(await request('POST', reportPath, report, header(chiefWeb)), 403)
+    const reportKey = header(qa)
+    const rejected = expect(await request('POST', reportPath, report, reportKey), 201)
+    assert.deepEqual(expect(await request('POST', reportPath, report, reportKey), 201), rejected)
+    assert.deepEqual([(await stock(pending)).physicalQuantity, (await stock(pending)).availableQuantity], ['2.5', '0'])
+    const removal = expect(await request('POST', versionPath,
+      { baseRevision: 1, required: false, criteria: [], reason: 'Тестовое исключение' }, header(qa)), 201)
+    assert.equal(removal.required, false)
+    assert.equal((await stock(pending)).qualityReason, 'incoming_negative')
+    assert.equal((await stock(ordinary)).availableQuantity, '2.5')
+    const anotherPackage = inbound(pending.lotNumber, { lotId: pending.lotId, packaging: [
+      { handlingUnitId: randomUUID(), code: 'QC-later-same-lot', kind: 'Пакет', quantity: '2.5' },
+    ] })
+    await webArrival(anotherPackage)
+    const laterStock = async () => expect(await request('GET', '/inventory?lotId=' + pending.lotId, undefined, warehouse), 200)
+      .find((row: { positionId: string }) => row.positionId === anotherPackage.positionId)
+    assert.equal((await laterStock()).qualityReason, 'incoming_negative')
+
+    const after = inbound('после-исключения')
+    assert.equal(expect(await request('GET', queue + '/' + await webArrival(after), undefined, qa), 200).versionId, removal.versionId)
+    assert.equal((await stock(after)).availableQuantity, '2.5')
+    const delayedDuring = inbound('до-исключения')
+    const beforeRemoval = offline(delayedDuring, duringPermit, 0)
+    await deliver(beforeRemoval)
+    assert.equal((await stock(delayedDuring)).qualityReason, 'incoming_pending')
+    assert.equal(expect(await request('GET', queue + '/' + beforeRemoval.physicalActionId, undefined, qa), 200).versionId, initial.versionId)
+    const delayedBefore = inbound('до-включения')
+    await deliver(offline(delayedBefore, beforePermit, 0))
+    assert.equal((await stock(delayedBefore)).availableQuantity, '2.5')
+    const uncertain = inbound('пограничная')
+    const uncertainEvent = offline(uncertain, beforePermit, Date.now() - Date.parse(beforePermit.issuedAt),
+      Date.now() - Date.parse(beforePermit.issuedAt))
+    await deliver(uncertainEvent)
+    assert.equal((await stock(uncertain)).qualityReason, 'incoming_time_review')
+    expect(await request('POST', queue + '/' + uncertainEvent.physicalActionId + '/review', {
+      confirmedArrivedAt: uncertainEvent.occurredAt, reason: 'Проверена синтетическая запись поставщика',
+    }, header(qa)), 201)
+    assert.equal((await stock(uncertain)).availableQuantity, '2.5')
+    const expired = inbound('истёк-допуск')
+    assert.equal((await deliver(offline(expired, beforePermit, 86_400_000), 'conflict')).reasonCode, 'invalid_offline_proof')
+    assert.equal(await stock(expired), undefined)
+
+    const repeat = { ...report, number: 'SYNTHETIC-REPEAT', expectedAttempt: 1, conclusion: 'positive',
+      observations: [{ ...report.observations[0], value: 'Соответствие' }], results: [{ field: 'Признак', result: 'conforms' }] }
+    expect(await request('POST', reportPath, repeat, header(qa)), 400)
+    expect(await request('POST', reportPath, { ...repeat, repeatProgram: 'TEST-REPEAT-PROGRAM' }, header(chiefWeb)), 403)
+    await owner.query('INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,$3)', [organizationId, pending.positionId, 'isolation'])
+    const retest = expect(await request('POST', reportPath,
+      { ...repeat, conclusion: 'pending_decision', repeatProgram: 'TEST-REPEAT-PROGRAM' }, header(qa)), 201)
+    assert.equal(expect(await request('GET', queue + '/' + caseId, undefined, qa), 200).state, 'awaiting_decision')
+    assert.equal((await stock(pending)).availableQuantity, '0')
+    expect(await request('POST', reportPath + '/' + retest.reportId + '/decision',
+      { conclusion: 'positive', reason: 'Оформлено по результатам повторного контроля' }, header(chiefWeb)), 201)
+    const isolated = expect(await request('GET', '/inventory?lotId=' + pending.lotId, undefined, warehouse), 200)
+      .find((row: { positionId: string }) => row.positionId === pending.positionId)
+    assert.equal(isolated.qualityReason, 'isolation')
+    assert.equal(isolated.availableQuantity, '0')
+    assert.equal((await laterStock()).availableQuantity, '2.5')
+    const history = expect(await request('GET', queue + '/' + caseId, undefined, qa), 200)
+    assert.deepEqual(history.reports.map((row: { number: string; versionId: string; conclusion: string }) =>
+      [row.number, row.versionId, row.conclusion]), [
+      ['SYNTHETIC-NEGATIVE', initial.versionId, 'negative'], ['SYNTHETIC-REPEAT', initial.versionId, 'positive'],
+    ])
+    assert.deepEqual(history.reports[0].fileIds, [fileId])
+    await assert.rejects(db.query('UPDATE incoming_quality_versions SET required=false'), { code: '42501' })
+    await assert.rejects(db.query('DELETE FROM quality_decisions'), { code: '42501' })
+
+    const assignment = expect(await request('POST', '/incoming-quality/lots/' + ordinary.lotId + '/assign',
+      { versionId: initial.versionId, reason: 'Проверка складского остатка' }, header(qa)), 201)
+    assert.equal((await stock(ordinary)).availableQuantity, '0')
+    await owner.query('INSERT INTO reservations (org_id,id,position_id,quantity,remaining) VALUES ($1,$2,$3,1,1)',
+      [organizationId, randomUUID(), ordinary.positionId])
+    expect(await request('POST', queue + '/' + assignment.caseId + '/reports',
+      { ...repeat, number: 'SYNTHETIC-ASSIGNED', expectedAttempt: 0, fileIds: [] }, header(qa)), 201)
+    assert.equal((await stock(ordinary)).availableQuantity, '1.5')
+    assert.equal((await stock(ordinary)).reservedQuantity, '1')
+    assert.equal(expect(await request('GET', queue + '/' + ordinaryId, undefined, qa), 200).versionId, null)
+    const expiredLot = inbound('просроченная', { originalExpiresAt: '2000-01-01T00:00:00Z' })
+    await webArrival(expiredLot)
+    const expiryCheck = expect(await request('POST', '/incoming-quality/lots/' + expiredLot.lotId + '/assign',
+      { versionId: initial.versionId, reason: 'Повторная проверка поступившей партии' }, header(qa)), 201)
+    expect(await request('POST', queue + '/' + expiryCheck.caseId + '/reports',
+      { ...repeat, number: 'SYNTHETIC-EXPIRY', expectedAttempt: 0, fileIds: [] }, header(qa)), 201)
+    assert.equal((await stock(expiredLot)).qualityReason, 'expired')
+
+    const foreignCase = (await owner.query(`SELECT c.id FROM incoming_quality_cases c JOIN quality_holds h
+       ON (h.org_id,h.incoming_case_id)=(c.org_id,c.id) JOIN stock_positions p ON (p.org_id,p.id)=(h.org_id,h.position_id)
+       JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id) WHERE l.workshop_id=$1 LIMIT 1`, [workshopId])).rows[0].id
+    expect(await request('GET', queue + '/' + foreignCase, undefined, qa), 404)
+    expect(await request('GET', queue + '/' + foreignCase + '/files', undefined, qaMobile), 404)
+    const versions = expect(await request('GET', versionPath, undefined, qa), 200).versions
+    assert.deepEqual(versions.map((row: { versionId: string }) => row.versionId), [removal.versionId, initial.versionId])
+    assert.equal((await owner.query("SELECT to_regclass('production_orders') AS orders")).rows[0].orders, null)
   })
 
   await t.test('explicit removal and duplicate private positions preserve originals', async () => {
