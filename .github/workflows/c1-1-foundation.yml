@@ -72,6 +72,17 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
+      - name: Check TypeScript architecture
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          curl --fail --location --silent --show-error --max-time 30 \
+            https://github.com/deterministic-machines/deslop-please/releases/download/v0.2.0/deslop-please-x86_64-unknown-linux-musl-v0.2.0.tar.gz \
+            --output "$work/deslop.tar.gz"
+          printf '%s  %s\n' af80470b3d7cccb7218e066f8d505d72492d00fc1736c5843955badbeef2ac0d "$work/deslop.tar.gz" | sha256sum -c
+          tar -xzf "$work/deslop.tar.gz" -C "$work" deslop-please
+          "$work/deslop-please" --lang typescript
       - run: npm run build
       - name: Test using restricted PostgreSQL role
         env:

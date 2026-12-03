@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
-import type { Access, Hooks } from './drafts.js'
+import type { AuthorizedActor, RouteAccess } from './route-access.js'
 import { audit, uuidPattern } from './db.js'
 
 const partSize = 262_144
@@ -24,28 +24,28 @@ const caseParams = object({ caseId: uuid })
 const fileParams = object({ caseId: uuid, fileId: uuid })
 const partParams = object({ caseId: uuid, fileId: uuid, part: { type: 'string', pattern: '^(0|[1-9][0-9]{0,9})$' } })
 
-export function registerIncomingFiles(api: FastifyInstance, { withAccess, fail }: Pick<Hooks, 'withAccess' | 'fail'>,
-  findCase: (tx: PoolClient, access: Access, id: string) => Promise<Case>,
+export function registerIncomingFiles(api: FastifyInstance, { withAccess, fail }: Pick<RouteAccess, 'withAccess' | 'fail'>,
+  findCase: (tx: PoolClient, access: AuthorizedActor, id: string) => Promise<Case>,
 ) {
   const denied = () => fail(403, 'permission_denied', 'Недостаточно полномочий')
   const missing = () => fail(404, 'not_found', 'Оригинал не найден')
   const corrupt = () => fail(409, 'checksum_mismatch', 'Контрольная сумма или размер оригинала не совпадает.')
-  function canRead(access: Access) {
+  function canRead(access: AuthorizedActor) {
     if (!['chief', 'qa', 'warehouse'].includes(access.role)) denied()
   }
 
-  function canUpload(access: Access) {
+  function canUpload(access: AuthorizedActor) {
     if (!['qa', 'warehouse'].includes(access.role)) denied()
   }
 
-  async function get(tx: PoolClient, access: Access, params: FileParams) {
+  async function get(tx: PoolClient, access: AuthorizedActor, params: FileParams) {
     const { rows } = await tx.query<StoredFile>(`SELECT ${columns} FROM file_attachments
       WHERE org_id=$1 AND case_id=$2 AND id=$3 AND ($4::boolean OR source='supplier')`,
     [access.org_id, params.caseId, params.fileId, access.role !== 'warehouse'])
     return rows[0] ?? missing()
   }
 
-  async function owned(tx: PoolClient, access: Access, params: FileParams) {
+  async function owned(tx: PoolClient, access: AuthorizedActor, params: FileParams) {
     canUpload(access)
     await findCase(tx, access, params.caseId)
     const stored = await get(tx, access, params)

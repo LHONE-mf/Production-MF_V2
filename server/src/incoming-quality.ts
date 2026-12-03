@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
-import type { Access, Hooks } from './drafts.js'
+import type { AuthorizedActor, RouteAccess } from './route-access.js'
 import { audit, uuidPattern } from './db.js'
 import { registerIncomingFiles } from './incoming-files.js'
 
@@ -62,7 +62,7 @@ export async function recordIncomingCase(tx: PoolClient, input: {
 const accessToLocation = `($2::boolean OR EXISTS (
   SELECT 1 FROM employee_workshops ew WHERE ew.org_id=l.org_id AND ew.workshop_id=l.workshop_id AND ew.employee_id=$3
 ))`
-const scope = (access: Access) => [access.org_id, access.role === 'chief', access.employee_id] as const
+const scope = (access: AuthorizedActor) => [access.org_id, access.role === 'chief', access.employee_id] as const
 const casePositions = `(
   SELECT h.position_id FROM quality_holds h WHERE (h.org_id,h.incoming_case_id)=(c.org_id,c.id)
   UNION
@@ -101,22 +101,22 @@ type QualityCase = Requirements & {
   caseId: string; lotId: string; itemId: string; kind: string; state: string; attempt: number; receivedAt: Date | null;
 }
 
-export function registerIncomingQuality(api: FastifyInstance, { withAccess, command, fail }: Pick<Hooks, 'withAccess' | 'command' | 'fail'>) {
+export function registerIncomingQuality(api: FastifyInstance, { withAccess, command, fail }: Pick<RouteAccess, 'withAccess' | 'command' | 'fail'>) {
   const denied = () => fail(403, 'permission_denied', 'Недостаточно полномочий')
   const missing = () => fail(404, 'not_found', 'Запись не найдена')
   const stale = () => fail(409, 'version_stale', 'Запись изменилась. Обновите данные.')
   const invalid = (message: string) => fail(400, 'invalid_request', message)
-  function qa(access: Access) {
+  function qa(access: AuthorizedActor) {
     if (access.role !== 'qa') denied()
   }
-  function qualityReader(access: Access) {
+  function qualityReader(access: AuthorizedActor) {
     if (access.role !== 'qa' && access.role !== 'chief') denied()
   }
-  async function findCase(tx: PoolClient, access: Access, id: string) {
+  async function findCase(tx: PoolClient, access: AuthorizedActor, id: string) {
     const { rows } = await tx.query<QualityCase>(`${caseQuery} WHERE ${caseScope} AND c.id=$4`, [...scope(access), id])
     return rows[0] ?? missing()
   }
-  async function scopedLot(tx: PoolClient, access: Access, lotId: string) {
+  async function scopedLot(tx: PoolClient, access: AuthorizedActor, lotId: string) {
     const result = await tx.query<{ item_id: string }>(`
       SELECT lot.item_id FROM lots lot WHERE lot.org_id=$1 AND lot.id=$4
         AND EXISTS (SELECT 1 FROM stock_positions p WHERE (p.org_id,p.lot_id)=(lot.org_id,lot.id))
@@ -125,7 +125,7 @@ export function registerIncomingQuality(api: FastifyInstance, { withAccess, comm
     return result.rows[0] ?? missing()
   }
 
-  async function holdLot(tx: PoolClient, access: Access, entry: QualityCase) {
+  async function holdLot(tx: PoolClient, access: AuthorizedActor, entry: QualityCase) {
     await scopedLot(tx, access, entry.lotId)
     await tx.query(`INSERT INTO quality_holds (org_id,position_id,incoming_case_id,reason)
       SELECT org_id,id,$3,'incoming_quality' FROM stock_positions WHERE org_id=$1 AND lot_id=$2 ON CONFLICT DO NOTHING`,
@@ -133,7 +133,7 @@ export function registerIncomingQuality(api: FastifyInstance, { withAccess, comm
   }
 
   async function write(request: FastifyRequest, operation: string, input: unknown[],
-    run: (tx: PoolClient, access: Access) => Promise<{ status: number; body: unknown }>) {
+    run: (tx: PoolClient, access: AuthorizedActor) => Promise<{ status: number; body: unknown }>) {
     return withAccess(request, 'write', 'inventory', async (tx, access) => {
       if (operation === 'incoming_quality_decision') qualityReader(access)
       else qa(access)

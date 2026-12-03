@@ -17,15 +17,14 @@ import { registerCatalog } from './catalog.js'
 import { registerIncomingQuality } from './incoming-quality.js'
 import { registerInventory } from './inventory.js'
 import { registerTechCards } from './tech-cards.js'
+import type { AuthorizedActor } from './route-access.js'
 
 type Role = typeof roles[number]
 type DeviceStatus = 'pending' | 'approved' | 'revoked'
 type Employee = { employeeId: string; name: string; role: Role; workshopIds: string[] }
 type Device = { deviceId: string; status: DeviceStatus; approvalEpoch: number }
-type Access = {
-  org_id: string; employee_id: string; role: Role; must_change_password: boolean;
-  device_id: string | null; id: string; secret: string;
-  access_revision: string; approval_epoch: string | null;
+type Access = AuthorizedActor & {
+  role: Role; must_change_password: boolean; id: string; secret: string;
 }
 type Credentials = { organizationId: string; login: string; password: string }
 type Login = Credentials & { deviceId?: string; challengeId?: string; deviceSignature?: string }
