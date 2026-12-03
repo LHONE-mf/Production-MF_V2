@@ -44,6 +44,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -71,7 +72,6 @@ private val roleLabels = mapOf(
 private val uuidPattern = Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 
 enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards, IncomingQuality }
-data class Profile(val name: String, val role: String, val workshops: List<String>)
 data class UiState(
     val page: Page = Page.Loading, val settings: ServerSettings? = null, val profile: Profile? = null,
     val status: String? = null, val busy: Boolean = false, val error: String? = null,
@@ -88,8 +88,9 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     private val vault = Vault(application)
     private val ui = MutableStateFlow(UiState())
     val state = ui.asStateFlow()
-    @Volatile private var token: String? = null
-    @Volatile private var permit: OfflinePermit? = null
+    private val session = FoundationSession(application, wifi, vault)
+    private val token get() = session.token
+    private val permit get() = session.permit
     private var syncJob: Job? = null
     private var nextSync = 0L
     private var backoff = 5_000L
@@ -109,23 +110,20 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     fun reload() = runAction { restore() }
 
     private suspend fun restore() {
-        withContext(Dispatchers.IO) {
-            vault.pendingIds().forEach { LogoutWorker.enqueue(getApplication(), it) }
-            ui.update { it.copy(settings = vault.settings(), page = Page.Setup) }
-            token = vault.session()
-        }
-        val settings = ui.value.settings ?: return
+        syncJob?.cancelAndJoin()
+        val previous = token
+        val settings = session.restore()
         val secret = token
-        ui.update { it.copy(page = if (secret == null) Page.Device else Page.Home) }
+        if (previous != secret) hideLocal()
+        ui.update { it.copy(settings = settings, page = when {
+            settings == null -> Page.Setup
+            secret == null -> Page.Device
+            else -> Page.Home
+        }) }
+        if (settings == null) return
         if (secret != null) {
-            val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
-            permit = withContext(Dispatchers.IO) {
-                runCatching { sync.savedPermit() }.getOrNull()?.also {
-                    if (it.canQueue) vault.registerQueue(settings, it.author)
-                }
-            }
             checkPermitClock()
-            showLocal(sync, secret)
+            showLocal(DraftSync(getApplication(), wifi, vault, settings, secret), secret)
             startSync()
         }
         QueueDeliveryWorker.schedule(getApplication())
@@ -188,9 +186,8 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun acceptSession(response: JSONObject) {
         val secret = response.getString("sessionToken")
-        withContext(Dispatchers.IO) { vault.saveSession(secret) }
-        token = secret
-        permit = null
+        syncJob?.cancelAndJoin()
+        session.accept(secret)
         hideLocal()
         if (response.getString("status") == "password_change_required") {
             ui.update { it.copy(page = Page.Password) }
@@ -205,15 +202,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
             catalog = null, inventory = null, pendingInbound = emptyList(), inboundAccess = false, techCards = null) }
     }
 
-    private suspend fun checkPermitClock() {
-        val current = permit ?: return
-        val secret = token ?: return
-        if (current.time(permitClock(getApplication())) != null) return
-        hideLocal()
-        if (current.invalidate()) {
-            withContext(Dispatchers.IO) { runCatching { vault.invalidatePermit(secret, current.id) } }
-        }
-    }
+    private suspend fun checkPermitClock() = session.hideExpiredPermit(::hideLocal)
 
     fun openProfile() {
         if (!ui.value.busy && token != null) ui.update { it.copy(page = Page.Profile) }
@@ -310,7 +299,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         val drafts = if (canWrite) store.draftViews() else emptyList()
         val settings = ui.value.settings ?: return
         val otherPending = withContext(Dispatchers.IO) { vault.otherQueueCount(settings, current.author) }
-        if (token == secret && current == permit && current.time(permitClock(getApplication())) != null) {
+        if (session.owns(secret, current) && current.time(permitClock(getApplication())) != null) {
             ui.update { it.copy(profile = view, drafts = drafts, draftAccess = canWrite, otherPending = otherPending, catalog = catalog,
                 inventory = inventory, pendingInbound = inbound, inboundAccess = canInbound, techCards = cards) }
         }
@@ -324,41 +313,18 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         syncJob = viewModelScope.launch {
             val known = permit
             try {
-                if (known?.canQueue == true) {
-                    sync.store(known.author).use { it.drafts().markQueued() }
-                    showLocal(sync, secret)
-                }
-                sync.confirm()
-                val (access, cursor) = sync.critical(known)
-                withContext(Dispatchers.IO) { vault.bindQueueOwner(secret, access.author) }
-                if (known != null && !known.matches(access)) {
-                    permit = null
-                    hideLocal()
-                    withContext(Dispatchers.IO) { vault.clearPermit() }
-                }
-                val current = sync.permit(known, access, reconnect)
-                permit = current
-                if (current == null) ui.update { it.copy(profile = profileView(access.profile)) }
-                else showLocal(sync, secret)
-                sync.compatibility()
-                sync.ack("critical", cursor)
-                if (current != null) {
-                    val store = sync.store(current.author)
-                    val role = profileView(access.profile).role
-                    if (role in inventoryRoles) sync.refreshInventory(store, current)
-                    if (current.canQueue) {
-                        withContext(Dispatchers.IO) { vault.registerQueue(settings, current.author) }
-                        PrivateBackup(wifi, settings, secret).upload(store)
-                    }
-                    if (current.canQueue || known?.canQueue == true || store.use { it.drafts().pendingCount() > 0 }) {
-                        sync.push(store, deliveryOnly = !current.canQueue) { showLocal(sync, secret) }
-                        if (role in inventoryRoles) sync.refreshInventory(store, current)
-                    }
-                    sync.regular(store, cursor, current)
-                    if (role in catalogRoles) sync.refreshCatalog(store, current)
-                    if (role in techCardRoles) sync.refreshCards(store, current)
-                    showLocal(sync, secret)
-                }
+                sync.refresh(known, reconnect,
+                    discardPermit = {
+                        hideLocal()
+                        session.clearPermit(secret)
+                    },
+                    publishAccess = { profile, current ->
+                        session.publishPermit(secret, current)
+                        if (current == null) ui.update { it.copy(profile = profile) }
+                        else showLocal(sync, secret)
+                    },
+                    localChanged = { showLocal(sync, secret) },
+                )
                 reconnect = false
                 backoff = 5_000
                 nextSync = SystemClock.elapsedRealtime() + 15_000
@@ -368,19 +334,16 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
             } catch (error: Exception) {
                 if (token != secret) return@launch
                 if (error is ApiRejected && error.code == "password_change_required") {
-                    permit = null
                     hideLocal()
-                    withContext(Dispatchers.IO) { vault.clearPermit() }
+                    session.clearPermit(secret)
                     ui.update { it.copy(page = Page.Password, syncError = null) }
                     return@launch
                 }
                 if ((error is ApiRejected && error.status in listOf(401, 403) &&
                         error.code != "invalid_offline_proof") || error is ServerScopeChanged) {
-                    permit = null
                     hideLocal()
                     ui.update { it.copy(page = Page.Device, status = null, error = error.message, syncError = null) }
-                    token = null
-                    withContext(Dispatchers.IO) { vault.clearSession() }
+                    session.revoke()
                     QueueDeliveryWorker.schedule(getApplication())
                     if (known?.canQueue == true && error is ApiRejected && error.code != "device_not_approved") {
                         try {
@@ -420,7 +383,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         sync.store(current.author).saveDraft(
             DraftEdit(version?.id ?: UUID.randomUUID().toString(), version?.revision ?: 0, dependency, spec), current,
         ) {
-            require(current == permit && token == secret) { "Подтвердите допуск по Wi-Fi" }
+            require(session.owns(secret, current)) { "Подтвердите допуск по Wi-Fi" }
             permitClock(getApplication())
         }
         onSaved()
@@ -442,7 +405,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         withContext(Dispatchers.IO) { vault.registerQueue(settings, current.author) }
         QueueDeliveryWorker.schedule(getApplication())
         sync.store(current.author).saveInbound(actionId, input, current) {
-            require(current == permit && token == secret) { "Подтвердите допуск по Wi-Fi" }
+            require(session.owns(secret, current)) { "Подтвердите допуск по Wi-Fi" }
             permitClock(getApplication())
         }
         onSaved()
@@ -478,33 +441,10 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
 
     fun logout() = runAction {
         val settings = checkNotNull(ui.value.settings)
-        val secret = checkNotNull(token)
-        syncJob?.cancel()
-        val current = permit
-        val id = withContext(Dispatchers.IO) {
-            if (current?.canQueue == true) {
-                val store = ProfileStore(getApplication(), vault, settings, current.author)
-                // A failed count must not prevent the employee from closing the session.
-                try {
-                    vault.publishQueueCount(settings, current.author, store.use { it.drafts().awaitingDelivery() })
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) { }
-            }
-            vault.queueLogout(settings, secret)
-        }
-        token = null
-        permit = null
-        hideLocal()
-        ui.update { it.copy(page = Page.Login, syncError = null) }
-        QueueDeliveryWorker.schedule(getApplication())
-        try {
-            wifi.revoke(settings, secret)
-            withContext(Dispatchers.IO) { vault.finishLogout(id) }
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            LogoutWorker.enqueue(getApplication(), id)
+        syncJob?.cancelAndJoin()
+        session.logout(settings) {
+            hideLocal()
+            ui.update { it.copy(page = Page.Login, syncError = null) }
         }
     }
 
@@ -520,12 +460,16 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                 if (error is ApiRejected && (
                     (token != null && (error.status == 401 || error.status == 403)) || error.code == "device_not_approved"
                 )) {
-                    syncJob?.cancel()
-                    token = null
-                    permit = null
+                    syncJob?.cancelAndJoin()
                     hideLocal()
                     ui.update { it.copy(page = Page.Device, status = null, syncError = null) }
-                    withContext(Dispatchers.IO) { runCatching { vault.clearSession() } }
+                    try {
+                        session.revoke()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Fail closed in memory when the protected session cannot be cleared.
+                    }
                 }
                 ui.update { it.copy(error = message(error)) }
             } finally {

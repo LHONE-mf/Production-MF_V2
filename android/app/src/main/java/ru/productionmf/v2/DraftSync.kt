@@ -106,6 +106,8 @@ internal data class CriticalAccess(
     }
 }
 
+data class Profile(val name: String, val role: String, val workshops: List<String>)
+
 internal fun profileView(json: JSONObject): Profile {
     val employee = json.getJSONObject("employee")
     val name = employee.get("name") as String
@@ -146,12 +148,52 @@ internal class DraftSync(
     private val context: Context, private val api: WifiApi, private val vault: Vault, private val settings: ServerSettings,
     private val sessionToken: String,
 ) {
+    suspend fun refresh(
+        known: OfflinePermit?,
+        reconnected: Boolean,
+        discardPermit: suspend () -> Unit,
+        publishAccess: suspend (Profile, OfflinePermit?) -> Unit,
+        localChanged: suspend () -> Unit,
+    ) {
+        if (known?.canQueue == true) {
+            store(known.author).use { it.drafts().markQueued() }
+            localChanged()
+        }
+        confirm()
+        val (access, cursor) = critical(known)
+        withContext(Dispatchers.IO) { vault.bindQueueOwner(sessionToken, access.author) }
+        if (known != null && !known.matches(access)) discardPermit()
+
+        val current = permit(known, access, reconnected)
+        val profile = profileView(access.profile)
+        publishAccess(profile, current)
+        compatibility()
+        ack("critical", cursor)
+        if (current == null) return
+
+        val store = store(current.author)
+        val role = profile.role
+        if (role in inventoryRoles) refreshInventory(store, current)
+        if (current.canQueue) {
+            withContext(Dispatchers.IO) { vault.registerQueue(settings, current.author) }
+            PrivateBackup(api, settings, sessionToken).upload(store)
+        }
+        if (current.canQueue || known?.canQueue == true || store.use { it.drafts().pendingCount() > 0 }) {
+            push(store, deliveryOnly = !current.canQueue, changed = localChanged)
+            if (role in inventoryRoles) refreshInventory(store, current)
+        }
+        regular(store, cursor, current)
+        if (role in catalogRoles) refreshCatalog(store, current)
+        if (role in techCardRoles) refreshCards(store, current)
+        localChanged()
+    }
+
     fun store(author: String) = ProfileStore(context, vault, settings, author)
     fun savedPermit(): OfflinePermit? = vault.activePermit(sessionToken)?.let { OfflinePermit.restore(settings, it) }
 
     suspend fun confirm() = api.confirm(settings)
 
-    suspend fun compatibility() {
+    private suspend fun compatibility() {
         val result = api.request(settings.origin, "/sync/compatibility?clientVersion=c1.3", token = sessionToken)
         require(result.getString("environment") == settings.environment &&
             (0 until result.getJSONArray("envelopeVersions").length()).any { result.getJSONArray("envelopeVersions").get(it) == 1 })
@@ -175,7 +217,7 @@ internal class DraftSync(
         save(LocalProfile(access.author, confirmed.toString()))
     }
 
-    suspend fun critical(known: OfflinePermit?): Pair<CriticalAccess, String> {
+    private suspend fun critical(known: OfflinePermit?): Pair<CriticalAccess, String> {
         val pkg = pull("critical", null)
         val access = checkNotNull(pkg.access())
         require(known == null || known.author == access.author)
@@ -188,7 +230,7 @@ internal class DraftSync(
         return access to pkg.cursor
     }
 
-    suspend fun permit(known: OfflinePermit?, access: CriticalAccess, reconnected: Boolean): OfflinePermit? {
+    private suspend fun permit(known: OfflinePermit?, access: CriticalAccess, reconnected: Boolean): OfflinePermit? {
         val anchor = permitClock(context)
         if (anchor.boot.isEmpty()) return null
         if (!reconnected && known != null && known.matches(access) && (known.time(anchor) ?: permitDay) < permitDay - 600_000) return known
@@ -203,14 +245,14 @@ internal class DraftSync(
         return permit
     }
 
-    suspend fun ack(stream: String, cursor: String) {
+    private suspend fun ack(stream: String, cursor: String) {
         api.request(settings.origin, "/sync/ack", "POST", JSONObject().put("stream", stream).put("cursor", cursor), sessionToken)
     }
 
     suspend fun push(store: ProfileStore, deliveryOnly: Boolean = false, changed: suspend () -> Unit) =
         pushDraftOriginals(store, api, settings, sessionToken.takeUnless { deliveryOnly }, changed = changed)
 
-    suspend fun regular(store: ProfileStore, criticalCursor: String, permit: OfflinePermit) {
+    private suspend fun regular(store: ProfileStore, criticalCursor: String, permit: OfflinePermit) {
         repeat(5) {
             val last = store.use { it.drafts().cursor("regular") }
             val pkg = try {
@@ -252,13 +294,13 @@ internal class DraftSync(
         store.commitRegular(null, listOf(draft))
     }
 
-    suspend fun refreshCatalog(store: ProfileStore, permit: OfflinePermit) =
+    private suspend fun refreshCatalog(store: ProfileStore, permit: OfflinePermit) =
         refreshView(store, permit, "catalog", "/items") { CatalogSnapshot.from(it) }
 
-    suspend fun refreshInventory(store: ProfileStore, permit: OfflinePermit) =
+    private suspend fun refreshInventory(store: ProfileStore, permit: OfflinePermit) =
         refreshView(store, permit, "inventory", "/inventory/snapshot") { InventorySnapshot.from(it) }
 
-    suspend fun refreshCards(store: ProfileStore, permit: OfflinePermit) =
+    private suspend fun refreshCards(store: ProfileStore, permit: OfflinePermit) =
         refreshView(store, permit, "cards", techCardsPath) { TechCardsSnapshot.from(it) }
 
     private suspend fun refreshView(store: ProfileStore, permit: OfflinePermit, key: String, path: String, validate: (JSONObject) -> Unit) {

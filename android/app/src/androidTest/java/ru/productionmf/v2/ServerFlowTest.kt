@@ -181,9 +181,41 @@ class ServerFlowTest {
             val cached = awaitState { it.pendingInbound.size == 1 }
             assertEquals(received.eventId, cached.pendingInbound.single().eventId)
             assertTrue(checkNotNull(cached.inventory).positions.isEmpty())
+            val vault = Vault(application)
+            val activeSettings = checkNotNull(cached.settings)
+            val warehouseAuthor = withContext(Dispatchers.IO) {
+                vault.queueScopes().filter { it.settings.scope == activeSettings.scope }.single { scope ->
+                    ProfileStore(application, vault, scope.settings, scope.author).use {
+                        it.drafts().original(received.eventId) != null
+                    }
+                }.author
+            }
+            val warehouseStore = ProfileStore(application, vault, activeSettings, warehouseAuthor)
+            val signedOriginal = warehouseStore.use { checkNotNull(it.drafts().original(received.eventId)).original }
+
+            // Close the warehouse session while its original is still queued and Wi-Fi is down.
+            act { logout() }
+            val loggedOut = awaitState { it.page == Page.Login }
+            assertNull(loggedOut.profile)
+            assertTrue(loggedOut.pendingInbound.isEmpty())
+            assertEquals(signedOriginal, warehouseStore.use { it.drafts().original(received.eventId)?.original })
+
             switchWifi(true)
             awaitWifi(true)
-            awaitState { it.pendingInbound.isEmpty() && it.inventory?.positions?.size == 2 }
+            act { login(qaLogin, qaPassword) }
+            val qualityProfile = awaitState { it.inventory != null && it.profile?.role == "qa" }
+            assertTrue(qualityProfile.pendingInbound.isEmpty())
+            assertTrue(qualityProfile.drafts.isEmpty())
+
+            // Exercise the same closed-queue path as WorkManager without waiting for its retry delay.
+            WifiApi(application).use { api ->
+                deliverClosedQueues(application, vault) { scope, profile ->
+                    api.confirm(scope.settings)
+                    pushDraftOriginals(profile, api, scope.settings,
+                        maySend = { !vault.activeQueue(scope.settings, scope.author) })
+                }
+            }
+            assertEquals(signedOriginal, warehouseStore.use { it.drafts().original(received.eventId)?.original })
             val confirmed = office.request("/inventory/snapshot")
             val positions = confirmed.getJSONArray("positions").objects()
             assertEquals(listOf("1.5", "2"), positions.map { it.getString("physicalQuantity") })
@@ -192,10 +224,6 @@ class ServerFlowTest {
             assertEquals(listOf(receiptId, receiptId), movements.map { it.getString("physicalActionId") })
             assertTrue(positions.all { it.getString("qualityReason") == "incoming_pending" })
 
-            act { logout() }
-            awaitState { it.page == Page.Login }
-            act { login(qaLogin, qaPassword) }
-            awaitState { it.inventory != null && it.profile?.role == "qa" }
             act { openIncomingQuality() }
             awaitState { it.page == Page.IncomingQuality }
             val qaPath = "/incoming-quality/cases/$receiptId"
@@ -216,6 +244,22 @@ class ServerFlowTest {
             val after = office.request("/inventory/snapshot").getJSONArray("positions").objects()
             assertEquals(listOf("1.5", "2"), after.map { it.getString("availableQuantity") })
             assertEquals(1, qaOffice.request(qaPath).getJSONArray("reports").length())
+
+            office.request("/devices/$deviceId/decision", JSONObject().put("status", "revoked").put("reason", "Android CI"))
+            act { refresh() }
+            val revoked = withTimeout(90_000) {
+                model.state.first { !it.busy && it.page == Page.Device && it.error != null }
+            }
+            assertNull(revoked.profile)
+            assertTrue(revoked.pendingInbound.isEmpty())
+            withTimeout(10_000) {
+                while (withContext(Dispatchers.IO) { vault.session() != null }) delay(50)
+            }
+            withContext(Dispatchers.Main) { store.clear() }
+            model = createModel()
+            val restarted = awaitState { it.page == Page.Device }
+            assertNull(restarted.profile)
+            assertTrue(restarted.pendingInbound.isEmpty())
         } finally {
             withContext(Dispatchers.Main) { store.clear() }
             switchWifi(true)
