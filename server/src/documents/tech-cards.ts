@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
-import { canonicalJson, uuidPattern } from './db.js'
-import type { RouteAccess } from './identity/route-access.js'
+import { canonicalJson, uuidPattern } from '../db.js'
+import type { RouteAccess } from '../identity/route-access.js'
+import { orderPlanSchema } from './order-planning.js'
+import type { OrderPlan } from './order-planning.js'
 
 const readRoles = ['chief', 'technologist']
 const root = '/production-orders/tech-cards'
@@ -12,9 +14,11 @@ const text = (maxLength: number) => ({
 })
 const object = (properties: object, required = Object.keys(properties)) =>
   ({ type: 'object', properties, required, additionalProperties: false })
+const { construction, targets, criteria } = orderPlanSchema.properties.requirements.properties
 const versionFields = {
   reason: text(500),
   requirements: object({
+    construction, targets, criteria,
     applicability: object({
       product: text(160), format: text(80), resultKind: { enum: ['intermediate', 'finished'] }, itemId: uuid,
     }, ['product', 'format', 'resultKind']),
@@ -26,10 +30,8 @@ const versionFields = {
     }) },
   }, []),
 }
-type Requirements = {
+type Requirements = NonNullable<OrderPlan['requirements']> & {
   applicability?: { product: string; format: string; resultKind: 'intermediate' | 'finished'; itemId?: string };
-  operations?: { stage: string; critical: boolean; requirements: string }[];
-  materials?: { itemId: string; quantityPerBatch: string }[];
 }
 type VersionInput = { reason: string; requirements: Requirements }
 type Decision = { action: 'publish' | 'withdraw'; reason: string; severity?: 'critical' | 'noncritical' }
@@ -48,6 +50,38 @@ const versionView = `jsonb_build_object(
     CASE WHEN v.proposal THEN 'proposal' ELSE 'draft' END),
   'decisions', COALESCE((${decisionView}), '[]'::jsonb)
 )`
+
+async function appendVersion(tx: PoolClient, org: string, author: string, card: string, input: VersionInput,
+  number: number, base?: string, proposal = false,
+) {
+  const id = randomUUID()
+  await tx.query(`INSERT INTO tech_card_versions (org_id,id,card_id,version,base_version_id,proposal,author_id,reason,requirements)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [org, id, card, number, base ?? null, proposal, author, input.reason.trim(), input.requirements])
+  return id
+}
+
+export async function publishedCard(tx: PoolClient, org: string, card?: string, version?: string) {
+  if (!card && !version) return undefined
+  return (await tx.query<{ cardId: string; versionId: string; requirements: Requirements }>(`
+    SELECT v.card_id AS "cardId", v.id AS "versionId", v.requirements
+    FROM tech_card_versions v
+    WHERE v.org_id=$1 AND ($2::uuid IS NULL OR v.card_id=$2) AND ($3::uuid IS NULL OR v.id=$3)
+      AND EXISTS (SELECT 1 FROM tech_card_version_decisions d WHERE (d.org_id,d.version_id)=(v.org_id,v.id) AND d.status='published')
+      AND NOT EXISTS (SELECT 1 FROM tech_card_version_decisions d WHERE (d.org_id,d.version_id)=(v.org_id,v.id) AND d.status='withdrawn')
+    ORDER BY v.version DESC LIMIT 1`, [org, card ?? null, version ?? null])).rows[0]
+}
+
+export async function draftCardFromOrder(tx: PoolClient, org: string, author: string, base: string,
+  reason: string, requirements: Requirements, fail: RouteAccess['fail'],
+) {
+  const versions = (await tx.query<{ card_id: string; id: string; version: number; proposal: boolean }>(`
+    SELECT v.card_id,v.id,v.version,v.proposal
+    FROM tech_card_versions b JOIN tech_card_versions v ON (b.org_id,b.card_id)=(v.org_id,v.card_id)
+    WHERE b.org_id=$1 AND b.id=$2 ORDER BY v.version DESC`, [org, base])).rows
+  const head = versions.find(version => !version.proposal)
+  if (head?.id !== base) return fail(409, 'version_stale', 'У техкарты уже есть более новая версия', { currentVersionId: head?.id })
+  return appendVersion(tx, org, author, head.card_id, { reason, requirements }, versions[0].version + 1, base)
+}
 
 export function registerTechCards(api: FastifyInstance, { withAccess, command, fail }: RouteAccess) {
   function requiredRole(role: string) {
@@ -72,16 +106,8 @@ export function registerTechCards(api: FastifyInstance, { withAccess, command, f
     }
   }
 
-  async function appendVersion(tx: PoolClient, org: string, author: string, card: string, input: VersionInput,
-    number: number, base?: string, proposal = false,
-  ) {
-    const id = randomUUID()
-    await tx.query(`INSERT INTO tech_card_versions (org_id,id,card_id,version,base_version_id,proposal,author_id,reason,requirements)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [org, id, card, number, base ?? null, proposal, author, input.reason.trim(), input.requirements])
-    return id
-  }
 
-  api.get(root, request => withAccess(request, 'read', 'active', async (tx, access) => {
+  api.get(root, request => withAccess(request, 'read', 'engineering', async (tx, access) => {
     requiredRole(access.role)
     const { rows } = await tx.query(`
       SELECT c.id AS "cardId", c.code, (
@@ -105,7 +131,7 @@ export function registerTechCards(api: FastifyInstance, { withAccess, command, f
     schema: { body: object({ ...versionFields, cardId: uuid, code: text(80) }) },
   }, async (request, reply) => {
     const input = request.body
-    const outcome = await withAccess(request, 'write', 'active', async (tx, access) => {
+    const outcome = await withAccess(request, 'write', 'engineering', async (tx, access) => {
       requiredRole(access.role)
       const card = input.cardId.toLowerCase()
       const code = input.code.trim()
@@ -129,7 +155,7 @@ export function registerTechCards(api: FastifyInstance, { withAccess, command, f
     const input = request.body
     const card = request.params.cardId.toLowerCase()
     const base = input.baseVersionId?.toLowerCase()
-    const outcome = await withAccess(request, 'write', 'active', async (tx, access) => {
+    const outcome = await withAccess(request, 'write', 'engineering', async (tx, access) => {
       requiredRole(access.role)
       return command(tx, request, access.org_id, access.employee_id, 'tech_card_revise',
         [card, base ?? null, input.reason.trim(), canonicalJson(input.requirements)], async () => {
@@ -159,7 +185,7 @@ export function registerTechCards(api: FastifyInstance, { withAccess, command, f
     const { action, severity, reason } = request.body
     const card = request.params.cardId.toLowerCase()
     const id = request.params.versionId.toLowerCase()
-    const outcome = await withAccess(request, 'write', 'active', async (tx, access) => {
+    const outcome = await withAccess(request, 'write', 'engineering', async (tx, access) => {
       requiredRole(access.role)
       if ((action === 'withdraw') !== Boolean(severity)) fail(400, 'invalid_request', 'Для отзыва укажите критичность')
       return command(tx, request, access.org_id, access.employee_id, 'tech_card_decision',

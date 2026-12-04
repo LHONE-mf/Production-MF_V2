@@ -12,14 +12,15 @@ import {
   randomSecret, roles, transaction, uuidPattern, verifyPassword,
 } from './db.js'
 import type { Environment } from './db.js'
-import { registerDraftSync } from './drafts.js'
+import { registerDraftSync } from './sync/drafts.js'
 import { registerCatalog } from './catalog.js'
 import { registerIncomingQuality } from './incoming-quality.js'
 import { registerInventory } from './inventory.js'
-import { registerTechCards } from './tech-cards.js'
+import { registerProductionOrders } from './orders/production-orders.js'
+import { registerTechCards } from './documents/tech-cards.js'
 import { decodeBase64, login, ownProfile, password, registerIdentityRoutes, revokeEmployee } from './identity/routes.js'
 import type { DeviceStatus } from './identity/routes.js'
-import type { AuthorizedActor } from './identity/route-access.js'
+import type { AuthorizedActor, RouteAccess } from './identity/route-access.js'
 
 type Role = typeof roles[number]
 type Access = AuthorizedActor & {
@@ -89,7 +90,7 @@ export async function buildApp(options: {
   async function withAccess<T>(
     request: FastifyRequest,
     mode: 'read' | 'write',
-    requirement: 'session' | 'active' | 'chief' | 'inventory',
+    requirement: 'session' | Parameters<RouteAccess['withAccess']>[2],
     run: (tx: PoolClient, access: Access) => Promise<T>,
   ) {
     const authorization = request.headers.authorization
@@ -115,7 +116,8 @@ export async function buildApp(options: {
       if (access.blocked_at) fail(403, 'account_blocked', 'Учётная запись заблокирована')
       if (bearer && access.device_status !== 'approved') notApproved()
       if (!bearer && access.role !== 'chief' &&
-          !(inventoryWebRoles.has(access.role) && (requirement === 'session' || requirement === 'inventory'))) denied()
+          !(inventoryWebRoles.has(access.role) && ['session', 'inventory', 'catalog'].includes(requirement)) &&
+          !(access.role === 'technologist' && ['session', 'engineering', 'catalog'].includes(requirement))) denied()
       if (requirement !== 'session' && access.must_change_password) {
         fail(403, 'password_change_required', 'Сначала установите новый пароль')
       }
@@ -259,7 +261,7 @@ export async function buildApp(options: {
           )
           if (!current.rowCount) return { error: 'device' } as const
         }
-        const reason = account.blocked_at ? 'blocked' : !device && account.role !== 'chief' && !inventoryWebRoles.has(account.role) ? 'web_role' : null
+        const reason = account.blocked_at ? 'blocked' : !device && account.role !== 'chief' && account.role !== 'technologist' && !inventoryWebRoles.has(account.role) ? 'web_role' : null
         if (reason) {
           await audit(tx, org, 'login_denied', { employee: account.id, device, reason })
           return { error: reason } as const
@@ -316,6 +318,7 @@ export async function buildApp(options: {
     registerInventory(api, { fail, withAccess, command })
     registerIncomingQuality(api, { fail, withAccess, command })
     registerTechCards(api, { fail, withAccess, command })
+    registerProductionOrders(api, { fail, withAccess, command })
 
     registerIdentityRoutes(api, db, { fail, withAccess, command })
   }, { prefix: '/api/v1' })

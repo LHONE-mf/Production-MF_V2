@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify'
+import type { PoolClient } from 'pg'
 import type { RouteAccess } from './identity/route-access.js'
 import { audit, uuidPattern } from './db.js'
 
@@ -30,7 +31,7 @@ const catalogRoles = ['chief', 'technologist', 'warehouse', 'qa']
 
 export function registerCatalog(api: FastifyInstance, { withAccess, command, fail }: RouteAccess) {
   const denied = () => fail(403, 'permission_denied', 'Недостаточно полномочий')
-  api.get('/items', request => withAccess(request, 'read', 'inventory', async (tx, access) => {
+  api.get('/items', request => withAccess(request, 'read', 'catalog', async (tx, access) => {
     if (!catalogRoles.includes(access.role)) return denied()
     const limited = access.role === 'warehouse' || access.role === 'qa'
     const items = await tx.query<CatalogItem>(`
@@ -75,4 +76,19 @@ export function registerCatalog(api: FastifyInstance, { withAccess, command, fai
     })
     return reply.code(outcome.status).send(outcome.body)
   })
+}
+
+export async function publishOrderItems(
+  tx: PoolClient, org: string, actor: string, items: CatalogItem[], fail: RouteAccess['fail'],
+) {
+  for (const item of items) {
+    const inserted = await tx.query(`
+      INSERT INTO items (org_id,id,sku,name,kind,unit,created_by) VALUES ($1,$2,$3,$4,$5,$6,$7)
+      ON CONFLICT DO NOTHING RETURNING id`, [org, item.itemId, item.sku, item.name, item.kind, item.unit, actor])
+    if (!inserted.rowCount) {
+      return fail(409, 'item_conflict', 'Артикул или идентификатор проектной позиции уже используется', {
+        itemId: item.itemId, sku: item.sku,
+      })
+    }
+  }
 }

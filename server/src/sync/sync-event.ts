@@ -1,8 +1,10 @@
-import type { CatalogItem } from './catalog.js'
-import { proposedItemsSchema } from './catalog.js'
-import { uuidPattern } from './db.js'
-import type { Inbound } from './inventory.js'
-import { inboundPayloadSchema, signedInboundFields } from './inventory.js'
+import type { CatalogItem } from '../catalog.js'
+import { proposedItemsSchema } from '../catalog.js'
+import { canonicalJson, uuidPattern } from '../db.js'
+import { draftPlanSchema } from '../documents/order-planning.js'
+import type { OrderPlan } from '../documents/order-planning.js'
+import type { Inbound } from '../inventory.js'
+import { inboundPayloadSchema, signedInboundFields } from '../inventory.js'
 
 const uuid = { type: 'string', pattern: uuidPattern }
 const string = (maxLength: number, minLength = 0) => ({ type: 'string', maxLength, minLength, pattern: '^[^\\u0000\\uD800-\\uDFFF]*$' })
@@ -15,7 +17,7 @@ const signedPermitSchema = string(2048, 1)
 const dateTime = { type: 'string', format: 'date-time' }
 const specSchema = object({
   title: string(160), description: string(4000),
-  proposedItems: proposedItemsSchema,
+  proposedItems: proposedItemsSchema, orderPlan: draftPlanSchema,
   projectParameters: object({
     version: { const: 1 }, projectCode: string(120), notes: string(500),
   }, ['version']),
@@ -47,7 +49,7 @@ export const bootMarkerSchema = proofSchema.properties.bootMarker
 
 export type Spec = {
   title: string; description: string; projectParameters?: { version: 1; projectCode?: string; notes?: string };
-  proposedItems?: CatalogItem[];
+  proposedItems?: CatalogItem[]; orderPlan?: OrderPlan;
 }
 export type Edit = { baseRevision: number; spec: Spec }
 type Proof = { signedPermit: string; anchorId: string; elapsedMillis: number; bootMarker: string }
@@ -60,13 +62,20 @@ export type DraftEvent = Envelope & { type: 'draft_saved'; payload: Edit & { dra
 export type InboundEvent = Envelope & { type: 'inventory_inbound'; physicalActionId: string; payload: Inbound }
 export type Event = DraftEvent | InboundEvent
 
+export const orderDraftEnvelope = 3
+
+export function supportsEventVersion(event: Event) {
+  if (event.type === 'inventory_inbound') return event.envelopeVersion === 1 || event.envelopeVersion === 2
+  return event.envelopeVersion === (event.payload.spec.orderPlan === undefined ? 1 : orderDraftEnvelope)
+}
+
 // The fixed field order and NUL separator are shared with Android. Text schemas exclude NUL.
 export function signedDraftFields(event: DraftEvent): Buffer {
   const proof = event.offlineProof!
   const payload = event.payload
   const parameters = payload.spec.projectParameters
   const fields = [
-    'mf-draft-event-v1', event.envelopeVersion, event.eventId, event.type, event.authorId, event.deviceId, event.occurredAt,
+    `mf-draft-event-v${event.envelopeVersion}`, event.envelopeVersion, event.eventId, event.type, event.authorId, event.deviceId, event.occurredAt,
     proof.signedPermit, proof.anchorId, proof.elapsedMillis, proof.bootMarker, event.dependencies[0] ?? '',
     payload.draftId, payload.baseRevision, payload.spec.title, payload.spec.description, parameters?.version ?? '',
     parameters?.projectCode === undefined ? '0' : '1', parameters?.projectCode ?? '',
@@ -76,6 +85,9 @@ export function signedDraftFields(event: DraftEvent): Buffer {
   if (items) {
     fields.push('proposedItems', items.length)
     for (const item of items) fields.push(item.itemId, item.sku, item.name, item.kind, item.unit)
+  }
+  if (event.envelopeVersion === orderDraftEnvelope) {
+    fields.push('orderPlan', canonicalJson(payload.spec.orderPlan))
   }
   return Buffer.from(fields.join('\0'), 'utf8')
 }

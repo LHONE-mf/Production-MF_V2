@@ -148,12 +148,15 @@ CREATE TABLE production_order_drafts (
   id uuid PRIMARY KEY, owner_id uuid NOT NULL, revision bigint NOT NULL CHECK (revision > 0),
   spec jsonb NOT NULL, updated_at timestamptz NOT NULL,
   FOREIGN KEY (org_id, owner_id) REFERENCES employees (org_id, id),
-  UNIQUE (org_id, id)
+  UNIQUE (org_id, id), UNIQUE (org_id, owner_id, id)
 );
 CREATE TABLE production_orders (
   id uuid PRIMARY KEY, org_id uuid NOT NULL REFERENCES organizations, number text NOT NULL, priority integer NOT NULL,
-  status text NOT NULL CHECK (status IN ('submitted','approved','active','completed')),
-  created_by uuid NOT NULL, copied_from_id uuid, UNIQUE (org_id, number),
+  status text NOT NULL CHECK (status IN ('submitted','returned','approved','active','completed')),
+  created_by uuid NOT NULL, copied_from_id uuid, created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  draft_id uuid UNIQUE, draft_revision integer CHECK (draft_revision > 0),
+  CHECK ((draft_id IS NULL) = (draft_revision IS NULL)), UNIQUE (org_id, number),
+  FOREIGN KEY (org_id, created_by, draft_id) REFERENCES production_order_drafts (org_id, owner_id, id),
   FOREIGN KEY (org_id, created_by) REFERENCES employees (org_id, id),
   FOREIGN KEY (org_id, copied_from_id) REFERENCES production_orders (org_id, id),
   UNIQUE (org_id, id)
@@ -161,12 +164,14 @@ CREATE TABLE production_orders (
 CREATE TABLE production_order_versions (
   org_id uuid NOT NULL REFERENCES organizations,
   id uuid PRIMARY KEY, order_id uuid NOT NULL, version integer NOT NULL CHECK (version > 0),
-  base_version_id uuid, tech_card_version_id uuid,
+  base_version_id uuid, tech_card_version_id uuid, card_draft_version_id uuid,
   author_id uuid NOT NULL, at timestamptz NOT NULL, reason text NOT NULL,
-  requirements jsonb NOT NULL, planned_result jsonb NOT NULL, UNIQUE (order_id, version),
+  requirements jsonb NOT NULL, planned_result jsonb NOT NULL, route_plan jsonb,
+  proposed_items jsonb, proposal boolean NOT NULL DEFAULT false, UNIQUE (order_id, version),
   FOREIGN KEY (org_id, order_id) REFERENCES production_orders (org_id, id),
   FOREIGN KEY (org_id, order_id, base_version_id) REFERENCES production_order_versions (org_id, order_id, id),
   FOREIGN KEY (org_id, tech_card_version_id) REFERENCES tech_card_versions (org_id, id),
+  FOREIGN KEY (org_id, card_draft_version_id) REFERENCES tech_card_versions (org_id, id),
   FOREIGN KEY (org_id, author_id) REFERENCES employees (org_id, id),
   UNIQUE (org_id, id),
   UNIQUE (org_id, order_id, id)
@@ -604,20 +609,29 @@ CREATE TABLE device_sync_state (
   FOREIGN KEY (org_id, employee_id) REFERENCES employees (org_id, id)
 );
 
--- Current order pointer is constrained to one of the order's own versions.
+-- C2.1.5 uses runtime migration 008. Active operations and completion remain project contracts.
 ALTER TABLE production_orders ADD COLUMN current_version_id uuid;
+ALTER TABLE production_orders ADD COLUMN approved_version_id uuid;
 ALTER TABLE production_orders ADD FOREIGN KEY (org_id, id, current_version_id)
   REFERENCES production_order_versions (org_id, order_id, id);
--- Creation fills the pointer in the same transaction as the initial version.
+ALTER TABLE production_orders ADD FOREIGN KEY (org_id, id, approved_version_id)
+  REFERENCES production_order_versions (org_id, order_id, id);
 CREATE TABLE order_decisions (
   org_id uuid NOT NULL REFERENCES organizations,
-  event_id uuid PRIMARY KEY, order_id uuid NOT NULL,
-  version_id uuid NOT NULL, action text NOT NULL CHECK (action IN ('approve','force_approve','complete')),
-  reason text NOT NULL, result_summary jsonb,
+  id uuid PRIMARY KEY, event_id uuid UNIQUE, order_id uuid NOT NULL,
+  version_id uuid NOT NULL,
+  action text NOT NULL CHECK (action IN ('submit','approve','force_approve','return','resubmit',
+    'continue_after_withdrawal','pause_after_withdrawal','complete')),
+  author_id uuid NOT NULL, at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  reason text NOT NULL CHECK (btrim(reason) <> ''), result_summary jsonb,
   FOREIGN KEY (org_id, order_id, version_id) REFERENCES production_order_versions (org_id, order_id, id),
   FOREIGN KEY (org_id, event_id) REFERENCES server_events (org_id, event_id),
-  FOREIGN KEY (org_id, order_id) REFERENCES production_orders (org_id, id)
+  FOREIGN KEY (org_id, author_id) REFERENCES employees (org_id, id),
+  UNIQUE (version_id, action)
 );
+CREATE UNIQUE INDEX order_single_approval ON order_decisions (version_id) WHERE action IN ('approve','force_approve');
+CREATE UNIQUE INDEX order_single_withdrawal_decision ON order_decisions (version_id)
+  WHERE action IN ('continue_after_withdrawal','pause_after_withdrawal');
 CREATE TABLE operation_requirement_transitions (
   org_id uuid NOT NULL REFERENCES organizations,
   event_id uuid PRIMARY KEY, operation_id uuid NOT NULL,

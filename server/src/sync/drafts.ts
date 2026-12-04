@@ -1,14 +1,14 @@
 import { randomUUID, timingSafeEqual, verify } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
-import { audit, canonicalJson, hashSecret, lockOrganization, transaction, uuidPattern } from './db.js'
-import type { Environment } from './db.js'
+import { audit, canonicalJson, hashSecret, lockOrganization, transaction, uuidPattern } from '../db.js'
+import type { Environment } from '../db.js'
 import { registerPrivateBackups } from './private-backups.js'
 import type { PrivateBackupOptions } from './private-backups.js'
-import { normalizeItem } from './catalog.js'
-import { applyInbound, webInboundSchema } from './inventory.js'
-import type { AuthorizedActor, RouteAccess } from './identity/route-access.js'
-import { bootMarkerSchema, editSchema, eventSchema, signedEventFields } from './sync-event.js'
+import { normalizeItem } from '../catalog.js'
+import { applyInbound, webInboundSchema } from '../inventory.js'
+import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
+import { bootMarkerSchema, editSchema, eventSchema, orderDraftEnvelope, signedEventFields, supportsEventVersion } from './sync-event.js'
 import type { DraftEvent, Edit, Event, InboundEvent, Spec } from './sync-event.js'
 
 const day = 86_400_000
@@ -240,6 +240,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       if ((found?.revision ?? 0) !== baseRevision || (dependency && found?.event_id !== dependency)) {
         return finish('conflict', 'version_stale')
       }
+      if (found?.spec.orderPlan && !spec.orderPlan) return finish('conflict', 'incompatible_version')
       // A C1 editor omits this field. Explicit [] is the only way to clear it.
       const proposedItems = spec.proposedItems?.map(normalizeItem) ?? found?.spec.proposedItems
       if (proposedItems && (new Set(proposedItems.map(item => item.itemId)).size !== proposedItems.length ||
@@ -325,7 +326,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     })
     events.post<{ Body: Event }>('/sync/events', { config: writeLimit, bodyLimit: draftBodyLimit, schema: { body: eventSchema } }, async (request, reply) => {
       const event = request.body
-      if (event.envelopeVersion !== 1 && (event.type !== 'inventory_inbound' || event.envelopeVersion !== 2)) return incompatible()
+      if (!supportsEventVersion(event)) return incompatible()
       if (event.type === 'inventory_inbound' &&
           (event.envelopeVersion === 1) !== (typeof event.payload.inputCheckRequired === 'boolean')) {
         return fail(400, 'invalid_request', 'Формат поступления не соответствует версии события.')
@@ -438,9 +439,18 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     return reply.code(outcome.status).send(outcome.body)
   })
 
+  api.get('/production-orders/drafts', request => withAccess(request, 'read', 'chief', async (tx, access) => {
+    const { rows } = await tx.query(`
+      SELECT d.id AS "draftId",d.revision,d.spec->>'title' AS title,d.updated_at AS "updatedAt",o.id AS "orderId"
+      FROM production_order_drafts d LEFT JOIN production_orders o ON (o.org_id,o.draft_id)=(d.org_id,d.id)
+      WHERE (d.org_id,d.owner_id)=($1,$2) ORDER BY d.updated_at DESC,d.id`, [access.org_id, access.employee_id])
+    return rows
+  }))
+
   api.get<{ Params: { draftId: string } }>(draftPath, { schema: { params: object({ draftId: uuid }) } }, request =>
     withAccess(request, request.headers.authorization ? 'write' : 'read', 'chief', async (tx, access) => {
       const draft = await readDraft(tx, access.org_id, access.employee_id, request.params.draftId) ?? notFound()
+      if (draft.spec.orderPlan && request.headers['x-mf-draft-plan'] !== '3') return incompatible()
       if (access.device_id) await linkDevice(tx, access.org_id, access.employee_id, draft, access.device_id)
       return draft
     }))
@@ -460,7 +470,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
         SELECT original FROM server_events WHERE org_id=$1 AND author_id=$2 AND event_id=$3 AND device_id IS NULL`,
       [access.org_id, access.employee_id, eventId])).rows[0]
       const event: DraftEvent = {
-        envelopeVersion: 1, eventId, type: 'draft_saved', authorId: access.employee_id,
+        envelopeVersion: request.body.spec.orderPlan ? orderDraftEnvelope : 1, eventId, type: 'draft_saved', authorId: access.employee_id,
         occurredAt: old ? (JSON.parse(old.original) as Event).occurredAt : new Date().toISOString(),
         dependencies: [], files: [], payload: { draftId, ...request.body },
       }
@@ -526,17 +536,23 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     return { stream, cursor: signValue('sync-cursor', [cursorScope(access), stream, end]), hasMore, asOf, changes }
   }
 
+  function requireCompatiblePlan(request: FastifyRequest, pkg: Awaited<ReturnType<typeof packageFor>>) {
+    if (request.headers['x-mf-draft-plan'] !== '3' &&
+        pkg.changes.some(change => change.kind === 'draft' && (change.data as Draft).spec.orderPlan)) return incompatible()
+    return pkg
+  }
+
   for (const stream of ['critical', 'regular'] as const) {
     api.get<{ Querystring: { cursor?: string } }>('/sync/' + stream, {
       schema: { querystring: object({ cursor: cursorSchema }, []) },
-    }, request => withAccess(request, 'read', 'active', (tx, access) => packageFor(tx, access, stream, request.query.cursor)))
+    }, request => withAccess(request, 'read', 'active', async (tx, access) => requireCompatiblePlan(request, await packageFor(tx, access, stream, request.query.cursor))))
   }
 
   api.get('/sync/snapshot', request => withAccess(request, 'read', 'active', async (tx, access) => {
     const asOf = new Date().toISOString()
     return {
       critical: await packageFor(tx, access, 'critical', undefined, true, asOf),
-      regular: await packageFor(tx, access, 'regular', undefined, true, asOf),
+      regular: requireCompatiblePlan(request, await packageFor(tx, access, 'regular', undefined, true, asOf)),
     }
   }))
 
@@ -557,7 +573,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
   api.get<{ Querystring: { clientVersion?: string } }>('/sync/compatibility', {
     schema: { querystring: object({ clientVersion: string(40, 1) }, []) },
   }, request => withAccess(request, 'read', 'active', async () => {
-    if (request.query.clientVersion && !['c1.2', 'c1.3'].includes(request.query.clientVersion)) return incompatible()
-    return { envelopeVersions: [1, 2], environment }
+    if (request.query.clientVersion && !['c1.2', 'c1.3', 'c2.1.5'].includes(request.query.clientVersion)) return incompatible()
+    return { envelopeVersions: request.query.clientVersion === 'c2.1.5' ? [1, 2, orderDraftEnvelope] : [1, 2], environment }
   }))
 }

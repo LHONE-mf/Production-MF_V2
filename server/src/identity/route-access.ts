@@ -8,7 +8,7 @@ export type AuthorizedActor = {
 
 export type RouteAccess = {
   fail: (status: number, code: string, message: string, detail?: object) => never;
-  withAccess: <T>(request: FastifyRequest, mode: 'read' | 'write', requirement: 'active' | 'chief' | 'inventory',
+  withAccess: <T>(request: FastifyRequest, mode: 'read' | 'write', requirement: 'active' | 'chief' | 'inventory' | 'engineering' | 'catalog',
     run: (tx: PoolClient, access: AuthorizedActor) => Promise<T>) => Promise<T>;
   command: (tx: PoolClient, request: FastifyRequest, org: string, actor: string, operation: string,
     input: unknown[], run: () => Promise<{ status: number; body?: unknown }>) => Promise<{ status: number; body?: unknown }>;

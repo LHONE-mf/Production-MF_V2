@@ -4,10 +4,10 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import { buildApp } from './app.js'
-import { signedDraftFields, signedEventFields } from './sync-event.js'
-import type { Event } from './sync-event.js'
-import { manifestHash } from './private-backups.js'
-import { bootstrap, connect, hashPassword, hashSecret, migrate, required, roles } from './db.js'
+import { signedDraftFields, signedEventFields } from './sync/sync-event.js'
+import type { DraftEvent, Event } from './sync/sync-event.js'
+import { manifestHash } from './sync/private-backups.js'
+import { bootstrap, canonicalJson, connect, hashPassword, hashSecret, migrate, required, roles } from './db.js'
 
 const browserOrigin = 'https://mf-test.example'
 const path = (segment: string) => '/api/v1' + segment
@@ -30,8 +30,8 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 7)
-  assert.equal((await owner.query("SELECT to_regclass('production_orders')")).rows[0].to_regclass, null)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 8)
+  assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
     bootstrap(owner, 'test', 'Организация А', 'chief', 'Начальник А', ['Test A', 'Test B']),
@@ -413,6 +413,35 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       assert.equal((await owner.query('SELECT original FROM server_events WHERE event_id=$1', [copy.eventId])).rows[0].original,
         recovered.originals[0])
 
+      const plan = { source: { type: 'experimental' as const }, route: { mixing: false } }
+      const planned = signEvent({ ...copy, eventId: randomUUID(), envelopeVersion: 3, payload: {
+        ...copy.payload, draftId: randomUUID(), spec: { ...copy.payload.spec, orderPlan: plan },
+      } })
+      const plannedArchive = backup(planned)
+      const plannedBackup = '/sync/private-backups/' + planned.eventId
+      const v3 = { ...fresh, 'x-mf-draft-plan': '3' }
+      assert.equal(expect(await request('GET', '/sync/compatibility?clientVersion=c2.1.5', undefined, mobile), 200).envelopeVersions.at(-1), 3)
+      expect(await submit({ ...planned, envelopeVersion: 1 }), 426, 'incompatible_version')
+      expect(await submit({ ...planned, payload: { ...planned.payload, spec: {
+        ...planned.payload.spec, orderPlan: { ...plan, route: { mixing: true } },
+      } } }), 403, 'invalid_offline_proof')
+      assert.equal(expect(await request('PUT', plannedBackup, plannedArchive, mobile), 200).status, 'verified')
+      expect(await request('GET', plannedBackup, undefined, fresh), 426, 'incompatible_version')
+      const fromBackup = expect(await request('GET', plannedBackup, undefined, v3), 200)
+      assert.deepEqual(fromBackup.originals, plannedArchive.originals)
+      const retryV3 = deliveryHeader(fromBackup.deliveryTicket, pair, fromBackup.originals[0])
+      expect(await send(fromBackup.originals[0], retryV3), 202)
+      assert.equal(expect(await send(fromBackup.originals[0], retryV3), 200).processingStatus, 'applied')
+      const planPath = '/production-orders/drafts/' + planned.payload.draftId
+      expect(await request('GET', planPath, undefined, bearer(operator)), 403)
+      expect(await request('GET', planPath, undefined, fresh), 426, 'incompatible_version')
+      assert.deepEqual(expect(await request('GET', planPath, undefined, v3), 200).spec.orderPlan, plan)
+      expect(await request('GET', '/sync/snapshot', undefined, fresh), 426, 'incompatible_version')
+      assert.equal(expect(await request('GET', '/sync/snapshot', undefined, v3), 200)
+        .regular.changes.find((row: { id: string }) => row.id === planned.payload.draftId).data.spec.orderPlan.route.mixing, false)
+      assert.equal((await owner.query('SELECT original FROM server_events WHERE event_id=$1', [planned.eventId])).rows[0].original,
+        plannedArchive.originals[0])
+
       await owner.query("UPDATE app_installation SET sync_epoch=gen_random_uuid()")
       const rotated = await buildApp({ ...appOptions, environment: 'test' })
       try {
@@ -598,7 +627,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         login: `test-${role}`, name: `Test ${role}`, temporaryPassword: password, role, workshopIds: [workshopId],
       }, header(session)), 201)
       const webLogin = await browserLogin(organizationId, `test-${role}`, password, browserOrigin, '192.0.2.4')
-      if (['warehouse', 'qa'].includes(role)) {
+      if (['warehouse', 'qa', 'technologist'].includes(role)) {
         assert.equal(expect(webLogin, 200).role, role)
         expect(await request('GET', '/employees', undefined, webSession(webLogin)), 403)
       } else expect(webLogin, 403, 'permission_denied')
@@ -613,7 +642,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       expect(await request('POST', `/devices/${rejectedId}/decision`, denial, header(mobile)), 403, 'permission_denied')
       const item = { itemId: randomUUID(), sku: ' TEST-RAW ', name: 'Синтетическое сырьё', kind: 'raw', unit: 'г' }
       if (role === 'warehouse') {
-        assert.equal((await owner.query("SELECT to_regclass('production_orders') AS orders")).rows[0].orders, null)
+        assert.equal((await owner.query("SELECT count(*)::int AS orders FROM production_orders")).rows[0].orders, 0)
         const once = header(mobile)
         const [first, duplicate] = await Promise.all([
           request('POST', '/items', item, once),
@@ -954,7 +983,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     expect(await request('GET', queue + '/' + foreignCase + '/files', undefined, qaMobile), 404)
     const versions = expect(await request('GET', versionPath, undefined, qa), 200).versions
     assert.deepEqual(versions.map((row: { versionId: string }) => row.versionId), [removal.versionId, initial.versionId])
-    assert.equal((await owner.query("SELECT to_regclass('production_orders') AS orders")).rows[0].orders, null)
+    assert.equal((await owner.query("SELECT count(*)::int AS orders FROM production_orders")).rows[0].orders, 0)
   })
 
   await t.test('explicit removal and duplicate private positions preserve originals', async () => {
@@ -1024,4 +1053,209 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const badMaterial = { ...requirements, materials: [{ itemId: randomUUID(), quantityPerBatch: '2' }] }
     expect(await request('POST', versions, { baseVersionId: applied.versionId, reason: 'Чужой материал', requirements: badMaterial }, header(tech)), 400)
   })
+  await t.test('production orders: private drafts, commands, history, atomic approval and withdrawal', async () => {
+    const remote = '192.0.2.15'
+    const session = { ...webSession(await browserLogin(organizationId, 'chief', 'Chief-Locally-Set', browserOrigin, remote)),
+      'x-mf-draft-plan': '3' }
+    const tech = webSession(await browserLogin(organizationId, 'test-technologist', 'Synthetic-Role-technologist-Changed', browserOrigin, remote))
+    const warehouse = webSession(await browserLogin(organizationId, 'test-warehouse', 'Synthetic-Role-warehouse-Changed', browserOrigin, remote))
+    const foreign = webSession(await browserLogin(otherOrg, 'chief', otherPassword, browserOrigin, remote))
+    const root = '/production-orders'
+    const itemId = randomUUID()
+    const proposedItems = [{ itemId, kind: 'finished', name: 'Учебное изделие', sku: 'ОБРАЗЕЦ-ПЗ', unit: 'шт' }]
+    const requirements = { construction: 'Учебная конструкция',
+      operations: [{ stage: 'Сверка', critical: false, requirements: 'Записать контрольный показатель' }],
+      criteria: [{ field: 'Учебная величина', unit: 'мм', comparison: 'min', value: '1.0001', method: 'Учебный метод' }] }
+    const orderPlan = { source: { type: 'experimental' }, result: { itemId, kind: 'finished', quantity: '2.001', unit: 'шт', format: 'Образец' },
+      priority: 'high', requirements, route: { mixing: false } }
+    const spec = { title: 'Пробный план', description: 'Синтетика', proposedItems, orderPlan }
+    const save = async (value: object, draftId = randomUUID(), baseRevision = 0, eventId = randomUUID()) => {
+      const row = expect(await request('PUT', root + '/drafts/' + draftId, { baseRevision, spec: value }, header(session, eventId), remote), 200)
+      return { draftId, draftRevision: row.revision, orderId: randomUUID(), eventId }
+    }
+    const { eventId, ...input } = await save({ ...spec, title: '', orderPlan: {} })
+    const draftPath = root + '/drafts/' + input.draftId
+    expect(await request('GET', draftPath, undefined, tech, remote), 403)
+    expect(await request('GET', draftPath, undefined, foreign, remote), 404)
+    expect(await request('GET', draftPath, undefined, { ...session, 'x-mf-draft-plan': '1' }, remote), 426, 'incompatible_version')
+    const legacyEvent = randomUUID()
+    expect(await request('PUT', draftPath, { baseRevision: 1, spec: { title: '', description: '' } },
+      header(session, legacyEvent), remote), 409, 'incompatible_version')
+    expect(await request('GET', root, undefined, warehouse, remote), 403)
+    assert.deepEqual(expect(await request('GET', root, undefined, tech, remote), 200).orders, [])
+    const incomplete = expect(await request('POST', root, input, header(session), remote), 400)
+    assert.deepEqual(incomplete.fields, ['source'])
+    expect(await request('POST', root, { ...input, action: 'force_approve' }, header(session), remote), 400)
+    const full = await save(spec, input.draftId, 1)
+    const submit = { ...input, draftRevision: full.draftRevision }
+    expect(await request('POST', root, submit, header(tech), remote), 403)
+    const submitKey = header(session)
+    const submitted = expect(await request('POST', root, submit, submitKey, remote), 201)
+    const id = submitted.orderId
+    const path = root + '/' + id
+    const decision = (baseVersionId: string, action: string, who: Record<string, string>, reason = 'Учебное решение', commandHeaders = header(who)) =>
+      request('POST', path + '/decision', { baseVersionId, action, reason }, commandHeaders, remote)
+    assert.equal(submitted.status, 'submitted')
+    assert.deepEqual(expect(await request('POST', root, submit, submitKey, remote), 201), submitted)
+    expect(await request('POST', root, { ...submit, reason: 'Изменено' }, submitKey, remote), 409, 'idempotency_mismatch')
+    assert.deepEqual(expect(await request('GET', path, undefined, tech, remote), 200).versions[0].snapshot.proposedItems, proposedItems)
+    expect(await request('GET', path, undefined, foreign, remote), 404)
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM items WHERE id=$1', [itemId])).rows[0].count, 0)
+    const lateEvent = randomUUID()
+    const mobile = bearer(expect(await androidRequest(await challenge(deviceId, remote), 'Chief-Locally-Set', 'chief',
+      deviceKey, organizationId, deviceId, remote), 200).sessionToken)
+    const permit = expect(await request('POST', '/auth/offline-permit', { bootMarker: '30' }, header(mobile), remote), 200)
+    const signedLate: DraftEvent = {
+      type: 'draft_saved', envelopeVersion: 3, eventId: lateEvent, authorId: permit.authorId, deviceId, occurredAt: permit.issuedAt,
+      offlineProof: { signedPermit: permit.signedPermit, anchorId: permit.permitId, elapsedMillis: 0, bootMarker: '30' },
+      dependencies: [full.eventId], files: [],
+      payload: { draftId: input.draftId, baseRevision: 2, spec: {
+        ...spec, title: 'Поздняя правка', proposedItems: submitted.versions[0].snapshot.proposedItems,
+        orderPlan: { ...submitted.versions[0].snapshot.plan, source: { type: 'experimental' } },
+      } },
+    }
+    signedLate.deviceSignature = sign('sha256', signedDraftFields(signedLate), deviceKey.privateKey).toString('base64')
+    const lateOriginal = JSON.stringify(signedLate, null, 2)
+    const deliverLate = () => app.inject({ method: 'POST', url: '/api/v1/sync/events', payload: lateOriginal,
+      headers: { ...mobile, 'content-type': 'application/json' }, remoteAddress: remote })
+    expect(await deliverLate(), 202)
+    assert.equal(expect(await deliverLate(), 200).processingStatus, 'applied')
+    assert.deepEqual((await owner.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [lateEvent])).rows,
+      [{ original: lateOriginal, original_hash: hashSecret(canonicalJson(signedLate)) }])
+    expect(await request('POST', root, { ...submit, draftRevision: 3, orderId: randomUUID() }, header(session), remote), 409, 'version_stale')
+    assert.deepEqual(expect(await request('POST', root, submit, submitKey, remote), 201), submitted)
+    assert.equal((await owner.query('SELECT original::jsonb AS original FROM server_events WHERE event_id=$1', [eventId])).rows[0].original.envelopeVersion, 3)
+    const decisionBase = submitted.currentVersionId
+    expect(await decision(decisionBase, 'approve', session), 403)
+    expect(await decision(decisionBase, 'return', tech, '  '), 400)
+    expect(await decision(decisionBase, 'return', warehouse), 403)
+    const returned = expect(await decision(decisionBase, 'return', tech), 200)
+    assert.equal(returned.status, 'returned')
+    assert.equal(returned.orderId, id)
+    expect(await decision(decisionBase, 'resubmit', session), 400)
+    const change = { baseVersionId: decisionBase, reason: 'Уточнение',
+      title: 'Исправлено', description: spec.description, plan: submitted.versions[0].snapshot.plan }
+    const version = expect(await request('POST', path + '/versions', change, header(session), remote), 200)
+    const second = version.currentVersionId
+    const proposalKey = header(session)
+    const stale = expect(await request('POST', path + '/versions', { ...change, title: 'Предложение' }, proposalKey, remote), 409, 'version_stale')
+    assert.equal(stale.currentVersionId, second)
+    assert.deepEqual(expect(await request('POST', path + '/versions', { ...change, title: 'Предложение' }, proposalKey, remote), 409), stale)
+    expect(await decision(decisionBase, 'approve', tech), 409)
+    expect(await decision(second, 'resubmit', session), 200)
+    const [regular, forced] = await Promise.all([decision(second, 'approve', tech), decision(second, 'force_approve', session)])
+    const approved = expect(regular.statusCode === 200 ? regular : forced, 200)
+    expect(regular.statusCode === 409 ? regular : forced, 409, 'version_stale')
+    assert.equal(approved.approvedVersionId, second)
+    assert.equal(approved.versions.find((entry: { versionId: string }) => entry.versionId === decisionBase).snapshot.title, spec.title)
+    assert.equal(approved.versions.find((entry: { versionId: string }) => entry.versionId === stale.proposalId).proposal, true)
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM items WHERE id=$1', [itemId])).rows[0].count, 1)
+    assert.equal((await owner.query("SELECT count(*)::int AS count FROM order_decisions WHERE order_id=$1 AND action IN ('approve','force_approve')", [id])).rows[0].count, 1)
+    await assert.rejects(db.query("UPDATE production_order_versions SET reason='rewritten'"), { code: '42501' })
+    await assert.rejects(db.query('DELETE FROM order_decisions'), { code: '42501' })
+    const copy = await save({ title: 'Копия', description: '', orderPlan: { source: { type: 'copy', orderId: id },
+      result: { quantity: '2', unit: 'шт' } } })
+    const copyBody = { draftId: copy.draftId, draftRevision: copy.draftRevision, orderId: copy.orderId, action: 'force_approve', reason: 'Проверка копии' }
+    const copied = expect(await request('POST', root, copyBody, header(session), remote), 201)
+    assert.equal(copied.copiedFromId, id)
+    assert.notEqual(copied.orderId, id)
+    assert.deepEqual(copied.versions[0].snapshot.plan.requirements, requirements)
+    assert.deepEqual(copied.versions[0].snapshot.proposedItems, [])
+
+    const anotherId = randomUUID()
+    const duplicateId = randomUUID()
+    const conflict = await save({ ...spec, proposedItems: [
+      { ...proposedItems[0], itemId: anotherId, sku: 'TRANSACTION-CHECK' },
+      { ...proposedItems[0], itemId: duplicateId },
+    ], orderPlan: { ...orderPlan, result: { ...orderPlan.result, itemId: anotherId } } })
+    const forceBody = { draftId: conflict.draftId, draftRevision: 1, orderId: conflict.orderId, action: 'force_approve', reason: 'Проверка SKU' }
+    expect(await request('POST', root, forceBody, header(session), remote), 409, 'item_conflict')
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM production_orders WHERE id=$1', [conflict.orderId])).rows[0].count, 0)
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM items WHERE id=$1', [anotherId])).rows[0].count, 0)
+
+    const accounting = 'SELECT (SELECT count(*) FROM stock_movements) AS movements,(SELECT count(*) FROM reservations) AS reservations'
+    const stockBefore = await owner.query(accounting)
+    const massItem = (await owner.query("SELECT id FROM items WHERE org_id=$1 AND kind='raw' LIMIT 1", [organizationId])).rows[0].id
+    const batches = [{ count: 2, mass: '1.025', unit: 'kg' }, { count: 1, mass: '550.05', unit: 'g' }]
+    const planned = await save({ ...spec, proposedItems: [], orderPlan: { ...orderPlan,
+      requirements: { ...requirements, materials: [{ itemId: massItem, quantityPerBatch: '0.001' }] }, route: { mixing: true, batches } } })
+    const plannedBody = { draftId: planned.draftId, draftRevision: 1, orderId: planned.orderId, action: 'force_approve', reason: 'Учебные замесы' }
+    assert.deepEqual(expect(await request('POST', root, plannedBody, header(session), remote), 201).versions[0].snapshot.plan.route.batches, batches)
+    const staleStock = await save({ ...spec, proposedItems: [], orderPlan: { ...orderPlan,
+      route: { mixing: false, selections: [{ positionId: randomUUID(), quantity: '1', unit: 'шт' }] } } })
+    const blocked = expect(await request('POST', root, { ...plannedBody, draftId: staleStock.draftId, orderId: staleStock.orderId },
+      header(session), remote), 409)
+    assert.equal(blocked.routeBlockers.length, 1)
+    assert.deepEqual((await owner.query(accounting)).rows, stockBefore.rows)
+    assert.equal((await owner.query("SELECT to_regclass('operations') AS ops")).rows[0].ops, null)
+
+    const cardId = randomUUID()
+    const cardPath = root + '/tech-cards'
+    const cardRequirements = { ...requirements, applicability: { product: 'Учебное изделие', format: 'Образец', resultKind: 'finished', itemId } }
+    const card = expect(await request('POST', cardPath, { cardId, code: 'TEST-ORDER-CARD', reason: 'Учебная карта',
+      requirements: cardRequirements }, header(tech), remote), 201)
+    const decideCard = (version: string, action: string, severity?: string) =>
+      request('POST', cardPath + '/' + cardId + '/versions/' + version + '/decision',
+        { action, reason: 'Учебное решение', severity }, header(tech), remote)
+    const cardSpec = { title: 'ПЗ по карте', description: '', orderPlan: { source: { type: 'card', cardId },
+      result: { quantity: '1', unit: 'шт' }, route: { mixing: false } } }
+    const byCard = await save(cardSpec)
+    const cardBody = { draftId: byCard.draftId, draftRevision: 1, orderId: byCard.orderId }
+    expect(await request('POST', root, cardBody, header(session), remote), 409, 'version_stale')
+    expect(await decideCard(card.versionId, 'publish'), 204)
+    const fromCard = expect(await request('POST', root, cardBody, header(session), remote), 201)
+    assert.equal(fromCard.versions[0].cardVersionId, card.versionId)
+    assert.deepEqual(fromCard.versions[0].snapshot.plan.requirements, requirements)
+    const savedCardDraft = expect(await request('POST', root + '/' + fromCard.orderId + '/versions', {
+      baseVersionId: fromCard.currentVersionId, reason: 'План и отдельная карта', title: 'Уточнено', description: '',
+      plan: fromCard.versions[0].snapshot.plan, cardDraft: true,
+    }, header(tech), remote), 200)
+    const separateDraft = savedCardDraft.versions[0].cardDraftVersionId
+    assert.ok(separateDraft)
+    assert.equal((await owner.query('SELECT count(*)::int AS count FROM tech_card_version_decisions WHERE version_id=$1', [separateDraft])).rows[0].count, 0)
+    expect(await decideCard(separateDraft, 'publish'), 204)
+    const latest = await save(cardSpec)
+    const latestOrder = expect(await request('POST', root, { draftId: latest.draftId, draftRevision: 1, orderId: latest.orderId },
+      header(session), remote), 201)
+    assert.equal(latestOrder.versions[0].cardVersionId, separateDraft)
+    const [approvedLatest, returnedLatest] = await Promise.all(['approve', 'return'].map(action =>
+      request('POST', root + '/' + latestOrder.orderId + '/decision', { baseVersionId: latestOrder.currentVersionId,
+        action, reason: 'Учебная гонка решений' }, header(tech), remote)))
+    assert.deepEqual([approvedLatest.statusCode, returnedLatest.statusCode].sort(), [200, 409])
+    assert.equal((await owner.query("SELECT count(*)::int AS count FROM order_decisions WHERE order_id=$1 AND action IN ('approve','return')",
+      [latestOrder.orderId])).rows[0].count, 1)
+    const earlier = await save({ ...cardSpec, orderPlan: { ...cardSpec.orderPlan, source: { type: 'card', cardId, versionId: card.versionId } } })
+    assert.equal(expect(await request('POST', root, { draftId: earlier.draftId, draftRevision: 1, orderId: earlier.orderId },
+      header(session), remote), 201).versions[0].cardVersionId, card.versionId)
+    expect(await decideCard(card.versionId, 'withdraw', 'critical'), 204)
+    expect(await request('POST', root + '/' + fromCard.orderId + '/decision', {
+      baseVersionId: savedCardDraft.currentVersionId, action: 'approve',
+    }, header(tech), remote), 409, 'version_stale')
+    const revokedCopy = await save({ title: 'Копия', description: '', orderPlan: {
+      source: { type: 'copy', orderId: fromCard.orderId }, result: { unit: 'шт', quantity: '1' },
+    } })
+    expect(await request('POST', root, { draftId: revokedCopy.draftId, draftRevision: 1, orderId: revokedCopy.orderId },
+      header(session), remote), 409, 'version_stale')
+  })
+
+})
+
+test('draft signature vectors preserve v1 and cover the canonical v3 plan', () => {
+  const legacy: DraftEvent = {
+    type: 'draft_saved', envelopeVersion: 1, eventId: 'event', authorId: 'author', deviceId: 'device',
+    occurredAt: '2026-01-02T03:04:05Z', dependencies: [], files: [],
+    offlineProof: { signedPermit: 'proof', anchorId: 'anchor', elapsedMillis: 0, bootMarker: '7' },
+    payload: { draftId: 'draft', baseRevision: 2, spec: { title: 'Тест', description: '"\\\n/',
+      projectParameters: { version: 1, notes: 'note' }, proposedItems: [] } },
+  }
+  const bytes = ['mf-draft-event-v1', '1', 'event', 'draft_saved', 'author', 'device', legacy.occurredAt,
+    'proof', 'anchor', '0', '7', '', 'draft', '2', 'Тест', legacy.payload.spec.description, '1', '0', '', '1', 'note',
+    'proposedItems', '0']
+  assert.deepEqual(signedDraftFields(legacy), Buffer.from(bytes.join('\0'), 'utf8'))
+  const next = structuredClone(legacy)
+  next.envelopeVersion = 3
+  next.payload.spec.orderPlan = { route: { mixing: false }, priority: 'normal', requirements: { construction: 'Тест / "\n' } }
+  bytes.splice(0, 2, 'mf-draft-event-v3', '3')
+  bytes.push('orderPlan', '{"priority":"normal","requirements":{"construction":"Тест / \\"\\n"},"route":{"mixing":false}}')
+  assert.deepEqual(signedDraftFields(next), Buffer.from(bytes.join('\0'), 'utf8'))
 })
