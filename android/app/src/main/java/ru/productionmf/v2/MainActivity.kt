@@ -222,9 +222,13 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         val secret = checkNotNull(token)
         val settings = checkNotNull(ui.value.settings)
         wifi.confirm(settings)
-        val result = wifi.request(settings.origin, path, if (body == null) "GET" else "POST", body, secret, key)
-        require(secret == token) { "Войдите повторно" }
-        received(result)
+        try {
+            val result = wifi.request(settings.origin, path, if (body == null) "GET" else "POST", body, secret, key)
+            require(secret == token) { "Войдите повторно" }
+            received(result)
+        } finally {
+            if (body != null) nextSync = 0L
+        }
     }
 
     fun openDrafts() {
@@ -321,7 +325,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun startSync() {
-        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.IncomingQuality)) return
+        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.IncomingQuality, Page.Orders)) return
         val secret = token ?: return
         val settings = ui.value.settings ?: return
         val sync = DraftSync(getApplication(), wifi, vault, settings, secret)

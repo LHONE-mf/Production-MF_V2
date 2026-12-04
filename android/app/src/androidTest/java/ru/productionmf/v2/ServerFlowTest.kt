@@ -13,6 +13,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.json.JSONArray
@@ -22,10 +23,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.IOException
 import java.net.URI
 import java.time.Instant
 import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SSLException
 
 @RunWith(AndroidJUnit4::class)
 class ServerFlowTest {
@@ -46,19 +49,28 @@ class ServerFlowTest {
         val factory = ViewModelProvider.AndroidViewModelFactory.getInstance(application)
         suspend fun createModel() = withContext(Dispatchers.Main) { ViewModelProvider(store, factory)[FoundationModel::class.java] }
         var model = createModel()
+        var phase = "подготовка"
         suspend fun awaitState(ready: (UiState) -> Boolean): UiState {
-            val state = withTimeout(90_000) { model.state.first { !it.busy && (it.error != null || ready(it)) } }
-            assertNull(state.error)
+            val state = try {
+                withTimeout(90_000) { model.state.first { !it.busy && (it.error != null || ready(it)) } }
+            } catch (error: TimeoutCancellationException) {
+                val last = model.state.value
+                throw AssertionError("$phase · экран ${last.page} · синхронизация ${last.syncError}", error)
+            }
+            assertNull("$phase · экран ${state.page} · синхронизация ${state.syncError}", state.error)
             return state
         }
-        suspend fun act(action: FoundationModel.() -> Unit) = withContext(Dispatchers.Main) { action(model) }
+        suspend fun act(label: String, action: FoundationModel.() -> Unit) = withContext(Dispatchers.Main) {
+            phase = label
+            action(model)
+        }
 
         try {
-            awaitWifi(true)
+            awaitWifiServer(origin)
             awaitState { it.page == Page.Setup }
-            act { configure(origin, "test", organizationId) }
+            act("настройка сервера") { configure(origin, "test", organizationId) }
             val deviceId = checkNotNull(awaitState { it.page == Page.Device }.settings).deviceId
-            act { registerOrCheck() }
+            act("регистрация устройства") { registerOrCheck() }
             awaitState { it.status == "pending" }
 
             val office = Office(origin)
@@ -69,20 +81,20 @@ class ServerFlowTest {
             assertEquals("active", active.getString("status"))
             office.request("/devices/$deviceId/decision", JSONObject().put("status", "approved").put("reason", "Android CI"))
 
-            act { registerOrCheck() }
+            act("проверка одобренного устройства") { registerOrCheck() }
             awaitState { it.page == Page.Login }
-            act { login(login, newPassword) }
+            act("вход начальника") { login(login, newPassword) }
             assertEquals(emptyList<CatalogItem>(), awaitState { it.page == Page.Home && it.draftAccess && it.catalog != null }.catalog?.items)
-            act { openProfile() }
+            act("открытие профиля") { openProfile() }
             assertEquals("chief", awaitState { it.page == Page.Profile }.profile?.role)
-            act { openHome(); openDrafts() }
+            act("открытие черновиков") { openHome(); openDrafts() }
             awaitState { it.page == Page.Drafts }
 
             switchWifi(false)
             awaitWifi(false)
             val proposed = CatalogItem(UUID.randomUUID().toString(), "ANDROID-CI-PRIVATE", "Пробная позиция", "finished", "шт.")
             val initialPlan = """{"source":{"type":"experimental"}}"""
-            act { saveDraft(null, null, DraftSpec("Android CI offline draft", "", proposedItems = listOf(proposed), orderPlan = initialPlan)) {} }
+            act("офлайн-сохранение черновика v3") { saveDraft(null, null, DraftSpec("Android CI offline draft", "", proposedItems = listOf(proposed), orderPlan = initialPlan)) {} }
             val draft = awaitState { it.drafts.size == 1 }.drafts.single()
             val original = checkNotNull(draft.outbox)
             assertTrue(original.delivery in setOf("local", "queued"))
@@ -90,12 +102,14 @@ class ServerFlowTest {
 
             withContext(Dispatchers.Main) { store.clear() }
             model = createModel()
+            phase = "перезапуск с черновиком"
             val reopened = awaitState { it.page == Page.Home && it.drafts.size == 1 }.drafts.single()
             assertEquals(draft.version, reopened.version)
             assertEquals(original.eventId, reopened.outbox?.eventId)
 
             switchWifi(true)
-            awaitWifi(true)
+            awaitWifiServer(origin)
+            phase = "доставка оригинала v3 после восстановления Wi-Fi"
             awaitState { it.drafts.singleOrNull()?.status == "Подтверждено сервером" }
             val server = office.request("/production-orders/drafts/${draft.version.id}")
             assertEquals(1, server.getInt("revision"))
@@ -110,15 +124,15 @@ class ServerFlowTest {
                     .put("operations", JSONArray().put(JSONObject().put("stage", "Сверка").put("critical", false).put("requirements", "Учебное требование")))
                     .put("criteria", JSONArray().put(JSONObject().put("field", "Условная мера").put("unit", "мм").put("comparison", "min")
                         .put("value", "1.2").put("method", "Контроль / \"проба\""))))
-            act { saveDraft(reopened.version, original.eventId, reopened.version.spec.copy(orderPlan = canonicalOrderPlan(plan))) {} }
+            act("сохранение полной ревизии") { saveDraft(reopened.version, original.eventId, reopened.version.spec.copy(orderPlan = canonicalOrderPlan(plan))) {} }
             val complete = awaitState { it.drafts.singleOrNull()?.let { view ->
                 view.version.revision == 2 && view.status == "Подтверждено сервером"
             } == true }.drafts.single()
-            act { openOrders() }
+            act("открытие списка ПЗ") { openOrders() }
             awaitState { it.page == Page.Orders }
             val id = UUID.randomUUID().toString()
             val submit = JSONObject().put("draftId", complete.version.id).put("draftRevision", 2).put("orderId", id)
-            act { orderRequest(ordersPath, submit, UUID.randomUUID().toString()) { response ->
+            act("направление ПЗ") { orderRequest(ordersPath, submit, UUID.randomUUID().toString()) { response ->
                 assertEquals(id, response.getString("orderId"))
                 assertEquals("submitted", response.getString("status"))
             } }
@@ -127,7 +141,7 @@ class ServerFlowTest {
             assertEquals(0, office.request("/items").getJSONArray("items").length())
 
             awaitState { it.techCards != null && it.inventory != null }
-            act { openTechCards() }
+            act("открытие техкарт") { openTechCards() }
             awaitState { it.page == Page.TechCards }
             val cardId = UUID.randomUUID().toString()
             val requirements = JSONObject()
@@ -135,15 +149,15 @@ class ServerFlowTest {
                     .put("format", "Условный").put("resultKind", "intermediate"))
                 .put("operations", JSONArray(listOf(JSONObject().put("stage", "Учёт результата")
                     .put("critical", true).put("requirements", "Фиксировать пробное значение"))))
-            act { writeTechCard(techCardsPath, JSONObject().put("cardId", cardId).put("code", "ANDROID-CI-CARD")
+            act("создание техкарты") { writeTechCard(techCardsPath, JSONObject().put("cardId", cardId).put("code", "ANDROID-CI-CARD")
                 .put("reason", "Проверка Android").put("requirements", requirements), UUID.randomUUID().toString()) {} }
             val version = checkNotNull(awaitState { it.techCards?.cards?.size == 1 }.techCards).cards.single()
                 .getString("headVersionId")
             val decisionPath = "$techCardsPath/$cardId/versions/$version/decision"
-            act { writeTechCard(decisionPath, JSONObject().put("action", "publish").put("reason", "Проверка утверждения"),
+            act("публикация техкарты") { writeTechCard(decisionPath, JSONObject().put("action", "publish").put("reason", "Проверка утверждения"),
                 UUID.randomUUID().toString()) {} }
             awaitState { it.techCards?.cards?.singleOrNull()?.optString("defaultPublishedVersionId") == version }
-            act { writeTechCard(decisionPath, JSONObject().put("action", "withdraw").put("severity", "critical")
+            act("отзыв техкарты") { writeTechCard(decisionPath, JSONObject().put("action", "withdraw").put("severity", "critical")
                 .put("reason", "Проверка отзыва"), UUID.randomUUID().toString()) {} }
             val withdrawn = awaitState {
                 it.techCards?.cards?.singleOrNull()?.getJSONArray("versions")?.getJSONObject(0)?.getString("status") == "withdrawn"
@@ -163,18 +177,18 @@ class ServerFlowTest {
                 .put("workshopIds", JSONArray(listOf(workshop))), expected = 201)
             val shelf = office.request("/inventory/locations", JSONObject().put("workshopId", workshop).put("code", "Shelf CI"),
                 expected = 201).getString("locationId")
-            act { logout() }
+            act("выход начальника") { logout() }
             awaitState { it.page == Page.Login }
-            act { login(warehouseLogin, warehouseTemporary) }
+            act("вход кладовщика") { login(warehouseLogin, warehouseTemporary) }
             awaitState { it.page == Page.Password }
             val warehousePassword = UUID.randomUUID().toString()
-            act { changePassword(warehousePassword, warehousePassword) }
+            act("смена пароля кладовщика") { changePassword(warehousePassword, warehousePassword) }
             val warehouse = awaitState { it.inventory != null && it.catalog != null && it.inboundAccess }
             assertEquals(shelf, warehouse.inventory?.locations?.single()?.locationId)
             assertTrue(warehouse.drafts.isEmpty())
             assertNull(warehouse.techCards)
             val material = CatalogItem(UUID.randomUUID().toString(), "ANDROID-CI-RAW", "Материал CI", "raw", "г")
-            act { saveWarehouseItem(material) {} }
+            act("создание номенклатуры") { saveWarehouseItem(material) {} }
             awaitState { it.catalog?.items?.contains(material) == true }
             val qaOffice = Office(origin)
             qaOffice.request("/auth/login", JSONObject().put("organizationId", organizationId)
@@ -195,13 +209,14 @@ class ServerFlowTest {
                 ), arrivalAtCapture = true)
             switchWifi(false)
             awaitWifi(false)
-            act { saveInbound(receiptId, inbound) {} }
+            act("сохранение поступления офлайн") { saveInbound(receiptId, inbound) {} }
             val received = awaitState { it.pendingInbound.size == 1 }.pendingInbound.single()
             assertEquals("pending", received.status.processing)
             assertTrue(received.receipt.anchorUncertaintyMillis > 0)
             assertEquals(inbound, received.receipt.copy(arrivedAt = inbound.arrivedAt, anchorUncertaintyMillis = 0))
             withContext(Dispatchers.Main) { store.clear() }
             model = createModel()
+            phase = "перезапуск с ожидающим поступлением"
             val cached = awaitState { it.pendingInbound.size == 1 }
             assertEquals(received.eventId, cached.pendingInbound.single().eventId)
             assertTrue(checkNotNull(cached.inventory).positions.isEmpty())
@@ -218,15 +233,15 @@ class ServerFlowTest {
             val signedOriginal = warehouseStore.use { checkNotNull(it.drafts().original(received.eventId)).original }
 
             // Close the warehouse session while its original is still queued and Wi-Fi is down.
-            act { logout() }
+            act("закрытие офлайн-сессии кладовщика") { logout() }
             val loggedOut = awaitState { it.page == Page.Login }
             assertNull(loggedOut.profile)
             assertTrue(loggedOut.pendingInbound.isEmpty())
             assertEquals(signedOriginal, warehouseStore.use { it.drafts().original(received.eventId)?.original })
 
             switchWifi(true)
-            awaitWifi(true)
-            act { login(qaLogin, qaPassword) }
+            awaitWifiServer(origin)
+            act("вход ОТК после восстановления Wi-Fi") { login(qaLogin, qaPassword) }
             val qualityProfile = awaitState { it.inventory != null && it.profile?.role == "qa" }
             assertTrue(qualityProfile.pendingInbound.isEmpty())
             assertTrue(qualityProfile.drafts.isEmpty())
@@ -248,10 +263,10 @@ class ServerFlowTest {
             assertEquals(listOf(receiptId, receiptId), movements.map { it.getString("physicalActionId") })
             assertTrue(positions.all { it.getString("qualityReason") == "incoming_pending" })
 
-            act { openIncomingQuality() }
+            act("открытие входного контроля") { openIncomingQuality() }
             awaitState { it.page == Page.IncomingQuality }
             val qaPath = "/incoming-quality/cases/$receiptId"
-            act { qualityAction { api ->
+            act("заключение ОТК") { qualityAction { api ->
                 val selected = api(qaPath)
                 assertEquals("pending", selected.getString("state"))
                 assertEquals(qaVersion.getString("versionId"), selected.getString("versionId"))
@@ -270,7 +285,7 @@ class ServerFlowTest {
             assertEquals(1, qaOffice.request(qaPath).getJSONArray("reports").length())
 
             office.request("/devices/$deviceId/decision", JSONObject().put("status", "revoked").put("reason", "Android CI"))
-            act { refresh() }
+            act("обновление после отзыва устройства") { refresh() }
             val revoked = withTimeout(90_000) {
                 model.state.first { !it.busy && it.page == Page.Device && it.error != null }
             }
@@ -281,6 +296,7 @@ class ServerFlowTest {
             }
             withContext(Dispatchers.Main) { store.clear() }
             model = createModel()
+            phase = "перезапуск после отзыва устройства"
             val restarted = awaitState { it.page == Page.Device }
             assertNull(restarted.profile)
             assertTrue(restarted.pendingInbound.isEmpty())
@@ -302,6 +318,21 @@ class ServerFlowTest {
         while (connectivity.allNetworks.any {
                 connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
             } != enabled) delay(250)
+    }
+
+    private suspend fun awaitWifiServer(origin: String) = withTimeout(60_000) {
+        awaitWifi(true)
+        WifiApi(application).use { api ->
+            while (true) {
+                try {
+                    assertEquals("test", api.request(origin, "/environment").getString("environment"))
+                    return@withTimeout
+                } catch (error: IOException) {
+                    if (error is SSLException || error is ApiRejected) throw error
+                    delay(250) // NetworkCapabilities can appear before the route to the test server works.
+                }
+            }
+        }
     }
 
     private class Office(private val origin: String) {
