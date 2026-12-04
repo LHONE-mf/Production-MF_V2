@@ -1,0 +1,346 @@
+import { useEffect, useRef, useState } from 'react'
+import type { FormEvent } from 'react'
+import type { CatalogItem } from './warehouse-model'
+
+export const ordersPath = '/production-orders'
+const statusNames: Record<string, string> = { submitted: 'На рассмотрении', returned: 'На доработке', approved: 'Утверждено' }
+const actionNames: Record<string, string> = {
+  submit: 'Направлено', approve: 'Утверждено технологом', force_approve: 'Форсировано',
+  return: 'Возвращено', resubmit: 'Направлено повторно',
+  continue_after_withdrawal: 'Решение продолжить по отозванной версии', pause_after_withdrawal: 'Приостановлено из-за отзыва',
+}
+const priorityLabels: Record<string, string> = { low: 'Низкий', normal: 'Обычный', high: 'Высокий' }
+
+type Fields = Record<string, string | boolean | number | undefined>
+type Source = { type: 'experimental' | 'card' | 'copy'; cardId?: string; versionId?: string; orderId?: string }
+export type Planning = {
+  source?: Source
+  result?: { kind?: string; itemId?: string; format?: string; quantity?: string; unit?: string }
+  priority?: string
+  dueDate?: string
+  requirements?: { construction?: string; operations?: Fields[]; materials?: Fields[]; targets?: Fields[]; criteria?: Fields[] }
+  route?: { mixing?: boolean; batches?: Fields[]; needs?: Fields[]; selections?: Fields[] }
+}
+type OrderSummary = { orderId: string; number: string; title: string; status: string; version: number; priority: string }
+type Card = { cardId: string; code: string; defaultPublishedVersionId: string | null;
+  versions: { versionId: string; version: number; status: string }[] }
+type Snapshot = { title: string; description: string; plan: Planning; proposedItems: CatalogItem[] }
+type Version = { versionId: string; version: number; reason: string; authorId: string; at: string; proposal: boolean;
+  cardWithdrawn: boolean; cardVersionId: string | null; cardDraftVersionId: string | null; snapshot: Snapshot }
+type Order = { orderId: string; number: string; status: string; currentVersionId: string; approvedVersionId: string | null;
+  versions: Version[]; decisions: { action: string; reason: string; versionId: string; authorId: string; at: string }[] }
+type Read = <T>(path: string) => Promise<T>
+type Write = <T>(path: string, body: object, key: string) => Promise<T>
+type Run = (action: () => Promise<unknown>, success?: string) => Promise<void>
+
+type Field = { key: string; label: string; kind?: 'check' | 'count' | 'item' | 'comparison' | 'decimal' }
+const stageFields: Field[] = [
+  { key: 'stage', label: 'Стадия' }, { key: 'requirements', label: 'Требования к стадии' },
+  { key: 'critical', label: 'Критическая стадия', kind: 'check' },
+]
+const materialFields: Field[] = [
+  { key: 'itemId', label: 'Материал', kind: 'item' }, { key: 'quantityPerBatch', label: 'Количество на замес', kind: 'decimal' },
+]
+const targetFields: Field[] = [
+  { key: 'field', label: 'Показатель' }, { key: 'value', label: 'Значение', kind: 'decimal' }, { key: 'unit', label: 'Единица' },
+]
+const qualityFields: Field[] = [
+  ...targetFields, { key: 'comparison', label: 'Правило сравнения', kind: 'comparison' }, { key: 'method', label: 'Метод проверки' },
+]
+const batchFields: Field[] = [
+  { key: 'count', label: 'Число замесов', kind: 'count' }, { key: 'mass', label: 'Масса одного замеса', kind: 'decimal' },
+  { key: 'unit', label: 'Единица массы' },
+]
+const needFields: Field[] = [
+  { key: 'itemId', label: 'Полуфабрикат', kind: 'item' }, { key: 'quantity', label: 'Недостающее количество', kind: 'decimal' },
+  { key: 'unit', label: 'Единица' },
+]
+const comparisonLabels: Record<string, string> = { min: 'Не меньше', max: 'Не больше', equal: 'Равно' }
+
+export async function orderReferences(read: Read) {
+  const [inventory, cards, orders] = await Promise.all([
+    read<{ items: CatalogItem[] }>('/items'),
+    read<{ cards: Card[] }>(ordersPath + '/tech-cards'),
+    read<{ orders: OrderSummary[] }>(ordersPath),
+  ])
+  return { items: inventory.items, cards: cards.cards, orders: orders.orders }
+}
+export type References = Awaited<ReturnType<typeof orderReferences>>
+
+function PlanRows({ label, fields, rows, items, maximum, update }: {
+  label: string; fields: Field[]; rows: Fields[]; items: CatalogItem[]; maximum: number; update: (next: Fields[]) => void
+}) {
+  return <fieldset>
+    <legend>{label}</legend>
+    {rows.map((entry, index) => {
+      const fieldValue = (name: string, value: string | boolean | number | undefined) =>
+        update(rows.map((row, i) => i === index ? { ...row, [name]: value } : row))
+      return <div key={index} className="plan-row">
+        {fields.map(field => {
+          const value = entry[field.key]
+          if (field.kind === 'check') return <label className="checkbox" key={field.key}>
+            <input type="checkbox" checked={Boolean(value)} onChange={event => fieldValue(field.key, event.target.checked)} />{field.label}
+          </label>
+          if (field.kind === 'item' || field.kind === 'comparison') {
+            const options = field.kind === 'item' ? items.map(item => [item.itemId, item.name + ' · ' + item.unit]) : Object.entries(comparisonLabels)
+            return <label key={field.key}>{field.label}<select value={String(value ?? '')}
+              onChange={event => fieldValue(field.key, event.target.value || undefined)}>
+              <option value="">Выберите</option>
+              {options.map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+            </select></label>
+          }
+          return <label key={field.key}>{field.label}<input
+            type={field.kind === 'count' ? 'number' : 'text'} min={field.kind === 'count' ? '1' : undefined}
+            inputMode={field.kind === 'decimal' ? 'decimal' : undefined}
+            value={typeof value === 'boolean' ? '' : value ?? ''} onChange={event => {
+              const next = event.target.value
+              fieldValue(field.key, !next ? undefined : field.kind === 'count' ? Number(next) : field.kind === 'decimal' ? next.replace(',', '.') : next)
+            }} />
+          </label>
+        })}
+        <button type="button" className="secondary" onClick={() => update(rows.filter((_, i) => i !== index))}>Убрать строку</button>
+      </div>
+    })}
+    {rows.length < maximum && <button type="button" className="secondary"
+      onClick={() => update([...rows, fields.some(field => field.kind === 'check') ? { critical: false } : {}])}>Добавить строку</button>}
+  </fieldset>
+}
+
+export function OrderPlanFields({ plan, update, references, proposed = [], editableSource, chief }: {
+  plan: Planning; update: (next: Planning) => void; references: References; proposed?: CatalogItem[];
+  editableSource?: boolean; chief: boolean
+}) {
+  const { source, result, requirements = {}, route = {} } = plan
+  const items = [...references.items, ...proposed.filter(item => !references.items.some(entry => entry.itemId === item.itemId))]
+  const card = references.cards.find(entry => entry.cardId === source?.cardId)
+  const isExplicit = !editableSource || source?.type === 'experimental' || !source
+  const text = (value: string) => value.trim() ? value : undefined
+  return <>
+    {editableSource && <fieldset>
+      <legend>Источник</legend>
+      <label>Способ создания<select value={source?.type ?? ''}
+        onChange={event => update({ ...plan, source: event.target.value ? { type: event.target.value as Source['type'] } : undefined })}>
+        <option value="">Выберите</option><option value="card">Техкарта</option><option value="experimental">Эксперимент</option>
+        <option value="copy">Копия ПЗ</option>
+      </select></label>
+      {source?.type === 'card' && <>
+        <label>Действующая техкарта<select value={source.cardId ?? ''} onChange={event => update({ ...plan,
+          source: { type: 'card', cardId: event.target.value || undefined } })}>
+          <option value="">Выберите</option>
+          {references.cards.filter(entry => entry.defaultPublishedVersionId).map(entry => <option key={entry.cardId}
+            value={entry.cardId}>{entry.code}</option>)}
+        </select></label>
+        {card && <label>Версия<select value={source.versionId ?? ''} onChange={event => update({ ...plan,
+          source: { ...source, versionId: event.target.value || undefined } })}>
+          <option value="">Последняя утверждённая</option>
+          {card.versions.filter(version => version.status === 'published').map(version =>
+            <option key={version.versionId} value={version.versionId}>Версия {version.version}</option>)}
+        </select></label>}
+      </>}
+      {source?.type === 'copy' && <label>Исходное ПЗ<select value={source.orderId ?? ''} onChange={event => update({ ...plan,
+        source: { ...source, orderId: event.target.value || undefined } })}>
+        <option value="">Выберите</option>
+        {references.orders.map(order => <option key={order.orderId} value={order.orderId}>{order.number} · {order.title}</option>)}
+      </select></label>}
+    </fieldset>}
+    <fieldset>
+      <legend>Плановый результат</legend>
+      <label>Тип результата<select value={result?.kind ?? ''} onChange={event => update({ ...plan, result: {
+        ...result, kind: event.target.value || undefined, itemId: undefined, unit: undefined,
+      } })}>
+        <option value="">Выберите</option><option value="intermediate">Полуфабрикат</option><option value="finished">Готовое изделие</option>
+      </select></label>
+      <label>Номенклатура<select value={result?.itemId ?? ''} onChange={event => {
+        const item = items.find(entry => entry.itemId === event.target.value)
+        update({ ...plan, result: { ...result, itemId: item?.itemId, kind: item?.kind ?? result?.kind, unit: item?.unit } })
+      }}>
+        <option value="">Выберите</option>
+        {items.filter(item => ['intermediate', 'finished'].includes(item.kind) && (!result?.kind || item.kind === result.kind))
+          .map(item => <option key={item.itemId} value={item.itemId}>{item.name} · {item.sku}</option>)}
+      </select></label>
+      <label>Формат<input value={result?.format ?? ''} onChange={event => update({ ...plan,
+        result: { ...result, format: text(event.target.value) } })} /></label>
+      <label>Количество<input inputMode="decimal" value={result?.quantity ?? ''} onChange={event => update({
+        ...plan, result: { ...result, quantity: text(event.target.value.replace(',', '.')) },
+      })} /></label>
+      <label>Единица<input value={result?.unit ?? ''} onChange={event => update({ ...plan, result: { ...result, unit: text(event.target.value) } })} /></label>
+      <label>Приоритет<select value={plan.priority ?? 'normal'} onChange={event => update({ ...plan, priority: event.target.value })}>
+        {Object.entries(priorityLabels).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+      </select></label>
+      <label>Срок<input type="date" value={plan.dueDate ?? ''} onChange={event => update({ ...plan, dueDate: event.target.value || undefined })} /></label>
+    </fieldset>
+    {source?.type === 'copy' && editableSource && <p className="muted">Маршрут, требования и рецептура копируются из исходного ПЗ.</p>}
+    {source?.type !== 'copy' && <>
+      {isExplicit && <>
+        <label>Конструкция<textarea value={requirements.construction ?? ''} onChange={event => update({ ...plan,
+          requirements: { ...requirements, construction: text(event.target.value) } })} /></label>
+        <PlanRows label="Стадии маршрута по порядку" fields={stageFields} rows={requirements.operations ?? []}
+          items={items} maximum={20} update={operations => update({ ...plan, requirements: { ...requirements, operations } })} />
+        <PlanRows label="Рецептура" fields={materialFields} rows={requirements.materials ?? []}
+          items={references.items.filter(item => item.kind !== 'finished')} maximum={30}
+          update={materials => update({ ...plan, requirements: { ...requirements, materials } })} />
+      </>}
+      <PlanRows label="Целевые параметры" fields={targetFields} rows={requirements.targets ?? []} items={items} maximum={32}
+        update={targets => update({ ...plan, requirements: { ...requirements, targets } })} />
+      <PlanRows label="Критерии качества" fields={qualityFields} rows={requirements.criteria ?? []} items={items} maximum={32}
+        update={criteria => update({ ...plan, requirements: { ...requirements, criteria } })} />
+    </>}
+    {!(editableSource && source?.type === 'copy') && <fieldset>
+      <legend>План замесов</legend>
+      <label>Применимость замеса<select value={route.mixing === undefined ? '' : String(route.mixing)} onChange={event =>
+        update({ ...plan, route: { ...route, mixing: !event.target.value ? undefined : event.target.value === 'true',
+          batches: event.target.value === 'true' ? route.batches : undefined } })}>
+        <option value="">Укажите</option><option value="true">Нужен</option><option value="false">Не нужен</option>
+      </select></label>
+      {route.mixing && <PlanRows label="Замесы" fields={batchFields} rows={route.batches ?? []} items={items} maximum={32}
+        update={batches => update({ ...plan, route: { ...route, batches } })} />}
+    </fieldset>}
+    {chief && <PlanRows label="Потребность в полуфабрикатах" fields={needFields} rows={route.needs ?? []}
+      items={references.items.filter(item => item.kind === 'intermediate')} maximum={32}
+      update={needs => update({ ...plan, route: { ...route, needs } })} />}
+    <p className="muted">Подбор по подтверждённому происхождению, производственному качеству и грейдам пока недоступен.</p>
+  </>
+}
+
+function OrderHistory({ order }: { order: Order }) {
+  return <details>
+    <summary>Версии и решения</summary>
+    {order.decisions.map(entry => <p key={entry.versionId + entry.action}>
+      {actionNames[entry.action]} · {new Date(entry.at).toLocaleString()} · {entry.reason}<br /><small>Автор {entry.authorId}</small>
+    </p>)}
+    {order.versions.map(version => <details key={version.versionId}>
+      <summary>Версия {version.version}{version.proposal ? ' · Предложение' : ''} · {version.reason}</summary>
+      <p>{version.snapshot.title} · {version.snapshot.description}</p>
+      <p>{new Date(version.at).toLocaleString()} · {version.authorId}</p>
+      {version.cardVersionId && <p>Версия техкарты {version.cardVersionId}{version.cardWithdrawn ? ' · Отозвана' : ''}</p>}
+      {version.cardDraftVersionId && <p>Черновая версия техкарты {version.cardDraftVersionId}</p>}
+      <PlanSummary snapshot={version.snapshot} />
+    </details>)}
+  </details>
+}
+
+function PlanSummary({ snapshot }: { snapshot: Snapshot }) {
+  const { result, dueDate, requirements, route } = snapshot.plan
+  return <>
+    <p>{result?.quantity} {result?.unit} · {result?.format || (result?.kind === 'intermediate' ? 'Полуфабрикат' : 'Готовое изделие')}
+      {dueDate && ' · Срок ' + dueDate}</p>
+    {requirements?.construction && <p>{requirements.construction}</p>}
+    {snapshot.proposedItems.map(item => <p key={item.itemId}>Проектная позиция · {item.name} · {item.sku}</p>)}
+    <ol>{requirements?.operations?.map(stage => <li key={String(stage.stage)}>
+      {stage.stage} · {stage.requirements}{stage.critical && ' · Критическая стадия'}
+    </li>)}</ol>
+    {requirements?.materials?.map(material => <p key={String(material.itemId)}>Рецептура · {material.quantityPerBatch} на замес · {material.itemId}</p>)}
+    {requirements?.targets?.map((target, i) => <p key={i}>{target.field} · {target.value} {target.unit}</p>)}
+    {requirements?.criteria?.map((criterion, i) => <p key={i}>
+      {criterion.field} · {comparisonLabels[String(criterion.comparison)]} {criterion.value} {criterion.unit} · {criterion.method}
+    </p>)}
+    {route?.batches?.map((batch, i) => <p key={i}>{batch.count} × {batch.mass} {batch.unit}</p>)}
+  </>
+}
+
+export function ProductionOrders({ chief, busy, read, write, run }: {
+  chief: boolean; busy: boolean; read: Read; write: Write; run: Run
+}) {
+  const [references, setReferences] = useState<References>()
+  const [order, setOrder] = useState<Order>()
+  const [edit, setEdit] = useState<Snapshot>()
+  const [action, setAction] = useState<string>()
+  const pending = useRef<{ body: string; key: string }>(undefined)
+  const current = order?.versions.find(version => version.versionId === order.currentVersionId)
+  const rejected = order?.decisions.find(entry => entry.action === 'return' && entry.versionId === order.currentVersionId)
+  const withdrawalDecision = order?.decisions.find(entry => entry.versionId === order.currentVersionId && entry.action.endsWith('_after_withdrawal'))
+  const refresh = async () => {
+    setReferences(await orderReferences(read))
+    if (order) setOrder(await read<Order>(ordersPath + '/' + order.orderId))
+  }
+  useEffect(() => { void run(refresh) }, [])
+  function mutate(segment: string, body: object) {
+    if (!order) return
+    const path = ordersPath + '/' + order.orderId + segment
+    const fingerprint = path + JSON.stringify(body)
+    if (pending.current?.body !== fingerprint) pending.current = { body: fingerprint, key: crypto.randomUUID() }
+    const key = pending.current.key
+    void run(async () => {
+      setOrder(await write<Order>(path, body, key))
+      pending.current = undefined
+      setEdit(undefined)
+      setAction(undefined)
+      setReferences(await orderReferences(read))
+    }, 'Изменение подтверждено сервером')
+  }
+  return <section className="card">
+    <h1>ПЗ</h1>
+    <button className="secondary" disabled={busy} onClick={() => void run(refresh)}>Обновить ПЗ</button>
+    {references?.orders.length === 0 && <p>Направленных ПЗ пока нет.</p>}
+    <ul className="records">{references?.orders.map(entry => <li key={entry.orderId}>
+      <button className="secondary" disabled={busy} onClick={() => void run(async () => {
+        setOrder(await read<Order>(ordersPath + '/' + entry.orderId))
+        setEdit(undefined)
+        setAction(undefined)
+      })}>{entry.number} · {entry.title}</button>
+      <p className="muted">{statusNames[entry.status]} · Версия {entry.version} · {priorityLabels[entry.priority]}</p>
+    </li>)}</ul>
+    {order && current && references && <article>
+      <h2>{order.number} · {current.snapshot.title}</h2>
+      <p>{statusNames[order.status]} · Версия {current.version} · Подтверждено сервером</p>
+      {order.approvedVersionId && order.approvedVersionId !== current.versionId && <p>Предыдущая утверждённая версия сохранена в истории.</p>}
+      {current.cardWithdrawn && <p role="status">{withdrawalDecision ? actionNames[withdrawalDecision.action] :
+        'Техкарта отозвана. Незапущенные стадии требуют решения начальника или технолога.'}</p>}
+      <p>{current.snapshot.description}</p>
+      <PlanSummary snapshot={current.snapshot} />
+      {!edit && !action && <div className="button-row">
+        {(order.status !== 'returned' || chief) && <button disabled={busy} onClick={() => setEdit(current.snapshot)}>Изменить требования</button>}
+        {order.status === 'submitted' && !chief && <>
+          <button disabled={busy || current.cardWithdrawn} onClick={() => setAction('approve')}>Утвердить</button>
+          <button className="secondary" disabled={busy} onClick={() => setAction('return')}>Вернуть на доработку</button>
+        </>}
+        {order.status !== 'approved' && chief && <button disabled={busy || current.cardWithdrawn}
+          onClick={() => setAction('force_approve')}>Форсировать</button>}
+        {order.status === 'returned' && chief && <button disabled={busy || Boolean(rejected) || current.cardWithdrawn}
+          onClick={() => setAction('resubmit')}>Направить повторно</button>}
+        {order.status === 'approved' && current.cardWithdrawn && !withdrawalDecision && <>
+          <button disabled={busy} onClick={() => setAction('continue_after_withdrawal')}>Разрешить продолжение</button>
+          <button disabled={busy} onClick={() => setAction('pause_after_withdrawal')}>Приостановить</button>
+        </>}
+      </div>}
+      {order.status === 'returned' && <p>Замечание технолога · {order.decisions.find(entry => entry.action === 'return')?.reason}</p>}
+      {action && <form className="inline-form" onSubmit={(event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault()
+        mutate('/decision', { baseVersionId: current.versionId, action, reason: new FormData(event.currentTarget).get('reason') })
+      }}>
+        <label>Причина или комментарий<textarea name="reason" maxLength={500} required={!['approve', 'resubmit'].includes(action)} /></label>
+        <button disabled={busy}>Подтвердить решение</button>
+        <button type="button" className="secondary" onClick={() => setAction(undefined)}>Закрыть</button>
+      </form>}
+      {edit && <form className="inline-form" onSubmit={(event: FormEvent<HTMLFormElement>) => {
+        event.preventDefault()
+        const data = new FormData(event.currentTarget)
+        const replacement = data.get('replacementCard')
+        mutate('/versions', { ...edit, baseVersionId: current.versionId, reason: data.get('reason'), cardDraft: data.has('cardDraft'),
+          replacementCard: replacement ? { cardId: replacement } : undefined })
+      }}>
+        <label>Название<input value={edit.title} onChange={event => setEdit({ ...edit, title: event.target.value })} /></label>
+        <label>Описание<textarea value={edit.description} onChange={event => setEdit({ ...edit, description: event.target.value })} /></label>
+        <OrderPlanFields plan={edit.plan} update={plan => setEdit({ ...edit, plan })} references={references} chief={chief}
+          proposed={edit.proposedItems} />
+        {edit.proposedItems.map(item => <fieldset key={item.itemId}>
+          <legend>Проектная позиция</legend>
+          <label>Артикул<input value={item.sku} required maxLength={80} onChange={event => {
+            const sku = event.target.value
+            setEdit({ ...edit, proposedItems: edit.proposedItems.map(entry => entry.itemId === item.itemId ? { ...entry, sku } : entry) })
+          }} /></label>
+        </fieldset>)}
+        <label>Причина изменения<textarea name="reason" required maxLength={500} /></label>
+        {current.cardVersionId && <label className="checkbox"><input type="checkbox" name="cardDraft" /> Создать отдельный черновик техкарты</label>}
+        {current.cardWithdrawn && <label>Действующая карта взамен отозванной<select name="replacementCard">
+          <option value="">Сохранить текущую связь</option>
+          {references.cards.filter(entry => entry.defaultPublishedVersionId).map(entry =>
+            <option key={entry.cardId} value={entry.cardId}>{entry.code}</option>)}
+        </select></label>}
+        <button disabled={busy}>Сохранить версию</button>
+        <button type="button" className="secondary" onClick={() => setEdit(undefined)}>Закрыть</button>
+      </form>}
+      <OrderHistory order={order} />
+    </article>}
+  </section>
+}

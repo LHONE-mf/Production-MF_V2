@@ -179,8 +179,10 @@ private fun TechCardEditor(edit: Edit, items: List<CatalogItem>, busy: Boolean, 
     Button(enabled = !busy && (edit.baseVersionId != null || code.isNotBlank()) && reason.isNotBlank() &&
         (product.isNotBlank() == format.isNotBlank()) && stages.all { it.stage.isNotBlank() && it.requirements.isNotBlank() } &&
         materials.all { it.itemId.isNotBlank() && it.quantity.isNotBlank() }, onClick = {
-        val requirements = JSONObject().put("operations", JSONArray(stages.map(Stage::json)))
+        val requirements = JSONObject(edit.requirements.toString())
+            .put("operations", JSONArray(stages.map(Stage::json)))
             .put("materials", JSONArray(materials.map(Material::json)))
+        requirements.remove("applicability")
         if (product.isNotBlank()) {
             val target = JSONObject().put("product", product.trim()).put("format", format.trim()).put("resultKind", result)
             if (applies?.optString("product") == product.trim() && applies.optString("resultKind") == result) {

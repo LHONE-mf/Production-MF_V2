@@ -81,7 +81,8 @@ class ServerFlowTest {
             switchWifi(false)
             awaitWifi(false)
             val proposed = CatalogItem(UUID.randomUUID().toString(), "ANDROID-CI-PRIVATE", "Пробная позиция", "finished", "шт.")
-            act { saveDraft(null, null, DraftSpec("Android CI offline draft", "", proposedItems = listOf(proposed))) {} }
+            val initialPlan = """{"source":{"type":"experimental"}}"""
+            act { saveDraft(null, null, DraftSpec("Android CI offline draft", "", proposedItems = listOf(proposed), orderPlan = initialPlan)) {} }
             val draft = awaitState { it.drafts.size == 1 }.drafts.single()
             val original = checkNotNull(draft.outbox)
             assertTrue(original.delivery in setOf("local", "queued"))
@@ -100,6 +101,29 @@ class ServerFlowTest {
             assertEquals(1, server.getInt("revision"))
             assertEquals(draft.version.spec.title, server.getJSONObject("spec").getString("title"))
             assertEquals(proposed, CatalogItem.from(server.getJSONObject("spec").getJSONArray("proposedItems").getJSONObject(0)))
+            assertEquals(initialPlan, canonicalOrderPlan(server.getJSONObject("spec").getJSONObject("orderPlan")))
+            val plan = JSONObject(initialPlan)
+                .put("result", JSONObject().put("kind", "finished").put("itemId", proposed.itemId).put("quantity", "1.25")
+                    .put("unit", proposed.unit).put("format", "Учебный"))
+                .put("route", JSONObject().put("mixing", false))
+                .put("requirements", JSONObject()
+                    .put("operations", JSONArray().put(JSONObject().put("stage", "Сверка").put("critical", false).put("requirements", "Учебное требование")))
+                    .put("criteria", JSONArray().put(JSONObject().put("field", "Условная мера").put("unit", "мм").put("comparison", "min")
+                        .put("value", "1.2").put("method", "Контроль / \"проба\""))))
+            act { saveDraft(reopened.version, original.eventId, reopened.version.spec.copy(orderPlan = canonicalOrderPlan(plan))) {} }
+            val complete = awaitState { it.drafts.singleOrNull()?.let { view ->
+                view.version.revision == 2 && view.status == "Подтверждено сервером"
+            } == true }.drafts.single()
+            act { openOrders() }
+            awaitState { it.page == Page.Orders }
+            val id = UUID.randomUUID().toString()
+            val submit = JSONObject().put("draftId", complete.version.id).put("draftRevision", 2).put("orderId", id)
+            act { orderRequest(ordersPath, submit, UUID.randomUUID().toString()) { response ->
+                assertEquals(id, response.getString("orderId"))
+                assertEquals("submitted", response.getString("status"))
+            } }
+            awaitState { !it.busy }
+            assertEquals("submitted", office.request("$ordersPath/$id").getString("status"))
             assertEquals(0, office.request("/items").getJSONArray("items").length())
 
             awaitState { it.techCards != null && it.inventory != null }
@@ -291,6 +315,7 @@ class ServerFlowTest {
                 connection.readTimeout = 5_000
                 connection.instanceFollowRedirects = false
                 connection.setRequestProperty("Origin", origin)
+                connection.setRequestProperty("X-MF-Draft-Plan", orderDraftEnvelope.toString())
                 cookie?.let { connection.setRequestProperty("Cookie", it) }
                 csrf?.let { connection.setRequestProperty("X-CSRF-Token", it) }
                 if (body != null) {
