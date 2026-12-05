@@ -1,0 +1,16 @@
+export const itemKinds = { raw: 'Сырьё', material: 'Вспомогательный материал', intermediate: 'Полуфабрикат', finished: 'Готовое изделие' }
+export type CatalogItem = { itemId: string; sku: string; name: string; kind: keyof typeof itemKinds; unit: string }
+export type Inventory = {
+  asOf: string;
+  locations: { locationId: string; code: string; workshopId: string }[];
+  positions: {
+    positionId: string; itemId: string; lotId: string; name: string; sku: string; lotNumber: string; packageCode: string; locationCode: string;
+    physicalQuantity: string; reservedQuantity: string; availableQuantity: string; unit: string;
+    qualityState: 'unknown' | 'eligible' | 'restricted'; qualityReason: string | null;
+  }[];
+  movements: {
+    movementId: string; incomingCaseId: string | null;
+    supplierCharacteristics: { name: string; unit?: string; value?: string }[] | null;
+    packageCode: string; locationCode: string; supplier: string; quantity: string; arrivedAt: string;
+  }[];
+}

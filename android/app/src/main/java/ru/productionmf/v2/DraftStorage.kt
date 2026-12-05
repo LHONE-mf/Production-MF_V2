@@ -111,11 +111,12 @@ interface DraftDao {
 
 data class DraftSpec(
     val title: String, val description: String, val parameters: JSONObject? = null,
-    val proposedItems: List<CatalogItem>? = null,
+    val proposedItems: List<CatalogItem>? = null, val orderPlan: String? = null,
 ) {
     fun json(): JSONObject = JSONObject().put("title", title).put("description", description).apply {
         parameters?.let { put("projectParameters", it) }
         proposedItems?.let { put("proposedItems", JSONArray(it.map(CatalogItem::json))) }
+        orderPlan?.let { put("orderPlan", JSONObject(it)) }
     }
 
     fun validate() {
@@ -131,6 +132,11 @@ data class DraftSpec(
                 }
             }
         }
+        orderPlan?.let {
+            val parsed = JSONObject(it)
+            validateOrderDraftWire(parsed)
+            require(it.toByteArray().size <= 38_000 && it == canonicalOrderPlan(parsed)) { "Проверьте размер и формат плана" }
+        }
         proposedItems?.let { items ->
             require(items.size <= 16 && items.all(CatalogItem::valid) &&
                 items.map { it.itemId.lowercase() }.distinct().size == items.size &&
@@ -145,6 +151,7 @@ data class DraftSpec(
             json.get("title") as String, json.get("description") as String,
             if (json.has("projectParameters")) json.getJSONObject("projectParameters") else null,
             if (json.has("proposedItems")) json.getJSONArray("proposedItems").objects().map(CatalogItem::from) else null,
+            json.optJSONObject("orderPlan")?.let(::canonicalOrderPlan),
         ).also { it.validate() }
     }
 }
@@ -219,13 +226,14 @@ internal suspend fun ProfileStore.saveDraft(edit: DraftEdit, permit: OfflinePerm
             val spec = edit.spec.json()
             val proof = JSONObject().put("signedPermit", permit.signature).put("anchorId", permit.id)
                 .put("elapsedMillis", currentTime).put("bootMarker", permit.anchor.boot)
-            val original = JSONObject().put("envelopeVersion", 1).put("eventId", eventId).put("type", "draft_saved")
+            val envelope = if (edit.spec.orderPlan == null) 1 else orderDraftEnvelope
+            val original = JSONObject().put("envelopeVersion", envelope).put("eventId", eventId).put("type", "draft_saved")
                 .put("authorId", employeeId).put("deviceId", permit.deviceId).put("occurredAt", occurredAt)
                 .put("offlineProof", proof).put("dependencies", JSONArray(listOfNotNull(edit.dependency)))
                 .put("files", JSONArray()).put("payload", JSONObject().put("draftId", edit.id).put("baseRevision", edit.base).put("spec", spec))
             val parameters = edit.spec.parameters
             val fields = mutableListOf(
-                "mf-draft-event-v1", 1, eventId, "draft_saved", employeeId, permit.deviceId, occurredAt,
+                "mf-draft-event-v$envelope", envelope, eventId, "draft_saved", employeeId, permit.deviceId, occurredAt,
                 permit.signature, permit.id, currentTime, permit.anchor.boot, edit.dependency.orEmpty(),
                 edit.id, edit.base, edit.spec.title, edit.spec.description, parameters?.getInt("version") ?: "",
                 if (parameters?.has("projectCode") == true) "1" else "0", parameters?.optString("projectCode").orEmpty(),
@@ -236,10 +244,13 @@ internal suspend fun ProfileStore.saveDraft(edit: DraftEdit, permit: OfflinePerm
                 fields.add(items.size)
                 items.forEach { fields.addAll(it.fields()) }
             }
+            edit.spec.orderPlan?.let { fields.addAll(listOf("orderPlan", it)) }
             val signed = fields.joinToString("\u0000").toByteArray(Charsets.UTF_8)
             original.put("deviceSignature", DeviceIdentity.signBytes(permit.deviceId, signed))
+            val raw = original.toString()
+            if (envelope == orderDraftEnvelope) require(raw.toByteArray().size <= 48 * 1024) { "Сократите план черновика" }
             val dao = db.drafts()
-            dao.append(DraftOriginal(eventId, original.toString()))
+            dao.append(DraftOriginal(eventId, raw))
             dao.saveLocal(LocalDraft(edit.id, eventId, edit.base + 1, occurredAt, spec.toString()))
             dao.queue(DraftOutbox(eventId, "local", "pending"))
         }

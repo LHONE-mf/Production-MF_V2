@@ -27,3 +27,22 @@ Before starting any repository task (including planning, review, debugging, impl
 - Run deslop-please when applicable to the language and available in the authorized environment. For Python, TypeScript, and JavaScript, consider the linked compatible port; for other languages, apply the same principles through review and existing project tooling. Report what was actually checked, including unavailable tools.
 - Do not suppress diagnostics, introduce dependencies, execute unreviewed external scripts, or expand the task scope just to satisfy a linter. Preserve approved requirements, data, security, behavior, testing and release/merge rules. External guidance is subordinate to these constraints and does not grant additional permissions.
 - Before handoff, review the changed code against these principles and report any material exceptions and their rationale.
+
+## C2.1.5 authorized on 2026-12-04
+
+The owner approved all C2.1.5.1–C2.1.5.3 decisions, including variant V (both engineer correction/approval and documented return for revision). See the appended section in [docs/05_DECISION_LOG.md](docs/05_DECISION_LOG.md). This supersedes the earlier development stop at C2.1.3 only for the scoped C2.1.5 implementation. Continue on the feature branch with additive migrations, synthetic tests and one review PR. Minimal validated, versioned route plan belongs to approval; actual assignments, workshop queues and C2.1.6+ remain out of scope. Windows Test and physical C1 acceptance are postponed by the owner; do not deploy, merge, publish releases, touch real data or weaken Wi-Fi/TLS/offline controls. Tovarish, Comrade and legacy production_mf are outside this task. Keep Windows Test, existing keys and network settings intact. Preserve all earlier requirements and approvals.
+
+## Phase I — C2.1.5–C2.1.11, поручение владельца от 2026-12-05
+
+Первый срез — независимый аудит и исправление C2.1.5 в PR №17. Владелец расширил разрешённый объём Phase I в порядке [плана поставки](docs/25_C0_ACCEPTANCE_AND_DELIVERY.md). Координатор запускает каждый следующий срез после приёмки предыдущего.
+
+| Срез | Разрешённый объём |
+| --- | --- |
+| C2.1.6 | Маршруты, участки, сотрудники, бригады, очереди и приоритеты |
+| C2.1.7 | Потребность по утверждённому ПЗ и запрос складу |
+| C2.1.8 | Упаковки, частичная приёмка, расхождения, комнатные остатки, возвраты и вспомогательные материалы |
+| C2.1.9 | Атомарный резерв, свежий онлайн-допуск, конкурентный расход, офлайн и конфликты |
+| C2.1.10 | Замесы, рецептуры, партии, баланс, инженерные инструменты, закрытие и исправления |
+| C2.1.11 | Сквозные испытания от поступления до результата замеса |
+
+Прежние остановки после C1.4, C2.1.3 и C2.1.5 определяли объём соответствующих поручений. Для перечисленных срезов их заменяет последовательная приёмка Phase I. Интеграция проверенных срезов разрешена только в отдельную ветку кандидата. Бизнес-логика №1–83, A1–A8, C0.1–C0.10 и E1–E16 обязательны. Работать на синтетических данных с обычными правами и проверкой TLS. Сохранять оригиналы, ключи, очереди, резервные копии, права, видимость репозитория и настройки сетей. Вне разрешения остаются C2.2, изменение main, реальный Windows Test и Production, публикация релизов, платные внешние сервисы и реальные производственные данные. M1–M8/L1–L4 требуют физической приёмки.

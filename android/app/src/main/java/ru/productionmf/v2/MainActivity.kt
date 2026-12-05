@@ -71,7 +71,7 @@ private val roleLabels = mapOf(
 )
 private val uuidPattern = Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 
-enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards, IncomingQuality }
+enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards, IncomingQuality, Orders }
 data class UiState(
     val page: Page = Page.Loading, val settings: ServerSettings? = null, val profile: Profile? = null,
     val status: String? = null, val busy: Boolean = false, val error: String? = null,
@@ -212,6 +212,25 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         if (!ui.value.busy && token != null) ui.update { it.copy(page = Page.Home) }
     }
 
+    fun openOrders() {
+        if (!ui.value.busy && ui.value.profile?.role in techCardRoles) ui.update { it.copy(page = Page.Orders) }
+    }
+
+    internal fun orderRequest(path: String, body: JSONObject?, key: String?, received: (JSONObject) -> Unit) = runAction {
+        checkPermitClock()
+        require(ui.value.profile?.role in techCardRoles) { "Подтвердите полномочия по Wi-Fi" }
+        val secret = checkNotNull(token)
+        val settings = checkNotNull(ui.value.settings)
+        wifi.confirm(settings)
+        try {
+            val result = wifi.request(settings.origin, path, if (body == null) "GET" else "POST", body, secret, key)
+            require(secret == token) { "Войдите повторно" }
+            received(result)
+        } finally {
+            if (body != null) nextSync = 0L
+        }
+    }
+
     fun openDrafts() {
         if (!ui.value.busy && ui.value.draftAccess) ui.update { it.copy(page = Page.Drafts) }
     }
@@ -306,7 +325,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun startSync() {
-        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.IncomingQuality)) return
+        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.IncomingQuality, Page.Orders)) return
         val secret = token ?: return
         val settings = ui.value.settings ?: return
         val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
@@ -529,6 +548,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     ui.profile?.let { Text(it.name) }
                     if (ui.otherPending > 0) Text("Ожидают отправки в других очередях: ${ui.otherPending}")
                     Button(enabled = !ui.busy, onClick = model::openProfile) { Text("Профиль") }
+                    if (ui.profile?.role in techCardRoles) Button(enabled = !ui.busy, onClick = model::openOrders) { Text("ПЗ") }
                     if (ui.draftAccess) Button(enabled = !ui.busy, onClick = model::openDrafts) { Text("Личные черновики ПЗ") }
                     if (ui.catalog != null) Button(enabled = !ui.busy, onClick = model::openCatalog) { Text("Номенклатура") }
                     if (ui.inventory != null) Button(enabled = !ui.busy, onClick = model::openInventory) { Text("Склад") }
@@ -566,8 +586,15 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     } ?: Text("Подтвердите допуск по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
+                Page.Orders -> {
+                    if (ui.profile?.role in techCardRoles)
+                        ProductionOrderScreen(ui.profile?.role == "chief", ui.busy, ui.catalog?.items.orEmpty(), ui.techCards,
+                            OrderRequest(model::orderRequest))
+                    else Text("Подтвердите полномочия по Wi-Fi")
+                    OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
+                }
                 Page.Drafts -> {
-                    if (ui.draftAccess) DraftScreen(ui.drafts, ui.recoveryNotice, ui.busy, model)
+                    if (ui.draftAccess) DraftScreen(ui.drafts, ui.recoveryNotice, ui.busy, ui.catalog?.items.orEmpty(), ui.techCards, model)
                     else Text("Подтвердите допуск по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
@@ -611,7 +638,8 @@ private fun CatalogScreen(catalog: CatalogSnapshot, canCreate: Boolean, busy: Bo
 }
 
 @Composable
-private fun DraftScreen(drafts: List<DraftView>, recoveryNotice: String?, busy: Boolean, model: FoundationModel) {
+private fun DraftScreen(drafts: List<DraftView>, recoveryNotice: String?, busy: Boolean, items: List<CatalogItem>,
+                        cards: TechCardsSnapshot?, model: FoundationModel) {
     var form by remember { mutableStateOf<DraftForm?>(null) }
     var restoreId by remember { mutableStateOf("") }
     Text("Личные черновики ПЗ", style = MaterialTheme.typography.titleLarge)
@@ -621,6 +649,7 @@ private fun DraftScreen(drafts: List<DraftView>, recoveryNotice: String?, busy: 
             var description by remember { mutableStateOf(draft.spec?.description.orEmpty()) }
             var projectCode by remember { mutableStateOf(draft.spec?.parameters?.optString("projectCode").orEmpty()) }
             var proposed by remember { mutableStateOf(draft.spec?.proposedItems) }
+            var plan by remember { mutableStateOf(draft.spec?.orderPlan?.let(::JSONObject)) }
             var editing by remember { mutableStateOf<CatalogItem?>(null) }
             OutlinedTextField(title, { title = it }, enabled = !busy, label = { Text("Название") }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(description, { description = it }, enabled = !busy,
@@ -651,11 +680,13 @@ private fun DraftScreen(drafts: List<DraftView>, recoveryNotice: String?, busy: 
                     Text("Добавить приватную позицию")
                 }
             }
+            OrderPlanEditor(plan ?: JSONObject(), { plan = it }, items, proposed.orEmpty(), cards,
+                editableSource = true, chief = true, enabled = !busy)
             Button(enabled = !busy && editing == null, onClick = {
                 val parameters = draft.spec?.parameters?.let { JSONObject(it.toString()) } ?: JSONObject().put("version", 1)
                 if (projectCode.isBlank()) parameters.remove("projectCode") else parameters.put("projectCode", projectCode)
                 model.saveDraft(draft.version, draft.dependency,
-                    DraftSpec(title, description, parameters.takeIf { it.length() > 1 }, proposed)) { form = null }
+                    DraftSpec(title, description, parameters.takeIf { it.length() > 1 }, proposed, plan?.let(::canonicalOrderPlan))) { form = null }
             }) { Text("Сохранить черновик") }
             TextButton(enabled = !busy, onClick = { form = null }) { Text("Закрыть редактор") }
         }
@@ -667,6 +698,7 @@ private fun DraftScreen(drafts: List<DraftView>, recoveryNotice: String?, busy: 
             HorizontalDivider()
             Text(version.spec.title.ifBlank { "Без названия" }, style = MaterialTheme.typography.titleMedium)
             Text(version.spec.description)
+            DraftOrderActions(draft, busy, OrderRequest(model::orderRequest))
             version.spec.proposedItems.orEmpty().forEach { CatalogItemSummary(it) }
             version.spec.parameters?.optString("projectCode")?.takeIf { it.isNotBlank() }?.let { Text("Код проекта · $it") }
             Text("${draft.status} · ревизия ${version.revision}")

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import type { CatalogItem, Inventory } from './main'
+import type { CatalogItem, Inventory } from './warehouse-model'
 import { Originals } from './Originals'
 import type { Original } from './Originals'
 

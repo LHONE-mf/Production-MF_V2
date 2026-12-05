@@ -1,10 +1,10 @@
 import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual, verify } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { Pool, PoolClient } from 'pg'
-import { audit, canonicalJson, hashSecret, lockOrganization, transaction, uuidPattern } from './db.js'
-import type { Environment } from './db.js'
-import type { RouteAccess } from './identity/route-access.js'
-import { eventSchema } from './sync-event.js'
+import { audit, canonicalJson, hashSecret, lockOrganization, transaction, uuidPattern } from '../db.js'
+import type { Environment } from '../db.js'
+import type { RouteAccess } from '../identity/route-access.js'
+import { eventSchema, orderDraftEnvelope, supportsEventVersion } from './sync-event.js'
 import type { Event } from './sync-event.js'
 
 type FileRef = { fileId: string; sizeBytes: number; sha256: string; mediaType: string; required: boolean }
@@ -107,7 +107,7 @@ export function registerPrivateBackups(
     const org = access.org_id
     const owner = access.employee_id
     for (const [i, event] of input.events.entries()) {
-      if (event.authorId !== owner || event.deviceId !== deviceId || (event.envelopeVersion !== 1 && (event.type !== 'inventory_inbound' || event.envelopeVersion !== 2))) return denied()
+      if (event.authorId !== owner || event.deviceId !== deviceId || !supportsEventVersion(event)) return denied()
       if (input.queue[i].eventId !== event.eventId || Buffer.byteLength(originals[i]) > 49_152) return broken()
       let parsed: unknown
       try { parsed = JSON.parse(originals[i]) } catch { return broken() }
@@ -156,6 +156,9 @@ export function registerPrivateBackups(
       const row = await lookup(tx, access.org_id, access.employee_id, request.params.backupId)
       if (row.status !== 'verified') return fail(409, 'file_required', 'Копия ожидает обязательных файлов')
       const data = open(row, access.org_id, access.employee_id)
+      if (request.headers['x-mf-draft-plan'] !== '3' && data.events.some(event => event.envelopeVersion === orderDraftEnvelope)) {
+        return fail(426, 'incompatible_version', 'Обновите приложение для восстановления плана ПЗ')
+      }
       return { ...data, deliveryTicket: ticket({ org: access.org_id, owner: access.employee_id, device,
         epoch: access.approval_epoch!, id: row.id }) }
     }))

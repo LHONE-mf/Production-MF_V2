@@ -139,6 +139,7 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
     const previous = edit.requirements.applicability
     const itemId = previous?.resultKind === resultKind && previous.product === product ? previous.itemId : undefined
     await onSave(data, {
+      ...edit.requirements,
       applicability: product ? { product, format, resultKind, itemId } : undefined,
       operations: stages.map(stage => ({ ...stage, stage: stage.stage.trim(), requirements: stage.requirements.trim() })),
       materials: materials.map(material => ({ ...material, quantityPerBatch: material.quantityPerBatch.trim().replace(',', '.') })),

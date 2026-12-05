@@ -1,0 +1,95 @@
+import { uuidPattern } from '../db.js'
+
+const uuid = { type: 'string', pattern: uuidPattern }
+const text = (maxLength: number) => ({
+  type: 'string', minLength: 1, maxLength, pattern: '^(?=[\\s\\S]*\\S)[^\\u0000\\uD800-\\uDFFF]+$',
+})
+const object = <T extends object>(properties: T, required = Object.keys(properties)) =>
+  ({ type: 'object', properties, required, additionalProperties: false })
+const list = (items: object, maxItems: number) => ({ type: 'array', items, maxItems })
+const quantity = { type: 'string', maxLength: 36, pattern: '^([1-9][0-9]*(\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)$' }
+const decimal = { type: 'string', maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$' }
+const resultKind = { enum: ['intermediate', 'finished'] }
+const priority = { enum: ['low', 'normal', 'high'] }
+const bool = { type: 'boolean' }
+const stage = object({ stage: text(80), critical: bool, requirements: text(2500) })
+const material = object({ itemId: uuid, quantityPerBatch: quantity })
+const criterion = object({ field: text(100), unit: text(32), comparison: { enum: ['min', 'max', 'equal'] }, value: decimal, method: text(250) })
+const target = object({ field: text(100), unit: text(32), value: decimal })
+const batch = object({ count: { type: 'integer', minimum: 1, maximum: 1000000 }, mass: quantity, unit: text(32) })
+const need = object({ itemId: uuid, quantity, unit: text(32) })
+const selection = object({ positionId: uuid, quantity, unit: text(32) })
+
+export const orderSourceSchema = { oneOf: [
+  object({ type: { const: 'experimental' } }),
+  object({ type: { const: 'card' }, cardId: uuid, versionId: uuid }, ['type', 'cardId']),
+  object({ type: { const: 'copy' }, orderId: uuid }),
+] }
+
+export const orderPlanSchema = object({
+  source: orderSourceSchema,
+  result: object({ kind: resultKind, itemId: uuid, quantity, unit: text(32), format: text(80) }, []),
+  priority, dueDate: { type: 'string', format: 'date' },
+  requirements: object({
+    construction: text(1000), operations: list(stage, 20), materials: list(material, 30), targets: list(target, 32),
+    criteria: list(criterion, 32),
+  }, []),
+  route: object({ mixing: bool, batches: list(batch, 32), needs: list(need, 32), selections: list(selection, 32) }, []),
+}, [])
+
+const optionalRows = <T extends { properties: object }>(schema: T, maxItems: number) =>
+  list({ ...schema, required: [] }, maxItems)
+
+export const draftPlanSchema = object({
+  ...orderPlanSchema.properties,
+  source: { oneOf: [
+    object({ type: { const: 'experimental' } }),
+    object({ type: { const: 'card' }, cardId: uuid, versionId: uuid }, ['type']),
+    object({ type: { const: 'copy' }, orderId: uuid }, ['type']),
+  ] },
+  requirements: object({
+    construction: text(1000), operations: optionalRows(stage, 20), materials: optionalRows(material, 30),
+    targets: optionalRows(target, 32), criteria: optionalRows(criterion, 32),
+  }, []),
+  route: object({ mixing: bool, batches: optionalRows(batch, 32), needs: optionalRows(need, 32),
+    selections: optionalRows(selection, 32) }, []),
+}, [])
+
+export function incompletePlanRows(plan: OrderPlan) {
+  const { requirements, route } = plan
+  const rows = [
+    { label: 'Стадии маршрута', entries: requirements?.operations, fields: stage.required },
+    { label: 'Рецептура', entries: requirements?.materials, fields: material.required },
+    { label: 'Целевые параметры', entries: requirements?.targets, fields: target.required },
+    { label: 'Критерии качества', entries: requirements?.criteria, fields: criterion.required },
+    { label: 'Замесы', entries: route?.batches, fields: batch.required },
+    { label: 'Потребность в полуфабрикатах', entries: route?.needs, fields: need.required },
+    { label: 'Выбранные полуфабрикаты', entries: route?.selections, fields: selection.required },
+  ]
+  return rows.flatMap(({ label, entries, fields }) => (entries ?? []).flatMap((entry, index) =>
+    fields.every(field => Object.hasOwn(entry, field)) ? [] : [label + ' №' + (index + 1)]))
+}
+
+export type OrderSource =
+  | { type: 'experimental' }
+  | { type: 'card'; cardId: string; versionId?: string }
+  | { type: 'copy'; orderId: string }
+
+type OrderResult = { kind: 'intermediate' | 'finished'; itemId: string; quantity: string; unit: string; format: string }
+type Target = { field: string; unit: string; value: string }
+type Stage = { stage: string; critical: boolean; requirements: string }
+type Material = { itemId: string; quantityPerBatch: string }
+type Need = { itemId: string; quantity: string; unit: string }
+type Requirements = {
+  construction?: string; operations?: Stage[]; materials?: Material[]; targets?: Target[];
+  criteria?: (Target & { comparison: 'min' | 'max' | 'equal'; method: string })[];
+}
+type Route = {
+  mixing?: boolean; batches?: { count: number; mass: string; unit: string }[];
+  needs?: Need[]; selections?: { positionId: string; quantity: string; unit: string }[];
+}
+
+export type OrderPlan = {
+  source?: OrderSource; result?: Partial<OrderResult>; priority?: 'low' | 'normal' | 'high'; dueDate?: string;
+  requirements?: Requirements; route?: Route;
+}

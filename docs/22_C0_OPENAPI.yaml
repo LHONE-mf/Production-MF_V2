@@ -692,40 +692,42 @@ paths:
       operationId: listOrders
       tags:
       - production-orders
-      description: Подтверждённые ПЗ действующей области доступа, без личных черновиков.
+      description: Начальник и технолог получают подтверждённые ПЗ своей организации.
       responses:
         '200':
           description: Успешный ответ
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Order'
+                type: object
+                additionalProperties: false
+                required:
+                - orders
+                properties:
+                  orders:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/OrderSummary'
         '400':
           $ref: '#/components/responses/E400'
         '401':
           $ref: '#/components/responses/E401'
         '403':
           $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
         '409':
           $ref: '#/components/responses/E409'
         '429':
           $ref: '#/components/responses/E429'
         '503':
           $ref: '#/components/responses/E503'
-      parameters:
-      - name: workshopId
-        in: query
-        schema:
-          type: string
-          format: uuid
     post:
       operationId: submitOrder
       tags:
       - production-orders
-      description: 'Начальник отправляет полноценное ПЗ. Источник: опубликованная неотозванная карта, экспериментальные
-        требования или план прежнего ПЗ без фактов.'
+      description: Начальник направляет подтверждённую ревизию личного черновика или форсирует её утверждение с причиной.
+        UUID нового ПЗ назначает клиент.
       responses:
         '201':
           description: Успешный ответ
@@ -739,6 +741,8 @@ paths:
           $ref: '#/components/responses/E401'
         '403':
           $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
         '409':
           $ref: '#/components/responses/E409'
         '429':
@@ -754,82 +758,180 @@ paths:
           format: uuid
       - name: X-CSRF-Token
         in: header
+        description: Обязателен для изменяющей команды с веб-cookie.
         schema:
           type: string
-          minLength: 1
-        description: Обязателен при аутентификации веб-cookie.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
+              additionalProperties: false
+              required:
+              - draftId
+              - draftRevision
+              - orderId
               properties:
-                orderId:
-                  type: string
-                  format: uuid
-                source:
-                  type: string
-                  enum:
-                  - card
-                  - experimental
-                  - copy
-                sourceId:
-                  type: string
-                  format: uuid
                 draftId:
                   type: string
                   format: uuid
-                requirements:
-                  type: object
-                  properties: {}
-                plannedResult:
-                  type: object
-                  properties: {}
-                proposedItems:
-                  type: array
-                  items:
-                    type: object
-                    properties:
-                      itemId:
-                        type: string
-                        format: uuid
-                      name:
-                        type: string
-                        minLength: 1
-                      sku:
-                        type: string
-                        minLength: 1
-                      kind:
-                        type: string
-                        enum:
-                        - raw
-                        - material
-                        - intermediate
-                        - finished
-                      unit:
-                        type: string
-                        minLength: 1
-                    required:
-                    - itemId
-                    - name
-                    - kind
-                    - unit
+                draftRevision:
+                  type: integer
+                  minimum: 1
+                orderId:
+                  type: string
+                  format: uuid
+                action:
+                  enum:
+                  - submit
+                  - force_approve
+                  default: submit
+                reason:
+                  type: string
+                  maxLength: 500
+  /production-orders/validate:
+    post:
+      operationId: validateOrderDraft
+      tags:
+      - production-orders
+      description: Начальник проверяет полноту и применимость текущей подтверждённой личной ревизии без записи.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required:
+                - snapshot
+                - cardVersionId
+                - routeBlockers
+                properties:
+                  snapshot:
+                    $ref: '#/components/schemas/OrderSnapshot'
+                  cardVersionId:
+                    type:
+                    - string
+                    - 'null'
+                    format: uuid
+                  routeBlockers:
+                    type: array
+                    items:
+                      type: string
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
               required:
-              - orderId
-              - source
-              - requirements
-              - plannedResult
-              allOf:
-              - if:
+              - draftId
+              - draftRevision
+              properties:
+                draftId:
+                  type: string
+                  format: uuid
+                draftRevision:
+                  type: integer
+                  minimum: 1
+  /production-orders/drafts:
+    get:
+      operationId: listPersonalOrderDrafts
+      tags:
+      - production-orders
+      description: Автор получает свои личные черновики. orderId присутствует у уже направленной записи.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
                   properties:
-                    source:
-                      enum:
-                      - card
-                      - copy
-                then:
-                  required:
-                  - sourceId
+                    draftId:
+                      type: string
+                      format: uuid
+                    revision:
+                      type: integer
+                      minimum: 1
+                    title:
+                      type: string
+                    updatedAt:
+                      type: string
+                      format: date-time
+                    orderId:
+                      type:
+                      - string
+                      - 'null'
+                      format: uuid
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /production-orders/{orderId}:
+    get:
+      operationId: getOrder
+      tags:
+      - production-orders
+      description: Начальник и технолог получают план, версию, историю решений и отдельные предложения своей организации.
+      responses:
+        '200':
+          description: Успешный ответ
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Order'
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+      parameters:
+      - name: orderId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
   /production-orders/drafts/{draftId}:
     put:
       operationId: saveDraft
@@ -917,9 +1019,15 @@ paths:
           $ref: '#/components/responses/E409'
         '429':
           $ref: '#/components/responses/E429'
+        '426':
+          $ref: '#/components/responses/E426'
         '503':
           $ref: '#/components/responses/E503'
       parameters:
+      - name: X-MF-Draft-Plan
+        in: header
+        schema: { type: string, const: '3' }
+        description: Обязательно для чтения плана черновика или архива v3.
       - name: draftId
         in: path
         required: true
@@ -931,8 +1039,8 @@ paths:
       operationId: reviseOrder
       tags:
       - production-orders
-      description: Начальник/технолог сохраняет требования. При устаревшей baseVersionId сохраняется предложение, 409
-        version_stale с proposalId и currentVersionId.
+      description: При устаревшей базе сервер сохраняет отдельное предложение и возвращает version_stale с proposalId и
+        currentVersionId. Опция cardDraft создаёт отдельную черновую версию карты.
       responses:
         '200':
           description: Успешный ответ
@@ -969,22 +1077,23 @@ paths:
           format: uuid
       - name: X-CSRF-Token
         in: header
+        description: Обязателен для изменяющей команды с веб-cookie.
         schema:
           type: string
-          minLength: 1
-        description: Обязателен при аутентификации веб-cookie.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/DocumentEdit'
+              $ref: '#/components/schemas/OrderRevision'
   /production-orders/{orderId}/decision:
     post:
       operationId: decideOrder
       tags:
       - production-orders
-      description: Технолог утверждает обычным путём, начальник может форсировать или завершить с учётом факта и недовыпуска.
+      description: Технолог утверждает или возвращает с комментарием. Начальник форсирует с причиной или повторно направляет
+        исправленную версию. Начальник или технолог фиксирует решение при отзыве карты. Завершение и факты исполнения относятся
+        к следующим срезам.
       responses:
         '200':
           description: Успешный ответ
@@ -998,6 +1107,8 @@ paths:
           $ref: '#/components/responses/E401'
         '403':
           $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
         '409':
           $ref: '#/components/responses/E409'
         '429':
@@ -1019,33 +1130,34 @@ paths:
           format: uuid
       - name: X-CSRF-Token
         in: header
+        description: Обязателен для изменяющей команды с веб-cookie.
         schema:
           type: string
-          minLength: 1
-        description: Обязателен при аутентификации веб-cookie.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
+              additionalProperties: false
+              required:
+              - baseVersionId
+              - action
               properties:
                 baseVersionId:
                   type: string
                   format: uuid
                 action:
-                  type: string
                   enum:
                   - approve
                   - force_approve
-                  - complete
+                  - return
+                  - resubmit
+                  - continue_after_withdrawal
+                  - pause_after_withdrawal
                 reason:
                   type: string
-                  minLength: 1
-              required:
-              - baseVersionId
-              - action
-              - reason
+                  maxLength: 500
   /production-orders/tech-cards/{cardId}/versions:
     post:
       operationId: reviseTechCard
@@ -2430,9 +2542,15 @@ paths:
           $ref: '#/components/responses/E409'
         '429':
           $ref: '#/components/responses/E429'
+        '426':
+          $ref: '#/components/responses/E426'
         '503':
           $ref: '#/components/responses/E503'
       parameters:
+      - name: X-MF-Draft-Plan
+        in: header
+        schema: { type: string, const: '3' }
+        description: Обязательно для чтения плана черновика или архива v3.
       - name: cursor
         in: query
         schema:
@@ -2470,8 +2588,15 @@ paths:
           $ref: '#/components/responses/E409'
         '429':
           $ref: '#/components/responses/E429'
+        '426':
+          $ref: '#/components/responses/E426'
         '503':
           $ref: '#/components/responses/E503'
+      parameters:
+      - name: X-MF-Draft-Plan
+        in: header
+        schema: { type: string, const: '3' }
+        description: Обязательно для чтения плана черновика или архива v3.
   /sync/ack:
     post:
       operationId: ackCursor
@@ -2526,7 +2651,7 @@ paths:
       operationId: compatibility
       tags:
       - sync
-      description: Проверка версии клиента и конверта. 426 означает отложить обмен, сохранив данные. Для черновиков поддерживаются clientVersion c1.2 и c1.3.
+      description: Проверка версии клиента и конверта. 426 означает отложить обмен, сохранив данные. Клиенты c1.2 и c1.3 получают версии 1 и 2. Согласование c2.1.5 дополнительно объявляет draft_saved v3.
       responses:
         '200':
           description: Успешный ответ
@@ -2764,9 +2889,15 @@ paths:
           $ref: '#/components/responses/E409'
         '429':
           $ref: '#/components/responses/E429'
+        '426':
+          $ref: '#/components/responses/E426'
         '503':
           $ref: '#/components/responses/E503'
       parameters:
+      - name: X-MF-Draft-Plan
+        in: header
+        schema: { type: string, const: '3' }
+        description: Обязательно для чтения плана черновика или архива v3.
       - name: backupId
         in: path
         required: true
@@ -3278,6 +3409,7 @@ paths:
               - reason
   /production-orders/{orderId}/route-proposal:
     get:
+      x-delivery: C2.1.6-or-later
       operationId: proposeRoute
       tags:
       - production-orders
@@ -3326,6 +3458,7 @@ paths:
           format: uuid
   /production-orders/drafts/{draftId}/route-proposal:
     post:
+      x-delivery: C2.1.6-or-later
       operationId: proposeDraftRoute
       tags:
       - production-orders
@@ -3379,6 +3512,7 @@ paths:
         description: Обязателен при аутентификации веб-cookie.
   /production-orders/{orderId}/route:
     put:
+      x-delivery: C2.1.6-or-later
       operationId: confirmRoute
       tags:
       - production-orders
@@ -3733,6 +3867,7 @@ paths:
         required: true
   /production-orders/daily-summary:
     get:
+      x-delivery: C2.1.6-or-later
       operationId: dailySummary
       tags:
       - production-orders
@@ -4231,39 +4366,418 @@ components:
       - required
     Order:
       type: object
+      additionalProperties: false
+      required:
+      - orderId
+      - number
+      - createdBy
+      - createdAt
+      - source
+      - copiedFromId
+      - status
+      - currentVersionId
+      - approvedVersionId
+      - versions
+      - decisions
       properties:
         orderId:
           type: string
           format: uuid
         number:
           type: string
-          minLength: 1
-        baseVersionId:
+        createdBy:
           type: string
           format: uuid
-        status:
+        createdAt:
           type: string
+          format: date-time
+        source:
+          enum:
+          - card
+          - experimental
+          - copy
+        copiedFromId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        status:
           enum:
           - submitted
+          - returned
           - approved
-          - active
-          - completed
-        priority:
-          type: integer
-        plannedResult:
-          type: object
-          properties: {}
+        currentVersionId:
+          type: string
+          format: uuid
+        approvedVersionId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrderVersion'
+        decisions:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrderDecision'
+      x-c0-deferred-statuses:
+      - active
+      - completed
+    OrderSummary:
+      type: object
+      additionalProperties: false
       required:
       - orderId
       - number
-      - baseVersionId
+      - title
       - status
+      - version
       - priority
-      - plannedResult
+      - createdAt
+      properties:
+        orderId:
+          type: string
+          format: uuid
+        number:
+          type: string
+        title:
+          type: string
+        status:
+          enum:
+          - submitted
+          - returned
+          - approved
+        version:
+          type: integer
+          minimum: 1
+        priority:
+          enum:
+          - low
+          - normal
+          - high
+        createdAt:
+          type: string
+          format: date-time
+    OrderVersion:
+      type: object
+      additionalProperties: false
+      required:
+      - versionId
+      - version
+      - baseVersionId
+      - cardVersionId
+      - cardDraftVersionId
+      - authorId
+      - at
+      - reason
+      - proposal
+      - cardWithdrawn
+      - snapshot
+      properties:
+        versionId:
+          type: string
+          format: uuid
+        version:
+          type: integer
+          minimum: 1
+        baseVersionId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        cardVersionId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        cardDraftVersionId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        authorId:
+          type: string
+          format: uuid
+        at:
+          type: string
+          format: date-time
+        reason:
+          type: string
+        proposal:
+          type: boolean
+        cardWithdrawn:
+          type: boolean
+        snapshot:
+          $ref: '#/components/schemas/OrderSnapshot'
+    OrderDecision:
+      type: object
+      additionalProperties: false
+      required:
+      - versionId
+      - action
+      - reason
+      - authorId
+      - at
+      properties:
+        versionId:
+          type: string
+          format: uuid
+        action:
+          enum:
+          - submit
+          - approve
+          - force_approve
+          - return
+          - resubmit
+          - continue_after_withdrawal
+          - pause_after_withdrawal
+        reason:
+          type: string
+        authorId:
+          type: string
+          format: uuid
+        at:
+          type: string
+          format: date-time
+    OrderSnapshot:
+      type: object
+      additionalProperties: false
+      required:
+      - title
+      - description
+      - plan
+      - proposedItems
+      properties:
+        title:
+          type: string
+          maxLength: 160
+        description:
+          type: string
+          maxLength: 4000
+        plan:
+          $ref: '#/components/schemas/OrderPlan'
+        proposedItems:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogItem'
+          maxItems: 16
+    OrderRevision:
+      type: object
+      additionalProperties: false
+      required:
+      - baseVersionId
+      - reason
+      - title
+      - description
+      - plan
+      properties:
+        title:
+          type: string
+          maxLength: 160
+        description:
+          type: string
+          maxLength: 4000
+        plan:
+          $ref: '#/components/schemas/OrderPlan'
+        proposedItems:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogItem'
+          maxItems: 16
+        baseVersionId:
+          type: string
+          format: uuid
+        reason:
+          type: string
+          maxLength: 500
+        cardDraft:
+          type: boolean
+        replacementCard:
+          type: object
+          additionalProperties: false
+          required:
+          - cardId
+          properties:
+            cardId:
+              type: string
+              format: uuid
+            versionId:
+              type: string
+              format: uuid
+    OrderQuantity:
+      type: string
+      maxLength: 36
+      pattern: '^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$'
+    OrderDecimal:
+      type: string
+      maxLength: 36
+      pattern: '^-?(0|[1-9][0-9]*)(\.[0-9]+)?$'
+    OrderTarget:
+      type: object
+      additionalProperties: false
+      required: [field, unit, value]
+      properties:
+        field: { type: string, minLength: 1, maxLength: 100 }
+        unit: { type: string, minLength: 1, maxLength: 32 }
+        value: { $ref: '#/components/schemas/OrderDecimal' }
+    OrderCriterion:
+      type: object
+      additionalProperties: false
+      required: [field, unit, value, comparison, method]
+      properties:
+        field: { type: string, minLength: 1, maxLength: 100 }
+        unit: { type: string, minLength: 1, maxLength: 32 }
+        value: { $ref: '#/components/schemas/OrderDecimal' }
+        comparison: { enum: [min, max, equal] }
+        method: { type: string, minLength: 1, maxLength: 250 }
+    OrderPlan:
+      type: object
+      additionalProperties: false
+      properties:
+        result:
+          type: object
+          additionalProperties: false
+          properties:
+            kind: { enum: [intermediate, finished] }
+            itemId: { type: string, format: uuid }
+            quantity: { $ref: '#/components/schemas/OrderQuantity' }
+            unit: { type: string, minLength: 1, maxLength: 32 }
+            format: { type: string, minLength: 1, maxLength: 80 }
+        priority: { enum: [low, normal, high] }
+        dueDate: { type: string, format: date }
+        requirements:
+          type: object
+          additionalProperties: false
+          properties:
+            construction: { type: string, minLength: 1, maxLength: 1000 }
+            operations:
+              type: array
+              maxItems: 20
+              items:
+                type: object
+                additionalProperties: false
+                required: [stage, critical, requirements]
+                properties:
+                  stage: { type: string, minLength: 1, maxLength: 80 }
+                  critical: { type: boolean }
+                  requirements: { type: string, minLength: 1, maxLength: 2500 }
+            materials:
+              type: array
+              maxItems: 30
+              items:
+                type: object
+                additionalProperties: false
+                required: [itemId, quantityPerBatch]
+                properties:
+                  itemId: { type: string, format: uuid }
+                  quantityPerBatch: { $ref: '#/components/schemas/OrderQuantity' }
+            targets:
+              type: array
+              maxItems: 32
+              items: { $ref: '#/components/schemas/OrderTarget' }
+            criteria:
+              type: array
+              maxItems: 32
+              items: { $ref: '#/components/schemas/OrderCriterion' }
+        route:
+          type: object
+          additionalProperties: false
+          properties:
+            mixing: { type: boolean }
+            batches:
+              type: array
+              maxItems: 32
+              items:
+                type: object
+                additionalProperties: false
+                required: [count, mass, unit]
+                properties:
+                  count: { type: integer, minimum: 1, maximum: 1000000 }
+                  mass: { $ref: '#/components/schemas/OrderQuantity' }
+                  unit: { type: string, minLength: 1, maxLength: 32 }
+            needs:
+              type: array
+              maxItems: 32
+              items:
+                type: object
+                additionalProperties: false
+                required: [itemId, quantity, unit]
+                properties:
+                  itemId: { type: string, format: uuid }
+                  quantity: { $ref: '#/components/schemas/OrderQuantity' }
+                  unit: { type: string, minLength: 1, maxLength: 32 }
+            selections:
+              type: array
+              maxItems: 32
+              description: До реализации проверяемой проекции качества и происхождения непустой выбор блокирует утверждение.
+              items:
+                type: object
+                additionalProperties: false
+                required: [positionId, quantity, unit]
+                properties:
+                  positionId: { type: string, format: uuid }
+                  quantity: { $ref: '#/components/schemas/OrderQuantity' }
+                  unit: { type: string, minLength: 1, maxLength: 32 }
+    PrivateOrderPlan:
+      type: object
+      description: План личного черновика. Совпадает по полям с OrderPlan, добавляет source и допускает неполные строки до проверки полноты.
+      additionalProperties: false
+      properties:
+        source:
+          oneOf:
+          - type: object
+            required: [type]
+            additionalProperties: false
+            properties:
+              type: { const: experimental }
+          - type: object
+            required: [type]
+            additionalProperties: false
+            properties:
+              type: { const: card }
+              cardId: { type: string, format: uuid }
+              versionId: { type: string, format: uuid }
+          - type: object
+            required: [type]
+            additionalProperties: false
+            properties:
+              type: { const: copy }
+              orderId: { type: string, format: uuid }
+        result: { $ref: '#/components/schemas/OrderPlan/properties/result' }
+        priority: { $ref: '#/components/schemas/OrderPlan/properties/priority' }
+        dueDate: { $ref: '#/components/schemas/OrderPlan/properties/dueDate' }
+        requirements:
+          type: object
+          additionalProperties: false
+          properties:
+            construction: { $ref: '#/components/schemas/OrderPlan/properties/requirements/properties/construction' }
+            operations: { type: array, maxItems: 20, items: { type: object } }
+            materials: { type: array, maxItems: 30, items: { type: object } }
+            targets: { type: array, maxItems: 32, items: { type: object } }
+            criteria: { type: array, maxItems: 32, items: { type: object } }
+        route:
+          type: object
+          additionalProperties: false
+          properties:
+            mixing: { type: boolean }
+            batches: { type: array, maxItems: 32, items: { type: object } }
+            needs: { type: array, maxItems: 32, items: { type: object } }
+            selections: { type: array, maxItems: 32, items: { type: object } }
     TechCardRequirements:
       type: object
       additionalProperties: false
       properties:
+        construction: { type: string, minLength: 1, maxLength: 1000 }
+        targets:
+          type: array
+          maxItems: 32
+          items: { $ref: '#/components/schemas/OrderTarget' }
+        criteria:
+          type: array
+          maxItems: 32
+          items: { $ref: '#/components/schemas/OrderCriterion' }
         applicability:
           type: object
           additionalProperties: false
@@ -4309,7 +4823,10 @@ components:
         unit: { type: string, minLength: 1, maxLength: 32 }
     DraftSpec:
       type: object
+      additionalProperties: false
+      required: [title, description]
       properties:
+        orderPlan: { $ref: '#/components/schemas/PrivateOrderPlan' }
         title:
           type: string
           maxLength: 160
@@ -4367,14 +4884,7 @@ components:
           minimum: 0
           maximum: 2147483646
         spec:
-          allOf:
-          - $ref: '#/components/schemas/DraftSpec'
-          - required: [title, description]
-            additionalProperties: false
-            properties:
-              title: {}
-              description: {}
-              projectParameters: {}
+          $ref: '#/components/schemas/DraftSpec'
       required: [draftId, baseRevision, spec]
     DocumentEdit:
       type: object
@@ -5280,7 +5790,7 @@ components:
       properties:
         envelopeVersion:
           type: integer
-          enum: [1, 2]
+          enum: [1, 2, 3]
         eventId:
           type: string
           format: uuid
@@ -5378,6 +5888,12 @@ components:
             type: { const: inventory_inbound }
       - if:
           properties:
+            envelopeVersion: { const: 3 }
+        then:
+          properties:
+            type: { const: draft_saved }
+      - if:
+          properties:
             type:
               const: draft_saved
         then:
@@ -5387,13 +5903,27 @@ components:
             - required: [versionId]
             - required: [startAuthorizationId]
           properties:
-            envelopeVersion: { const: 1 }
+            envelopeVersion: { enum: [1, 3] }
             payload:
               $ref: '#/components/schemas/DraftSaved'
             files:
               maxItems: 0
             dependencies:
               maxItems: 1
+          if:
+            properties:
+              envelopeVersion: { const: 3 }
+          then:
+            properties:
+              payload:
+                properties:
+                  spec: { required: [orderPlan] }
+          else:
+            properties:
+              payload:
+                properties:
+                  spec:
+                    not: { required: [orderPlan] }
       - if:
           properties:
             type:

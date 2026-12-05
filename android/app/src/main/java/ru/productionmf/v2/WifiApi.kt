@@ -114,6 +114,7 @@ class WifiApi(context: Context) : Closeable {
             })
             .build()
         val request = Request.Builder().url(serverOrigin(origin) + "/api/v1" + path)
+            .header("X-MF-Draft-Plan", orderDraftEnvelope.toString())
         if (token != null) request.header("Authorization", "Bearer $token")
         if (idempotencyKey != null) request.header("Idempotency-Key", idempotencyKey)
         if (restoredProof != null) request.header("X-Restored-Device-Proof", restoredProof)

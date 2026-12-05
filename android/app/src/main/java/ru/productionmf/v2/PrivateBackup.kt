@@ -111,7 +111,12 @@ internal suspend fun ProfileStore.mergeBackup(id: String, archive: JSONObject, d
         val occurred = event.get("occurredAt") as String
         val dependencies = event.getJSONArray("dependencies")
         val version = event.whole("envelopeVersion")
-        require((version == 1L || version == 2L && event.getString("type") == "inventory_inbound") &&
+        val supported = when (event.getString("type")) {
+            "draft_saved" -> version == if (payload.getJSONObject("spec").has("orderPlan")) orderDraftEnvelope.toLong() else 1L
+            "inventory_inbound" -> version in 1L..2L
+            else -> false
+        }
+        require(supported &&
             event.get("deviceId") == source && event.get("authorId") == employeeId && eventId == queue[index].first &&
             validUuid(eventId) && event.getJSONArray("files").length() == 0 &&
             event.getString("deviceSignature").isNotBlank() && event.getJSONObject("offlineProof").getString("signedPermit").isNotBlank())

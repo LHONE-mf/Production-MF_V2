@@ -194,7 +194,12 @@ internal class DraftSync(
     suspend fun confirm() = api.confirm(settings)
 
     private suspend fun compatibility() {
-        val result = api.request(settings.origin, "/sync/compatibility?clientVersion=c1.3", token = sessionToken)
+        val result = try {
+            api.request(settings.origin, "/sync/compatibility?clientVersion=c2.1.5", token = sessionToken)
+        } catch (error: ApiRejected) {
+            if (error.code != "incompatible_version") throw error
+            api.request(settings.origin, "/sync/compatibility?clientVersion=c1.3", token = sessionToken)
+        }
         require(result.getString("environment") == settings.environment &&
             (0 until result.getJSONArray("envelopeVersions").length()).any { result.getJSONArray("envelopeVersions").get(it) == 1 })
     }

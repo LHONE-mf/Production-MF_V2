@@ -3,6 +3,10 @@ import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { TechCards } from './TechCards'
 import { Originals } from './Originals'
+import { OrderPlanFields, ProductionOrders, orderReferences, ordersPath } from './ProductionOrders'
+import type { Planning, References } from './ProductionOrders'
+import { itemKinds } from './warehouse-model'
+import type { CatalogItem, Inventory } from './warehouse-model'
 import { IncomingQuality, ReceiptForm, qualityReasons } from './IncomingQuality'
 import './style.css'
 
@@ -17,24 +21,8 @@ type Employee = { employeeId: string; name: string; role: Role; workshopIds: str
 type Device = { deviceId: string; status: keyof typeof deviceLabels; approvalEpoch: number }
 type Workshop = { workshopId: string; code: string }
 type Session = { status: 'active' | 'password_change_required'; csrfToken: string; role: Role }
-const itemKinds = { raw: 'Сырьё', material: 'Вспомогательный материал', intermediate: 'Полуфабрикат', finished: 'Готовое изделие' }
-export type CatalogItem = { itemId: string; sku: string; name: string; kind: keyof typeof itemKinds; unit: string }
-export type Inventory = {
-  asOf: string;
-  locations: { locationId: string; code: string; workshopId: string }[];
-  positions: {
-    positionId: string; itemId: string; lotId: string; name: string; sku: string; lotNumber: string; packageCode: string; locationCode: string;
-    physicalQuantity: string; reservedQuantity: string; availableQuantity: string; unit: string;
-    qualityState: 'unknown' | 'eligible' | 'restricted'; qualityReason: string | null;
-  }[];
-  movements: {
-    movementId: string; incomingCaseId: string | null;
-    supplierCharacteristics: { name: string; unit?: string; value?: string }[] | null;
-    packageCode: string; locationCode: string; supplier: string; quantity: string; arrivedAt: string;
-  }[];
-}
 type DraftSpec = {
-  title: string; description: string; proposedItems?: CatalogItem[];
+  title: string; description: string; proposedItems?: CatalogItem[]; orderPlan?: Planning;
   projectParameters?: { version: 1; projectCode?: string; notes?: string };
 }
 type Draft = { draftId: string; revision: number; spec: DraftSpec }
@@ -49,7 +37,7 @@ class RequestError extends Error {
 async function request<T>(path: string, options: {
   method?: string; body?: object; csrf?: string; idempotent?: boolean; idempotencyKey?: string;
 } = {}): Promise<T> {
-  const headers: Record<string, string> = {}
+  const headers: Record<string, string> = { 'X-MF-Draft-Plan': '3' }
   if (options.body) headers['Content-Type'] = 'application/json'
   if (options.csrf) headers['X-CSRF-Token'] = options.csrf
   if (options.idempotencyKey) headers['Idempotency-Key'] = options.idempotencyKey
@@ -73,7 +61,7 @@ function App() {
   const [devices, setDevices] = useState<Device[]>([])
   const [catalog, setCatalog] = useState<CatalogItem[]>()
   const [inventory, setInventory] = useState<Inventory>()
-  const [tab, setTab] = useState<'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory' | 'cards' | 'quality'>('employees')
+  const [tab, setTab] = useState<'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory' | 'cards' | 'quality' | 'orders'>('employees')
   const [receiptFiles, setReceiptFiles] = useState<string>()
   const [edit, setEdit] = useState<string>()
   const [reset, setReset] = useState<string>()
@@ -132,6 +120,7 @@ function App() {
   useEffect(() => {
     if (session?.status !== 'active') return
     if (session.role === 'chief') void refresh().catch(handleError)
+    else if (session.role === 'technologist') setTab('orders')
     else {
       setTab(session.role === 'qa' ? 'quality' : 'inventory')
       void Promise.all([loadInventory(), loadCatalog()]).catch(handleError)
@@ -224,23 +213,28 @@ function App() {
               void run(loadCatalog)
             }} disabled={busy}>Номенклатура</button>
             </>}
-            <button className={tab === 'inventory' ? 'selected' : 'secondary'} aria-pressed={tab === 'inventory'} onClick={() => {
+            {(session.role === 'chief' || session.role === 'technologist') && <button className={tab === 'orders' ? 'selected' : 'secondary'}
+              aria-pressed={tab === 'orders'} onClick={() => setTab('orders')}>ПЗ</button>}
+            {session.role !== 'technologist' && <button className={tab === 'inventory' ? 'selected' : 'secondary'} aria-pressed={tab === 'inventory'} onClick={() => {
               setTab('inventory')
               void run(loadInventory)
-            }} disabled={busy}>Склад</button>
-            {session.role === 'chief' && <button className={tab === 'cards' ? 'selected' : 'secondary'} aria-pressed={tab === 'cards'}
+            }} disabled={busy}>Склад</button>}
+            {(session.role === 'chief' || session.role === 'technologist') && <button className={tab === 'cards' ? 'selected' : 'secondary'} aria-pressed={tab === 'cards'}
               onClick={() => setTab('cards')} disabled={busy}>Техкарты</button>}
-            {session.role !== 'warehouse' && <button className={tab === 'quality' ? 'selected' : 'secondary'}
+            {(session.role === 'chief' || session.role === 'qa') && <button className={tab === 'quality' ? 'selected' : 'secondary'}
               aria-pressed={tab === 'quality'} disabled={busy} onClick={() => {
                 setTab('quality')
                 void run(async () => Promise.all([loadCatalog(), loadInventory()]))
               }}>Входной контроль</button>}
           </nav>
-          {tab !== 'drafts' && tab !== 'cards' && tab !== 'quality' && <button className="secondary" onClick={() => void run(
+          {tab !== 'drafts' && tab !== 'cards' && tab !== 'quality' && tab !== 'orders' && session.role !== 'technologist' && <button className="secondary" onClick={() => void run(
             tab === 'catalog' ? loadCatalog : tab === 'inventory' ? loadInventory : refresh,
           )} disabled={busy}>Обновить</button>}
         </div>
-        {tab === 'drafts' && <PersonalDraft csrf={session.csrfToken} busy={busy} submit={submit} />}
+        {tab === 'drafts' && session.role === 'chief' && <PersonalDraft csrf={session.csrfToken} busy={busy} submit={submit} run={run}
+          openOrders={() => setTab('orders')} />}
+        {tab === 'orders' && <ProductionOrders chief={session.role === 'chief'} busy={busy} read={request} run={run}
+          write={(path, body, idempotencyKey) => request(path, { method: 'POST', csrf: session.csrfToken, body, idempotencyKey })} />}
         {tab === 'cards' && <TechCards busy={busy} read={request} run={run} submit={submit} write={(path, body, idempotencyKey) =>
           request(path, { method: 'POST', body, csrf: session.csrfToken, idempotencyKey })} />}
         {tab === 'catalog' && <Card title="Номенклатура">
@@ -399,23 +393,53 @@ function App() {
   </>
 }
 
-function PersonalDraft({ csrf, busy, submit }: {
+function PersonalDraft({ csrf, busy, submit, run, openOrders }: {
   csrf: string
   busy: boolean
+  run: (action: () => Promise<unknown>, success?: string) => Promise<void>
+  openOrders: () => void
   submit: (action: (data: FormData, form: HTMLFormElement) => Promise<unknown>, success?: string) => (event: FormEvent<HTMLFormElement>) => void
 }) {
   const [draft, setDraft] = useState<Draft>()
   const [proposed, setProposed] = useState<CatalogItem[]>()
+  const [references, setReferences] = useState<References>()
+  const [personal, setPersonal] = useState<{ draftId: string; title: string; orderId: string | null }[]>([])
+  const [planning, setPlanning] = useState<Planning>()
+  const [validation, setValidation] = useState<string>()
+  const [dirty, setDirty] = useState(false)
+  const [force, setForce] = useState(false)
+  const submission = useRef<{ fingerprint: string; key: string; orderId: string }>(undefined)
+  const syncPersonal = async () => setPersonal(await request<typeof personal>(ordersPath + '/drafts'))
+  useEffect(() => { void run(async () => {
+    const [available] = await Promise.all([orderReferences(request), syncPersonal()])
+    setReferences(available)
+  }) }, [])
   const pending = useRef<{ fingerprint: string; key: string }>(undefined)
   const route = (id: string) => '/production-orders/drafts/' + encodeURIComponent(id)
   function useDraft(next: Draft) {
     setDraft(next)
     setProposed(next.spec.proposedItems)
+    setPlanning(next.spec.orderPlan)
+    setValidation(undefined)
+    setForce(false)
+    setDirty(false)
   }
   function editItem(item: CatalogItem) {
+    setDirty(true)
     setProposed(items => items?.map(current => current.itemId === item.itemId ? item : current))
   }
+  const completed = personal.find(entry => entry.draftId === draft?.draftId)?.orderId
   return <Card title="Личные черновики ПЗ">
+    <button className="secondary" disabled={busy} onClick={() => {
+      useDraft({ draftId: crypto.randomUUID(), revision: 0, spec: { title: '', description: '' } })
+      pending.current = undefined
+    }}>Новый черновик</button>
+    <ul className="records">{personal.map(entry => <li key={entry.draftId}>
+      <button className="secondary" disabled={busy} onClick={() => void run(async () => {
+        useDraft(await request<Draft>(route(entry.draftId)))
+        pending.current = undefined
+      })}>{entry.title || 'Без названия'}{entry.orderId ? ' · Направлен' : ''}</button>
+    </li>)}</ul>
     <form onSubmit={submit(async data => {
       const id = String(data.get('draftId')).trim().toLowerCase()
       useDraft(await request<Draft>(route(id)))
@@ -424,9 +448,9 @@ function PersonalDraft({ csrf, busy, submit }: {
       <label>UUID черновика<input name="draftId" required spellCheck={false} autoCapitalize="none" /></label>
       <button disabled={busy}>Открыть</button>
     </form>
-    {draft && <form key={draft.draftId + ':' + draft.revision} className="inline-form" onSubmit={submit(async data => {
+    {draft && <form key={draft.draftId + ':' + draft.revision} className="inline-form" onChange={() => setDirty(true)} onSubmit={submit(async data => {
       const spec = { ...draft.spec, title: String(data.get('title')), description: String(data.get('description')),
-        proposedItems: proposed?.map(item => ({ ...item, sku: item.sku.trim(), name: item.name.trim(), unit: item.unit.trim() })),
+        orderPlan: planning, proposedItems: proposed?.map(item => ({ ...item, sku: item.sku.trim(), name: item.name.trim(), unit: item.unit.trim() })),
       }
       const body = { baseRevision: draft.revision, spec }
       const fingerprint = JSON.stringify(body)
@@ -435,8 +459,9 @@ function PersonalDraft({ csrf, busy, submit }: {
         method: 'PUT', body, csrf, idempotencyKey: pending.current.key,
       }))
       pending.current = undefined
+      await syncPersonal()
     }, 'Черновик подтверждён сервером')}>
-      <p className="muted">Ревизия {draft.revision}</p>
+      <p className="muted">{dirty ? 'Есть несохранённые изменения' : draft.revision ? 'Подтверждённая ревизия ' + draft.revision : 'Новый черновик'}</p>
       <label>Название<input name="title" maxLength={160} defaultValue={draft.spec.title} /></label>
       <label>Описание<textarea name="description" maxLength={4000} defaultValue={draft.spec.description} /></label>
       {proposed?.map(item => <fieldset key={item.itemId} disabled={busy}>
@@ -447,14 +472,44 @@ function PersonalDraft({ csrf, busy, submit }: {
           {Object.entries(itemKinds).map(([kind, label]) => <option value={kind} key={kind}>{label}</option>)}
         </select></label>
         <label>Единица учёта<input required maxLength={32} value={item.unit} onChange={event => editItem({ ...item, unit: event.target.value })} /></label>
-        <button type="button" className="secondary" onClick={() => setProposed(proposed.filter(entry => entry.itemId !== item.itemId))}>Убрать позицию</button>
+        <button type="button" className="secondary" onClick={() => { setDirty(true); setProposed(proposed.filter(entry => entry.itemId !== item.itemId)) }}>Убрать позицию</button>
       </fieldset>)}
       {(proposed?.length ?? 0) < 16 && <button type="button" className="secondary" disabled={busy} onClick={() => {
         const itemId = crypto.randomUUID()
+        setDirty(true)
         setProposed([...(proposed ?? []), { itemId, sku: 'PZ-' + itemId, name: '', unit: '', kind: 'finished' }])
       }}>Добавить приватную позицию</button>}
-      <button disabled={busy}>Сохранить</button>
+      {references && <OrderPlanFields plan={planning ?? {}} update={plan => { setPlanning(plan); setDirty(true) }}
+        references={references} proposed={proposed} editableSource chief />}
+      <button disabled={busy}>Сохранить черновик</button>
     </form>}
+    {completed && <p>Направлен в ПЗ <button className="secondary" onClick={openOrders}>Открыть список ПЗ</button></p>}
+    {draft && draft.revision > 0 && !completed && <>
+      <button className="secondary" disabled={busy || dirty} onClick={() => void run(async () => {
+        const checked = await request<{ routeBlockers: string[] }>(ordersPath + '/validate', { method: 'POST', csrf,
+          body: { draftId: draft.draftId, draftRevision: draft.revision } })
+        setValidation(checked.routeBlockers.join('. ') || 'План прошёл проверку полноты.')
+      })}>Проверить полноту</button>
+      {validation && <p role="status">{validation}</p>}
+      <form className="inline-form" onSubmit={submit(async data => {
+        const mode = data.get('mode') || (force ? 'force_approve' : 'submit')
+        const body = { draftId: draft.draftId, draftRevision: draft.revision, action: mode, reason: data.get('reason') ?? undefined }
+        const fingerprint = JSON.stringify(body)
+        if (submission.current?.fingerprint !== fingerprint) submission.current = { fingerprint, key: crypto.randomUUID(), orderId: crypto.randomUUID() }
+        const { key, orderId } = submission.current
+        await request(ordersPath, { method: 'POST', body: { ...body, orderId }, csrf, idempotencyKey: key })
+        await syncPersonal()
+        openOrders()
+      }, 'ПЗ подтверждено сервером')}>
+        {!force && <button name="mode" value="submit" disabled={busy || dirty}>Направить технологу</button>}
+        {!force && <button type="button" className="secondary" disabled={busy || dirty} onClick={() => setForce(true)}>Форсировать</button>}
+        {force && <>
+          <label>Причина форсирования<textarea required name="reason" maxLength={500} /></label>
+          <button name="mode" value="force_approve" disabled={busy || dirty}>Подтвердить форсирование</button>
+          <button type="button" className="secondary" onClick={() => setForce(false)}>Закрыть</button>
+        </>}
+      </form>
+    </>}
   </Card>
 }
 

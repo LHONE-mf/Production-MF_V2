@@ -62,3 +62,7 @@ button.danger { background: #fdf3f2; color: #972921; border-color: #efcac7; }
 .quality-table th, .quality-table td { padding: .65rem; border-bottom: 1px solid #d5dde5; }
 .quality-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); gap: .65rem 1rem; align-items: end; }
 .quality-fields fieldset { min-width: 0; }
+
+.plan-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .65rem; margin-block: .7rem; }
+.plan-row button { align-self: end; }
+.button-row { display: flex; flex-wrap: wrap; gap: .6rem; }
