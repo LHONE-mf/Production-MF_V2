@@ -1203,11 +1203,30 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       requirements: { ...requirements, materials: [{ itemId: massItem, quantityPerBatch: '0.001' }] }, route: { mixing: true, batches } } })
     const plannedBody = { draftId: planned.draftId, draftRevision: 1, orderId: planned.orderId, action: 'force_approve', reason: 'Учебные замесы' }
     assert.deepEqual(expect(await request('POST', root, plannedBody, header(session), remote), 201).versions[0].snapshot.plan.route.batches, batches)
-    const staleStock = await save({ ...spec, proposedItems: [], orderPlan: { ...orderPlan,
-      route: { mixing: false, selections: [{ positionId: randomUUID(), quantity: '1', unit: 'шт' }] } } })
-    const blocked = expect(await request('POST', root, { ...plannedBody, draftId: staleStock.draftId, orderId: staleStock.orderId },
-      header(session), remote), 409)
-    assert.equal(blocked.routeBlockers.length, 1)
+    // Incoming stock can be eligible and available without any production provenance.
+    const positions: { positionId: string; unit: string; availableQuantity: string; qualityState: string }[] =
+      expect(await request('GET', '/inventory', undefined, session, remote), 200)
+    const available = positions.find(row => row.qualityState === 'eligible' && Number(row.availableQuantity) >= 1)
+    assert.ok(available)
+    const unconfirmed = await save({ ...spec, proposedItems: [], orderPlan: { ...orderPlan,
+      route: { mixing: false, selections: [{ positionId: available.positionId, quantity: '1', unit: available.unit }] } } })
+    const unconfirmedOrder = expect(await request('POST', root, {
+      draftId: unconfirmed.draftId, draftRevision: 1, orderId: unconfirmed.orderId,
+    }, header(session), remote), 201)
+    const unconfirmedPath = root + '/' + unconfirmedOrder.orderId
+    expect(await request('GET', unconfirmedPath, undefined, foreign, remote), 404)
+    const attempts = await Promise.all([
+      request('POST', unconfirmedPath + '/decision', {
+        baseVersionId: unconfirmedOrder.currentVersionId, action: 'approve',
+      }, header(tech), remote),
+      request('POST', unconfirmedPath + '/decision', {
+        baseVersionId: unconfirmedOrder.currentVersionId, action: 'force_approve', reason: 'Проверка остатка',
+      }, header(session), remote),
+    ])
+    for (const attempt of attempts) {
+      assert.equal(expect(attempt, 409, 'invalid_request').routeBlockers.length, 1)
+    }
+    assert.deepEqual(expect(await request('GET', unconfirmedPath, undefined, session, remote), 200), unconfirmedOrder)
     assert.deepEqual((await owner.query(accounting)).rows, stockBefore.rows)
     assert.equal((await owner.query("SELECT to_regclass('operations') AS ops")).rows[0].ops, null)
 
