@@ -363,7 +363,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
         [actor.org_id, order.cardVersionId, id, order.approvedVersionId])
         if (!continuation.rowCount) return withdrawn()
       }
-      await confirmRoute(tx, actor, { id, versionId: order.approvedVersionId, cardVersionId: order.cardVersionId,
+      await confirmRoute(tx, actor, { id, versionId: order.approvedVersionId,
         stages: order.snapshot.plan.requirements?.operations?.map(operation => operation.stage) ?? [] }, input.operations, fail)
       return { status: 200, body: await detail(tx, actor.org_id, id) }
     })

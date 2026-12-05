@@ -1333,7 +1333,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     }
     const cardId = randomUUID()
     const card = expect(await request('POST', root + '/tech-cards',
-      { cardId, code: 'SYNTHETIC-RAW-ROUTE', reason: 'Учебная карта', requirements }, header(tech), remote), 201)
+      { cardId, code: 'SYNTHETIC-ROUTE-CHAIN', reason: 'Учебная карта', requirements }, header(tech), remote), 201)
     const decideCard = (action: 'publish' | 'withdraw', severity?: 'noncritical' | 'critical', version = card.versionId) =>
       request('POST', root + '/tech-cards/' + cardId + '/versions/' + version + '/decision',
         { action, reason: 'Учебное решение', severity }, header(tech), remote)
@@ -1389,8 +1389,6 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     expect(await apply({ ...proposed, operations: [first, { ...next, operationId: first.operationId }] }), 400)
     expect(await apply({ ...proposed, operations: [{ ...first, predecessorIds: [next.operationId] }, next] }), 400)
     expect(await apply({ ...proposed, operations: [first, { ...next, predecessorIds: [randomUUID()] }] }), 400)
-    const missingEdge = expect(await apply({ ...proposed, operations: [first, { ...next, predecessorIds: [] }] }), 400, 'invalid_request')
-    assert.match(missingEdge.message, /Учебный замес → Контроль результата/)
     expect(await apply({ ...proposed, selectedInputs: [{ positionId: randomUUID(), quantity: '1' }] }), 400)
     assert.deepEqual(await routeEffects(), before)
     assert.equal((await db.query("SELECT 1 FROM command_idempotency WHERE operation='production_order_confirm_route'")).rowCount, 0)
@@ -1511,9 +1509,10 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.deepEqual(await routeEffects(), { ...after, routes: '2', stages: '4', dependencies: '2', audit: '2' })
 
     const parallelCardId = randomUUID()
-    const parallelStages = ['Учебная ветвь А', 'Учебная ветвь Б', 'Общий учебный контроль']
+    // A card code and stage labels must not impose implicit edges between parallel stages.
+    const parallelStages = [...stages, 'Общий учебный контроль']
     const parallelCard = expect(await request('POST', root + '/tech-cards', {
-      cardId: parallelCardId, code: 'SYNTHETIC-PARALLEL-ROUTE', reason: 'Учебные параллельные ветви',
+      cardId: parallelCardId, code: 'SYNTHETIC-RAW-ROUTE', reason: 'Учебные параллельные ветви',
       requirements: { ...requirements, operations: parallelStages.map(stage => ({ ...requirements.operations[0], stage })) },
     }, header(tech), remote), 201)
     expect(await request('POST', root + '/tech-cards/' + parallelCardId + '/versions/' + parallelCard.versionId + '/decision',
