@@ -12,6 +12,7 @@ const decimal = { type: 'string', maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\\
 const resultKind = { enum: ['intermediate', 'finished'] }
 const priority = { enum: ['low', 'normal', 'high'] }
 const bool = { type: 'boolean' }
+const stageDependency = object({ predecessor: text(80), successor: text(80) })
 const stage = object({ stage: text(80), critical: bool, requirements: text(2500) })
 const material = object({ itemId: uuid, quantityPerBatch: quantity })
 const criterion = object({ field: text(100), unit: text(32), comparison: { enum: ['min', 'max', 'equal'] }, value: decimal, method: text(250) })
@@ -31,7 +32,7 @@ export const orderPlanSchema = object({
   result: object({ kind: resultKind, itemId: uuid, quantity, unit: text(32), format: text(80) }, []),
   priority, dueDate: { type: 'string', format: 'date' },
   requirements: object({
-    construction: text(1000), operations: list(stage, 20), materials: list(material, 30), targets: list(target, 32),
+    construction: text(1000), operations: list(stage, 20), stageDependencies: list(stageDependency, 190), materials: list(material, 30), targets: list(target, 32),
     criteria: list(criterion, 32),
   }, []),
   route: object({ mixing: bool, batches: list(batch, 32), needs: list(need, 32), selections: list(selection, 32) }, []),
@@ -48,7 +49,7 @@ export const draftPlanSchema = object({
     object({ type: { const: 'copy' }, orderId: uuid }, ['type']),
   ] },
   requirements: object({
-    construction: text(1000), operations: optionalRows(stage, 20), materials: optionalRows(material, 30),
+    construction: text(1000), operations: optionalRows(stage, 20), stageDependencies: optionalRows(stageDependency, 190), materials: optionalRows(material, 30),
     targets: optionalRows(target, 32), criteria: optionalRows(criterion, 32),
   }, []),
   route: object({ mixing: bool, batches: optionalRows(batch, 32), needs: optionalRows(need, 32),
@@ -59,6 +60,7 @@ export function incompletePlanRows(plan: OrderPlan) {
   const { requirements, route } = plan
   const rows = [
     { label: 'Стадии маршрута', entries: requirements?.operations, fields: stage.required },
+    { label: 'Зависимости стадий', entries: requirements?.stageDependencies, fields: stageDependency.required },
     { label: 'Рецептура', entries: requirements?.materials, fields: material.required },
     { label: 'Целевые параметры', entries: requirements?.targets, fields: target.required },
     { label: 'Критерии качества', entries: requirements?.criteria, fields: criterion.required },
@@ -80,8 +82,31 @@ type Target = { field: string; unit: string; value: string }
 type Stage = { stage: string; critical: boolean; requirements: string }
 type Material = { itemId: string; quantityPerBatch: string }
 type Need = { itemId: string; quantity: string; unit: string }
+export type StageDependency = { predecessor: string; successor: string }
+
+export function stageGraphIssue(stages: string[], dependencies: StageDependency[]): string | undefined {
+  const next = new Map(stages.map(stage => [stage, new Set<string>()]))
+  const incoming = new Map(stages.map(stage => [stage, 0]))
+  for (const { predecessor, successor } of dependencies) {
+    const successors = next.get(predecessor)
+    if (!successors || !next.has(successor)) return 'Зависимость ссылается на неизвестную стадию'
+    if (successors.has(successor)) return 'Зависимость стадий указана несколько раз'
+    successors.add(successor)
+    incoming.set(successor, incoming.get(successor)! + 1)
+  }
+  const ready = stages.filter(stage => incoming.get(stage) === 0)
+  for (let index = 0; index < ready.length; index++) {
+    for (const stage of next.get(ready[index])!) {
+      const remaining = incoming.get(stage)! - 1
+      incoming.set(stage, remaining)
+      if (remaining === 0) ready.push(stage)
+    }
+  }
+  if (ready.length !== stages.length) return 'Зависимости стадий образуют цикл'
+}
+
 type Requirements = {
-  construction?: string; operations?: Stage[]; materials?: Material[]; targets?: Target[];
+  construction?: string; operations?: Stage[]; stageDependencies?: StageDependency[]; materials?: Material[]; targets?: Target[];
   criteria?: (Target & { comparison: 'min' | 'max' | 'equal'; method: string })[];
 }
 type Route = {

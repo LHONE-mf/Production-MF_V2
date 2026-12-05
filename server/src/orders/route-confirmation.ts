@@ -1,5 +1,7 @@
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, uuidPattern } from '../db.js'
+import { stageGraphIssue } from '../documents/order-planning.js'
+import type { StageDependency } from '../documents/order-planning.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 
 type RouteOperation = { operationId: string; workshopId: string; stage: string; predecessorIds: string[] }
@@ -43,31 +45,36 @@ export async function confirmedRoute(tx: PoolClient, org: string, order: string,
 }
 
 export async function confirmRoute(tx: PoolClient, actor: AuthorizedActor,
-  order: { id: string; versionId: string; stages: string[] },
+  order: { id: string; versionId: string; stages: string[]; stageDependencies?: StageDependency[] },
   proposed: RouteOperation[], fail: RouteAccess['fail'],
 ) {
   const { org_id: org, employee_id: author } = actor
-  const { id, versionId, stages } = order
+  const { id, versionId, stages, stageDependencies } = order
+  if (stageDependencies === undefined) {
+    return fail(409, 'version_stale', 'Утвердите новую версию ПЗ с явными зависимостями стадий')
+  }
+  const snapshotIssue = stageGraphIssue(stages, stageDependencies)
+  if (snapshotIssue) return fail(409, 'version_stale', snapshotIssue)
   const operations = proposed.map(operation => ({
     stage: operation.stage,
     operationId: operation.operationId.toLowerCase(),
     workshopId: operation.workshopId.toLowerCase(),
     predecessorIds: operation.predecessorIds.map(predecessor => predecessor.toLowerCase()).sort(),
   })).sort((a, b) => a.operationId.localeCompare(b.operationId))
-  const rank = new Map(stages.map((stage, index) => [stage, index]))
-  const byId = new Map(operations.map(operation => [operation.operationId, rank.get(operation.stage)]))
-  const usedStages = new Set(operations.map(operation => operation.stage))
-  if (byId.size !== operations.length || usedStages.size !== stages.length || !stages.every(stage => usedStages.has(stage)) ||
-      usedStages.size !== operations.length) {
+  const byId = new Map(operations.map(operation => [operation.operationId, operation.stage]))
+  const byStage = new Map(operations.map(operation => [operation.stage, operation]))
+  if (byId.size !== operations.length || byStage.size !== operations.length || operations.length !== stages.length ||
+      !stages.every(stage => byStage.has(stage))) {
     return fail(400, 'invalid_request', 'Маршрут должен содержать каждую утверждённую стадию ровно один раз')
   }
-  // The approved stage sequence is a topological order, so only forward edges are valid.
-  for (const operation of operations) {
-    const predecessors = operation.predecessorIds
-    const index = rank.get(operation.stage)!
-    if (new Set(predecessors).size !== predecessors.length ||
-        predecessors.some(predecessor => (byId.get(predecessor) ?? Infinity) >= index)) {
-      return fail(400, 'invalid_request', 'Зависимости должны связывать стадии этого маршрута в утверждённом порядке')
+  const submitted = operations.flatMap(operation => operation.predecessorIds.map(predecessor => ({
+    predecessor: byId.get(predecessor) ?? '', successor: operation.stage,
+  })))
+  const issue = stageGraphIssue(stages, submitted)
+  if (issue) return fail(400, 'invalid_request', issue)
+  for (const { predecessor, successor } of stageDependencies) {
+    if (!byStage.get(successor)!.predecessorIds.includes(byStage.get(predecessor)!.operationId)) {
+      return fail(400, 'invalid_request', 'В маршруте отсутствует обязательная зависимость стадий', { predecessor, successor })
     }
   }
   const current = await confirmedRoute(tx, org, id, versionId)

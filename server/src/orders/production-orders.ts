@@ -5,7 +5,7 @@ import { normalizeItem, proposedItemsSchema, publishOrderItems } from '../catalo
 import type { CatalogItem } from '../catalog.js'
 import { audit, canonicalJson, uuidPattern } from '../db.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
-import { incompletePlanRows, orderPlanSchema } from '../documents/order-planning.js'
+import { incompletePlanRows, orderPlanSchema, stageGraphIssue } from '../documents/order-planning.js'
 import type { OrderPlan } from '../documents/order-planning.js'
 import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
 import { confirmRoute, confirmedRoute, routeConfirmationSchema } from './route-confirmation.js'
@@ -96,6 +96,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       targets: requirements.targets ?? plan.requirements?.targets,
       criteria: requirements.criteria ?? plan.requirements?.criteria,
       operations: requirements.operations,
+      stageDependencies: requirements.stageDependencies,
       materials: requirements.materials,
     }
   }
@@ -130,6 +131,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       const copiedRoute = saved.route
       plan.requirements = {
         construction: copiedRequirements?.construction, operations: copiedRequirements?.operations,
+        stageDependencies: copiedRequirements?.stageDependencies,
         materials: copiedRequirements?.materials, targets: copiedRequirements?.targets, criteria: copiedRequirements?.criteria,
       }
       plan.result = { kind: saved.result?.kind, itemId: saved.result?.itemId, format: saved.result?.format, ...plan.result }
@@ -158,6 +160,10 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     if (route?.batches?.some(batch => !massUnits.has(batch.unit))) return invalid('Для замесов укажите единицу массы')
     const stages = requirements!.operations!.map(operation => operation.stage.trim().toLowerCase())
     if (new Set(stages).size !== stages.length) return invalid('Стадии маршрута должны иметь разные названия')
+    if (requirements?.stageDependencies !== undefined) {
+      const issue = stageGraphIssue(requirements.operations?.map(operation => operation.stage) ?? [], requirements.stageDependencies)
+      if (issue) return invalid(issue, ['Зависимости стадий'])
+    }
     const materials = requirements?.materials?.map(material => material.itemId.toLowerCase()) ?? []
     if (new Set(materials).size !== materials.length) return invalid('Материал рецептуры указан несколько раз')
     if (route?.mixing && !materials.length) return invalid('Укажите плановую рецептуру замесов', ['Рецептура'])
@@ -219,6 +225,9 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   async function approve(tx: PoolClient, actor: AuthorizedActor, order: CurrentOrder, blockers: string[]) {
     if (order.cardVersionId && !await publishedCard(tx, actor.org_id, undefined, order.cardVersionId)) return withdrawn()
     if (blockers.length) return fail(409, 'invalid_request', blockers.join('. '), { routeBlockers: blockers })
+    if (order.snapshot.plan.requirements?.stageDependencies === undefined) {
+      return fail(409, 'invalid_request', 'Для утверждения укажите зависимости стадий или подтвердите их отсутствие')
+    }
     const published = new Map(order.approvedSnapshot?.proposedItems.map(item => [item.itemId, canonicalJson(item)]))
     const projectItems = order.snapshot.proposedItems.filter(item => published.get(item.itemId) !== canonicalJson(item))
     await publishOrderItems(tx, actor.org_id, actor.employee_id, projectItems, fail)
@@ -313,6 +322,14 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       const card = replacement?.versionId ?? basis.tech_card_version_id
       const snapshot: Snapshot = { title: input.title.trim(), description: input.description, plan: { ...input.plan }, proposedItems: proposed }
       if (replacement) applyCard(snapshot.plan, replacement)
+      else if (card) {
+        const stageDependencies = basis.snapshot.plan.requirements?.stageDependencies
+        const submitted = snapshot.plan.requirements?.stageDependencies
+        if (submitted !== undefined && canonicalJson(submitted) !== canonicalJson(stageDependencies ?? null)) {
+          return invalid('Измените зависимости в версии техкарты и выберите её для ПЗ', ['Зависимости стадий'])
+        }
+        snapshot.plan.requirements = { ...snapshot.plan.requirements, stageDependencies }
+      }
       snapshot.plan.priority ??= 'normal'
       await validatePlan(tx, actor.org_id, snapshot)
       const proposal = base !== order.currentVersionId
@@ -364,7 +381,8 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
         if (!continuation.rowCount) return withdrawn()
       }
       await confirmRoute(tx, actor, { id, versionId: order.approvedVersionId,
-        stages: order.snapshot.plan.requirements?.operations?.map(operation => operation.stage) ?? [] }, input.operations, fail)
+        stages: order.snapshot.plan.requirements?.operations?.map(operation => operation.stage) ?? [],
+        stageDependencies: order.snapshot.plan.requirements?.stageDependencies }, input.operations, fail)
       return { status: 200, body: await detail(tx, actor.org_id, id) }
     })
     return reply.code(outcome.status).send(outcome.body)

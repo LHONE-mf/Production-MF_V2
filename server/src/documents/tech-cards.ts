@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
 import { canonicalJson, uuidPattern } from '../db.js'
 import type { RouteAccess } from '../identity/route-access.js'
-import { orderPlanSchema } from './order-planning.js'
+import { orderPlanSchema, stageGraphIssue } from './order-planning.js'
 import type { OrderPlan } from './order-planning.js'
 
 const readRoles = ['chief', 'technologist']
@@ -14,11 +14,11 @@ const text = (maxLength: number) => ({
 })
 const object = (properties: object, required = Object.keys(properties)) =>
   ({ type: 'object', properties, required, additionalProperties: false })
-const { construction, targets, criteria } = orderPlanSchema.properties.requirements.properties
+const { construction, targets, criteria, stageDependencies } = orderPlanSchema.properties.requirements.properties
 const versionFields = {
   reason: text(500),
   requirements: object({
-    construction, targets, criteria,
+    construction, targets, criteria, stageDependencies,
     applicability: object({
       product: text(160), format: text(80), resultKind: { enum: ['intermediate', 'finished'] }, itemId: uuid,
     }, ['product', 'format', 'resultKind']),
@@ -95,6 +95,10 @@ export function registerTechCards(api: FastifyInstance, { withAccess, command, f
     if (new Set(materials).size !== materials.length) fail(400, 'invalid_request', 'Материал рецептуры указан несколько раз')
     const operations = requirements.operations?.map(operation => operation.stage.trim().toLowerCase()) ?? []
     if (new Set(operations).size !== operations.length) fail(400, 'invalid_request', 'Названия операций должны различаться')
+    if (requirements.stageDependencies !== undefined) {
+      const issue = stageGraphIssue(requirements.operations?.map(operation => operation.stage) ?? [], requirements.stageDependencies)
+      if (issue) fail(400, 'invalid_request', issue)
+    }
     const returned = await tx.query(
       "SELECT 1 FROM items WHERE org_id=$1 AND id=ANY($2::uuid[]) AND kind IN ('raw','material','intermediate')", [org, materials],
     )
@@ -200,6 +204,9 @@ export function registerTechCards(api: FastifyInstance, { withAccess, command, f
             if (found.proposal || !found.head || found.decisions.length) return conflict('Утвердите актуальный черновик')
             if (!found.requirements.applicability || !found.requirements.operations?.length) {
               return fail(400, 'invalid_request', 'Заполните применимость и требования к операциям')
+            }
+            if (found.requirements.stageDependencies === undefined) {
+              return fail(400, 'invalid_request', 'Укажите зависимости стадий или подтвердите их отсутствие')
             }
             await validateItems(tx, access.org_id, found.requirements)
           } else if (!found.decisions.includes('published') || found.decisions.includes('withdrawn')) {

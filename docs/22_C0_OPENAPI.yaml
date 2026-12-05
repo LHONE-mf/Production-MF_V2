@@ -3518,10 +3518,11 @@ paths:
       - production-orders
       description: >-
         Начальник подтверждает маршрут из сырья для текущей утверждённой версии ПЗ.
-        Сервер сверяет полный состав утверждённых стадий, порядок зависимостей,
+        Сервер сверяет полный состав утверждённых стадий, ацикличность графа,
         участки организации и ограничения закреплённой техкарты.
-        Проверка полноты технологических зависимостей требует их явного
-        сохранения в утверждённой версии требований.
+        Граф должен содержать каждое обязательное ребро утверждённого снимка.
+        Если в версии отсутствует явный список обязательных зависимостей,
+        сервер требует новую утверждённую версию ПЗ.
         Подтверждение сохраняет план и возвращает его в routeConfirmation.
         Повтор с тем же ключом возвращает историческую квитанцию исходной команды.
       responses:
@@ -4658,6 +4659,7 @@ components:
           additionalProperties: false
           properties:
             construction: { type: string, minLength: 1, maxLength: 1000 }
+            stageDependencies: { $ref: '#/components/schemas/StageDependencies' }
             operations:
               type: array
               maxItems: 20
@@ -4759,6 +4761,15 @@ components:
           additionalProperties: false
           properties:
             construction: { $ref: '#/components/schemas/OrderPlan/properties/requirements/properties/construction' }
+            stageDependencies:
+              type: array
+              maxItems: 190
+              items:
+                type: object
+                additionalProperties: false
+                properties:
+                  predecessor: { type: string, minLength: 1, maxLength: 80 }
+                  successor: { type: string, minLength: 1, maxLength: 80 }
             operations: { type: array, maxItems: 20, items: { type: object } }
             materials: { type: array, maxItems: 30, items: { type: object } }
             targets: { type: array, maxItems: 32, items: { type: object } }
@@ -4771,6 +4782,21 @@ components:
             batches: { type: array, maxItems: 32, items: { type: object } }
             needs: { type: array, maxItems: 32, items: { type: object } }
             selections: { type: array, maxItems: 32, items: { type: object } }
+    StageDependencies:
+      type: array
+      maxItems: 190
+      description: >-
+        Явные обязательные зависимости между названиями стадий той же версии.
+        Пустой список означает, что обязательных зависимостей нет.
+        Отсутствие списка означает, что зависимости неизвестны.
+        Для нового утверждения техкарты или ПЗ список обязателен.
+      items:
+        type: object
+        additionalProperties: false
+        required: [predecessor, successor]
+        properties:
+          predecessor: { type: string, minLength: 1, maxLength: 80 }
+          successor: { type: string, minLength: 1, maxLength: 80 }
     TechCardRequirements:
       type: object
       additionalProperties: false
@@ -4793,6 +4819,7 @@ components:
             format: { type: string, minLength: 1, maxLength: 80 }
             resultKind: { enum: [intermediate, finished] }
             itemId: { type: string, format: uuid }
+        stageDependencies: { $ref: '#/components/schemas/StageDependencies' }
         operations:
           type: array
           maxItems: 20
