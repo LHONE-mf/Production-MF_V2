@@ -3,11 +3,12 @@ import { createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } from '
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
+import type { PoolClient } from 'pg'
 import { buildApp } from './app.js'
 import { signedDraftFields, signedEventFields } from './sync/sync-event.js'
 import type { DraftEvent, Event } from './sync/sync-event.js'
 import { manifestHash } from './sync/private-backups.js'
-import { bootstrap, canonicalJson, connect, hashPassword, hashSecret, migrate, required, roles } from './db.js'
+import { bootstrap, canonicalJson, connect, hashPassword, hashSecret, lockOrganization, migrate, required, roles, transaction } from './db.js'
 
 const browserOrigin = 'https://mf-test.example'
 const path = (segment: string) => '/api/v1' + segment
@@ -1337,11 +1338,11 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       request('POST', root + '/tech-cards/' + cardId + '/versions/' + version + '/decision',
         { action, reason: 'Учебное решение', severity }, header(tech), remote)
     expect(await decideCard('publish'), 204)
-    const submit = async (versionId = card.versionId) => {
+    const submit = async (versionId = card.versionId, sourceCardId = cardId) => {
       const draftId = randomUUID()
       const { revision } = expect(await request('PUT', root + '/drafts/' + draftId, { baseRevision: 0, spec: {
         title: 'Учебный маршрут из сырья', description: '', orderPlan: {
-          source: { type: 'card', cardId, versionId }, result: { quantity: '1', unit: 'шт' },
+          source: { type: 'card', cardId: sourceCardId, versionId }, result: { quantity: '1', unit: 'шт' },
           route: { mixing: true, batches: [{ count: 1, mass: '1', unit: 'g' }] },
         },
       } }, header(session), remote), 200)
@@ -1388,6 +1389,8 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     expect(await apply({ ...proposed, operations: [first, { ...next, operationId: first.operationId }] }), 400)
     expect(await apply({ ...proposed, operations: [{ ...first, predecessorIds: [next.operationId] }, next] }), 400)
     expect(await apply({ ...proposed, operations: [first, { ...next, predecessorIds: [randomUUID()] }] }), 400)
+    const missingEdge = expect(await apply({ ...proposed, operations: [first, { ...next, predecessorIds: [] }] }), 400, 'invalid_request')
+    assert.match(missingEdge.message, /Учебный замес → Контроль результата/)
     expect(await apply({ ...proposed, selectedInputs: [{ positionId: randomUUID(), quantity: '1' }] }), 400)
     assert.deepEqual(await routeEffects(), before)
     assert.equal((await db.query("SELECT 1 FROM command_idempotency WHERE operation='production_order_confirm_route'")).rowCount, 0)
@@ -1449,10 +1452,79 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     }, header(tech), remote), 200)
     expect(await decideCard('publish', undefined, criticalCard.versionId), 204)
     const critical = expect(await decide(await submit(criticalCard.versionId), 'approve'), 200)
-    expect(await decideCard('withdraw', 'critical', criticalCard.versionId), 204)
+    const staleRace = expect(await decide(await submit(criticalCard.versionId), 'approve'), 200)
+    const repeatableUrl = new URL(required('C11_TEST_APP_URL'))
+    repeatableUrl.searchParams.set('options', '-c search_path=public,pg_catalog -c default_transaction_isolation=repeatable\\ read')
+    const repeatable = connect(repeatableUrl.toString())
+    t.after(() => repeatable.end())
+    assert.equal((await repeatable.query('SHOW default_transaction_isolation')).rows[0].default_transaction_isolation, 'repeatable read')
+    assert.equal((await repeatable.query('SELECT current_user')).rows[0].current_user, role)
+    const raceApp = await buildApp({ ...appOptions, db: repeatable, environment: 'test' })
+    t.after(() => raceApp.close())
+    const afterLockWait = async (target: { orderId: string; currentVersionId: string }, change: (writer: PoolClient) => Promise<unknown>) => {
+      const key = randomUUID()
+      let response: Promise<LightMyRequestResponse> | undefined
+      await transaction(owner, async writer => {
+        await lockOrganization(writer, organizationId)
+        const { pid } = (await writer.query('SELECT pg_backend_pid() AS pid')).rows[0]
+        response = Promise.resolve(raceApp.inject({
+          method: 'PUT', url: path(root + '/' + target.orderId + '/route'), payload: routeFor(target.currentVersionId),
+          headers: header(session, key), remoteAddress: remote,
+        }))
+        const deadline = AbortSignal.timeout(10_000)
+        for (;;) {
+          deadline.throwIfAborted()
+          const waiting = await owner.query(`
+            SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND usename=$1
+            AND wait_event_type='Lock' AND wait_event='advisory' AND $2=ANY(pg_blocking_pids(pid))`, [role, pid])
+          if (waiting.rowCount) break
+        }
+        await change(writer)
+      })
+      assert.ok(response)
+      const failure = expect(await response, 409, 'version_stale')
+      assert.equal((await db.query('SELECT 1 FROM command_idempotency WHERE request_id=$1', [key])).rowCount, 0)
+      return failure
+    }
+    const beforeWaits = await routeEffects()
+    const newVersionId = randomUUID()
+    const sawRevision = await afterLockWait(staleRace, async writer => {
+      await writer.query(`
+        INSERT INTO production_order_versions (org_id,order_id,id,version,base_version_id,proposal,tech_card_version_id,author_id,reason,snapshot)
+        SELECT org_id,order_id,$2,version+1,id,false,tech_card_version_id,author_id,'Учебная правка под замком',snapshot
+        FROM production_order_versions WHERE id=$1`, [staleRace.currentVersionId, newVersionId])
+      await writer.query("UPDATE production_orders SET status='submitted',current_version_id=$2 WHERE id=$1", [staleRace.orderId, newVersionId])
+    })
+    assert.equal(sawRevision.currentVersionId, newVersionId)
+    const sawWithdrawal = await afterLockWait(critical, writer => writer.query(`
+      INSERT INTO tech_card_version_decisions (org_id,version_id,status,severity,reason,author_id)
+      SELECT org_id,id,'withdrawn','critical','Учебный отзыв под замком',author_id FROM tech_card_versions WHERE id=$1`,
+    [criticalCard.versionId]))
+    assert.match(sawWithdrawal.message, /отозвана/)
+    const historical = await raceApp.inject({
+      method: 'PUT', url: path(routePath), payload: proposed, headers, remoteAddress: remote,
+    })
+    assert.deepEqual(expect(historical, 200), confirmed)
+    assert.deepEqual(await routeEffects(), beforeWaits)
     expect(await decide(critical, 'continue_after_withdrawal'), 200)
     expect(await apply(routeFor(critical.currentVersionId), header(session), root + '/' + critical.orderId + '/route'), 409, 'version_stale')
     assert.deepEqual(await routeEffects(), { ...after, routes: '2', stages: '4', dependencies: '2', audit: '2' })
+
+    const parallelCardId = randomUUID()
+    const parallelStages = ['Учебная ветвь А', 'Учебная ветвь Б', 'Общий учебный контроль']
+    const parallelCard = expect(await request('POST', root + '/tech-cards', {
+      cardId: parallelCardId, code: 'SYNTHETIC-PARALLEL-ROUTE', reason: 'Учебные параллельные ветви',
+      requirements: { ...requirements, operations: parallelStages.map(stage => ({ ...requirements.operations[0], stage })) },
+    }, header(tech), remote), 201)
+    expect(await request('POST', root + '/tech-cards/' + parallelCardId + '/versions/' + parallelCard.versionId + '/decision',
+      { action: 'publish', reason: 'Учебное решение' }, header(tech), remote), 204)
+    const parallel = expect(await decide(await submit(parallelCard.versionId, parallelCardId), 'approve'), 200)
+    const [a, b, control] = parallelStages.map(stage => ({ operationId: randomUUID(), stage, workshopId, predecessorIds: [] as string[] }))
+    control.predecessorIds = [a.operationId, b.operationId].sort()
+    const operations = [a, b, control]
+    const parallelResult = expect(await apply({ baseVersionId: parallel.currentVersionId, selectedInputs: [], operations },
+      header(session), root + '/' + parallel.orderId + '/route'), 200)
+    assert.deepEqual(parallelResult.routeConfirmation.operations, operations.sort((left, right) => left.operationId.localeCompare(right.operationId)))
   })
 
 })

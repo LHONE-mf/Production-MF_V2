@@ -42,7 +42,8 @@ export async function confirmedRoute(tx: PoolClient, org: string, order: string,
     FROM route_confirmations r WHERE (r.org_id,r.order_id,r.version_id)=($1,$2,$3)`, [org, order, version])).rows[0]
 }
 
-export async function confirmRoute(tx: PoolClient, actor: AuthorizedActor, order: { id: string; versionId: string; stages: string[] },
+export async function confirmRoute(tx: PoolClient, actor: AuthorizedActor,
+  order: { id: string; versionId: string; cardVersionId: string | null; stages: string[] },
   proposed: RouteOperation[], fail: RouteAccess['fail'],
 ) {
   const { org_id: org, employee_id: author } = actor
@@ -67,6 +68,19 @@ export async function confirmRoute(tx: PoolClient, actor: AuthorizedActor, order
     if (new Set(predecessors).size !== predecessors.length ||
         predecessors.some(predecessor => (byId.get(predecessor) ?? Infinity) >= index)) {
       return fail(400, 'invalid_request', 'Зависимости должны связывать стадии этого маршрута в утверждённом порядке')
+    }
+  }
+  // Phase I defines this edge only for its synthetic card. Other approved snapshots contain stage names, not required edges.
+  if (order.cardVersionId) {
+    const synthetic = await tx.query(`
+      SELECT 1 FROM tech_card_versions v JOIN tech_cards c ON (c.org_id,c.id)=(v.org_id,v.card_id)
+      WHERE (v.org_id,v.id,lower(c.code))=($1,$2,'synthetic-raw-route')`, [org, order.cardVersionId])
+    if (synthetic.rowCount) {
+      const mix = operations.find(operation => operation.stage === 'Учебный замес')
+      const control = operations.find(operation => operation.stage === 'Контроль результата')
+      if (!mix || !control?.predecessorIds.includes(mix.operationId)) {
+        return fail(400, 'invalid_request', 'Учебный маршрут требует зависимости «Учебный замес → Контроль результата»')
+      }
     }
   }
   const current = await confirmedRoute(tx, org, id, versionId)

@@ -42,11 +42,15 @@ export function connect(connectionString: string) {
 }
 
 export async function transaction<T>(
-  pool: Pool, run: (tx: PoolClient) => Promise<T>, readonly = false,
+  pool: Pool, run: (tx: PoolClient) => Promise<T>, mode: 'default' | 'read-only' | 'read-committed' = 'default',
 ) {
   const tx = await pool.connect()
   try {
-    await tx.query(readonly ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN')
+    await tx.query({
+      default: 'BEGIN',
+      'read-only': 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY',
+      'read-committed': 'BEGIN ISOLATION LEVEL READ COMMITTED',
+    }[mode])
     const result = await run(tx)
     await tx.query('COMMIT')
     return result

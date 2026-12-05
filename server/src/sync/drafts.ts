@@ -410,7 +410,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
           [permit.organizationId, permit.deviceId])
         if (!current.rowCount) return notApproved()
         return receipt(tx, permit.organizationId, permit.authorId, request.params.eventId, permit.deviceId, kinds)
-      }, true)
+      }, 'read-only')
     }
     return withAccess(request, 'read', 'active', (tx, access) => {
       if (access.role !== 'chief' && access.role !== 'warehouse') return denied()
