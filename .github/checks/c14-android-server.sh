@@ -67,3 +67,7 @@ curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused -
   jq -e '.environment == "test"' >/dev/null
 adb shell svc wifi enable
 (cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest)
+kill "$server_pid"
+wait "$server_pid" || true
+server_pid=
+bash .github/checks/c216-android-room-rollback.sh "$database" "$state" "$debug_ca"

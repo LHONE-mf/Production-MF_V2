@@ -4,6 +4,8 @@ import android.app.Application
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.util.Base64
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -306,6 +308,138 @@ class ServerFlowTest {
             withContext(Dispatchers.Main) { store.clear() }
             switchWifi(true)
         }
+    }
+
+    @Test fun signedV3QueueSurvivesServerRollback() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        val phase = args.getString("mfRollbackPhase")
+        assumeNotNull(phase) // The rollback runner invokes this test in two distinct app processes.
+        val checkpoint = application.filesDir.resolve("mf-v3-rollback-checkpoint.json")
+        val vault = Vault(application)
+        WifiApi(application).use { api ->
+            when (phase) {
+                "reject" -> {
+                    val fixture = JSONObject(Base64.decode(args.getString("mfRollbackFixture"), Base64.DEFAULT).decodeToString())
+                    val settings = enrollRollbackDevice(api, vault, fixture)
+                    val token = checkNotNull(vault.session())
+                    val sync = DraftSync(application, api, vault, settings, token)
+                    refreshRollback(sync)
+                    val permit = checkNotNull(sync.savedPermit())
+                    val store = sync.store(permit.author)
+                    val draftId = UUID.randomUUID().toString()
+                    val plan = JSONObject("""{
+                        "source":{"type":"experimental"},
+                        "requirements":{
+                            "operations":[
+                                {"stage":"Вход","critical":false,"requirements":"Тест"},
+                                {"stage":"Проверка","critical":false,"requirements":"Тест"}
+                            ],
+                            "stageDependencies":[{"predecessor":"Вход","successor":"Проверка"}]
+                        }
+                    }""")
+                    store.saveDraft(DraftEdit(draftId, 0, null, DraftSpec("Rollback test", "", orderPlan = canonicalOrderPlan(plan))), permit) {
+                        permitClock(application)
+                    }
+                    val original = store.use { it.drafts().pending(1).single() }
+                    val event = JSONObject(original.original)
+                    assertEquals(3, event.getInt("envelopeVersion"))
+                    assertEquals(permit.author, event.getString("authorId"))
+                    assertEquals(settings.deviceId, event.getString("deviceId"))
+                    val signature = event.getString("deviceSignature")
+                    assertTrue(signature.isNotBlank())
+
+                    val failure = runCatching { refreshRollback(sync) }.exceptionOrNull() as? ApiRejected
+                    assertEquals(400, failure?.status)
+                    assertEquals("invalid_request", failure?.code)
+                    assertPendingRollback(store, original.eventId)
+                    assertEquals(original, store.use { it.drafts().original(original.eventId) })
+                    checkpoint.writeText(JSONObject().put("pid", Process.myPid())
+                        .put("authorId", permit.author).put("deviceId", settings.deviceId)
+                        .put("draftId", draftId).put("eventId", original.eventId)
+                        .put("sha256", sourceChecksum(original.original)).put("signature", sourceChecksum(signature)).toString())
+                }
+                "resume" -> {
+                    val saved = JSONObject(checkpoint.readText())
+                    assertTrue("Restart must reopen Room in a different process", saved.getInt("pid") != Process.myPid())
+                    val settings = checkNotNull(vault.settings())
+                    awaitWifiServer(settings.origin)
+                    val token = checkNotNull(vault.session())
+                    val sync = DraftSync(application, api, vault, settings, token)
+                    val author = saved.getString("authorId")
+                    assertEquals(author, sync.savedPermit()?.author)
+                    val store = sync.store(author)
+                    val eventId = saved.getString("eventId")
+                    assertPendingRollback(store, eventId)
+                    val original = checkNotNull(store.use { it.drafts().original(eventId) })
+                    val event = JSONObject(original.original)
+                    assertEquals(author, event.getString("authorId"))
+                    assertEquals(saved.getString("deviceId"), event.getString("deviceId"))
+                    assertEquals(saved.getString("draftId"), event.getJSONObject("payload").getString("draftId"))
+                    assertEquals(saved.getString("sha256"), sourceChecksum(original.original))
+                    assertEquals(saved.getString("signature"), sourceChecksum(event.getString("deviceSignature")))
+
+                    refreshRollback(sync)
+                    val outbox = checkNotNull(store.use { it.drafts().outbox(eventId) })
+                    assertEquals("received", outbox.delivery)
+                    assertEquals("applied", outbox.processing)
+                    assertEquals(0, store.use { it.drafts().pendingCount() })
+                    assertEquals(original, store.use { it.drafts().original(eventId) })
+                    assertEquals("Подтверждено сервером", store.draftViews().single().status)
+                    val path = "/sync/events/$eventId"
+                    val receipt = api.request(settings.origin, path, token = token)
+                    assertEquals(eventId, receipt.getString("eventId"))
+                    assertEquals("applied", receipt.getString("processingStatus"))
+                    val replay = api.request(settings.origin, "/sync/events", "POST", token = token, rawBody = original.original)
+                    assertEquals(canonicalOrderPlan(receipt), canonicalOrderPlan(replay))
+                    assertEquals(eventId, outbox.backupId)
+                    val archive = api.request(settings.origin, "/sync/private-backups/$eventId", token = token)
+                    assertEquals(original.original, archive.getJSONArray("originals").getString(0))
+                }
+                else -> error("Unknown rollback test phase")
+            }
+        }
+    }
+
+    private suspend fun enrollRollbackDevice(api: WifiApi, vault: Vault, fixture: JSONObject): ServerSettings {
+        val origin = fixture.getString("origin")
+        awaitWifiServer(origin)
+        val organization = fixture.getString("organizationId")
+        val login = fixture.getString("login")
+        val password = UUID.randomUUID().toString()
+        val device = UUID.randomUUID().toString()
+        val environment = api.request(origin, "/environment")
+        val settings = ServerSettings(origin, environment.getString("environment"), environment.getString("instanceId"),
+            organization, device)
+        api.confirm(settings)
+        val key = withContext(Dispatchers.IO) { DeviceIdentity.publicKey(device) }
+        api.request(origin, "/devices", "POST", JSONObject().put("organizationId", organization).put("deviceId", device)
+            .put("publicKey", key), idempotencyKey = UUID.randomUUID().toString())
+        val office = Office(origin)
+        office.request("/auth/login", JSONObject().put("organizationId", organization).put("login", login)
+            .put("password", fixture.getString("temporaryPassword")))
+        office.request("/auth/password", JSONObject().put("newPassword", password))
+        office.request("/devices/$device/decision", JSONObject().put("status", "approved").put("reason", "Rollback test"))
+        val challenge = api.request(origin, "/devices/$device/challenge", "POST")
+        val signature = withContext(Dispatchers.IO) { DeviceIdentity.sign(device, challenge.getString("nonce")) }
+        val session = api.request(origin, "/auth/login", "POST", JSONObject().put("organizationId", organization)
+            .put("login", login).put("password", password).put("deviceId", device).put("deviceSignature", signature)
+            .put("challengeId", challenge.getString("challengeId")))
+        withContext(Dispatchers.IO) {
+            vault.saveSettings(settings)
+            vault.saveSession(session.getString("sessionToken"))
+        }
+        return settings
+    }
+
+    private suspend fun refreshRollback(sync: DraftSync) =
+        sync.refresh(sync.savedPermit(), reconnected = true, discardPermit = { error("Unexpected permit change") },
+            publishAccess = { _, _ -> }, localChanged = {})
+
+    private suspend fun assertPendingRollback(store: ProfileStore, eventId: String) {
+        val (outbox, pending) = store.use { it.drafts().outbox(eventId) to it.drafts().pending(1).map(DraftOriginal::eventId) }
+        assertEquals(DraftOutbox(eventId, "queued", "pending"), outbox)
+        assertEquals(listOf(eventId), pending)
+        assertEquals("Ожидает отправки", store.draftViews().single().status)
     }
 
     private fun switchWifi(enabled: Boolean) {

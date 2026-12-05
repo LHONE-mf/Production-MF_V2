@@ -24,6 +24,7 @@ on:
       - 'docs/30_C1_4_TEST_READINESS.md'
       - '.github/checks/c14-test.sh'
       - '.github/checks/c14-android-server.sh'
+      - '.github/checks/c216-android-room-rollback.sh'
       - '.github/workflows/c1-1-foundation.yml'
       - '.github/workflows/artifact-maintenance.yml'
       - '.github/checks/artifact_policy.py'
