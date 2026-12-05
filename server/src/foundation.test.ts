@@ -1147,6 +1147,23 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const approved = expect(regular.statusCode === 200 ? regular : forced, 200)
     expect(regular.statusCode === 409 ? regular : forced, 409, 'version_stale')
     assert.equal(approved.approvedVersionId, second)
+    // An approved plan and a client claim cannot stand in for confirmed operation records.
+    const operationId = randomUUID()
+    const outputLotId = randomUUID()
+    const resultEventId = randomUUID()
+    const closeEventId = randomUUID()
+    const stockBeforeClaims = await db.query('SELECT count(*)::int AS count FROM stock_movements')
+    const claim = { envelopeVersion: 1, authorId: permit.authorId, deviceId,
+      occurredAt: permit.issuedAt, versionId: second, files: [] }
+    expect(await request('POST', '/sync/events', { ...claim, eventId: resultEventId, type: 'operation_result',
+      dependencies: [], payload: { operationId, quantity: '1', unit: 'шт', outputLotId, parameters: {} },
+    }, mobile, remote), 400, 'invalid_request')
+    expect(await request('POST', '/sync/events', { ...claim, eventId: closeEventId, type: 'operation_closed',
+      dependencies: [resultEventId], payload: { operationId },
+    }, mobile, remote), 400, 'invalid_request')
+    assert.equal((await db.query('SELECT 1 FROM server_events WHERE event_id=ANY($1)', [[resultEventId, closeEventId]])).rowCount, 0)
+    assert.equal((await db.query('SELECT 1 FROM lots WHERE id=$1', [outputLotId])).rowCount, 0)
+    assert.deepEqual((await db.query('SELECT count(*)::int AS count FROM stock_movements')).rows, stockBeforeClaims.rows)
     assert.equal(approved.versions.find((entry: { versionId: string }) => entry.versionId === decisionBase).snapshot.title, spec.title)
     assert.equal(approved.versions.find((entry: { versionId: string }) => entry.versionId === stale.proposalId).proposal, true)
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM items WHERE id=$1', [itemId])).rows[0].count, 1)
