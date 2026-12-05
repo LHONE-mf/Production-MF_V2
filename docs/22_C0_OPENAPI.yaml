@@ -3512,12 +3512,16 @@ paths:
         description: Обязателен при аутентификации веб-cookie.
   /production-orders/{orderId}/route:
     put:
-      x-delivery: C2.1.6-or-later
+      x-delivery: C2.1.6
       operationId: confirmRoute
       tags:
       - production-orders
-      description: Начальник подтверждает маршрут с выбранными полуфабрикатами; сервер проверяет версию, совместимость
-        и DAG.
+      description: >-
+        Начальник подтверждает маршрут из сырья для текущей утверждённой версии ПЗ.
+        Сервер сверяет полный состав утверждённых стадий, порядок зависимостей,
+        участки организации и ограничения закреплённой техкарты.
+        Подтверждение сохраняет план и возвращает его в routeConfirmation.
+        Повтор с тем же ключом возвращает историческую квитанцию исходной команды.
       responses:
         '200':
           description: Успешный ответ
@@ -3531,6 +3535,8 @@ paths:
           $ref: '#/components/responses/E401'
         '403':
           $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
         '409':
           $ref: '#/components/responses/E409'
         '429':
@@ -3562,52 +3568,22 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: false
+              required: [baseVersionId, operations, selectedInputs]
               properties:
                 baseVersionId:
                   type: string
                   format: uuid
                 operations:
                   type: array
+                  minItems: 1
+                  maxItems: 20
                   items:
-                    type: object
-                    properties:
-                      operationId:
-                        type: string
-                        format: uuid
-                      workshopId:
-                        type: string
-                        format: uuid
-                      stage:
-                        type: string
-                        minLength: 1
-                      predecessorIds:
-                        type: array
-                        items:
-                          type: string
-                          format: uuid
-                    required:
-                    - operationId
-                    - workshopId
-                    - stage
-                    - predecessorIds
+                    $ref: '#/components/schemas/RouteOperation'
                 selectedInputs:
                   type: array
-                  items:
-                    type: object
-                    properties:
-                      positionId:
-                        type: string
-                        format: uuid
-                      quantity:
-                        type: string
-                        pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
-                    required:
-                    - positionId
-                    - quantity
-              required:
-              - baseVersionId
-              - operations
-              - selectedInputs
+                  maxItems: 0
+                  description: Подтверждение маршрута с выбранными полуфабрикатами относится к положительной приёмке.
   /operations/{operationId}/additional-mix:
     post:
       operationId: addMix
@@ -4422,9 +4398,37 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/OrderDecision'
+        routeConfirmation:
+          $ref: '#/components/schemas/RouteConfirmation'
       x-c0-deferred-statuses:
       - active
       - completed
+    RouteConfirmation:
+      type: object
+      additionalProperties: false
+      required: [versionId, operations, authorId, at]
+      properties:
+        versionId: { type: string, format: uuid }
+        operations:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items:
+            $ref: '#/components/schemas/RouteOperation'
+        authorId: { type: string, format: uuid }
+        at: { type: string, format: date-time }
+    RouteOperation:
+      type: object
+      additionalProperties: false
+      required: [operationId, workshopId, stage, predecessorIds]
+      properties:
+        operationId: { type: string, format: uuid }
+        workshopId: { type: string, format: uuid }
+        stage: { type: string, minLength: 1, maxLength: 80 }
+        predecessorIds:
+          type: array
+          maxItems: 19
+          items: { type: string, format: uuid }
     OrderSummary:
       type: object
       additionalProperties: false

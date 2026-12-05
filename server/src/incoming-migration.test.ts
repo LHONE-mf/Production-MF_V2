@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { bootstrap, connect, hashSecret, migrate, required, transaction } from './db.js'
 
-test('upgrades 001–006 → 007 → 008 preserve flags, stock, originals and restricted privileges', async t => {
+test('upgrades 001–006 → 007 → 008 → 009 preserve orders, stock, originals and restricted privileges', async t => {
   const owner = connect(required('C213_TEST_UPGRADE_OWNER_URL'))
   const runtime = connect(required('C213_TEST_UPGRADE_APP_URL'))
   t.after(async () => { await owner.end(); await runtime.end() })
@@ -54,10 +54,13 @@ test('upgrades 001–006 → 007 → 008 preserve flags, stock, originals and re
     figures.push({ required, event, action, lot, position, original, checksum })
   }
   const files = await readdir(dir)
-  const qualityMigration = files.find(name => name.startsWith('007_'))
-  assert.ok(qualityMigration)
+  const previousMigrations = files.filter(name => /^00[78]_/.test(name)).sort()
+  assert.equal(previousMigrations.length, 2)
   const initialDraft = randomUUID()
   const draftEvent = randomUUID()
+  const order = randomUUID()
+  const version = randomUUID()
+  const snapshot = { title: 'Утверждённая версия до обновления', plan: {} }
   const draftSpec = { title: '', description: 'Существующий черновик', projectParameters: { version: 1, notes: 'Оригинал' } }
   const draftOriginal = JSON.stringify({ envelopeVersion: 1, eventId: draftEvent, type: 'draft_saved',
     authorId: actor, payload: { draftId: initialDraft, baseRevision: 0, spec: draftSpec } }, null, 2)
@@ -67,21 +70,40 @@ test('upgrades 001–006 → 007 → 008 preserve flags, stock, originals and re
     await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [draftEvent])
     await tx.query(`INSERT INTO production_order_drafts (org_id,id,owner_id,revision,spec,updated_at,event_id)
       VALUES ($1,$2,$3,1,$4,clock_timestamp(),$5)`, [org, initialDraft, actor, draftSpec, draftEvent])
-    const sql = await readFile(new URL(qualityMigration, dir), 'utf8')
-    await tx.query(sql)
-    await tx.query('INSERT INTO c11_migrations (filename,checksum) VALUES ($1,$2)', [qualityMigration, hashSecret(sql)])
+    for (const filename of previousMigrations) {
+      const sql = await readFile(new URL(filename, dir), 'utf8')
+      await tx.query(sql)
+      await tx.query('INSERT INTO c11_migrations (filename,checksum) VALUES ($1,$2)', [filename, hashSecret(sql)])
+    }
+    await tx.query('INSERT INTO server_changes VALUES ($1,$2,1,$3,1,$4)', [org, actor, initialDraft, draftSpec])
+    await tx.query(`
+      INSERT INTO production_orders (org_id,id,number,draft_id,draft_revision,created_by,source,status)
+      VALUES ($1,$2,1,$3,1,$4,'experimental','submitted')`, [org, order, initialDraft, actor])
+    await tx.query(`
+      INSERT INTO production_order_versions (org_id,order_id,id,version,proposal,author_id,reason,snapshot)
+      VALUES ($1,$2,$3,1,false,$4,'Учебная версия',$5)`, [org, order, version, actor, snapshot])
+    await tx.query("UPDATE production_orders SET status='approved',current_version_id=$2,approved_version_id=$2 WHERE id=$1", [order, version])
+    await tx.query(`
+      INSERT INTO order_decisions (org_id,order_id,version_id,action,reason,author_id)
+      VALUES ($1,$2,$3,'force_approve','Учебное решение',$4)`, [org, order, version, actor])
   })
   const before = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
   const beforeQuality = await owner.query('SELECT * FROM incoming_quality_cases ORDER BY id')
-  assert.equal(before.rows.length, 7)
+  assert.equal(before.rows.length, 8)
   await migrate(owner, 'test', role)
   const after = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
   await migrate(owner, 'test', role)
-  assert.equal(after.rows.length, 8)
-  assert.deepEqual(after.rows.slice(0, 7), before.rows)
+  assert.equal(after.rows.length, 9)
+  assert.deepEqual(after.rows.slice(0, 8), before.rows)
   assert.deepEqual((await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')).rows, after.rows)
   assert.deepEqual((await runtime.query('SELECT * FROM incoming_quality_cases ORDER BY id')).rows, beforeQuality.rows)
-  assert.equal((await runtime.query('SELECT count(*)::int AS count FROM production_orders')).rows[0].count, 0)
+  assert.deepEqual((await runtime.query('SELECT id,status,current_version_id,approved_version_id FROM production_orders')).rows,
+    [{ id: order, status: 'approved', current_version_id: version, approved_version_id: version }])
+  assert.deepEqual((await runtime.query('SELECT snapshot FROM production_order_versions')).rows, [{ snapshot }])
+  assert.deepEqual((await runtime.query('SELECT version_id,action,author_id FROM order_decisions')).rows,
+    [{ version_id: version, action: 'force_approve', author_id: actor }])
+  assert.equal((await runtime.query('SELECT 1 FROM route_confirmations')).rowCount, 0)
+  assert.equal((await runtime.query('SELECT 1 FROM operations')).rowCount, 0)
   assert.deepEqual((await runtime.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [draftEvent])).rows,
     [{ original: draftOriginal, original_hash: hashSecret(draftOriginal) }])
   assert.deepEqual((await runtime.query('SELECT id,revision,spec FROM production_order_drafts')).rows,
