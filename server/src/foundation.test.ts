@@ -1173,6 +1173,28 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM production_orders WHERE id=$1', [conflict.orderId])).rows[0].count, 0)
     assert.equal((await owner.query('SELECT count(*)::int AS count FROM items WHERE id=$1', [anotherId])).rows[0].count, 0)
 
+    // A choice made for the new draft survives copying the source's plan.
+    const selections = [{ positionId: randomUUID(), quantity: '1', unit: 'шт' }]
+    const selectedCopy = await save({ title: 'Копия с собственным выбором', description: '', orderPlan: {
+      source: { type: 'copy', orderId: id }, result: { quantity: '2', unit: 'шт' }, route: { selections },
+    } })
+    const selectedInput = { draftId: selectedCopy.draftId, draftRevision: 1 }
+    const checkedCopy = expect(await request('POST', root + '/validate', selectedInput, session, remote), 200)
+    assert.deepEqual(checkedCopy.snapshot.plan.route.selections, selections)
+    assert.equal(checkedCopy.routeBlockers.length, 1)
+    const selectedBody = { ...selectedInput, orderId: selectedCopy.orderId }
+    expect(await request('POST', root, { ...selectedBody, action: 'force_approve', reason: 'Проверка' }, header(session), remote), 409)
+    const selectedOrder = expect(await request('POST', root, selectedBody, header(session), remote), 201)
+    expect(await request('POST', root + '/' + selectedOrder.orderId + '/decision',
+      { baseVersionId: selectedOrder.currentVersionId, action: 'approve' }, header(tech), remote), 409)
+    const newCopy = await save({ title: 'Другой выбор', description: '', orderPlan: {
+      source: { type: 'copy', orderId: selectedOrder.orderId }, result: { quantity: '2', unit: 'шт' },
+    } })
+    const checkedNew = expect(await request('POST', root + '/validate',
+      { draftId: newCopy.draftId, draftRevision: 1 }, session, remote), 200)
+    assert.equal(checkedNew.snapshot.plan.route.selections, undefined)
+    assert.deepEqual(checkedNew.routeBlockers, [])
+
     const accounting = 'SELECT (SELECT count(*) FROM stock_movements) AS movements,(SELECT count(*) FROM reservations) AS reservations'
     const stockBefore = await owner.query(accounting)
     const massItem = (await owner.query("SELECT id FROM items WHERE org_id=$1 AND kind='raw' LIMIT 1", [organizationId])).rows[0].id

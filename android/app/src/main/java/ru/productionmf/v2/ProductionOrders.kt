@@ -264,7 +264,7 @@ internal fun ProductionOrderScreen(
     val plan = snapshot.getJSONObject("plan")
     val status = order.getString("status")
     val history = order.rows("decisions")
-    val returned = history.firstOrNull { it.getString("action") == "return" }
+    val returned = history.lastOrNull { it.getString("action") == "return" }
     val withdrawn = version.getBoolean("cardWithdrawn")
     val withdrawal = history.firstOrNull { it.getString("versionId") == current && it.getString("action").endsWith("_after_withdrawal") }
     val path = "$ordersPath/${order.getString("orderId")}"

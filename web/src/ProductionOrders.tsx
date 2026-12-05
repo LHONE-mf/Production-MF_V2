@@ -243,11 +243,11 @@ export function ProductionOrders({ chief, busy, read, write, run }: {
 }) {
   const [references, setReferences] = useState<References>()
   const [order, setOrder] = useState<Order>()
-  const [edit, setEdit] = useState<Snapshot>()
-  const [action, setAction] = useState<string>()
+  const [edit, setEdit] = useState<Snapshot & { baseVersionId: string }>()
+  const [action, setAction] = useState<{ name: string; baseVersionId: string }>()
   const pending = useRef<{ body: string; key: string }>(undefined)
   const current = order?.versions.find(version => version.versionId === order.currentVersionId)
-  const rejected = order?.decisions.find(entry => entry.action === 'return' && entry.versionId === order.currentVersionId)
+  const lastReturn = order?.decisions.findLast(entry => entry.action === 'return')
   const withdrawalDecision = order?.decisions.find(entry => entry.versionId === order.currentVersionId && entry.action.endsWith('_after_withdrawal'))
   const refresh = async () => {
     setReferences(await orderReferences(read))
@@ -289,26 +289,26 @@ export function ProductionOrders({ chief, busy, read, write, run }: {
       <p>{current.snapshot.description}</p>
       <PlanSummary snapshot={current.snapshot} />
       {!edit && !action && <div className="button-row">
-        {(order.status !== 'returned' || chief) && <button disabled={busy} onClick={() => setEdit(current.snapshot)}>Изменить требования</button>}
+        {(order.status !== 'returned' || chief) && <button disabled={busy} onClick={() => setEdit({ ...current.snapshot, baseVersionId: current.versionId })}>Изменить требования</button>}
         {order.status === 'submitted' && !chief && <>
-          <button disabled={busy || current.cardWithdrawn} onClick={() => setAction('approve')}>Утвердить</button>
-          <button className="secondary" disabled={busy} onClick={() => setAction('return')}>Вернуть на доработку</button>
+          <button disabled={busy || current.cardWithdrawn} onClick={() => setAction({ name: 'approve', baseVersionId: current.versionId })}>Утвердить</button>
+          <button className="secondary" disabled={busy} onClick={() => setAction({ name: 'return', baseVersionId: current.versionId })}>Вернуть на доработку</button>
         </>}
         {order.status !== 'approved' && chief && <button disabled={busy || current.cardWithdrawn}
-          onClick={() => setAction('force_approve')}>Форсировать</button>}
-        {order.status === 'returned' && chief && <button disabled={busy || Boolean(rejected) || current.cardWithdrawn}
-          onClick={() => setAction('resubmit')}>Направить повторно</button>}
+          onClick={() => setAction({ name: 'force_approve', baseVersionId: current.versionId })}>Форсировать</button>}
+        {order.status === 'returned' && chief && <button disabled={busy || lastReturn?.versionId === current.versionId || current.cardWithdrawn}
+          onClick={() => setAction({ name: 'resubmit', baseVersionId: current.versionId })}>Направить повторно</button>}
         {order.status === 'approved' && current.cardWithdrawn && !withdrawalDecision && <>
-          <button disabled={busy} onClick={() => setAction('continue_after_withdrawal')}>Разрешить продолжение</button>
-          <button disabled={busy} onClick={() => setAction('pause_after_withdrawal')}>Приостановить</button>
+          <button disabled={busy} onClick={() => setAction({ name: 'continue_after_withdrawal', baseVersionId: current.versionId })}>Разрешить продолжение</button>
+          <button disabled={busy} onClick={() => setAction({ name: 'pause_after_withdrawal', baseVersionId: current.versionId })}>Приостановить</button>
         </>}
       </div>}
-      {order.status === 'returned' && <p>Замечание технолога · {order.decisions.find(entry => entry.action === 'return')?.reason}</p>}
+      {order.status === 'returned' && <p>Замечание технолога · {lastReturn?.reason}</p>}
       {action && <form className="inline-form" onSubmit={(event: FormEvent<HTMLFormElement>) => {
         event.preventDefault()
-        mutate('/decision', { baseVersionId: current.versionId, action, reason: new FormData(event.currentTarget).get('reason') })
+        mutate('/decision', { baseVersionId: action.baseVersionId, action: action.name, reason: new FormData(event.currentTarget).get('reason') })
       }}>
-        <label>Причина или комментарий<textarea name="reason" maxLength={500} required={!['approve', 'resubmit'].includes(action)} /></label>
+        <label>Причина или комментарий<textarea name="reason" maxLength={500} required={!['approve', 'resubmit'].includes(action.name)} /></label>
         <button disabled={busy}>Подтвердить решение</button>
         <button type="button" className="secondary" onClick={() => setAction(undefined)}>Закрыть</button>
       </form>}
@@ -316,7 +316,7 @@ export function ProductionOrders({ chief, busy, read, write, run }: {
         event.preventDefault()
         const data = new FormData(event.currentTarget)
         const replacement = data.get('replacementCard')
-        mutate('/versions', { ...edit, baseVersionId: current.versionId, reason: data.get('reason'), cardDraft: data.has('cardDraft'),
+        mutate('/versions', { ...edit, reason: data.get('reason'), cardDraft: data.has('cardDraft'),
           replacementCard: replacement ? { cardId: replacement } : undefined })
       }}>
         <label>Название<input value={edit.title} onChange={event => setEdit({ ...edit, title: event.target.value })} /></label>

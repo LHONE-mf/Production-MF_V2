@@ -127,7 +127,6 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       }
       plan.result = { kind: saved.result?.kind, itemId: saved.result?.itemId, format: saved.result?.format, ...plan.result }
       plan.route = { mixing: copiedRoute?.mixing, batches: copiedRoute?.batches, needs: copiedRoute?.needs, ...plan.route }
-      delete plan.route.selections
     }
     plan.priority ??= 'normal'
     return { snapshot: { title: found.spec.title.trim(), description: found.spec.description, plan,
