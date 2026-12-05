@@ -121,6 +121,7 @@ class ServerFlowTest {
                     .put("unit", proposed.unit).put("format", "Учебный"))
                 .put("route", JSONObject().put("mixing", false))
                 .put("requirements", JSONObject()
+                    .put("stageDependencies", JSONArray())
                     .put("operations", JSONArray().put(JSONObject().put("stage", "Сверка").put("critical", false).put("requirements", "Учебное требование")))
                     .put("criteria", JSONArray().put(JSONObject().put("field", "Условная мера").put("unit", "мм").put("comparison", "min")
                         .put("value", "1.2").put("method", "Контроль / \"проба\""))))
@@ -145,6 +146,7 @@ class ServerFlowTest {
             awaitState { it.page == Page.TechCards }
             val cardId = UUID.randomUUID().toString()
             val requirements = JSONObject()
+                .put("stageDependencies", JSONArray())
                 .put("applicability", JSONObject().put("product", "Синтетический объект")
                     .put("format", "Условный").put("resultKind", "intermediate"))
                 .put("operations", JSONArray(listOf(JSONObject().put("stage", "Учёт результата")

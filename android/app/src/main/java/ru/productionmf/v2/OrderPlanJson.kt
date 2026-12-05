@@ -63,6 +63,8 @@ internal fun validateOrderDraftWire(plan: JSONObject) {
     val requirements = plan.optJSONObject("requirements")
     requirements?.let { text(it, mapOf("construction" to 1000)) }
     for (stage in rows(requirements, "operations")) text(stage, mapOf("stage" to 80, "requirements" to 2500))
+    require(rows(requirements, "stageDependencies").size <= 190) { "Слишком много зависимостей стадий" }
+    for (edge in rows(requirements, "stageDependencies")) text(edge, mapOf("predecessor" to 80, "successor" to 80))
     for (material in rows(requirements, "materials")) {
         check(material, "itemId", ::validUuid)
         quantity(material, "quantityPerBatch")
