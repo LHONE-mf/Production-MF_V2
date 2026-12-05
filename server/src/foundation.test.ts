@@ -1212,21 +1212,23 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal(checkedNew.snapshot.plan.route.selections, undefined)
     assert.deepEqual(checkedNew.routeBlockers, [])
 
-    const accounting = 'SELECT (SELECT count(*) FROM stock_movements) AS movements,(SELECT count(*) FROM reservations) AS reservations'
+    const accounting = `SELECT (SELECT count(*) FROM stock_movements) AS movements,
+      (SELECT count(*) FROM reservations) AS reservations, (SELECT count(*) FROM lots) AS lots,
+      (SELECT jsonb_object_agg(id,physical_quantity) FROM stock_positions) AS positions`
     const stockBefore = await owner.query(accounting)
     const massItem = (await owner.query("SELECT id FROM items WHERE org_id=$1 AND kind='raw' LIMIT 1", [organizationId])).rows[0].id
     const batches = [{ count: 2, mass: '1.025', unit: 'kg' }, { count: 1, mass: '550.05', unit: 'g' }]
-    const planned = await save({ ...spec, proposedItems: [], orderPlan: { ...orderPlan,
-      requirements: { ...requirements, materials: [{ itemId: massItem, quantityPerBatch: '0.001' }] }, route: { mixing: true, batches } } })
-    const plannedBody = { draftId: planned.draftId, draftRevision: 1, orderId: planned.orderId, action: 'force_approve', reason: 'Учебные замесы' }
-    assert.deepEqual(expect(await request('POST', root, plannedBody, header(session), remote), 201).versions[0].snapshot.plan.route.batches, batches)
+    const rawPlan = { ...orderPlan,
+      requirements: { ...requirements, materials: [{ itemId: massItem, quantityPerBatch: '0.001' }] },
+      route: { mixing: true, batches },
+    }
     // Incoming stock can be eligible and available without any production provenance.
     const positions: { positionId: string; unit: string; availableQuantity: string; qualityState: string }[] =
       expect(await request('GET', '/inventory', undefined, session, remote), 200)
     const available = positions.find(row => row.qualityState === 'eligible' && Number(row.availableQuantity) >= 1)
     assert.ok(available)
-    const unconfirmed = await save({ ...spec, proposedItems: [], orderPlan: { ...orderPlan,
-      route: { mixing: false, selections: [{ positionId: available.positionId, quantity: '1', unit: available.unit }] } } })
+    const unconfirmed = await save({ ...spec, proposedItems: [], orderPlan: { ...rawPlan,
+      route: { ...rawPlan.route, selections: [{ positionId: available.positionId, quantity: '1', unit: available.unit }] } } })
     const unconfirmedOrder = expect(await request('POST', root, {
       draftId: unconfirmed.draftId, draftRevision: 1, orderId: unconfirmed.orderId,
     }, header(session), remote), 201)
@@ -1241,9 +1243,26 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       }, header(session), remote),
     ])
     for (const attempt of attempts) {
-      assert.equal(expect(attempt, 409, 'invalid_request').routeBlockers.length, 1)
+      const refusal = expect(attempt, 409, 'invalid_request')
+      assert.equal(refusal.routeBlockers.length, 1)
+      assert.match(refusal.message, /Отсутствуют подтверждённые сведения.*качестве.*полуфабрикатов/)
     }
     assert.deepEqual(expect(await request('GET', unconfirmedPath, undefined, session, remote), 200), unconfirmedOrder)
+    assert.deepEqual((await owner.query(accounting)).rows, stockBefore.rows)
+
+    const planned = await save({ ...spec, proposedItems: [], orderPlan: rawPlan })
+    const rawOrder = expect(await request('POST', root, {
+      draftId: planned.draftId, draftRevision: 1, orderId: planned.orderId,
+    }, header(session), remote), 201)
+    assert.equal(rawOrder.status, 'submitted')
+    const rawApproval = expect(await request('POST', root + '/' + rawOrder.orderId + '/decision', {
+      baseVersionId: rawOrder.currentVersionId, action: 'approve',
+    }, header(tech), remote), 200)
+    assert.equal(rawApproval.status, 'approved')
+    assert.equal(rawApproval.approvedVersionId, rawOrder.currentVersionId)
+    assert.deepEqual(rawApproval.versions[0].snapshot.plan, {
+      result: rawPlan.result, priority: rawPlan.priority, requirements: rawPlan.requirements, route: rawPlan.route,
+    })
     assert.deepEqual((await owner.query(accounting)).rows, stockBefore.rows)
     assert.equal((await owner.query("SELECT to_regclass('operations') AS ops")).rows[0].ops, null)
 
