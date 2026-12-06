@@ -281,7 +281,9 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     const orderId = request.query.orderId?.toLowerCase()
     const rows = await workshopQueue(tx, actor, workshop, { orderId }, fail)
     if (!orderId && actor.role !== 'operator') reply.header('X-Queue-Revision', queueRevision(workshop, rows))
-    return rows.map(queueEntry)
+    return rows.map(row => !orderId && actor.role === 'supervisor'
+      ? { ...queueEntry(row), priority: row.priority === 0 ? 'high' : row.priority === 2 ? 'low' : 'normal' }
+      : queueEntry(row))
   }))
 
   api.get<{ Querystring: { workshopId: string } }>('/operations/my-assignments', {

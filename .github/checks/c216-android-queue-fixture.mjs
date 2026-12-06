@@ -11,9 +11,13 @@ try {
   const [org, chief, first, second, source, empty, order, version, operation, event, draft, supervisor] =
     Array.from({ length: 12 }, randomUUID)
   const stage = 'Учебная выданная операция'
-  const spec = { title: 'Учебное ПЗ', description: '' }
-  const original = JSON.stringify({ envelopeVersion: 1, eventId: event, type: 'draft_saved',
-    authorId: chief, payload: { draftId: draft, baseRevision: 0, spec } })
+  const cases = [
+    { order, version, operation, event, draft, stage, priority: 'normal' },
+    ...['normal', 'high'].map(priority => {
+      const [order, version, operation, event, draft] = Array.from({ length: 5 }, randomUUID)
+      return { order, version, operation, event, draft, stage: 'Учебная стадия ' + priority, priority }
+    }),
+  ]
   await transaction(db, async tx => {
     await tx.query("INSERT INTO organizations (id,name) VALUES ($1,'Android queue Test')", [org])
     await tx.query(`INSERT INTO employees (org_id,id,name,login,role,password_hash,must_change_password)
@@ -25,26 +29,32 @@ try {
     await tx.query("INSERT INTO workshops (org_id,id,code) VALUES ($1,$2,'А · Выдано'),($1,$3,'Б · Пусто')", [org, source, empty])
     await tx.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$4),($1,$2,$5),($1,$3,$4),($1,$6,$4)',
       [org, first, second, source, empty, supervisor])
-    await tx.query(`INSERT INTO server_events (org_id,event_id,author_id,draft_id,original,original_hash,scope_revision)
-      VALUES ($1,$2,$3,$4,$5,$6,0)`, [org, event, chief, draft, original, hashSecret(original)])
-    await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [event])
-    await tx.query(`INSERT INTO production_order_drafts (org_id,id,owner_id,revision,spec,updated_at,event_id)
-      VALUES ($1,$2,$3,1,$4,clock_timestamp(),$5)`, [org, draft, chief, spec, event])
-    await tx.query('INSERT INTO server_changes VALUES ($1,$2,1,$3,1,$4)', [org, chief, draft, spec])
-    await tx.query(`INSERT INTO production_orders (org_id,id,number,draft_id,draft_revision,created_by,source,status)
-      VALUES ($1,$2,1,$3,1,$4,'experimental','submitted')`, [org, order, draft, chief])
-    await tx.query(`INSERT INTO production_order_versions (org_id,order_id,id,version,proposal,author_id,reason,snapshot)
-      VALUES ($1,$2,$3,1,false,$4,'Учебная версия',$5)`, [org, order, version, chief,
-      { ...spec, plan: { requirements: { operations: [{ stage }], stageDependencies: [] } }, proposedItems: [] }])
-    await tx.query("UPDATE production_orders SET status='approved',current_version_id=$2,approved_version_id=$2 WHERE id=$1", [order, version])
-    await tx.query(`INSERT INTO order_decisions (org_id,order_id,version_id,action,reason,author_id)
-      VALUES ($1,$2,$3,'force_approve','Учебное решение',$4)`, [org, order, version, chief])
-    await tx.query('INSERT INTO route_confirmations (org_id,order_id,version_id,author_id) VALUES ($1,$2,$3,$4)',
-      [org, order, version, chief])
-    await tx.query(`INSERT INTO operations (org_id,order_id,order_version_id,id,workshop_id,stage)
-      VALUES ($1,$2,$3,$4,$5,$6)`, [org, order, version, operation, source, stage])
-    await tx.query('INSERT INTO operation_issues (org_id,order_id,order_version_id,operation_id,author_id) VALUES ($1,$2,$3,$4,$5)',
-      [org, order, version, operation, chief])
+    for (const [index, entry] of cases.entries()) {
+      const { order, version, operation, event, draft, stage, priority } = entry
+      const spec = { title: 'Учебное ПЗ', description: '' }
+      const original = JSON.stringify({ envelopeVersion: 1, eventId: event, type: 'draft_saved',
+        authorId: chief, payload: { draftId: draft, baseRevision: 0, spec } })
+      await tx.query(`INSERT INTO server_events (org_id,event_id,author_id,draft_id,original,original_hash,scope_revision)
+        VALUES ($1,$2,$3,$4,$5,$6,0)`, [org, event, chief, draft, original, hashSecret(original)])
+      await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [event])
+      await tx.query(`INSERT INTO production_order_drafts (org_id,id,owner_id,revision,spec,updated_at,event_id)
+        VALUES ($1,$2,$3,1,$4,clock_timestamp(),$5)`, [org, draft, chief, spec, event])
+      await tx.query('INSERT INTO server_changes VALUES ($1,$2,$5,$3,1,$4)', [org, chief, draft, spec, index + 1])
+      await tx.query(`INSERT INTO production_orders (org_id,id,number,draft_id,draft_revision,created_by,source,status)
+        VALUES ($1,$2,$5,$3,1,$4,'experimental','submitted')`, [org, order, draft, chief, index + 1])
+      await tx.query(`INSERT INTO production_order_versions (org_id,order_id,id,version,proposal,author_id,reason,snapshot)
+        VALUES ($1,$2,$3,1,false,$4,'Учебная версия',$5)`, [org, order, version, chief,
+        { ...spec, plan: { priority, requirements: { operations: [{ stage }], stageDependencies: [] } }, proposedItems: [] }])
+      await tx.query("UPDATE production_orders SET status='approved',current_version_id=$2,approved_version_id=$2 WHERE id=$1", [order, version])
+      await tx.query(`INSERT INTO order_decisions (org_id,order_id,version_id,action,reason,author_id)
+        VALUES ($1,$2,$3,'force_approve','Учебное решение',$4)`, [org, order, version, chief])
+      await tx.query('INSERT INTO route_confirmations (org_id,order_id,version_id,author_id) VALUES ($1,$2,$3,$4)',
+        [org, order, version, chief])
+      await tx.query(`INSERT INTO operations (org_id,order_id,order_version_id,id,workshop_id,stage)
+        VALUES ($1,$2,$3,$4,$5,$6)`, [org, order, version, operation, source, stage])
+      await tx.query('INSERT INTO operation_issues (org_id,order_id,order_version_id,operation_id,author_id) VALUES ($1,$2,$3,$4,$5)',
+        [org, order, version, operation, chief])
+    }
   })
   process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, operation, password, stage, supervisor }))
 } finally {

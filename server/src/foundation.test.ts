@@ -1497,7 +1497,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
           request('PATCH', '/employees/' + employee.employeeId, { workshopIds }, header(session), remote)
         expect(await queue(mobile), 404)
         expect(await updateScope([workshopId]), 200)
-        assert.deepEqual(expect(await queue(mobile), 200), [summary])
+        assert.deepEqual(expect(await queue(mobile), 200), [role === "supervisor" ? { ...summary, priority: "normal" } : summary])
         expect(await queue(mobile, '/operations?workshopId=' + another), 404)
         expect(await updateScope(employee.workshopIds), 200)
         expect(await queue(mobile), 404)
@@ -1919,6 +1919,8 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         expect(await send(header(foreign)), 404)
         expect(await send(header(mobile)), 403)
         expect(await setScope([site]), 200)
+        assert.deepEqual(expect(await queue(master, target), 200), expected.map((row, index) =>
+          ({ ...row, priority: ['high', 'normal', 'normal', 'low'][index] })))
         assert.equal((await queue(master, target)).headers['x-queue-revision'], revision)
         assert.equal((await queue(mobile, target)).headers['x-queue-revision'], undefined)
         assert.equal((await queue(master, target + '&orderId=' + planned[2].orderId)).headers['x-queue-revision'], undefined)
@@ -1935,7 +1937,8 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         const fresh = reordered.headers['x-queue-revision'] as string
         assert.notEqual(fresh, revision)
         const swapped = [planned[3], planned[1], planned[2], planned[0]]
-        assert.deepEqual(expect(reordered, 200), swapped)
+        assert.deepEqual(expect(reordered, 200), swapped.map((row, index) =>
+          ({ ...row, priority: ['high', 'normal', 'normal', 'low'][index] })))
         assert.deepEqual(expect(await queue(mobile, target), 200), swapped)
         assert.deepEqual(expect(await send(savedKey), 200), planned[2])
         expect(await send(savedKey, fresh), 409, 'idempotency_mismatch')
