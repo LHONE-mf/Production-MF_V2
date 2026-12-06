@@ -201,9 +201,19 @@ class OperatorQueueTest {
                 fun confirmMove() {
                     val confirmation = hasText("Подтвердить перестановку") and isEnabled()
                     compose.waitUntil(40_000) {
-                        compose.onAllNodes(confirmation).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                        val button = compose.onNode(confirmation)
+                        if (compose.onAllNodes(confirmation).fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()) {
+                            false
+                        } else {
+                            try {
+                                button.performSemanticsAction(SemanticsActions.OnClick)
+                                true
+                            } catch (changed: AssertionError) {
+                                if (!changed.message.orEmpty().contains("could not find any node")) throw changed
+                                false
+                            }
+                        }
                     }
-                    compose.onNode(confirmation).performSemanticsAction(SemanticsActions.OnClick)
                     compose.onNodeWithText("Подтвердить перестановку").assertDoesNotExist()
                 }
                 fun awaitReceipt(reason: String, count: Int): JSONArray = runBlocking {
