@@ -13,6 +13,8 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -64,8 +66,11 @@ class OperatorQueueTest {
     }
 
     private fun type(label: String, value: String) {
-        await(label)
-        compose.onNodeWithText(label).performScrollTo().performTextInput(value)
+        val enabledField = hasText(label) and isEnabled()
+        compose.waitUntil(40_000) {
+            compose.onAllNodes(enabledField).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+        }
+        compose.onNode(enabledField).performScrollTo().performTextInput(value)
     }
 
     private fun wifi(enabled: Boolean) {
@@ -92,7 +97,7 @@ class OperatorQueueTest {
         }
     }
 
-    @Test fun signedInOperatorsSeeOnlyTheirCurrentWorkshopQueue() {
+    @Test fun signedInStaffSeeOnlyTheirCurrentWorkshopQueue() {
         val fixture = fixture()
         val origin = fixture.getString("origin")
         val org = fixture.getString("organizationId")
@@ -173,6 +178,37 @@ class OperatorQueueTest {
                 await("Выдано")
                 compose.onNodeWithText("Назначено вам").assertDoesNotExist()
                 compose.onNodeWithText("Б · Пусто").assertDoesNotExist()
+                press("На главный экран")
+                press("Выйти")
+                login("queue-master")
+                await(stage)
+                press("Выбран участок · А · Выдано")
+                await(stage)
+                compose.onNodeWithText("Назначено вам").assertDoesNotExist()
+                compose.onNodeWithText("Б · Пусто").assertDoesNotExist()
+                runBlocking {
+                    val secret = checkNotNull(vault.session())
+                    WifiApi(application).use { api ->
+                        for ((path, status) in listOf(
+                            "/operations?workshopId=$empty" to 404,
+                            "/operations/my-assignments?workshopId=$source" to 403,
+                        )) {
+                            val rejection = runCatching { api.readArray(origin, path, secret) }.exceptionOrNull() as ApiRejected
+                            assertEquals(status, rejection.status)
+                        }
+                    }
+                    office.request("/employees/${fixture.getString("supervisor")}",
+                        JSONObject().put("workshopIds", JSONArray(listOf(empty))), method = "PATCH")
+                }
+                press("Обновить очередь")
+                await("Участок больше не закреплён за вами.")
+                compose.onNodeWithText(stage).assertDoesNotExist()
+                press("На главный экран")
+                press("Выйти")
+                login("queue-a")
+                await(stage)
+                await("Назначено вам")
+
             } finally {
                 wifi(true)
             }
@@ -195,7 +231,7 @@ class OperatorQueueTest {
                         Button(onClick = { first = false }) { Text("Сменить тестовую сессию") }
                         val current = first
                         key(current) {
-                            OperatorQueueScreen(Profile(if (current) "А" else "Б", "operator", emptyList()), network) {
+                            WorkshopQueueScreen(Profile(if (current) "А" else "Б", "operator", emptyList()), network) {
                                 if (current && hold.get()) withContext(NonCancellable) {
                                     waiting.complete(Unit)
                                     release.await()

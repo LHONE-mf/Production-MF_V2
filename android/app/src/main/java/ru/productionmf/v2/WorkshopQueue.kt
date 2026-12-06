@@ -31,13 +31,16 @@ internal data class OperatorQueueSnapshot(
     val denied: Boolean = false,
 )
 
-internal suspend fun readOperatorQueue(
-    wifi: WifiApi, settings: ServerSettings, token: String, selected: String?,
+internal fun canReadWorkshopQueue(role: String?) = role == "operator" || role == "supervisor"
+
+internal suspend fun readWorkshopQueue(
+    wifi: WifiApi, settings: ServerSettings, token: String, selected: String?, expectedRole: String,
 ): OperatorQueueSnapshot {
     val revision = wifi.networkChanges.value
     wifi.confirm(settings)
     val profile = wifi.request(settings.origin, "/me", token = token)
-    if (profile.getJSONObject("employee").getString("role") != "operator") {
+    val role = profile.getJSONObject("employee").getString("role")
+    if (role != expectedRole || !canReadWorkshopQueue(role)) {
         throw ApiRejected(403, "permission_denied", "Очередь участка недоступна")
     }
     val assigned = profile.getJSONArray("workshops")
@@ -48,9 +51,18 @@ internal suspend fun readOperatorQueue(
     val workshop = selected ?: workshops.firstOrNull()?.id
     if (workshop == null) return OperatorQueueSnapshot(workshops, null, emptyList())
     if (workshops.none { it.id == workshop }) return OperatorQueueSnapshot(workshops, workshop, emptyList(), denied = true)
-    val personal = wifi.readArray(settings.origin, "/operations/my-assignments?workshopId=$workshop", token)
-    val assignedIds = (0 until personal.length()).map(personal::getString).toSet()
+    val assignedIds = if (role == "operator") {
+        val personal = wifi.readArray(settings.origin, "/operations/my-assignments?workshopId=$workshop", token)
+        (0 until personal.length()).map(personal::getString).toSet()
+    } else emptySet()
     val rows = wifi.readArray(settings.origin, "/operations?workshopId=$workshop", token)
+    if (role == "supervisor") {
+        val current = wifi.request(settings.origin, "/me", token = token)
+        val scope = current.getJSONArray("workshops")
+        if (current.getJSONObject("employee").getString("role") != role ||
+            (0 until scope.length()).none { scope.getJSONObject(it).getString("workshopId") == workshop }
+        ) throw ApiRejected(403, "permission_denied", "Очередь участка недоступна")
+    }
     if (revision != wifi.networkChanges.value) throw WifiUnavailable()
     return OperatorQueueSnapshot(workshops, workshop, List(rows.length()) { index ->
         val row = rows.getJSONObject(index)
@@ -59,7 +71,7 @@ internal suspend fun readOperatorQueue(
 }
 
 @Composable
-internal fun OperatorQueueScreen(
+internal fun WorkshopQueueScreen(
     profile: Profile, networkChanges: StateFlow<Long>, read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
     var visible by remember { mutableStateOf(false) }
@@ -68,7 +80,7 @@ internal fun OperatorQueueScreen(
         onPauseOrDispose { visible = false }
     }
     val network by networkChanges.collectAsStateWithLifecycle()
-    var selected by remember { mutableStateOf<String?>(null) }
+    var selected by remember(profile) { mutableStateOf<String?>(null) }
     var attempt by remember { mutableStateOf(0) }
     var workshops by remember(profile, visible) { mutableStateOf(emptyList<QueueWorkshop>()) }
     var result by remember(profile, network, visible, selected, attempt) { mutableStateOf<OperatorQueueSnapshot?>(null) }
