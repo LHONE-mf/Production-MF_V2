@@ -6,6 +6,9 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.ConnectionPool
@@ -15,6 +18,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
 import java.io.IOException
@@ -41,6 +45,8 @@ class WifiApi(context: Context) : Closeable {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val lock = Any()
     private val calls = mutableMapOf<Call, Network>()
+    private val networkRevision = MutableStateFlow(0L)
+    internal val networkChanges = networkRevision.asStateFlow()
     private val baseClient = OkHttpClient.Builder()
         .proxy(Proxy.NO_PROXY)
         .followRedirects(false)
@@ -49,16 +55,23 @@ class WifiApi(context: Context) : Closeable {
         .callTimeout(15, TimeUnit.SECONDS)
         .build()
     private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) { networkRevision.update { it + 1 } }
+
         override fun onLost(network: Network) = synchronized(lock) {
+            networkRevision.update { it + 1 }
             calls.filterValues { it == network }.keys.forEach(Call::cancel)
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
             if (!isWifi(capabilities)) onLost(network)
+            else networkRevision.update { it + 1 }
         }
     }
     private val defaultCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onLost(network: Network) { networkRevision.update { it + 1 } }
+
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            networkRevision.update { it + 1 }
             if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
                 synchronized(lock) { calls.keys.forEach(Call::cancel) }
             }
@@ -103,7 +116,22 @@ class WifiApi(context: Context) : Closeable {
         idempotencyKey: String? = null,
         rawBody: String? = null,
         restoredProof: String? = null,
-    ): JSONObject = withContext(Dispatchers.IO) {
+    ): JSONObject = send(origin, path, method, body, token, idempotencyKey, rawBody, restoredProof, ::JSONObject)
+
+    internal suspend fun readArray(origin: String, path: String, token: String): JSONArray =
+        send(origin, path, "GET", null, token, null, null, null, ::JSONArray)
+
+    private suspend fun <T> send(
+        origin: String,
+        path: String,
+        method: String,
+        body: JSONObject?,
+        token: String?,
+        idempotencyKey: String?,
+        rawBody: String?,
+        restoredProof: String?,
+        decode: (String) -> T,
+    ): T = withContext(Dispatchers.IO) {
         val network = selectWifi()
         val pool = ConnectionPool(0, 1, TimeUnit.SECONDS)
         val client = baseClient.newBuilder()
@@ -135,7 +163,7 @@ class WifiApi(context: Context) : Closeable {
                     throw ApiRejected(response.code, error?.optString("code").orEmpty(),
                         error?.optString("message").orEmpty().ifBlank { "Сервер отклонил запрос" })
                 }
-                if (response.code == 204) JSONObject() else JSONObject(raw)
+                decode(if (response.code == 204) "{}" else raw)
             }
         } catch (error: IOException) {
             if (!isWifi(connectivity.getNetworkCapabilities(network)) || defaultIsVpn()) throw WifiUnavailable()
