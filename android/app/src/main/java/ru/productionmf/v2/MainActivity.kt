@@ -217,8 +217,9 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     internal suspend fun readWorkshopQueue(workshop: String?): OperatorQueueSnapshot {
         val secret = checkNotNull(token)
         val settings = checkNotNull(ui.value.settings)
-        val result = readWorkshopQueue(wifi, settings, secret, workshop)
-        if (token != secret || ui.value.page != Page.WorkshopQueue) throw CancellationException()
+        val role = checkNotNull(ui.value.profile).role
+        val result = readWorkshopQueue(wifi, settings, secret, workshop, role)
+        if (token != secret || ui.value.profile?.role != role || ui.value.page != Page.WorkshopQueue) throw CancellationException()
         return result
     }
 

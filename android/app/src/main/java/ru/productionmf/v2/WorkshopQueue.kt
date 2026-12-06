@@ -34,13 +34,13 @@ internal data class OperatorQueueSnapshot(
 internal fun canReadWorkshopQueue(role: String?) = role == "operator" || role == "supervisor"
 
 internal suspend fun readWorkshopQueue(
-    wifi: WifiApi, settings: ServerSettings, token: String, selected: String?,
+    wifi: WifiApi, settings: ServerSettings, token: String, selected: String?, expectedRole: String,
 ): OperatorQueueSnapshot {
     val revision = wifi.networkChanges.value
     wifi.confirm(settings)
     val profile = wifi.request(settings.origin, "/me", token = token)
     val role = profile.getJSONObject("employee").getString("role")
-    if (!canReadWorkshopQueue(role)) {
+    if (role != expectedRole || !canReadWorkshopQueue(role)) {
         throw ApiRejected(403, "permission_denied", "Очередь участка недоступна")
     }
     val assigned = profile.getJSONArray("workshops")
