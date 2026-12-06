@@ -8,8 +8,9 @@ import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 import { incompletePlanRows, orderPlanSchema, stageGraphIssue } from '../documents/order-planning.js'
 import type { OrderPlan } from '../documents/order-planning.js'
 import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
-import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema, workshopQueue } from './route-confirmation.js'
+import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema } from './route-confirmation.js'
 import type { RouteConfirmationInput } from './route-confirmation.js'
+import { queueEntry, queueRevision, swapQueuePositions, workshopQueue } from './workshop-queue.js'
 
 const root = '/production-orders'
 const uuid = { type: 'string', pattern: uuidPattern }
@@ -271,11 +272,15 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
 
   api.get<{ Querystring: { workshopId: string; orderId?: string } }>('/operations', {
     schema: { querystring: object({ workshopId: uuid, orderId: uuid }, ['workshopId']) },
-  }, request => withAccess(request, 'read', 'active', async (tx, actor) => {
+  }, (request, reply) => withAccess(request, 'read', 'active', async (tx, actor) => {
     if (actor.role !== 'chief' && actor.role !== 'supervisor' && actor.role !== 'operator') {
       return fail(403, 'permission_denied', 'Недостаточно полномочий для просмотра очереди участка')
     }
-    return workshopQueue(tx, actor, request.query.workshopId.toLowerCase(), { orderId: request.query.orderId?.toLowerCase() }, fail)
+    const workshop = request.query.workshopId.toLowerCase()
+    const orderId = request.query.orderId?.toLowerCase()
+    const rows = await workshopQueue(tx, actor, workshop, { orderId }, fail)
+    if (!orderId && actor.role !== 'operator') reply.header('X-Queue-Revision', queueRevision(workshop, rows))
+    return rows.map(queueEntry)
   }))
 
   api.get<{ Querystring: { workshopId: string } }>('/operations/my-assignments', {
@@ -431,6 +436,54 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
         await routeRequirements(tx, actor.org_id, id, version)
         const receipt = await issueRouteOperation(tx, actor, id, version, operationId, fail)
         return { status: 200, body: receipt }
+      })
+      return reply.code(outcome.status).send(outcome.body)
+    },
+  )
+
+  api.patch<{ Params: { operationId: string }; Body: { queueRank: number; reason: string } }>(
+    '/operations/:operationId/queue', {
+      schema: { params: object({ operationId: uuid }), body: object({
+        queueRank: { type: 'integer', minimum: 0 }, reason: text(500),
+      }) },
+    }, async (request, reply) => {
+      const operationId = request.params.operationId.toLowerCase()
+      const { queueRank } = request.body
+      const reason = request.body.reason.trim()
+      const revision = request.headers['x-queue-revision']
+      const outcome = await withAccess(request, 'write', 'active', async (tx, actor) => {
+        if (actor.role !== 'chief' && actor.role !== 'supervisor') {
+          return fail(403, 'permission_denied', 'Порядок меняет начальник или мастер участка')
+        }
+        if (!reason) return invalid('Укажите причину перестановки')
+        if (typeof revision !== 'string' || !/^[0-9a-f]{64}$/.test(revision)) {
+          return invalid('Требуется ревизия полной очереди участка')
+        }
+        const org = actor.org_id
+        const operation = (await tx.query<{ workshopId: string }>(`
+          SELECT o.workshop_id AS "workshopId" FROM operations o
+          JOIN operation_issues i ON i.operation_id=o.id
+          WHERE (o.org_id,o.id)=($1,$2)`, [org, operationId])).rows[0]
+        if (!operation) return fail(404, 'not_found', 'Выданная операция не найдена')
+        const workshop = operation.workshopId
+        const rows = await workshopQueue(tx, actor, workshop, {}, fail)
+        return command(tx, request, org, actor.employee_id, 'workshop_queue_reorder',
+          [operationId, queueRank, reason, revision], async () => {
+            if (revision !== queueRevision(workshop, rows)) {
+              return fail(409, 'version_stale', 'Обновите очередь участка перед перестановкой')
+            }
+            const index = rows.findIndex(row => row.operationId === operationId)
+            if (index === -1) return fail(409, 'version_stale', 'Требуется выданная операция текущей утверждённой версии ПЗ')
+            const first = rows[index]
+            const second = rows[queueRank]
+            if (!second || Math.abs(index - queueRank) !== 1 || first.priority !== second.priority) {
+              return invalid('В этом срезе доступны соседние операции одного приоритета')
+            }
+            await routeRequirements(tx, org, first.orderId, first.versionId)
+            await routeRequirements(tx, org, second.orderId, second.versionId)
+            await swapQueuePositions(tx, actor, workshop, first, second, reason)
+            return { status: 200, body: queueEntry(first) }
+          })
       })
       return reply.code(outcome.status).send(outcome.body)
     },

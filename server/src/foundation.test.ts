@@ -31,7 +31,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 11)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 12)
   assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -1814,7 +1814,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     expect(await issue(approvedLegacy, emptyGraph.operations[0].operationId), 200)
     assert.deepEqual(await routeEffects(), beforeEmptyIssue)
 
-    await routeTest.test('workshop queue orders issued operations by approved priority and stable UUID', async () => {
+    await routeTest.test('workshop queue orders issued operations by approved priority and stable UUID', async priorityTest => {
       const site = randomUUID()
       await owner.query("INSERT INTO workshops (id,org_id,code) VALUES ($1,$2,'Синтетический участок приоритета')",
         [site, organizationId])
@@ -1825,7 +1825,9 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         { id: '00000000-0000-4000-8000-000000000002', priority: undefined },
         { id: '00000000-0000-4000-8000-000000000004', priority: 'high' },
       ]
-      const planned = []
+      const planned: Array<{
+        operationId: string; orderId: string; versionId: string; workshopId: string; stage: string; status: string;
+      }> = []
       for (const { id, priority } of fixtures) {
         const draftId = randomUUID()
         const orderId = randomUUID()
@@ -1860,6 +1862,80 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       assert.deepEqual(expect(await queue(mobile, target), 200), expected)
       assert.deepEqual(expect(await queue(session, target), 200), expected)
       expect(await queue(mobile, queuePath), 404)
+
+      await priorityTest.test('supervisor swaps two issued operations once against a fresh workshop revision', async () => {
+        const masterLogin = expect(await androidRequest(await challenge(deviceId, remote), 'Synthetic-Role-supervisor-Changed',
+          'test-supervisor', deviceKey, organizationId, deviceId, remote), 200)
+        const master = bearer(masterLogin.sessionToken)
+        const supervisor = expect(await request('GET', '/me', undefined, master, remote), 200).employee
+        const setScope = (workshopIds: string[]) =>
+          request('PATCH', '/employees/' + supervisor.employeeId, { workshopIds }, header(session), remote)
+        const read = await queue(session, target)
+        const revision = read.headers['x-queue-revision'] as string
+        assert.match(revision, /^[a-f0-9]{64}$/)
+        const ranked = '/operations/' + planned[2].operationId + '/queue'
+        const reason = 'Проверка перестановки'
+        const send = (access: Record<string, string>, token = revision, queueRank = 2) =>
+          request('PATCH', ranked, { queueRank, reason }, { ...access, 'x-queue-revision': token }, remote)
+        const protectedState = async () => (await owner.query(`
+          SELECT
+            (SELECT jsonb_agg(v ORDER BY id) FROM production_order_versions v) AS snapshots,
+            (SELECT jsonb_agg(i ORDER BY operation_id) FROM operation_issues i) AS issues,
+            (SELECT jsonb_agg(a ORDER BY operation_id) FROM operation_assignments a) AS assignments,
+            (SELECT jsonb_agg(s ORDER BY id) FROM stock_positions s) AS positions,
+            (SELECT count(*) FROM stock_movements) AS movements`)).rows[0]
+        const before = await protectedState()
+        const beforeRoute = await routeEffects()
+        const key = header(master)
+        expect(await send(key), 404)
+        expect(await send(header(foreign)), 404)
+        expect(await send(header(mobile)), 403)
+        expect(await setScope([site]), 200)
+        assert.equal((await queue(master, target)).headers['x-queue-revision'], revision)
+        assert.equal((await queue(mobile, target)).headers['x-queue-revision'], undefined)
+        assert.equal((await queue(master, target + '&orderId=' + planned[2].orderId)).headers['x-queue-revision'], undefined)
+        expect(await send(header(master), revision, 0), 400)
+
+        const otherKey = header(master)
+        const replies = await Promise.all([send(key), send(otherKey)])
+        const winner = replies.findIndex(response => response.statusCode === 200)
+        assert.notEqual(winner, -1)
+        assert.deepEqual(expect(replies[winner], 200), planned[2])
+        expect(replies[1 - winner], 409, 'version_stale')
+        const savedKey = winner === 0 ? key : otherKey
+        const reordered = await queue(master, target)
+        const fresh = reordered.headers['x-queue-revision'] as string
+        assert.notEqual(fresh, revision)
+        const swapped = [planned[3], planned[1], planned[2], planned[0]]
+        assert.deepEqual(expect(reordered, 200), swapped)
+        assert.deepEqual(expect(await queue(mobile, target), 200), swapped)
+        assert.deepEqual(expect(await send(savedKey), 200), planned[2])
+        expect(await send(savedKey, fresh), 409, 'idempotency_mismatch')
+        expect(await send(header(master)), 409, 'version_stale')
+        expect(await setScope(supervisor.workshopIds), 200)
+        expect(await send(savedKey), 404)
+        assert.deepEqual(await protectedState(), before)
+        assert.deepEqual(await routeEffects(), beforeRoute)
+        const effects = (await owner.query(`
+          SELECT (SELECT count(*) FROM workshop_queue_reorders) AS reorders,
+            (SELECT count(*) FROM security_audit WHERE action='workshop_queue_reordered' AND actor_id=$1 AND reason=$2) AS audit,
+            (SELECT count(*) FROM command_idempotency WHERE operation='workshop_queue_reorder') AS commands`,
+        [supervisor.employeeId, reason])).rows[0]
+        assert.deepEqual(effects, { reorders: '1', audit: '1', commands: '1' })
+        await assert.rejects(db.query('DELETE FROM workshop_queue_reorders'), { code: '42501' })
+
+        // A changed approved version invalidates a separate command even if it still names an issued operation.
+        expect(await setScope([site]), 200)
+        const detail = expect(await request('GET', root + '/' + planned[1].orderId, undefined, session, remote), 200)
+        const revised = expect(await request('POST', root + '/' + planned[1].orderId + '/versions', {
+          baseVersionId: planned[1].versionId, reason: 'Проверка смены версии', title: 'Следующая версия', description: '',
+          plan: detail.versions[0].snapshot.plan,
+        }, header(tech), remote), 200)
+        expect(await decide(revised, 'approve'), 200)
+        expect(await send(header(master), fresh, 1), 409, 'version_stale')
+        assert.equal((await db.query('SELECT 1 FROM workshop_queue_reorders')).rowCount, 1)
+        expect(await setScope(supervisor.workshopIds), 200)
+      })
     })
   })
 

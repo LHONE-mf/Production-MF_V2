@@ -1337,10 +1337,17 @@ paths:
         При отзыве карты факт выдачи остаётся видимым, пока версия ПЗ актуальна.
         Технологические требования и данные назначений в ответ не входят.
         Приоритет берётся из текущего утверждённого снимка ПЗ. Высокий идёт перед обычным, обычный перед низким.
-        Отсутствующий приоритет считается обычным. При равенстве сохраняется порядок по UUID операции.
+        Отсутствующий приоритет считается обычным. При равенстве исходный порядок по UUID операции
+        учитывает подтверждённые ручные перестановки.
       responses:
         '200':
           description: Успешный ответ
+          headers:
+            X-Queue-Revision:
+              description: Ревизия полной очереди без фильтра orderId. Возвращается начальнику и мастеру.
+              schema:
+                type: string
+                pattern: '^[0-9a-f]{64}$'
           content:
             application/json:
               schema:
@@ -3797,10 +3804,16 @@ paths:
               - unit
   /operations/{operationId}/queue:
     patch:
+      x-delivery: C2.1.6
       operationId: reorderOperation
       tags:
       - operations
-      description: Начальник или мастер своего участка меняет порядок, не затрагивая технологические зависимости.
+      description: >-
+        Начальник своей организации или мастер закреплённого участка меняет местами две соседние выданные
+        операции одного приоритета. Сервер проверяет ревизию полной очереди, утверждённые версии обоих
+        ПЗ и применимые ограничения техкарт. Конкурирующая команда с прежней ревизией получает 409.
+        Повтор исходного ключа и данных в пределах действующих полномочий возвращает историческую квитанцию.
+        Технологические зависимости сохраняются. Перестановка между приоритетами за рамками этого среза.
       responses:
         '200':
           description: Успешный ответ
@@ -3814,6 +3827,8 @@ paths:
           $ref: '#/components/responses/E401'
         '403':
           $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
         '409':
           $ref: '#/components/responses/E409'
         '429':
@@ -3833,6 +3848,13 @@ paths:
         schema:
           type: string
           format: uuid
+      - name: X-Queue-Revision
+        in: header
+        required: true
+        description: Значение из GET /operations для того же участка без фильтра orderId.
+        schema:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
       - name: X-CSRF-Token
         in: header
         schema:
@@ -3849,9 +3871,11 @@ paths:
                 queueRank:
                   type: integer
                   minimum: 0
+                  description: Индекс соседней операции в полной очереди участка, начиная с нуля.
                 reason:
                   type: string
                   minLength: 1
+                  maxLength: 500
               required:
               - queueRank
               - reason
