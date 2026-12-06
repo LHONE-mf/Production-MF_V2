@@ -3,6 +3,7 @@ package ru.productionmf.v2
 import android.app.Application
 import android.os.ParcelFileDescriptor
 import android.util.Base64
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -25,6 +26,7 @@ import org.junit.Assume.assumeNotNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.atomic.AtomicBoolean
 
 @RunWith(AndroidJUnit4::class)
 class OperatorQueueTest {
@@ -39,8 +41,12 @@ class OperatorQueueTest {
     }
 
     private fun await(text: String) {
-        compose.waitUntil(40_000) {
-            compose.onAllNodesWithText(text).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+        try {
+            compose.waitUntil(40_000) {
+                compose.onAllNodesWithText(text).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+            }
+        } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+            throw AssertionError("Ожидался текст: $text", timeout)
         }
     }
 
@@ -150,16 +156,16 @@ class OperatorQueueTest {
         val release = CompletableDeferred<Unit>()
         val finished = CompletableDeferred<Unit>()
         val workshops = listOf(QueueWorkshop("a", "Выдано А"), QueueWorkshop("b", "Пусто Б"))
-        var requestCount = 0
+        val hold = AtomicBoolean(false)
         val network = MutableStateFlow(0L)
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 activity.setContent {
                     Column {
                         OperatorQueueScreen(Profile("Тест", "operator", emptyList()), network) { selected ->
                             if (selected == "b") OperatorQueueSnapshot(workshops, "b", emptyList())
                             else {
-                                if (++requestCount > 1) withContext(NonCancellable) {
+                                if (hold.get()) withContext(NonCancellable) {
                                     waiting.complete(Unit)
                                     release.await()
                                     finished.complete(Unit)
@@ -172,6 +178,7 @@ class OperatorQueueTest {
             }
             try {
                 await("Выдача А")
+                hold.set(true)
                 compose.onNodeWithText("Обновить очередь").performClick()
                 compose.waitUntil(8_000) { waiting.isCompleted }
                 await("Загрузка очереди…")
