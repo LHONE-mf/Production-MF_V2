@@ -1546,10 +1546,12 @@ paths:
       operationId: reassignOperation
       tags: [operations]
       description: >-
-        Начальник организации или мастер закреплённого участка заменяет текущего оператора выданной начальной
-        операции до начала исполнения другим действующим оператором того же участка. Для назначения бригады команда возвращает конфликт. Сервер добавляет ревизию
-        с авторством, сохраняя предыдущее назначение. Комментарий прежнего оператора в этой команде не требуется.
-        Устаревшая ревизия даёт конфликт. Повтор исходного ключа при действующем доступе возвращает историческую квитанцию.
+        Начальник организации или мастер закреплённого участка заменяет индивидуального исполнителя или одного
+        участника бригады на выданной начальной операции до начала исполнения. Все участники нового состава должны
+        быть действующими операторами того же участка. Для бригады указывается полный новый состав; численность
+        сохраняется, действующий ответственный остаётся участником. Тип назначения сохраняется. Сервер добавляет
+        ревизию с персональным авторством. Устаревшая ревизия даёт конфликт. Повтор исходного ключа при действующем
+        доступе возвращает историческую квитанцию.
       parameters:
       - name: operationId
         in: path
@@ -1570,9 +1572,13 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [employeeId, baseRevision]
+              required: [baseRevision]
+              oneOf:
+              - required: [employeeId]
+              - required: [employeeIds]
               properties:
                 employeeId: { type: string, format: uuid }
+                employeeIds: { type: array, minItems: 2, uniqueItems: true, items: { type: string, format: uuid } }
                 baseRevision: { type: integer, minimum: 1, maximum: 2147483647 }
       responses:
         '200':
@@ -1581,11 +1587,16 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [operationId, versionId, employeeId, revision, authorId, assignedAt]
+                required: [operationId, versionId, revision, authorId, assignedAt]
+                oneOf:
+                - required: [employeeId]
+                - required: [employeeIds]
                 properties:
                   operationId: { type: string, format: uuid }
                   versionId: { type: string, format: uuid }
                   employeeId: { type: string, format: uuid }
+                  employeeIds: { type: array, minItems: 2, uniqueItems: true, items: { type: string, format: uuid } }
+                  responsibleEmployeeId: { type: string, format: uuid }
                   revision: { type: integer, minimum: 2 }
                   authorId: { type: string, format: uuid }
                   assignedAt: { type: string, format: date-time }

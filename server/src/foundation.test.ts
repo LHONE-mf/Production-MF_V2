@@ -33,7 +33,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 14)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 15)
   assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -1657,7 +1657,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const continued = expect(await apply(revisedRoute), 200)
     assert.equal(continued.routeConfirmation.versionId, newlyApproved.approvedVersionId)
 
-    await routeTest.test('one primary crew assignment is visible only to its members', () => verifyCrewAssignment({
+    await routeTest.test('crew assignment and a roster change project only the current members', () => verifyCrewAssignment({
       db, owner, workshopId, operationId: revisedRoute.operations[0].operationId, chief: session, foreign, foreignEmployeeId: otherEmployee,
       request: (method, path, body, access) => request(method, path, body, access, '192.0.2.200'),
       async signIn(login, password) {

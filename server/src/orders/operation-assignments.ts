@@ -15,9 +15,11 @@ type Assignment = {
 type AssignmentInput = { reason: string } & (
   { employeeId: string } | { employeeIds: string[]; responsibleEmployeeId?: string }
 )
+type ReplacementInput = { baseRevision: number } & ({ employeeId: string } | { employeeIds: string[] })
 const assignmentFields = `employee_id AS "employeeId", crew_employee_ids AS "employeeIds",
   responsible_employee_id AS "responsibleEmployeeId", author_id AS "authorId", reason, at AS "assignedAt", revision`
 const reasonSchema = { type: 'string', maxLength: 500, pattern: '^[^\\u0000\\uD800-\\uDFFF]*$' }
+const crewSchema = { type: 'array', minItems: 2, uniqueItems: true, items: uuid }
 
 function assignmentSubject({ employeeId, employeeIds, responsibleEmployeeId }: Assignment) {
   return employeeId ? { employeeId } : {
@@ -64,8 +66,7 @@ export function registerOperationAssignments(api: FastifyInstance, { withAccess,
       { type: 'object', additionalProperties: false, required: ['employeeId', 'reason'],
         properties: { employeeId: uuid, reason: reasonSchema } },
       { type: 'object', additionalProperties: false, required: ['employeeIds', 'reason'],
-        properties: { employeeIds: { type: 'array', minItems: 2, uniqueItems: true, items: uuid },
-          responsibleEmployeeId: uuid, reason: reasonSchema } },
+        properties: { employeeIds: crewSchema, responsibleEmployeeId: uuid, reason: reasonSchema } },
     ] } },
   }, async (request, reply) => {
     const operationId = request.params.operationId.toLowerCase()
@@ -119,36 +120,57 @@ export function registerOperationAssignments(api: FastifyInstance, { withAccess,
     return { ...assignmentSubject(assignment), revision: assignment.revision }
   }))
 
-  api.patch<{ Params: Params; Body: { employeeId: string; baseRevision: number } }>(path, {
-    schema: { params, body: { type: 'object', additionalProperties: false, required: ['employeeId', 'baseRevision'],
-      properties: { employeeId: uuid, baseRevision: { type: 'integer', minimum: 1, maximum: 2147483647 } },
-    } },
+  const baseRevisionSchema = { type: 'integer', minimum: 1, maximum: 2147483647 }
+  api.patch<{ Params: Params; Body: ReplacementInput }>(path, {
+    schema: { params, body: { oneOf: [
+      { type: 'object', additionalProperties: false, required: ['employeeId', 'baseRevision'],
+        properties: { employeeId: uuid, baseRevision: baseRevisionSchema } },
+      { type: 'object', additionalProperties: false, required: ['employeeIds', 'baseRevision'],
+        properties: { employeeIds: crewSchema, baseRevision: baseRevisionSchema } },
+    ] } },
   }, async (request, reply) => {
     const operationId = request.params.operationId.toLowerCase()
-    const employeeId = request.body.employeeId.toLowerCase()
-    const { baseRevision } = request.body
+    const body = request.body
+    const crew = 'employeeIds' in body
+    const employeeIds = crew ? body.employeeIds.map(id => id.toLowerCase()).sort() : [body.employeeId.toLowerCase()]
+    const employeeId = crew ? null : employeeIds[0]
+    const { baseRevision } = body
     const outcome = await withAccess(request, 'write', 'active', async (tx, actor) => {
       const { orderId, versionId, workshopId } = await issuedOperation(tx, actor, operationId)
       const org = actor.org_id
       return command(tx, request, org, actor.employee_id, 'operation_reassign',
-        [operationId, employeeId, baseRevision], async () => {
+        [operationId, crew ? employeeIds : employeeId, baseRevision], async () => {
           await routeRequirements(tx, org, orderId, versionId)
           const current = await currentAssignment(tx, org, operationId)
-          if (current?.revision !== baseRevision || !current.employeeId) {
+          if (current?.revision !== baseRevision || crew !== Boolean(current.employeeIds)) {
             return fail(409, 'version_stale', 'Обновите текущее назначение операции')
           }
-          if (current.employeeId === employeeId) {
+          if (crew && current.employeeIds) {
+            const formerMembers = new Set(current.employeeIds)
+            if (new Set(employeeIds).size !== employeeIds.length || employeeIds.length !== formerMembers.size ||
+                employeeIds.filter(id => !formerMembers.has(id)).length !== 1) {
+              return fail(400, 'invalid_request', 'Замените одного участника, сохранив численность бригады')
+            }
+            if (current.responsibleEmployeeId && !employeeIds.includes(current.responsibleEmployeeId)) {
+              return fail(400, 'invalid_request', 'Сохраните действующего ответственного в составе бригады')
+            }
+          } else if (current.employeeId === employeeId) {
             return fail(400, 'invalid_request', 'Выберите другого оператора')
           }
-          await requireEligibleOperators(tx, org, workshopId, [employeeId])
+          await requireEligibleOperators(tx, org, workshopId, employeeIds)
           const revision = baseRevision + 1
           const { rows: [assignment] } = await tx.query<Assignment>(`
-            INSERT INTO operation_assignments (org_id,order_id,order_version_id,operation_id,employee_id,author_id,revision)
-            VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING ${assignmentFields}`,
-          [org, orderId, versionId, operationId, employeeId, actor.employee_id, revision])
-          await audit(tx, org, 'operation_reassigned', { actor: actor.employee_id, employee: employeeId, device: actor.device_id,
-            detail: { operationId, orderId, versionId, workshopId, previousEmployeeId: current.employeeId, revision } })
-          return { status: 200, body: { operationId, versionId, employeeId, revision,
+            INSERT INTO operation_assignments (org_id,order_id,order_version_id,operation_id,employee_id,author_id,revision,
+              crew_employee_ids,responsible_employee_id)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING ${assignmentFields}`,
+          [org, orderId, versionId, operationId, employeeId, actor.employee_id, revision,
+            crew ? employeeIds : null, current.responsibleEmployeeId])
+          const subject = assignmentSubject(assignment)
+          await audit(tx, org, crew ? 'operation_crew_reassigned' : 'operation_reassigned', {
+            actor: actor.employee_id, employee: employeeId, device: actor.device_id,
+            detail: { operationId, orderId, versionId, workshopId, revision,
+              ...(crew ? { previousRevision: current.revision, ...subject } : { previousEmployeeId: current.employeeId }) } })
+          return { status: 200, body: { operationId, versionId, ...subject, revision,
             authorId: assignment.authorId, assignedAt: assignment.assignedAt } }
         })
     })
