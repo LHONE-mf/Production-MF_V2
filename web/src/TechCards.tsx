@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEventHandler } from 'react'
+import { StageDependenciesEditor, StageDependenciesSummary } from './StageDependencies'
+import type { StageDependency } from './StageDependencies'
 
 type Stage = { stage: string; critical: boolean; requirements: string }
 type Material = { itemId: string; quantityPerBatch: string }
 type Requirements = {
   applicability?: { product: string; format: string; resultKind: 'intermediate' | 'finished'; itemId?: string };
-  operations?: Stage[]; materials?: Material[];
+  operations?: Stage[]; stageDependencies?: StageDependency[]; materials?: Material[];
 }
 type Version = {
   versionId: string; version: number; status: 'draft' | 'proposal' | 'published' | 'withdrawn'; requirements: Requirements;
@@ -85,6 +87,7 @@ export function TechCards({ busy, read, write, run, submit }: Props) {
           {version.requirements.applicability && <p>{version.requirements.applicability.product} · {version.requirements.applicability.format}</p>}
           {version.requirements.operations?.map(stage => <p key={stage.stage}>{stage.stage} · {stage.requirements}
             {stage.critical && ' · Критический старт'}</p>)}
+          <StageDependenciesSummary dependencies={version.requirements.stageDependencies} />
           {version.requirements.materials?.map(material => {
             const item = items.find(item => item.itemId === material.itemId)
             return <p key={material.itemId}>{item?.sku ?? material.itemId} · {material.quantityPerBatch} {item?.unit} на замес</p>
@@ -128,6 +131,7 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
   onSave: (data: FormData, requirements: Requirements) => Promise<void>;
 }) {
   const [stages, setStages] = useState(edit.requirements.operations ?? [])
+  const [stageDependencies, setStageDependencies] = useState(edit.requirements.stageDependencies)
   const [materials, setMaterials] = useState(edit.requirements.materials ?? [])
   const changeStage = (index: number, stage: Stage) => setStages(stages.map((value, position) => position === index ? stage : value))
   const changeMaterial = (index: number, material: Material) => setMaterials(materials.map((value, position) => position === index ? material : value))
@@ -142,6 +146,7 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
       ...edit.requirements,
       applicability: product ? { product, format, resultKind, itemId } : undefined,
       operations: stages.map(stage => ({ ...stage, stage: stage.stage.trim(), requirements: stage.requirements.trim() })),
+      stageDependencies,
       materials: materials.map(material => ({ ...material, quantityPerBatch: material.quantityPerBatch.trim().replace(',', '.') })),
     })
   }, 'Черновик техкарты сохранён')}>
@@ -161,6 +166,8 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
     </fieldset>)}
     {stages.length < 20 && <button type="button" className="secondary" disabled={busy}
       onClick={() => setStages([...stages, { stage: '', requirements: '', critical: false }])}>Добавить операцию</button>}
+    <StageDependenciesEditor dependencies={stageDependencies} stages={stages.map(stage => stage.stage.trim())}
+      update={setStageDependencies} disabled={busy} />
     {materials.map((material, index) => <fieldset key={index} disabled={busy}>
       <legend>Материал</legend>
       <label>Номенклатура<select value={material.itemId} required onChange={event => changeMaterial(index, { ...material, itemId: event.target.value })}>

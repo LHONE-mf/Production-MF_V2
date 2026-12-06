@@ -24,6 +24,7 @@ on:
       - 'docs/30_C1_4_TEST_READINESS.md'
       - '.github/checks/c14-test.sh'
       - '.github/checks/c14-android-server.sh'
+      - '.github/checks/c216-android-room-rollback.sh'
       - '.github/workflows/c1-1-foundation.yml'
       - '.github/workflows/artifact-maintenance.yml'
       - '.github/checks/artifact_policy.py'
@@ -128,6 +129,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

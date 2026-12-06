@@ -3,11 +3,12 @@ import { createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } from '
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
+import type { PoolClient } from 'pg'
 import { buildApp } from './app.js'
 import { signedDraftFields, signedEventFields } from './sync/sync-event.js'
 import type { DraftEvent, Event } from './sync/sync-event.js'
 import { manifestHash } from './sync/private-backups.js'
-import { bootstrap, canonicalJson, connect, hashPassword, hashSecret, migrate, required, roles } from './db.js'
+import { bootstrap, canonicalJson, connect, hashPassword, hashSecret, lockOrganization, migrate, required, roles, transaction } from './db.js'
 
 const browserOrigin = 'https://mf-test.example'
 const path = (segment: string) => '/api/v1' + segment
@@ -30,7 +31,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 8)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 9)
   assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -1013,7 +1014,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const cardId = randomUUID()
     const root = '/production-orders/tech-cards'
     const versions = `${root}/${cardId}/versions`
-    const requirements = { applicability: { product: 'Синтетический учебный объект', format: 'Условный', resultKind: 'intermediate' },
+    const requirements = { stageDependencies: [], applicability: { product: 'Синтетический учебный объект', format: 'Условный', resultKind: 'intermediate' },
       operations: [{ stage: 'Учёт результата', critical: true, requirements: 'Фиксировать условный показатель' }] }
     const create = { cardId, code: 'TEST-CARD', reason: 'Инициация', requirements }
     expect(await request('POST', root, create, header(warehouse)), 403)
@@ -1063,7 +1064,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const root = '/production-orders'
     const itemId = randomUUID()
     const proposedItems = [{ itemId, kind: 'finished', name: 'Учебное изделие', sku: 'ОБРАЗЕЦ-ПЗ', unit: 'шт' }]
-    const requirements = { construction: 'Учебная конструкция',
+    const requirements = { construction: 'Учебная конструкция', stageDependencies: [],
       operations: [{ stage: 'Сверка', critical: false, requirements: 'Записать контрольный показатель' }],
       criteria: [{ field: 'Учебная величина', unit: 'мм', comparison: 'min', value: '1.0001', method: 'Учебный метод' }] }
     const orderPlan = { source: { type: 'experimental' }, result: { itemId, kind: 'finished', quantity: '2.001', unit: 'шт', format: 'Образец' },
@@ -1105,13 +1106,15 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const mobile = bearer(expect(await androidRequest(await challenge(deviceId, remote), 'Chief-Locally-Set', 'chief',
       deviceKey, organizationId, deviceId, remote), 200).sessionToken)
     const permit = expect(await request('POST', '/auth/offline-permit', { bootMarker: '30' }, header(mobile), remote), 200)
+    const { stageDependencies: _unknown, ...oldSignedRequirements } = submitted.versions[0].snapshot.plan.requirements
     const signedLate: DraftEvent = {
       type: 'draft_saved', envelopeVersion: 3, eventId: lateEvent, authorId: permit.authorId, deviceId, occurredAt: permit.issuedAt,
       offlineProof: { signedPermit: permit.signedPermit, anchorId: permit.permitId, elapsedMillis: 0, bootMarker: '30' },
       dependencies: [full.eventId], files: [],
       payload: { draftId: input.draftId, baseRevision: 2, spec: {
         ...spec, title: 'Поздняя правка', proposedItems: submitted.versions[0].snapshot.proposedItems,
-        orderPlan: { ...submitted.versions[0].snapshot.plan, source: { type: 'experimental' } },
+        orderPlan: { ...submitted.versions[0].snapshot.plan, source: { type: 'experimental' },
+          requirements: oldSignedRequirements },
       } },
     }
     signedLate.deviceSignature = sign('sha256', signedDraftFields(signedLate), deviceKey.privateKey).toString('base64')
@@ -1264,7 +1267,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       result: rawPlan.result, priority: rawPlan.priority, requirements: rawPlan.requirements, route: rawPlan.route,
     })
     assert.deepEqual((await owner.query(accounting)).rows, stockBefore.rows)
-    assert.equal((await owner.query("SELECT to_regclass('operations') AS ops")).rows[0].ops, null)
+    assert.equal((await db.query('SELECT 1 FROM operations')).rowCount, 0)
 
     const cardId = randomUUID()
     const cardPath = root + '/tech-cards'
@@ -1313,6 +1316,300 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     } })
     expect(await request('POST', root, { draftId: revokedCopy.draftId, draftRevision: 1, orderId: revokedCopy.orderId },
       header(session), remote), 409, 'version_stale')
+  })
+  await t.test('route confirmation: approved raw plan, scope, withdrawal and atomic replay', async () => {
+    const remote = '192.0.2.16'
+    const session = { ...webSession(await browserLogin(organizationId, 'chief', 'Chief-Locally-Set', browserOrigin, remote)),
+      'x-mf-draft-plan': '3' }
+    const tech = webSession(await browserLogin(organizationId, 'test-technologist', 'Synthetic-Role-technologist-Changed', browserOrigin, remote))
+    const foreign = webSession(await browserLogin(otherOrg, 'chief', otherPassword, browserOrigin, remote))
+    const root = '/production-orders'
+    const items = (await db.query("SELECT id, kind FROM items WHERE org_id=$1 AND kind IN ('raw','finished') ORDER BY sku", [organizationId])).rows
+    const stages = ['Учебный замес', 'Контроль результата']
+    const mandatory = { predecessor: stages[0], successor: stages[1] }
+    const requirements = {
+      stageDependencies: [mandatory],
+      applicability: { product: 'Учебное изделие', format: 'Образец', resultKind: 'finished',
+        itemId: items.find(item => item.kind === 'finished').id },
+      operations: stages.map(stage => ({ stage, critical: false, requirements: 'Условные данные' })),
+      materials: [{ itemId: items.find(item => item.kind === 'raw').id, quantityPerBatch: '1' }],
+      criteria: [{ field: 'Учебный показатель', unit: 'шт', comparison: 'equal', value: '1', method: 'Учебный метод' }],
+    }
+    const cardId = randomUUID()
+    const card = expect(await request('POST', root + '/tech-cards',
+      { cardId, code: 'SYNTHETIC-ROUTE-CHAIN', reason: 'Учебная карта', requirements }, header(tech), remote), 201)
+    const decideCard = (action: 'publish' | 'withdraw', severity?: 'noncritical' | 'critical', version = card.versionId) =>
+      request('POST', root + '/tech-cards/' + cardId + '/versions/' + version + '/decision',
+        { action, reason: 'Учебное решение', severity }, header(tech), remote)
+    expect(await decideCard('publish'), 204)
+    const submit = async (versionId = card.versionId, sourceCardId = cardId) => {
+      const draftId = randomUUID()
+      const { revision } = expect(await request('PUT', root + '/drafts/' + draftId, { baseRevision: 0, spec: {
+        title: 'Учебный маршрут из сырья', description: '', orderPlan: {
+          source: { type: 'card', cardId: sourceCardId, versionId }, result: { quantity: '1', unit: 'шт' },
+          route: { mixing: true, batches: [{ count: 1, mass: '1', unit: 'g' }] },
+        },
+      } }, header(session), remote), 200)
+      return expect(await request('POST', root, { draftId, draftRevision: revision, orderId: randomUUID() },
+        header(session), remote), 201)
+    }
+    const decide = (order: { orderId: string; currentVersionId: string }, action: string) =>
+      request('POST', root + '/' + order.orderId + '/decision', {
+        baseVersionId: order.currentVersionId, action, reason: 'Учебное решение',
+      }, header(tech), remote)
+    const routeFor = (baseVersionId: string) => {
+      const operationId = randomUUID()
+      return { baseVersionId, selectedInputs: [], operations: [
+        { operationId, stage: stages[0], workshopId, predecessorIds: [] },
+        { operationId: randomUUID(), stage: stages[1], workshopId, predecessorIds: [operationId] },
+      ] }
+    }
+    const order = await submit()
+    const routePath = root + '/' + order.orderId + '/route'
+    const proposed = routeFor(order.currentVersionId)
+    expect(await request('PUT', routePath, proposed, header(session), remote), 409, 'version_stale')
+    const approved = expect(await decide(order, 'approve'), 200)
+
+    const routeEffects = async () => (await owner.query(`
+      SELECT (SELECT count(*) FROM route_confirmations) AS routes, (SELECT count(*) FROM operations) AS stages,
+        (SELECT count(*) FROM operation_dependencies) AS dependencies,
+        (SELECT count(*) FROM security_audit WHERE action='production_order_route_confirmed') AS audit,
+        (SELECT count(*) FROM stock_movements) AS movements, (SELECT count(*) FROM reservations) AS reserves,
+        (SELECT count(*) FROM lots) AS lots, (SELECT count(*) FROM items) AS items,
+        (SELECT jsonb_object_agg(id,physical_quantity) FROM stock_positions) AS stock`)).rows[0]
+    const before = await routeEffects()
+    const apply = (input: object = proposed, headers: Record<string, string> = header(session), target = routePath) =>
+      request('PUT', target, input, headers, remote)
+    expect(await apply(proposed, {}), 401)
+    expect(await apply(proposed, header(tech)), 403)
+    expect(await apply(proposed, header(foreign)), 404)
+    expect(await apply(proposed, { cookie: session.cookie, origin: browserOrigin }), 403)
+    expect(await apply(proposed, session), 400)
+    expect(await apply(routeFor(randomUUID())), 409, 'version_stale')
+    const [first, next] = proposed.operations
+    expect(await apply({ ...proposed, operations: [first, { ...next, workshopId: otherWorkshop }] }), 403)
+    expect(await apply({ ...proposed, operations: [first] }), 400)
+    expect(await apply({ ...proposed, operations: [first, { ...next, stage: 'Другая стадия' }] }), 400)
+    expect(await apply({ ...proposed, operations: [first, { ...next, operationId: first.operationId }] }), 400)
+    expect(await apply({ ...proposed, operations: [{ ...first, predecessorIds: [next.operationId] }, next] }), 400)
+    expect(await apply({ ...proposed, operations: [first, { ...next, predecessorIds: [randomUUID()] }] }), 400)
+    const omitted = expect(await apply({ ...proposed, operations: [first, { ...next, predecessorIds: [] }] }), 400, 'invalid_request')
+    assert.equal(omitted.predecessor, mandatory.predecessor)
+    assert.equal(omitted.successor, mandatory.successor)
+    expect(await apply({ ...proposed, selectedInputs: [{ positionId: randomUUID(), quantity: '1' }] }), 400)
+    assert.deepEqual(await routeEffects(), before)
+    assert.equal((await db.query("SELECT 1 FROM command_idempotency WHERE operation='production_order_confirm_route'")).rowCount, 0)
+    assert.deepEqual(expect(await request('GET', root + '/' + order.orderId, undefined, tech, remote), 200), approved)
+
+    const headers = header(session)
+    const concurrent = await Promise.all([apply(proposed, headers), apply(proposed)])
+    const confirmed = expect(concurrent[0], 200)
+    assert.deepEqual(expect(concurrent[1], 200), confirmed)
+    const { routeConfirmation, ...unchangedOrder } = confirmed
+    assert.deepEqual(unchangedOrder, approved)
+    assert.equal(routeConfirmation.versionId, order.currentVersionId)
+    assert.equal(routeConfirmation.authorId, order.createdBy)
+    assert.deepEqual(approved.versions[0].snapshot.plan.requirements.stageDependencies, [mandatory])
+    expect(await request('POST', root + '/' + order.orderId + '/versions', {
+      baseVersionId: order.currentVersionId, reason: 'Проверка закреплённых требований', title: 'Граф', description: '',
+      plan: { ...approved.versions[0].snapshot.plan,
+        requirements: { ...approved.versions[0].snapshot.plan.requirements, stageDependencies: [] } },
+    }, header(tech), remote), 400, 'invalid_request')
+    assert.deepEqual(routeConfirmation.operations, [...proposed.operations].sort((a, b) => a.operationId.localeCompare(b.operationId)))
+    assert.deepEqual(expect(await request('GET', root + '/' + order.orderId, undefined, tech, remote), 200), confirmed)
+    const after = await routeEffects()
+    assert.deepEqual(after, { ...before, routes: '1', stages: '2', dependencies: '1', audit: '1' })
+    assert.deepEqual(expect(await apply(proposed, headers), 200), confirmed)
+    assert.deepEqual(expect(await apply({ ...proposed, operations: [next, first] }), 200), confirmed)
+    expect(await apply(routeFor(order.currentVersionId), headers), 409, 'idempotency_mismatch')
+    expect(await apply(routeFor(order.currentVersionId)), 409, 'version_stale')
+    assert.deepEqual(await routeEffects(), after)
+    await assert.rejects(db.query("UPDATE route_confirmations SET at=clock_timestamp()"), { code: '42501' })
+    await assert.rejects(db.query('DELETE FROM operations'), { code: '42501' })
+    await assert.rejects(db.query('DELETE FROM operation_dependencies'), { code: '42501' })
+    await assert.rejects(db.query(`
+      INSERT INTO operations (org_id,order_id,order_version_id,id,workshop_id,stage)
+      VALUES ($1,$2,$3,$4,$5,'Чужой участок')`,
+    [organizationId, order.orderId, order.currentVersionId, randomUUID(), otherWorkshop]), { code: '23503' })
+
+    const revision = expect(await request('POST', root + '/' + order.orderId + '/versions', {
+      baseVersionId: order.currentVersionId, reason: 'Новая версия', title: 'Новая версия', description: '',
+      plan: approved.versions[0].snapshot.plan,
+    }, header(tech), remote), 200)
+    expect(await apply(proposed), 409, 'version_stale')
+    assert.equal(revision.routeConfirmation, undefined)
+    const newlyApproved = expect(await decide(revision, 'approve'), 200)
+    assert.equal(newlyApproved.routeConfirmation, undefined)
+    expect(await apply(proposed), 409, 'version_stale')
+    const revisedRoute = routeFor(newlyApproved.approvedVersionId)
+    expect(await apply({ ...revisedRoute, operations: [
+      { ...first, stage: stages[0] }, { ...revisedRoute.operations[1], predecessorIds: [first.operationId] },
+    ] }), 409, 'version_stale')
+    assert.deepEqual(await routeEffects(), after)
+
+    const paused = expect(await decide(await submit(), 'approve'), 200)
+    expect(await decideCard('withdraw', 'noncritical'), 204)
+    expect(await apply(revisedRoute), 409, 'version_stale')
+    expect(await decide(paused, 'pause_after_withdrawal'), 200)
+    expect(await apply(routeFor(paused.currentVersionId), header(session), root + '/' + paused.orderId + '/route'), 409, 'version_stale')
+    assert.deepEqual(expect(await apply(proposed, headers), 200), confirmed)
+    assert.deepEqual(await routeEffects(), after)
+    expect(await decide(newlyApproved, 'continue_after_withdrawal'), 200)
+    const continued = expect(await apply(revisedRoute), 200)
+    assert.equal(continued.routeConfirmation.versionId, newlyApproved.approvedVersionId)
+
+    const criticalCard = expect(await request('POST', root + '/tech-cards/' + cardId + '/versions', {
+      baseVersionId: card.versionId, reason: 'Учебная замена карты', requirements,
+    }, header(tech), remote), 200)
+    expect(await decideCard('publish', undefined, criticalCard.versionId), 204)
+    const critical = expect(await decide(await submit(criticalCard.versionId), 'approve'), 200)
+    const staleRace = expect(await decide(await submit(criticalCard.versionId), 'approve'), 200)
+    const repeatableUrl = new URL(required('C11_TEST_APP_URL'))
+    repeatableUrl.searchParams.set('options', '-c search_path=public,pg_catalog -c default_transaction_isolation=repeatable\\ read')
+    const repeatable = connect(repeatableUrl.toString())
+    t.after(() => repeatable.end())
+    assert.equal((await repeatable.query('SHOW default_transaction_isolation')).rows[0].default_transaction_isolation, 'repeatable read')
+    assert.equal((await repeatable.query('SELECT current_user')).rows[0].current_user, role)
+    const raceApp = await buildApp({ ...appOptions, db: repeatable, environment: 'test' })
+    t.after(() => raceApp.close())
+    const afterLockWait = async (target: { orderId: string; currentVersionId: string }, change: (writer: PoolClient) => Promise<unknown>) => {
+      const key = randomUUID()
+      let response: Promise<LightMyRequestResponse> | undefined
+      await transaction(owner, async writer => {
+        await lockOrganization(writer, organizationId)
+        const { pid } = (await writer.query('SELECT pg_backend_pid() AS pid')).rows[0]
+        response = Promise.resolve(raceApp.inject({
+          method: 'PUT', url: path(root + '/' + target.orderId + '/route'), payload: routeFor(target.currentVersionId),
+          headers: header(session, key), remoteAddress: remote,
+        }))
+        const deadline = AbortSignal.timeout(10_000)
+        for (;;) {
+          deadline.throwIfAborted()
+          const waiting = await owner.query(`
+            SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND usename=$1
+            AND wait_event_type='Lock' AND wait_event='advisory' AND $2=ANY(pg_blocking_pids(pid))`, [role, pid])
+          if (waiting.rowCount) break
+        }
+        await change(writer)
+      })
+      assert.ok(response)
+      const failure = expect(await response, 409, 'version_stale')
+      assert.equal((await db.query('SELECT 1 FROM command_idempotency WHERE request_id=$1', [key])).rowCount, 0)
+      return failure
+    }
+    const beforeWaits = await routeEffects()
+    const newVersionId = randomUUID()
+    const sawRevision = await afterLockWait(staleRace, async writer => {
+      await writer.query(`
+        INSERT INTO production_order_versions (org_id,order_id,id,version,base_version_id,proposal,tech_card_version_id,author_id,reason,snapshot)
+        SELECT org_id,order_id,$2,version+1,id,false,tech_card_version_id,author_id,'Учебная правка под замком',snapshot
+        FROM production_order_versions WHERE id=$1`, [staleRace.currentVersionId, newVersionId])
+      await writer.query("UPDATE production_orders SET status='submitted',current_version_id=$2 WHERE id=$1", [staleRace.orderId, newVersionId])
+    })
+    assert.equal(sawRevision.currentVersionId, newVersionId)
+    const sawWithdrawal = await afterLockWait(critical, writer => writer.query(`
+      INSERT INTO tech_card_version_decisions (org_id,version_id,status,severity,reason,author_id)
+      SELECT org_id,id,'withdrawn','critical','Учебный отзыв под замком',author_id FROM tech_card_versions WHERE id=$1`,
+    [criticalCard.versionId]))
+    assert.match(sawWithdrawal.message, /отозвана/)
+    const historical = await raceApp.inject({
+      method: 'PUT', url: path(routePath), payload: proposed, headers, remoteAddress: remote,
+    })
+    assert.deepEqual(expect(historical, 200), confirmed)
+    assert.deepEqual(await routeEffects(), beforeWaits)
+    expect(await decide(critical, 'continue_after_withdrawal'), 200)
+    expect(await apply(routeFor(critical.currentVersionId), header(session), root + '/' + critical.orderId + '/route'), 409, 'version_stale')
+    assert.deepEqual(await routeEffects(), { ...after, routes: '2', stages: '4', dependencies: '2', audit: '2' })
+
+    const parallelCardId = randomUUID()
+    // A card code and stage labels must not impose implicit edges between parallel stages.
+    const parallelStages = [...stages, 'Общий учебный контроль']
+    const parallelRequirements = { ...requirements,
+      operations: [parallelStages[2], ...stages].map(stage => ({ ...requirements.operations[0], stage })),
+      stageDependencies: stages.map(predecessor => ({ predecessor, successor: parallelStages[2] })) }
+    const parallelCard = expect(await request('POST', root + '/tech-cards', {
+      cardId: parallelCardId, code: 'SYNTHETIC-RAW-ROUTE', reason: 'Учебные параллельные ветви',
+      requirements: parallelRequirements,
+    }, header(tech), remote), 201)
+    expect(await request('POST', root + '/tech-cards/' + parallelCardId + '/versions/' + parallelCard.versionId + '/decision',
+      { action: 'publish', reason: 'Учебное решение' }, header(tech), remote), 204)
+    const parallel = expect(await decide(await submit(parallelCard.versionId, parallelCardId), 'approve'), 200)
+    const [a, b, control] = parallelStages.map(stage => ({ operationId: randomUUID(), stage, workshopId, predecessorIds: [] as string[] }))
+    control.predecessorIds = [a.operationId, b.operationId].sort()
+    const operations = [a, b, control]
+    const parallelResult = expect(await apply({ baseVersionId: parallel.currentVersionId, selectedInputs: [], operations },
+      header(session), root + '/' + parallel.orderId + '/route'), 200)
+    assert.deepEqual(parallelResult.routeConfirmation.operations, operations.sort((left, right) => left.operationId.localeCompare(right.operationId)))
+    const updatedCard = expect(await request('POST', root + '/tech-cards/' + parallelCardId + '/versions', {
+      baseVersionId: parallelCard.versionId, reason: 'Новое явно пустое множество связей',
+      requirements: { ...parallelRequirements, stageDependencies: [] },
+    }, header(tech), remote), 200)
+    expect(await request('POST', root + '/tech-cards/' + parallelCardId + '/versions/' + updatedCard.versionId + '/decision',
+      { action: 'publish', reason: 'Учебное решение' }, header(tech), remote), 204)
+    const parallelPath = root + '/' + parallel.orderId
+    assert.deepEqual(expect(await request('GET', parallelPath, undefined, tech, remote), 200), parallelResult)
+    const copiedDraft = randomUUID()
+    expect(await request('PUT', root + '/drafts/' + copiedDraft, { baseRevision: 0, spec: {
+      title: 'Копия графа', description: '',
+      orderPlan: { source: { type: 'copy', orderId: parallel.orderId }, result: { unit: 'шт', quantity: '1' } },
+    } }, header(session), remote), 200)
+    const copied = expect(await request('POST', root, { draftId: copiedDraft, draftRevision: 1, orderId: randomUUID() },
+      header(session), remote), 201)
+    assert.equal(copied.versions[0].cardVersionId, parallelCard.versionId)
+    assert.deepEqual(copied.versions[0].snapshot.plan.requirements.stageDependencies, parallelRequirements.stageDependencies)
+    const updated = expect(await request('POST', parallelPath + '/versions', {
+      baseVersionId: parallel.currentVersionId, reason: 'Выбрана новая версия карты', title: 'Новая карта', description: '',
+      plan: parallelResult.versions[0].snapshot.plan, replacementCard: { cardId: parallelCardId, versionId: updatedCard.versionId },
+    }, header(tech), remote), 200)
+    const approvedWithReplacement = expect(await decide(updated, 'approve'), 200)
+    assert.equal(approvedWithReplacement.versions[0].cardVersionId, updatedCard.versionId)
+    assert.deepEqual(approvedWithReplacement.versions[0].snapshot.plan.requirements.stageDependencies, [])
+    assert.deepEqual(approvedWithReplacement.versions[1].snapshot, parallelResult.versions[0].snapshot)
+
+    const cycle = { predecessor: stages[1], successor: stages[0] }
+    expect(await request('POST', root + '/tech-cards', {
+      cardId: randomUUID(), code: 'SYNTHETIC-CYCLIC-GRAPH', reason: 'Проверка цикла',
+      requirements: { ...requirements, stageDependencies: [mandatory, cycle] },
+    }, header(tech), remote), 400, 'invalid_request')
+    const legacyDraftId = randomUUID()
+    const legacyEventId = randomUUID()
+    const legacyOrderId = randomUUID()
+    const { stageDependencies: _omitted, applicability, ...legacyRequirements } = requirements
+    const oldPlan = {
+      source: { type: 'experimental' },
+      result: { kind: 'finished', format: 'Образец', itemId: applicability.itemId, unit: 'шт', quantity: '1' },
+      requirements: legacyRequirements, route: { mixing: true, batches: [{ count: 1, mass: '1', unit: 'g' }] },
+    }
+    expect(await request('PUT', root + '/drafts/' + legacyDraftId, { baseRevision: 0, spec: {
+      title: 'Старый план без связей', description: '', orderPlan: oldPlan,
+    } }, header(session, legacyEventId), remote), 200)
+    const originals = () => owner.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [legacyEventId])
+    const oldOriginal = (await originals()).rows
+    assert.equal(oldOriginal.length, 1)
+    const legacy = expect(await request('POST', root, {
+      draftId: legacyDraftId, draftRevision: 1, orderId: legacyOrderId,
+    }, header(session), remote), 201)
+    expect(await decide(legacy, 'approve'), 409, 'invalid_request')
+    // Reproduce an approval already stored by the previous server without modifying the snapshot or original.
+    await owner.query("UPDATE production_orders SET status='approved', approved_version_id=current_version_id WHERE id=$1", [legacyOrderId])
+    const legacyPath = root + '/' + legacyOrderId
+    const oldSnapshot = expect(await request('GET', legacyPath, undefined, tech, remote), 200).versions[0].snapshot
+    assert.equal(oldSnapshot.plan.requirements.stageDependencies, undefined)
+    const effectsBeforeLegacy = await routeEffects()
+    expect(await apply(routeFor(legacy.currentVersionId), header(session), legacyPath + '/route'), 409, 'version_stale')
+    assert.deepEqual(await routeEffects(), effectsBeforeLegacy)
+    const revisedLegacy = expect(await request('POST', legacyPath + '/versions', {
+      baseVersionId: legacy.currentVersionId, reason: 'Уточнение графа', title: oldSnapshot.title, description: '',
+      plan: { ...oldSnapshot.plan, requirements: { ...legacyRequirements, stageDependencies: [] } },
+    }, header(tech), remote), 200)
+    const approvedLegacy = expect(await decide(revisedLegacy, 'approve'), 200)
+    const emptyGraph = routeFor(approvedLegacy.currentVersionId)
+    emptyGraph.operations[1].predecessorIds = []
+    const progressed = expect(await apply(emptyGraph, header(session), legacyPath + '/route'), 200)
+    const historicalVersion = progressed.versions.find((version: { versionId: string }) => version.versionId === legacy.currentVersionId)
+    assert.deepEqual(historicalVersion.snapshot, oldSnapshot)
+    assert.deepEqual(progressed.versions[0].snapshot.plan.requirements.stageDependencies, [])
+    assert.deepEqual((await originals()).rows, oldOriginal)
   })
 
 })

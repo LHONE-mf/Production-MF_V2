@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { CatalogItem } from './warehouse-model'
+import { StageDependenciesEditor, StageDependenciesSummary } from './StageDependencies'
+import type { StageDependency } from './StageDependencies'
 
 export const ordersPath = '/production-orders'
 const statusNames: Record<string, string> = { submitted: 'На рассмотрении', returned: 'На доработке', approved: 'Утверждено' }
@@ -18,7 +20,7 @@ export type Planning = {
   result?: { kind?: string; itemId?: string; format?: string; quantity?: string; unit?: string }
   priority?: string
   dueDate?: string
-  requirements?: { construction?: string; operations?: Fields[]; materials?: Fields[]; targets?: Fields[]; criteria?: Fields[] }
+  requirements?: { construction?: string; operations?: Fields[]; stageDependencies?: StageDependency[]; materials?: Fields[]; targets?: Fields[]; criteria?: Fields[] }
   route?: { mixing?: boolean; batches?: Fields[]; needs?: Fields[]; selections?: Fields[] }
 }
 type OrderSummary = { orderId: string; number: string; title: string; status: string; version: number; priority: string }
@@ -106,9 +108,9 @@ function PlanRows({ label, fields, rows, items, maximum, update }: {
   </fieldset>
 }
 
-export function OrderPlanFields({ plan, update, references, proposed = [], editableSource, chief }: {
+export function OrderPlanFields({ plan, update, references, proposed = [], editableSource, chief, linkedCard }: {
   plan: Planning; update: (next: Planning) => void; references: References; proposed?: CatalogItem[];
-  editableSource?: boolean; chief: boolean
+  editableSource?: boolean; chief: boolean; linkedCard?: boolean
 }) {
   const { source, result, requirements = {}, route = {} } = plan
   const items = [...references.items, ...proposed.filter(item => !references.items.some(entry => entry.itemId === item.itemId))]
@@ -174,8 +176,12 @@ export function OrderPlanFields({ plan, update, references, proposed = [], edita
       {isExplicit && <>
         <label>Конструкция<textarea value={requirements.construction ?? ''} onChange={event => update({ ...plan,
           requirements: { ...requirements, construction: text(event.target.value) } })} /></label>
-        <PlanRows label="Стадии маршрута по порядку" fields={stageFields} rows={requirements.operations ?? []}
+        <PlanRows label="Стадии маршрута" fields={stageFields} rows={requirements.operations ?? []}
           items={items} maximum={20} update={operations => update({ ...plan, requirements: { ...requirements, operations } })} />
+        {linkedCard ? <StageDependenciesSummary dependencies={requirements.stageDependencies} /> :
+          <StageDependenciesEditor dependencies={requirements.stageDependencies}
+            stages={(requirements.operations ?? []).map(stage => String(stage.stage ?? ''))}
+            update={stageDependencies => update({ ...plan, requirements: { ...requirements, stageDependencies } })} />}
         <PlanRows label="Рецептура" fields={materialFields} rows={requirements.materials ?? []}
           items={references.items.filter(item => item.kind !== 'finished')} maximum={30}
           update={materials => update({ ...plan, requirements: { ...requirements, materials } })} />
@@ -229,6 +235,7 @@ function PlanSummary({ snapshot }: { snapshot: Snapshot }) {
     <ol>{requirements?.operations?.map(stage => <li key={String(stage.stage)}>
       {stage.stage} · {stage.requirements}{stage.critical && ' · Критическая стадия'}
     </li>)}</ol>
+    <StageDependenciesSummary dependencies={requirements?.stageDependencies} />
     {requirements?.materials?.map(material => <p key={String(material.itemId)}>Рецептура · {material.quantityPerBatch} на замес · {material.itemId}</p>)}
     {requirements?.targets?.map((target, i) => <p key={i}>{target.field} · {target.value} {target.unit}</p>)}
     {requirements?.criteria?.map((criterion, i) => <p key={i}>
@@ -322,7 +329,7 @@ export function ProductionOrders({ chief, busy, read, write, run }: {
         <label>Название<input value={edit.title} onChange={event => setEdit({ ...edit, title: event.target.value })} /></label>
         <label>Описание<textarea value={edit.description} onChange={event => setEdit({ ...edit, description: event.target.value })} /></label>
         <OrderPlanFields plan={edit.plan} update={plan => setEdit({ ...edit, plan })} references={references} chief={chief}
-          proposed={edit.proposedItems} />
+          proposed={edit.proposedItems} linkedCard={Boolean(current.cardVersionId)} />
         {edit.proposedItems.map(item => <fieldset key={item.itemId}>
           <legend>Проектная позиция</legend>
           <label>Артикул<input value={item.sku} required maxLength={80} onChange={event => {
@@ -332,7 +339,7 @@ export function ProductionOrders({ chief, busy, read, write, run }: {
         </fieldset>)}
         <label>Причина изменения<textarea name="reason" required maxLength={500} /></label>
         {current.cardVersionId && <label className="checkbox"><input type="checkbox" name="cardDraft" /> Создать отдельный черновик техкарты</label>}
-        {current.cardWithdrawn && <label>Действующая карта взамен отозванной<select name="replacementCard">
+        {current.cardVersionId && <label>Заменить версию техкарты<select name="replacementCard">
           <option value="">Сохранить текущую связь</option>
           {references.cards.filter(entry => entry.defaultPublishedVersionId).map(entry =>
             <option key={entry.cardId} value={entry.cardId}>{entry.code}</option>)}

@@ -101,6 +101,7 @@ export async function buildApp(options: {
     const tokenHash = hashSecret(secret)
     return transaction(db, async tx => {
       if (mode === 'write') {
+        // The session lookup precedes the lock. Subsequent statements must see the previous writer's commit.
         const result = await tx.query<{ org_id: string }>('SELECT org_id FROM sessions WHERE token_hash=$1 AND revoked_at IS NULL', [tokenHash])
         if (!result.rows[0]) return unauthenticated()
         await lockOrganization(tx, result.rows[0].org_id)
@@ -123,7 +124,7 @@ export async function buildApp(options: {
       }
       if (requirement === 'chief' && access.role !== 'chief') denied()
       return run(tx, { ...access, secret })
-    }, mode === 'read')
+    }, mode === 'read' ? 'read-only' : 'read-committed')
   }
 
   async function issue(tx: PoolClient, org: string, employeeId: string, device: string | null, temporary: boolean, role: string) {

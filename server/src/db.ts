@@ -42,11 +42,15 @@ export function connect(connectionString: string) {
 }
 
 export async function transaction<T>(
-  pool: Pool, run: (tx: PoolClient) => Promise<T>, readonly = false,
+  pool: Pool, run: (tx: PoolClient) => Promise<T>, mode: 'default' | 'read-only' | 'read-committed' = 'default',
 ) {
   const tx = await pool.connect()
   try {
-    await tx.query(readonly ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY' : 'BEGIN')
+    await tx.query({
+      default: 'BEGIN',
+      'read-only': 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY',
+      'read-committed': 'BEGIN ISOLATION LEVEL READ COMMITTED',
+    }[mode])
     const result = await run(tx)
     await tx.query('COMMIT')
     return result
@@ -128,6 +132,7 @@ export async function migrate(pool: Pool, environment: Environment, runtimeRole:
       GRANT SELECT, INSERT ON tech_cards, tech_card_versions, tech_card_version_decisions TO ${roleName};
       GRANT SELECT, INSERT ON production_orders, production_order_versions, order_decisions TO ${roleName};
       GRANT UPDATE (status,current_version_id,approved_version_id) ON production_orders TO ${roleName};
+      GRANT SELECT, INSERT ON route_confirmations, operations, operation_dependencies TO ${roleName};
     `)
   })
 }

@@ -110,9 +110,33 @@ private fun PlanRows(title: String, rows: List<JSONObject>, fields: List<PlanFie
 }
 
 @Composable
+internal fun StageDependenciesSummary(dependencies: JSONArray?) {
+    when {
+        dependencies == null -> Text("Обязательные зависимости стадий неизвестны.")
+        dependencies.length() == 0 -> Text("Обязательных зависимостей стадий нет.")
+        else -> for (edge in dependencies.objects()) {
+            Text("${edge.optString("predecessor")} → ${edge.optString("successor")}")
+        }
+    }
+}
+
+@Composable
+internal fun StageDependenciesEditor(dependencies: JSONArray?, stages: List<String>, enabled: Boolean, change: (JSONArray) -> Unit) {
+    val options = stages.filter(String::isNotBlank).associateWith { it }
+    if (dependencies == null) {
+        TextButton(enabled = enabled, onClick = { change(JSONArray()) }) { Text("Подтвердить отсутствие зависимостей") }
+    } else if (dependencies.length() == 0) {
+        Text("Обязательных зависимостей нет.")
+    }
+    PlanRows("Обязательные зависимости стадий", dependencies?.objects().orEmpty(),
+        listOf(PlanField("predecessor", "Предшественник", "item"), PlanField("successor", "Преемник", "item")),
+        options, enabled, if (options.size >= 2) 190 else 0, change)
+}
+
+@Composable
 internal fun OrderPlanEditor(
     plan: JSONObject, change: (JSONObject) -> Unit, items: List<CatalogItem>, proposed: List<CatalogItem>,
-    cards: TechCardsSnapshot?, editableSource: Boolean, chief: Boolean, enabled: Boolean,
+    cards: TechCardsSnapshot?, editableSource: Boolean, chief: Boolean, enabled: Boolean, linkedCard: Boolean = false,
 ) {
     val result = plan.parts("result")
     val source = plan.parts("source")
@@ -168,8 +192,13 @@ internal fun OrderPlanEditor(
     if (!editableSource || type != "copy") {
         if (!editableSource || type != "card") {
             PlanText(requirements.optString("construction"), "Конструкция", enabled) { edit("requirements", "construction", it.ifBlank { null }) }
-            PlanRows("Стадии маршрута по порядку", requirements.rows("operations"), stageFields, emptyMap(), enabled, 20) {
+            PlanRows("Стадии маршрута", requirements.rows("operations"), stageFields, emptyMap(), enabled, 20) {
                 edit("requirements", "operations", it)
+            }
+            val dependencies = requirements.optJSONArray("stageDependencies")
+            if (linkedCard) StageDependenciesSummary(dependencies)
+            else StageDependenciesEditor(dependencies, requirements.rows("operations").map { it.optString("stage") }, enabled) {
+                edit("requirements", "stageDependencies", it)
             }
             PlanRows("Рецептура", requirements.rows("materials"), materialsFields,
                 items.filter { it.kind != "finished" }.associate { it.itemId to "${it.name} · ${it.unit}" }, enabled, 30) {
@@ -339,14 +368,15 @@ internal fun ProductionOrderScreen(
                 editItem = null
             }
         }
-        OrderPlanEditor(editedPlan, { editedPlan = it }, items, proposed, cards, editableSource = false, chief = chief, enabled = !busy)
+        OrderPlanEditor(editedPlan, { editedPlan = it }, items, proposed, cards, editableSource = false, chief = chief, enabled = !busy,
+            linkedCard = !version.isNull("cardVersionId"))
         if (!version.isNull("cardVersionId")) {
             PlanChoice("Отдельный черновик техкарты", cardDraft.toString(), mapOf("true" to "Создать", "false" to "Без отдельного черновика"), !busy) {
                 cardDraft = it == "true"
             }
         }
-        if (withdrawn) {
-            PlanChoice("Действующая карта взамен отозванной", replacement,
+        if (!version.isNull("cardVersionId")) {
+            PlanChoice("Заменить версию техкарты", replacement,
                 cards?.cards.orEmpty().filter { !it.isNull("defaultPublishedVersionId") }
                     .associate { it.getString("cardId") to it.getString("code") }, !busy) { replacement = it }
         }
@@ -383,6 +413,7 @@ private fun OrderPlanSummary(snapshot: JSONObject) {
     if (plan.has("dueDate")) Text("Срок · ${plan.getString("dueDate")}")
     if (requirements.has("construction")) Text(requirements.getString("construction"))
     for (item in snapshot.rows("proposedItems")) CatalogItemSummary(CatalogItem.from(item))
+    StageDependenciesSummary(requirements.optJSONArray("stageDependencies"))
     for (stage in requirements.rows("operations")) Text("${stage.optString("stage")} · ${stage.optString("requirements")}")
     for (criterion in requirements.rows("criteria")) Text(
         "${criterion.optString("field")} · ${comparisons[criterion.optString("comparison")]} ${criterion.optString("value")} ${criterion.optString("unit")} · ${criterion.optString("method")}")
