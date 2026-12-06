@@ -255,7 +255,7 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
   const [order, setOrder] = useState<Order>()
   const [edit, setEdit] = useState<Snapshot & { baseVersionId: string }>()
   const [action, setAction] = useState<{ name: string; baseVersionId: string }>()
-  const [queueRevision, setQueueRevision] = useState(0)
+  const [issued, setIssued] = useState<{ csrf: string; workshopId: string }>()
   const pending = useRef<{ body: string; key: string }>(undefined)
   const current = order?.versions.find(version => version.versionId === order.currentVersionId)
   const lastReturn = order?.decisions.findLast(entry => entry.action === 'return')
@@ -354,9 +354,9 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
       {queueSession && !edit && !action && order.status === 'approved' && order.routeConfirmation &&
         order.routeConfirmation.versionId === current.versionId && order.approvedVersionId === current.versionId &&
         <OperationIssue key={queueSession + ':' + order.orderId + ':' + current.versionId} csrf={queueSession}
-          orderId={order.orderId} route={order.routeConfirmation} disabled={busy} onIssued={() => setQueueRevision(value => value + 1)} />}
+          orderId={order.orderId} route={order.routeConfirmation} disabled={busy} onIssued={workshopId => setIssued({ csrf: queueSession, workshopId })} />}
       <OrderHistory order={order} />
     </article>}
-    {queueSession && <WorkshopQueue key={queueSession} csrf={queueSession} orders={references?.orders} issuedRevision={queueRevision} />}
+    {queueSession && <WorkshopQueue key={queueSession} csrf={queueSession} orders={references?.orders} issued={issued?.csrf === queueSession ? issued : undefined} />}
   </section>
 }

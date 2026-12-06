@@ -8,7 +8,7 @@ export type ConfirmedRoute = {
 }
 
 export function OperationIssue({ csrf, orderId, route, disabled, onIssued }: {
-  csrf: string; orderId: string; route: ConfirmedRoute; disabled: boolean; onIssued: () => void
+  csrf: string; orderId: string; route: ConfirmedRoute; disabled: boolean; onIssued: (workshopId: string) => void
 }) {
   const [scope, setScope] = useState<{ workshops: Map<string, string>; issued: Set<string> }>()
   const [busy, setBusy] = useState(false)
@@ -51,14 +51,14 @@ export function OperationIssue({ csrf, orderId, route, disabled, onIssued }: {
     setReceipt('')
     try {
       await requireChiefSession(csrf, signal)
-      await request('/production-orders/' + orderId + '/operations/' + operationId + '/issue', {
+      const confirmation = await request<{ workshopId: string }>('/production-orders/' + orderId + '/operations/' + operationId + '/issue', {
         method: 'PUT', csrf, body: { baseVersionId: route.versionId }, idempotencyKey: key, signal,
       })
       await requireChiefSession(csrf, signal)
       if (signal.aborted) return
       setScope({ ...scope, issued: new Set([...scope.issued, operationId]) })
       setReceipt('Выдача подтверждена сервером. Операция доступна в очереди участка.')
-      onIssued()
+      onIssued(confirmation.workshopId)
     } catch (problem) {
       if (!signal.aborted) setError(problem instanceof Error ? problem.message : 'Не удалось подтвердить выдачу.')
     } finally {

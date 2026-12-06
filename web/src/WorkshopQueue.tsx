@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { RequestError, request } from './api'
 import { OperationAssignment, requireChiefSession } from './OperationAssignment'
 
@@ -8,13 +8,22 @@ type View = { status: 'loading' } | { status: 'error'; message: string } | { sta
 
 const accessError = 'Доступ к очереди участка потерян. Войдите заново или выберите доступный участок.'
 
-export function WorkshopQueue({ csrf, orders, issuedRevision }: { csrf: string; issuedRevision: number; orders?: { orderId: string; number: string }[] }) {
+export function WorkshopQueue({ csrf, orders, issued }: { csrf: string; issued?: { workshopId: string }; orders?: { orderId: string; number: string }[] }) {
   const [workshops, setWorkshops] = useState<Workshop[]>([])
   const [selected, setSelected] = useState('')
   const [refresh, setRefresh] = useState(0)
   const [choice, setChoice] = useState<QueueEntry>()
   const [view, setView] = useState<View>({ status: 'loading' })
   const active = useRef<AbortController>(undefined)
+
+  useLayoutEffect(() => {
+    if (!issued) return
+    active.current?.abort()
+    setView({ status: 'loading' })
+    setSelected(issued.workshopId)
+    setChoice(undefined)
+    setRefresh(value => value + 1)
+  }, [issued])
 
   useEffect(() => {
     async function load() {
@@ -58,7 +67,7 @@ export function WorkshopQueue({ csrf, orders, issuedRevision }: { csrf: string; 
       document.removeEventListener('visibilitychange', load)
       window.clearInterval(timer)
     }
-  }, [csrf, selected, refresh, issuedRevision])
+  }, [csrf, selected, refresh])
 
   const orderNumbers = new Map(orders?.map(order => [order.orderId, order.number]))
   const workshop = selected || workshops[0]?.workshopId
