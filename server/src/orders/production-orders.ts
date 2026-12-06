@@ -275,7 +275,17 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     if (actor.role !== 'chief' && actor.role !== 'supervisor' && actor.role !== 'operator') {
       return fail(403, 'permission_denied', 'Недостаточно полномочий для просмотра очереди участка')
     }
-    return workshopQueue(tx, actor, request.query.workshopId.toLowerCase(), request.query.orderId?.toLowerCase(), fail)
+    return workshopQueue(tx, actor, request.query.workshopId.toLowerCase(), { orderId: request.query.orderId?.toLowerCase() }, fail)
+  }))
+
+  api.get<{ Querystring: { workshopId: string } }>('/operations/my-assignments', {
+    schema: { querystring: object({ workshopId: uuid }) },
+  }, request => withAccess(request, 'read', 'active', async (tx, actor) => {
+    if (actor.role !== 'operator') {
+      return fail(403, 'permission_denied', 'Личные назначения доступны оператору')
+    }
+    const rows = await workshopQueue(tx, actor, request.query.workshopId.toLowerCase(), { own: true }, fail)
+    return rows.map(({ operationId }) => operationId)
   }))
 
   api.get(root, request => withAccess(request, 'read', 'engineering', async (tx, actor) => {
@@ -421,6 +431,58 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
         await routeRequirements(tx, actor.org_id, id, version)
         const receipt = await issueRouteOperation(tx, actor, id, version, operationId, fail)
         return { status: 200, body: receipt }
+      })
+      return reply.code(outcome.status).send(outcome.body)
+    },
+  )
+
+  api.post<{ Params: { operationId: string }; Body: { employeeId: string; reason: string } }>(
+    '/operations/:operationId/assignment', {
+      schema: { params: object({ operationId: uuid }), body: object({ employeeId: uuid, reason: text(500) }) },
+    }, async (request, reply) => {
+      const operationId = request.params.operationId.toLowerCase()
+      const employeeId = request.body.employeeId.toLowerCase()
+      const reason = request.body.reason.trim()
+      const outcome = await withAccess(request, 'write', 'active', async (tx, actor) => {
+        if (actor.role !== 'chief' && actor.role !== 'supervisor') {
+          return fail(403, 'permission_denied', 'Оператора назначает начальник или мастер участка')
+        }
+        if (!reason) return invalid('Укажите причину назначения')
+        const org = actor.org_id
+        const operation = (await tx.query<{ orderId: string; versionId: string; workshopId: string; stage: string }>(`
+          SELECT o.order_id AS "orderId", o.order_version_id AS "versionId", o.workshop_id AS "workshopId", o.stage
+          FROM operations o JOIN operation_issues i ON (i.org_id,i.operation_id)=(o.org_id,o.id)
+          WHERE (o.org_id,o.id)=($1,$2)
+            AND ($3 OR EXISTS (SELECT 1 FROM employee_workshops ew
+              WHERE (ew.org_id,ew.workshop_id,ew.employee_id)=(o.org_id,o.workshop_id,$4)))
+            AND NOT EXISTS (SELECT 1 FROM operation_dependencies d
+              WHERE (d.org_id,d.order_id,d.order_version_id,d.successor_id)=(o.org_id,o.order_id,o.order_version_id,o.id))`,
+        [org, operationId, actor.role === 'chief', actor.employee_id])).rows[0]
+        if (!operation) return fail(404, 'not_found', 'Выданная начальная операция не найдена')
+        return command(tx, request, org, actor.employee_id, 'operation_assign', [operationId, employeeId, reason], async () => {
+          await routeRequirements(tx, org, operation.orderId, operation.versionId)
+          const eligible = await tx.query(`
+            SELECT 1 FROM employees e JOIN employee_workshops ew ON (ew.org_id,ew.employee_id)=(e.org_id,e.id)
+            WHERE (e.org_id,e.id,ew.workshop_id)=($1,$2,$3) AND e.role='operator' AND e.blocked_at IS NULL`,
+          [org, employeeId, operation.workshopId])
+          if (!eligible.rowCount) return fail(403, 'permission_denied', 'Выберите действующего оператора этого участка')
+          const { orderId, versionId, workshopId } = operation
+          const inserted = await tx.query(`
+            INSERT INTO operation_assignments (org_id,order_id,order_version_id,operation_id,employee_id,author_id,reason)
+            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (operation_id) DO NOTHING`,
+          [org, orderId, versionId, operationId, employeeId, actor.employee_id, reason])
+          const assignment = (await tx.query<{ employeeId: string; authorId: string; reason: string; assignedAt: Date }>(`
+            SELECT employee_id AS "employeeId", author_id AS "authorId", reason, at AS "assignedAt"
+            FROM operation_assignments WHERE (org_id,operation_id)=($1,$2)`, [org, operationId])).rows[0]
+          if (assignment.employeeId !== employeeId || assignment.reason !== reason) {
+            return fail(409, 'version_stale', 'Оператор уже назначен на эту операцию')
+          }
+          if (inserted.rowCount) {
+            await audit(tx, org, 'operation_assigned', { actor: actor.employee_id, employee: employeeId, device: actor.device_id,
+              reason, detail: { operationId, orderId, versionId, workshopId } })
+          }
+          return { status: 200, body: { operationId, ...operation, status: 'planned', assignment } }
+        })
       })
       return reply.code(outcome.status).send(outcome.body)
     },

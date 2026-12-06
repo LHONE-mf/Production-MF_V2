@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { bootstrap, connect, hashSecret, migrate, required, transaction } from './db.js'
 
-test('upgrades 001–006 → 007 → 008 → 009 → 010 preserve orders, stock, originals and restricted privileges', async t => {
+test('upgrades 001–006 → 007 → 008 → 009 → 010 → 011 preserve orders, stock, originals and restricted privileges', async t => {
   const owner = connect(required('C213_TEST_UPGRADE_OWNER_URL'))
   const runtime = connect(required('C213_TEST_UPGRADE_APP_URL'))
   t.after(async () => { await owner.end(); await runtime.end() })
@@ -99,14 +99,23 @@ test('upgrades 001–006 → 007 → 008 → 009 → 010 preserve orders, stock,
       INSERT INTO operations (org_id,order_id,order_version_id,id,workshop_id,stage) VALUES ($1,$2,$3,$4,$5,'Стадия')`,
     [org, order, version, plannedOperation, workshop])
   })
+  const issueFile = '010_operation_issues.sql'
+  await transaction(owner, async tx => {
+    const sql = await readFile(new URL(issueFile, dir), 'utf8')
+    await tx.query(sql)
+    await tx.query('INSERT INTO c11_migrations (filename,checksum) VALUES ($1,$2)', [issueFile, hashSecret(sql)])
+    await tx.query(`
+      INSERT INTO operation_issues (org_id,order_id,order_version_id,operation_id,author_id) VALUES ($1,$2,$3,$4,$5)`,
+    [org, order, version, plannedOperation, actor])
+  })
   const before = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
   const beforeQuality = await owner.query('SELECT * FROM incoming_quality_cases ORDER BY id')
-  assert.equal(before.rows.length, 9)
+  assert.equal(before.rows.length, 10)
   await migrate(owner, 'test', role)
   const after = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
   await migrate(owner, 'test', role)
-  assert.equal(after.rows.length, 10)
-  assert.deepEqual(after.rows.slice(0, 9), before.rows)
+  assert.equal(after.rows.length, 11)
+  assert.deepEqual(after.rows.slice(0, 10), before.rows)
   assert.deepEqual((await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')).rows, after.rows)
   assert.deepEqual((await runtime.query('SELECT * FROM incoming_quality_cases ORDER BY id')).rows, beforeQuality.rows)
   assert.deepEqual((await runtime.query('SELECT id,status,current_version_id,approved_version_id FROM production_orders')).rows,
@@ -116,7 +125,8 @@ test('upgrades 001–006 → 007 → 008 → 009 → 010 preserve orders, stock,
     [{ version_id: version, action: 'force_approve', author_id: actor }])
   assert.deepEqual((await runtime.query('SELECT version_id FROM route_confirmations')).rows, [{ version_id: version }])
   assert.deepEqual((await runtime.query('SELECT id,workshop_id FROM operations')).rows, [{ id: plannedOperation, workshop_id: workshop }])
-  assert.equal((await runtime.query('SELECT 1 FROM operation_issues')).rowCount, 0)
+  assert.deepEqual((await runtime.query('SELECT operation_id FROM operation_issues')).rows, [{ operation_id: plannedOperation }])
+  assert.equal((await runtime.query('SELECT 1 FROM operation_assignments')).rowCount, 0)
   assert.deepEqual((await runtime.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [draftEvent])).rows,
     [{ original: draftOriginal, original_hash: hashSecret(draftOriginal) }])
   assert.deepEqual((await runtime.query('SELECT id,revision,spec FROM production_order_drafts')).rows,

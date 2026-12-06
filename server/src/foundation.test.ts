@@ -31,7 +31,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 10)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 11)
   assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -1505,6 +1505,92 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       assert.deepEqual(await issueEffects(), beforeReads)
       assert.deepEqual(await routeEffects(), after)
     })
+    const assign = (target: string, employeeId: string, access = header(session), reason = 'Учебное назначение') =>
+      request('POST', '/operations/' + target + '/assignment', { employeeId, reason }, access, remote)
+    await routeTest.test('first individual assignment preserves workshop scope and writes once', async assignmentTest => {
+      const employee = async (role: string) => (await owner.query<{ id: string; workshopId: string }>(`
+        SELECT e.id, ew.workshop_id AS "workshopId" FROM employees e
+        JOIN employee_workshops ew ON (ew.org_id,ew.employee_id)=(e.org_id,e.id)
+        WHERE (e.org_id,e.login)=($1,$2)`, [organizationId, 'test-' + role])).rows[0]
+      const operator = await employee('operator')
+      const supervisor = await employee('supervisor')
+      const nonoperator = await employee('qa')
+      const update = (id: string, body: object) =>
+        request('PATCH', '/employees/' + id, body, header(session), remote)
+      const login = expect(await androidRequest(await challenge(deviceId, remote), 'Synthetic-Role-supervisor-Changed',
+        'test-supervisor', deviceKey, organizationId, deviceId, remote), 200)
+      const master = bearer(login.sessionToken)
+      const key = header(master)
+      const target = first.operationId
+      const beforeAssignment = await routeEffects()
+      expect(await assign(target, operator.id, header(foreign)), 404)
+      expect(await assign(target, operator.id, header(tech)), 403)
+      expect(await assign(target, operator.id, key), 404)
+      expect(await assign(next.operationId, operator.id), 404)
+      expect(await assign(target, operator.id), 403)
+      expect(await update(nonoperator.id, { workshopIds: [workshopId] }), 200)
+      expect(await assign(target, nonoperator.id), 403)
+      expect(await update(operator.id, { workshopIds: [workshopId], blocked: true }), 200)
+      expect(await assign(target, operator.id), 403)
+      expect(await update(operator.id, { blocked: false }), 200)
+      assert.equal((await db.query('SELECT 1 FROM operation_assignments')).rowCount, 0)
+
+      expect(await update(supervisor.id, { workshopIds: [workshopId] }), 200)
+      const replies = await Promise.all([assign(target, operator.id, key), assign(target, operator.id)])
+      const saved = expect(replies[0], 200)
+      assert.equal(saved.assignment.employeeId, operator.id)
+      assert.ok([supervisor.id, order.createdBy].includes(saved.assignment.authorId))
+      assert.equal(saved.assignment.reason, 'Учебное назначение')
+      assert.equal(saved.workshopId, workshopId)
+      assert.deepEqual(expect(replies[1], 200), saved)
+      assert.deepEqual(expect(await assign(target, operator.id, key), 200), saved)
+      expect(await assign(target, operator.id, key, 'Другая причина'), 409, 'idempotency_mismatch')
+      expect(await assign(target, operator.id, header(session), 'Другая причина'), 409, 'version_stale')
+
+      await assignmentTest.test('only the assigned operator sees the personal mark', async () => {
+        const personal = '/operations/my-assignments?workshopId=' + workshopId
+        const password = 'Synthetic-Queue-Second-Temporary'
+        expect(await request('POST', '/employees', {
+          login: 'queue-second', name: 'Синтетический второй оператор', temporaryPassword: password,
+          role: 'operator', workshopIds: [workshopId],
+        }, header(session), remote), 201)
+        const signIn = async (name: string, secret: string) =>
+          expect(await androidRequest(await challenge(deviceId, remote), secret, name, deviceKey, organizationId, deviceId, remote), 200)
+        const assignedLogin = await signIn('test-operator', 'Synthetic-Role-operator-Changed')
+        const assigned = bearer(assignedLogin.sessionToken)
+        const temporary = await signIn('queue-second', password)
+        const otherLogin = expect(await request('POST', '/auth/password', { newPassword: password + '-Changed' },
+          bearer(temporary.sessionToken), remote), 200)
+        const secondOperator = bearer(otherLogin.sessionToken)
+        const marker = await queue(assigned, personal)
+        assert.equal(marker.headers['cache-control'], 'no-store')
+        assert.deepEqual(expect(marker, 200), [target])
+        assert.deepEqual(expect(await queue(secondOperator, personal), 200), [])
+        const common = expect(await queue(assigned), 200)
+        assert.deepEqual(common, expect(await queue(secondOperator), 200))
+        assert.deepEqual(common, [{ operationId: target, orderId: order.orderId, versionId: order.currentVersionId,
+          workshopId, stage: stages[0], status: 'planned' }])
+        expect(await queue(secondOperator, personal + '&employeeId=' + operator.id), 400)
+        expect(await queue(master, personal), 403)
+        expect(await update(operator.id, { workshopIds: [] }), 200)
+        expect(await queue(assigned, personal), 404)
+        assert.deepEqual(expect(await queue(secondOperator, personal), 200), [])
+        expect(await update(operator.id, { workshopIds: [workshopId] }), 200)
+      })
+
+      expect(await update(supervisor.id, { workshopIds: [supervisor.workshopId] }), 200)
+      expect(await assign(target, operator.id, key), 404)
+      expect(await update(operator.id, { workshopIds: [operator.workshopId] }), 200)
+      expect(await update(nonoperator.id, { workshopIds: [nonoperator.workshopId] }), 200)
+      const effects = (await owner.query(`
+        SELECT (SELECT count(*) FROM operation_assignments) AS facts,
+          (SELECT count(*) FROM security_audit WHERE action='operation_assigned') AS audit,
+          (SELECT count(*) FROM command_idempotency WHERE operation='operation_assign') AS commands`)).rows[0]
+      assert.deepEqual(effects, { facts: '1', audit: '1', commands: '2' })
+      assert.deepEqual(await routeEffects(), beforeAssignment)
+      await assert.rejects(db.query('DELETE FROM operation_assignments'), { code: '42501' })
+    })
+
     await assert.rejects(db.query('UPDATE operation_issues SET at=clock_timestamp()'), { code: '42501' })
     await assert.rejects(db.query('DELETE FROM operation_issues'), { code: '42501' })
     await assert.rejects(db.query(`
@@ -1519,6 +1605,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal(revision.routeConfirmation, undefined)
     const newlyApproved = expect(await decide(revision, 'approve'), 200)
     assert.equal(newlyApproved.routeConfirmation, undefined)
+    expect(await assign(first.operationId, otherEmployee), 409, 'version_stale')
     assert.deepEqual(expect(await queue(), 200), [])
     assert.equal((await db.query('SELECT 1 FROM operation_issues WHERE operation_id=$1', [first.operationId])).rowCount, 1)
     expect(await apply(proposed), 409, 'version_stale')

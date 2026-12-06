@@ -1370,26 +1370,79 @@ paths:
         schema:
           type: string
           format: uuid
-  /operations/{operationId}/assignment:
-    post:
-      operationId: assignOperation
+  /operations/my-assignments:
+    get:
+      x-delivery: C2.1.6
+      operationId: listMyOperationAssignments
       tags:
       - operations
-      description: Начальник или мастер своего участка меняет личное или бригадное назначение; действующие назначения
-        только после commit.
+      description: >-
+        Идентификаторы выданных операций текущих утверждённых версий ПЗ, лично назначенных оператору
+        действующей сессии на закреплённом участке. Ответ подтверждает назначение, без допуска к запуску.
+      parameters:
+      - name: workshopId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
       responses:
         '200':
-          description: Успешный ответ
+          description: Идентификаторы личных назначений
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Operation'
+                type: array
+                items: { type: string, format: uuid }
         '400':
           $ref: '#/components/responses/E400'
         '401':
           $ref: '#/components/responses/E401'
         '403':
           $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
+  /operations/{operationId}/assignment:
+    post:
+      x-delivery: C2.1.6
+      operationId: assignOperation
+      tags:
+      - operations
+      description: >-
+        Первичное назначение действующего оператора своего участка на выданную начальную операцию текущей
+        утверждённой версии ПЗ. Назначает начальник организации или мастер, закреплённый за участком.
+        Сервер сохраняет автора, причину и время. Повтор возвращает исходное назначение.
+      responses:
+        '200':
+          description: Подтверждённое первичное назначение
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/Operation'
+                - type: object
+                  required: [assignment]
+                  properties:
+                    assignment:
+                      type: object
+                      required: [employeeId, authorId, reason, assignedAt]
+                      properties:
+                        employeeId: { type: string, format: uuid }
+                        authorId: { type: string, format: uuid }
+                        reason: { type: string }
+                        assignedAt: { type: string, format: date-time }
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
         '409':
           $ref: '#/components/responses/E409'
         '429':
@@ -1421,26 +1474,11 @@ paths:
           application/json:
             schema:
               type: object
+              additionalProperties: false
+              required: [employeeId, reason]
               properties:
-                employeeId:
-                  type: string
-                  format: uuid
-                crewId:
-                  type: string
-                  format: uuid
-                responsibleId:
-                  type: string
-                  format: uuid
-                reason:
-                  type: string
-                  minLength: 1
-              required:
-              - reason
-              oneOf:
-              - required:
-                - employeeId
-              - required:
-                - crewId
+                employeeId: { type: string, format: uuid }
+                reason: { type: string, minLength: 1, maxLength: 500 }
   /operations/{operationId}/critical-start:
     post:
       operationId: criticalStart
