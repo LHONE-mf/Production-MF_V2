@@ -3,6 +3,8 @@ import type { FormEvent } from 'react'
 import type { CatalogItem } from './warehouse-model'
 import { StageDependenciesEditor, StageDependenciesSummary } from './StageDependencies'
 import type { StageDependency } from './StageDependencies'
+import { OperationIssue } from './OperationIssue'
+import type { ConfirmedRoute } from './OperationIssue'
 import { WorkshopQueue } from './WorkshopQueue'
 
 export const ordersPath = '/production-orders'
@@ -31,7 +33,7 @@ type Snapshot = { title: string; description: string; plan: Planning; proposedIt
 type Version = { versionId: string; version: number; reason: string; authorId: string; at: string; proposal: boolean;
   cardWithdrawn: boolean; cardVersionId: string | null; cardDraftVersionId: string | null; snapshot: Snapshot }
 type Order = { orderId: string; number: string; status: string; currentVersionId: string; approvedVersionId: string | null;
-  versions: Version[]; decisions: { action: string; reason: string; versionId: string; authorId: string; at: string }[] }
+  routeConfirmation?: ConfirmedRoute; versions: Version[]; decisions: { action: string; reason: string; versionId: string; authorId: string; at: string }[] }
 type Read = <T>(path: string) => Promise<T>
 type Write = <T>(path: string, body: object, key: string) => Promise<T>
 type Run = (action: () => Promise<unknown>, success?: string) => Promise<void>
@@ -253,6 +255,7 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
   const [order, setOrder] = useState<Order>()
   const [edit, setEdit] = useState<Snapshot & { baseVersionId: string }>()
   const [action, setAction] = useState<{ name: string; baseVersionId: string }>()
+  const [issued, setIssued] = useState<{ csrf: string; workshopId: string }>()
   const pending = useRef<{ body: string; key: string }>(undefined)
   const current = order?.versions.find(version => version.versionId === order.currentVersionId)
   const lastReturn = order?.decisions.findLast(entry => entry.action === 'return')
@@ -348,8 +351,12 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
         <button disabled={busy}>Сохранить версию</button>
         <button type="button" className="secondary" onClick={() => setEdit(undefined)}>Закрыть</button>
       </form>}
+      {queueSession && !edit && !action && order.status === 'approved' && order.routeConfirmation &&
+        order.routeConfirmation.versionId === current.versionId && order.approvedVersionId === current.versionId &&
+        <OperationIssue key={queueSession + ':' + order.orderId + ':' + current.versionId} csrf={queueSession}
+          orderId={order.orderId} route={order.routeConfirmation} disabled={busy} onIssued={workshopId => setIssued({ csrf: queueSession, workshopId })} />}
       <OrderHistory order={order} />
     </article>}
-    {queueSession && <WorkshopQueue key={queueSession} csrf={queueSession} orders={references?.orders} />}
+    {queueSession && <WorkshopQueue key={queueSession} csrf={queueSession} orders={references?.orders} issued={issued?.csrf === queueSession ? issued : undefined} />}
   </section>
 }
