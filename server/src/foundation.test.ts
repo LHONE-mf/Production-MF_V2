@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import type { PoolClient } from 'pg'
 import { buildApp } from './app.js'
+import { verifyCrewAssignment } from './orders/operation-crew-scenario.js'
 import { verifyOperationReassignment } from './operation-reassignment-scenario.js'
 import { signedDraftFields, signedEventFields } from './sync/sync-event.js'
 import type { DraftEvent, Event } from './sync/sync-event.js'
@@ -32,7 +33,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 13)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 14)
   assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -1655,6 +1656,19 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     }])
     const continued = expect(await apply(revisedRoute), 200)
     assert.equal(continued.routeConfirmation.versionId, newlyApproved.approvedVersionId)
+
+    await routeTest.test('one primary crew assignment is visible only to its members', () => verifyCrewAssignment({
+      db, owner, workshopId, operationId: revisedRoute.operations[0].operationId, chief: session, foreign, foreignEmployeeId: otherEmployee,
+      request: (method, path, body, access) => request(method, path, body, access, '192.0.2.200'),
+      async signIn(login, password) {
+        const temporary = expect(await androidRequest(await challenge(deviceId, '192.0.2.200'), password,
+          login, deviceKey, organizationId, deviceId, '192.0.2.200'), 200)
+        const access = bearer(temporary.sessionToken)
+        return temporary.status === 'password_change_required'
+          ? bearer(expect(await request('POST', '/auth/password', { newPassword: password + '-Changed' }, access, '192.0.2.200'), 200).sessionToken)
+          : access
+      },
+    }))
 
     const criticalCard = expect(await request('POST', root + '/tech-cards/' + cardId + '/versions', {
       baseVersionId: card.versionId, reason: 'Учебная замена карты', requirements,

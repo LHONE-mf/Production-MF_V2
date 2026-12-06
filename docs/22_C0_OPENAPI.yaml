@@ -1385,8 +1385,8 @@ paths:
       tags:
       - operations
       description: >-
-        Идентификаторы выданных операций текущих утверждённых версий ПЗ, лично назначенных оператору
-        действующей сессии на закреплённом участке. Ответ подтверждает назначение, без допуска к запуску.
+        Идентификаторы выданных операций текущих утверждённых версий ПЗ, назначенных оператору действующей сессии
+        лично или в составе бригады на закреплённом участке. Ответ подтверждает назначение, без допуска к запуску.
       parameters:
       - name: workshopId
         in: query
@@ -1421,9 +1421,10 @@ paths:
       tags:
       - operations
       description: >-
-        Первичное назначение действующего оператора своего участка на выданную начальную операцию текущей
-        утверждённой версии ПЗ. Назначает начальник организации или мастер, закреплённый за участком.
-        Сервер сохраняет автора, причину и время. Повтор возвращает исходное назначение.
+        Первичное назначение одного действующего оператора или состава бригады из действующих операторов
+        того же участка на выданную начальную операцию текущей утверждённой версии ПЗ. Назначает начальник
+        организации или мастер закреплённого участка. Состав относится к этой операции; ответственный из состава
+        необязателен и сохраняет свою роль. Сервер сохраняет автора, причину и время. Повтор возвращает исходное назначение.
       responses:
         '200':
           description: Подтверждённое первичное назначение
@@ -1437,9 +1438,14 @@ paths:
                   properties:
                     assignment:
                       type: object
-                      required: [employeeId, authorId, reason, assignedAt]
+                      required: [authorId, reason, assignedAt]
+                      oneOf:
+                      - required: [employeeId]
+                      - required: [employeeIds]
                       properties:
                         employeeId: { type: string, format: uuid }
+                        employeeIds: { type: array, minItems: 2, uniqueItems: true, items: { type: string, format: uuid } }
+                        responsibleEmployeeId: { type: string, format: uuid }
                         authorId: { type: string, format: uuid }
                         reason: { type: string }
                         assignedAt: { type: string, format: date-time }
@@ -1483,17 +1489,30 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [employeeId, reason]
+              required: [reason]
+              oneOf:
+              - required: [employeeId]
+                not:
+                  anyOf:
+                  - required: [employeeIds]
+                  - required: [responsibleEmployeeId]
+              - required: [employeeIds]
+                not: { required: [employeeId] }
               properties:
                 employeeId: { type: string, format: uuid }
+                employeeIds: { type: array, minItems: 2, uniqueItems: true, items: { type: string, format: uuid } }
+                responsibleEmployeeId:
+                  type: string
+                  format: uuid
+                  description: Необязательный ответственный из указанного состава бригады.
                 reason: { type: string, minLength: 1, maxLength: 500 }
     get:
       x-delivery: C2.1.6
       operationId: getOperationAssignment
       tags: [operations]
       description: >-
-        Текущий исполнитель и ревизия назначения выданной начальной операции текущей утверждённой версии ПЗ.
-        Читает начальник организации или мастер закреплённого участка для подготовки замены.
+        Текущий индивидуальный исполнитель или состав бригады и ревизия назначения выданной начальной операции текущей утверждённой версии ПЗ.
+        Читает начальник организации или мастер закреплённого участка.
       parameters:
       - name: operationId
         in: path
@@ -1506,9 +1525,14 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [employeeId, revision]
+                required: [revision]
+                oneOf:
+                - required: [employeeId]
+                - required: [employeeIds]
                 properties:
                   employeeId: { type: string, format: uuid }
+                  employeeIds: { type: array, minItems: 2, uniqueItems: true, items: { type: string, format: uuid } }
+                  responsibleEmployeeId: { type: string, format: uuid }
                   revision: { type: integer, minimum: 1 }
         '400': { $ref: '#/components/responses/E400' }
         '401': { $ref: '#/components/responses/E401' }
@@ -1523,7 +1547,7 @@ paths:
       tags: [operations]
       description: >-
         Начальник организации или мастер закреплённого участка заменяет текущего оператора выданной начальной
-        операции до начала исполнения другим действующим оператором того же участка. Сервер добавляет ревизию
+        операции до начала исполнения другим действующим оператором того же участка. Для назначения бригады команда возвращает конфликт. Сервер добавляет ревизию
         с авторством, сохраняя предыдущее назначение. Комментарий прежнего оператора в этой команде не требуется.
         Устаревшая ревизия даёт конфликт. Повтор исходного ключа при действующем доступе возвращает историческую квитанцию.
       parameters:
