@@ -8,7 +8,7 @@ import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 import { incompletePlanRows, orderPlanSchema, stageGraphIssue } from '../documents/order-planning.js'
 import type { OrderPlan } from '../documents/order-planning.js'
 import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
-import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema } from './route-confirmation.js'
+import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema, workshopQueue } from './route-confirmation.js'
 import type { RouteConfirmationInput } from './route-confirmation.js'
 
 const root = '/production-orders'
@@ -268,6 +268,15 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       return command(tx, request, actor.org_id, actor.employee_id, 'production_order_' + name, payload, () => run(tx, actor))
     })
   }
+
+  api.get<{ Querystring: { workshopId: string; orderId?: string } }>('/operations', {
+    schema: { querystring: object({ workshopId: uuid, orderId: uuid }, ['workshopId']) },
+  }, request => withAccess(request, 'read', 'active', async (tx, actor) => {
+    if (actor.role !== 'chief' && actor.role !== 'supervisor' && actor.role !== 'operator') {
+      return fail(403, 'permission_denied', 'Недостаточно полномочий для просмотра очереди участка')
+    }
+    return workshopQueue(tx, actor, request.query.workshopId.toLowerCase(), request.query.orderId?.toLowerCase(), fail)
+  }))
 
   api.get(root, request => withAccess(request, 'read', 'engineering', async (tx, actor) => {
     requireRole(actor.role)
