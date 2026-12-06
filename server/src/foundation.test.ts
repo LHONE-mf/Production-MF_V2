@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import type { PoolClient } from 'pg'
 import { buildApp } from './app.js'
+import { verifyOperationReassignment } from './operation-reassignment-scenario.js'
 import { signedDraftFields, signedEventFields } from './sync/sync-event.js'
 import type { DraftEvent, Event } from './sync/sync-event.js'
 import { manifestHash } from './sync/private-backups.js'
@@ -31,7 +32,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 12)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 13)
   assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -1547,7 +1548,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       expect(await assign(target, operator.id, key, 'Другая причина'), 409, 'idempotency_mismatch')
       expect(await assign(target, operator.id, header(session), 'Другая причина'), 409, 'version_stale')
 
-      await assignmentTest.test('only the assigned operator sees the personal mark', async () => {
+      await assignmentTest.test('only the assigned operator sees the personal mark', async personalTest => {
         const personal = '/operations/my-assignments?workshopId=' + workshopId
         const password = 'Synthetic-Queue-Second-Temporary'
         expect(await request('POST', '/employees', {
@@ -1576,6 +1577,19 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         expect(await queue(assigned, personal), 404)
         assert.deepEqual(expect(await queue(secondOperator, personal), 200), [])
         expect(await update(operator.id, { workshopIds: [workshopId] }), 200)
+
+        await personalTest.test('reassignment preserves the original and moves the personal mark once', async () => {
+          const { employee: replacement } = expect(await request('GET', '/me', undefined, secondOperator, remote), 200)
+          const reassignmentSession = await signIn('test-supervisor', 'Synthetic-Role-supervisor-Changed')
+          await verifyOperationReassignment({
+            request: (method, path, payload, access) => request(method, path, payload, access, remote),
+            db, owner, target, workshopId, operatorId: operator.id, replacementId: replacement.employeeId,
+            supervisorId: supervisor.id, nonoperatorId: nonoperator.id, master: bearer(reassignmentSession.sessionToken),
+            assigned, secondOperator, chief: session, foreign,
+          })
+          assert.deepEqual(expect(await assign(target, operator.id, key), 200), saved)
+          expect(await assign(target, operator.id), 409, 'version_stale')
+        })
       })
 
       expect(await update(supervisor.id, { workshopIds: [supervisor.workshopId] }), 200)
@@ -1583,7 +1597,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       expect(await update(operator.id, { workshopIds: [operator.workshopId] }), 200)
       expect(await update(nonoperator.id, { workshopIds: [nonoperator.workshopId] }), 200)
       const effects = (await owner.query(`
-        SELECT (SELECT count(*) FROM operation_assignments) AS facts,
+        SELECT (SELECT count(*) FROM operation_assignments WHERE revision=1) AS facts,
           (SELECT count(*) FROM security_audit WHERE action='operation_assigned') AS audit,
           (SELECT count(*) FROM command_idempotency WHERE operation='operation_assign') AS commands`)).rows[0]
       assert.deepEqual(effects, { facts: '1', audit: '1', commands: '2' })
