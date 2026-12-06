@@ -182,6 +182,8 @@ class OperatorQueueTest {
                 press("Выйти")
                 login("queue-master")
                 await(stage)
+                press("Выбран участок · А · Выдано")
+                await(stage)
                 compose.onNodeWithText("Назначено вам").assertDoesNotExist()
                 compose.onNodeWithText("Б · Пусто").assertDoesNotExist()
                 runBlocking {
