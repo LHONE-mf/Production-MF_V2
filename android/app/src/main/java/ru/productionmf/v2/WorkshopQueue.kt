@@ -118,7 +118,8 @@ internal fun WorkshopQueueScreen(
 
     LaunchedEffect(viewer, network, visible, workshopContext, pending) {
         val command = pending ?: return@LaunchedEffect
-        if (!visible || profile.role != "supervisor" || reorder == null) return@LaunchedEffect
+        if (!visible || profile.role != "supervisor" || reorder == null ||
+            networkChanges.value != network || unresolved !== command) return@LaunchedEffect
         notice = ""
         var keepCommand = false
         val message = try {
