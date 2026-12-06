@@ -148,6 +148,7 @@ class OperatorQueueTest {
         fixture()
         val waiting = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
+        val finished = CompletableDeferred<Unit>()
         val workshops = listOf(QueueWorkshop("a", "Выдано А"), QueueWorkshop("b", "Пусто Б"))
         var requestCount = 0
         val network = MutableStateFlow(0L)
@@ -161,6 +162,7 @@ class OperatorQueueTest {
                                 if (++requestCount > 1) withContext(NonCancellable) {
                                     waiting.complete(Unit)
                                     release.await()
+                                    finished.complete(Unit)
                                 }
                                 OperatorQueueSnapshot(workshops, "a", listOf(QueueOperation("Выдача А", "ПЗ-А")))
                             }
@@ -177,6 +179,7 @@ class OperatorQueueTest {
                 await("На этот участок пока ничего не выдано.")
                 compose.onNodeWithText("Выдача А").assertDoesNotExist()
                 release.complete(Unit)
+                compose.waitUntil(8_000) { finished.isCompleted }
                 compose.waitForIdle()
                 compose.onNodeWithText("Выдача А").assertDoesNotExist()
             } finally {

@@ -70,6 +70,8 @@ adb shell svc wifi enable
 # Exercise the operator UI through the installed test APK and the same restricted HTTPS server.
 node .github/checks/c216-android-queue-fixture.mjs > "$state/operator-queue.json"
 [[ $(adb get-serialno) == emulator-* ]]
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk >/dev/null
+adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk >/dev/null
 adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
 adb shell am instrument -w -e class ru.productionmf.v2.OperatorQueueTest \
   -e mfOperatorQueueFixture "$(base64 -w 0 "$state/operator-queue.json")" \
