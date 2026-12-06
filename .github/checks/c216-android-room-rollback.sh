@@ -5,6 +5,12 @@ umask 077
 container=$1
 state=$2
 ca=$3
+[[ ${APP_ENV:?} == test && ${WEB_ORIGIN:?} == "https://10.0.2.2:${PORT:?}" ]]
+if [[ $(adb get-serialno) != emulator-* ]] ||
+  [[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') != 1 && $(adb shell getprop ro.boot.qemu | tr -d '\r') != 1 ]]; then
+  printf '%s\n' 'Room rollback requires an isolated Android emulator.' >&2
+  exit 1
+fi
 strict_sha=3666db43c3b7f8e96b6d1c863123cc6b9f9fe3d6
 compatible_sha=22f351928db1945e8e7afd9dfed40b2f657fdefd
 runner=ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner
@@ -23,9 +29,7 @@ trap stop_server EXIT
 
 prepare_server() {
   local name=$1 sha=$2 tree="$state/$1"
-  if ! git cat-file -e "$sha^{commit}" 2>/dev/null; then
-    git fetch --no-tags --depth=1 origin "$sha"
-  fi
+  git cat-file -e "$sha^{commit}"
   mkdir -p "$tree"
   git archive "$sha" server | tar -x -C "$tree"
   ln -s "$PWD/node_modules" "$tree/node_modules"
