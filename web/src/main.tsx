@@ -209,7 +209,7 @@ function App() {
         </div>
         {tab === 'drafts' && session.role === 'chief' && <PersonalDraft csrf={session.csrfToken} busy={busy} submit={submit} run={run}
           openOrders={() => setTab('orders')} />}
-        {tab === 'orders' && <ProductionOrders chief={session.role === 'chief'} busy={busy} read={request} run={run}
+        {tab === 'orders' && <ProductionOrders key={session.csrfToken} chief={session.role === 'chief'} busy={busy} read={request} run={run}
           queueSession={session.role === 'chief' ? session.csrfToken : undefined}
           write={(path, body, idempotencyKey) => request(path, { method: 'POST', csrf: session.csrfToken, body, idempotencyKey })} />}
         {tab === 'cards' && <TechCards busy={busy} read={request} run={run} submit={submit} write={(path, body, idempotencyKey) =>
