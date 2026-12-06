@@ -8,7 +8,7 @@ import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 import { incompletePlanRows, orderPlanSchema, stageGraphIssue } from '../documents/order-planning.js'
 import type { OrderPlan } from '../documents/order-planning.js'
 import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
-import { confirmRoute, confirmedRoute, routeConfirmationSchema } from './route-confirmation.js'
+import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema } from './route-confirmation.js'
 import type { RouteConfirmationInput } from './route-confirmation.js'
 
 const root = '/production-orders'
@@ -56,6 +56,31 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       FROM production_orders o JOIN production_order_versions v ON v.id=o.current_version_id
       LEFT JOIN production_order_versions a ON a.id=o.approved_version_id WHERE o.org_id=$1 AND o.id=$2`, [org, id])).rows[0]
     return found ?? missing()
+  }
+
+  async function routeRequirements(tx: PoolClient, org: string, id: string, version: string) {
+    const order = await currentOrder(tx, org, id)
+    if (order.status !== 'approved' || order.approvedVersionId !== version || order.currentVersionId !== version) {
+      return fail(409, 'version_stale', 'Требуется текущая утверждённая версия ПЗ', { currentVersionId: order.currentVersionId })
+    }
+    if (order.cardVersionId && !await publishedCard(tx, org, undefined, order.cardVersionId)) {
+      const continuation = await tx.query(`
+        SELECT 1 FROM tech_card_version_decisions c
+        JOIN order_decisions d ON d.org_id=c.org_id
+        WHERE (c.org_id,c.version_id,c.status,c.severity)=($1,$2,'withdrawn','noncritical')
+          AND (d.order_id,d.version_id,d.action)=($3,$4,'continue_after_withdrawal')`,
+      [org, order.cardVersionId, id, order.approvedVersionId])
+      if (!continuation.rowCount) return withdrawn()
+    }
+    const requirements = order.snapshot.plan.requirements
+    const stages = requirements?.operations?.map(operation => operation.stage) ?? []
+    const stageDependencies = requirements?.stageDependencies
+    if (stageDependencies === undefined) {
+      return fail(409, 'version_stale', 'Утвердите новую версию ПЗ с явными зависимостями стадий')
+    }
+    const issue = stageGraphIssue(stages, stageDependencies)
+    if (issue) return fail(409, 'version_stale', issue)
+    return { stages, stageDependencies }
   }
 
   async function detail(tx: PoolClient, org: string, id: string) {
@@ -366,27 +391,31 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   }, async (request, reply) => {
     const id = request.params.orderId.toLowerCase()
     const input = request.body
+    const version = input.baseVersionId.toLowerCase()
     const outcome = await runWrite(request, 'confirm_route', [id, canonicalJson(input)], true, async (tx, actor) => {
-      const order = await currentOrder(tx, actor.org_id, id)
-      if (order.status !== 'approved' || order.approvedVersionId !== input.baseVersionId.toLowerCase()) {
-        return fail(409, 'version_stale', 'Требуется текущая утверждённая версия ПЗ', { currentVersionId: order.currentVersionId })
-      }
-      if (order.cardVersionId && !await publishedCard(tx, actor.org_id, undefined, order.cardVersionId)) {
-        const continuation = await tx.query(`
-          SELECT 1 FROM tech_card_version_decisions c
-          JOIN order_decisions d ON d.org_id=c.org_id
-          WHERE (c.org_id,c.version_id,c.status,c.severity)=($1,$2,'withdrawn','noncritical')
-            AND (d.order_id,d.version_id,d.action)=($3,$4,'continue_after_withdrawal')`,
-        [actor.org_id, order.cardVersionId, id, order.approvedVersionId])
-        if (!continuation.rowCount) return withdrawn()
-      }
-      await confirmRoute(tx, actor, { id, versionId: order.approvedVersionId,
-        stages: order.snapshot.plan.requirements?.operations?.map(operation => operation.stage) ?? [],
-        stageDependencies: order.snapshot.plan.requirements?.stageDependencies }, input.operations, fail)
+      const { stages, stageDependencies } = await routeRequirements(tx, actor.org_id, id, version)
+      await confirmRoute(tx, actor, { id, versionId: version, stages, stageDependencies },
+        input.operations, fail)
       return { status: 200, body: await detail(tx, actor.org_id, id) }
     })
     return reply.code(outcome.status).send(outcome.body)
   })
+
+  api.put<{ Params: { orderId: string; operationId: string }; Body: { baseVersionId: string } }>(
+    root + '/:orderId/operations/:operationId/issue', {
+      schema: { params: object({ orderId: uuid, operationId: uuid }), body: object({ baseVersionId: uuid }) },
+    }, async (request, reply) => {
+      const id = request.params.orderId.toLowerCase()
+      const operationId = request.params.operationId.toLowerCase()
+      const version = request.body.baseVersionId.toLowerCase()
+      const outcome = await runWrite(request, 'issue_operation', [id, version, operationId], true, async (tx, actor) => {
+        await routeRequirements(tx, actor.org_id, id, version)
+        const receipt = await issueRouteOperation(tx, actor, id, version, operationId, fail)
+        return { status: 200, body: receipt }
+      })
+      return reply.code(outcome.status).send(outcome.body)
+    },
+  )
 
   api.post<{ Params: { orderId: string }; Body: Decision }>(root + '/:orderId/decision', {
     schema: { params: orderParams, body: object({

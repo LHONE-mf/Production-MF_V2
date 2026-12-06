@@ -3587,6 +3587,98 @@ paths:
                   type: array
                   maxItems: 0
                   description: Подтверждение маршрута с выбранными полуфабрикатами относится к положительной приёмке.
+  /production-orders/{orderId}/operations/{operationId}/issue:
+    put:
+      x-delivery: C2.1.6
+      operationId: issuePlannedOperation
+      tags:
+      - production-orders
+      description: >-
+        Начальник выдаёт начальную плановую операцию участку из подтверждённого маршрута.
+        Сервер проверяет актуальную утверждённую версию, явный граф и применимые ограничения отзыва.
+        Этот срез принимает операции без предшественников и фиксирует выдачу один раз.
+        Выдача не служит разрешением на запуск и не создаёт складских движений.
+        Повтор с исходным ключом возвращает историческую квитанцию состоявшейся выдачи.
+      parameters:
+      - name: orderId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: operationId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: X-CSRF-Token
+        in: header
+        required: false
+        description: Обязателен при аутентификации веб-cookie.
+        schema:
+          type: string
+          minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [baseVersionId]
+              properties:
+                baseVersionId:
+                  type: string
+                  format: uuid
+      responses:
+        '200':
+          description: Квитанция выдачи
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [orderId, versionId, operationId, workshopId, authorId, issuedAt]
+                properties:
+                  orderId:
+                    type: string
+                    format: uuid
+                  versionId:
+                    type: string
+                    format: uuid
+                  operationId:
+                    type: string
+                    format: uuid
+                  workshopId:
+                    type: string
+                    format: uuid
+                  authorId:
+                    type: string
+                    format: uuid
+                  issuedAt:
+                    type: string
+                    format: date-time
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
   /operations/{operationId}/additional-mix:
     post:
       operationId: addMix

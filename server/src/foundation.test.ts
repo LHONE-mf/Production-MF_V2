@@ -31,7 +31,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 9)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 10)
   assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -1364,6 +1364,13 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         { operationId: randomUUID(), stage: stages[1], workshopId, predecessorIds: [operationId] },
       ] }
     }
+    const issue = (order: { orderId: string; currentVersionId: string }, operationId: string, headers = header(session)) =>
+      request('PUT', root + '/' + order.orderId + '/operations/' + operationId + '/issue',
+        { baseVersionId: order.currentVersionId }, headers, remote)
+    const issueEffects = async () => (await owner.query(`
+      SELECT (SELECT count(*) FROM operation_issues) AS issues,
+        (SELECT count(*) FROM security_audit WHERE action='production_order_operation_issued') AS audit,
+        (SELECT count(*) FROM command_idempotency WHERE operation='production_order_issue_operation') AS commands`)).rows[0]
     const order = await submit()
     const routePath = root + '/' + order.orderId + '/route'
     const proposed = routeFor(order.currentVersionId)
@@ -1401,6 +1408,10 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal((await db.query("SELECT 1 FROM command_idempotency WHERE operation='production_order_confirm_route'")).rowCount, 0)
     assert.deepEqual(expect(await request('GET', root + '/' + order.orderId, undefined, tech, remote), 200), approved)
 
+    const beforeIssue = await issueEffects()
+    expect(await issue(order, first.operationId), 409, 'version_stale')
+    assert.deepEqual(await issueEffects(), beforeIssue)
+
     const headers = header(session)
     const concurrent = await Promise.all([apply(proposed, headers), apply(proposed)])
     const confirmed = expect(concurrent[0], 200)
@@ -1432,6 +1443,29 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       VALUES ($1,$2,$3,$4,$5,'Чужой участок')`,
     [organizationId, order.orderId, order.currentVersionId, randomUUID(), otherWorkshop]), { code: '23503' })
 
+    expect(await issue(order, first.operationId, header(tech)), 403)
+    expect(await issue(order, first.operationId, header(foreign)), 404)
+    expect(await issue(order, first.operationId, header({ cookie: session.cookie, origin: browserOrigin })), 403)
+    expect(await issue(order, next.operationId), 409, 'version_stale')
+    assert.deepEqual(await issueEffects(), beforeIssue)
+
+    const issueKey = header(session)
+    const deliveries = await Promise.all([issue(order, first.operationId, issueKey), issue(order, first.operationId)])
+    const receipt = expect(deliveries[0], 200)
+    assert.deepEqual(receipt, {
+      orderId: order.orderId, operationId: first.operationId, versionId: order.currentVersionId,
+      workshopId, authorId: order.createdBy, issuedAt: new Date(receipt.issuedAt).toISOString(),
+    })
+    assert.deepEqual(expect(deliveries[1], 200), receipt)
+    assert.deepEqual(expect(await issue(order, first.operationId, issueKey), 200), receipt)
+    assert.deepEqual(await issueEffects(), { issues: '1', audit: '1', commands: '2' })
+    assert.deepEqual(await routeEffects(), after)
+    await assert.rejects(db.query('UPDATE operation_issues SET at=clock_timestamp()'), { code: '42501' })
+    await assert.rejects(db.query('DELETE FROM operation_issues'), { code: '42501' })
+    await assert.rejects(db.query(`
+      INSERT INTO operation_issues (org_id,order_id,order_version_id,operation_id,author_id) VALUES ($1,$2,$3,$4,$5)`,
+    [organizationId, order.orderId, order.currentVersionId, randomUUID(), order.createdBy]), { code: '23503' })
+
     const revision = expect(await request('POST', root + '/' + order.orderId + '/versions', {
       baseVersionId: order.currentVersionId, reason: 'Новая версия', title: 'Новая версия', description: '',
       plan: approved.versions[0].snapshot.plan,
@@ -1442,19 +1476,31 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal(newlyApproved.routeConfirmation, undefined)
     expect(await apply(proposed), 409, 'version_stale')
     const revisedRoute = routeFor(newlyApproved.approvedVersionId)
+    const afterIssue = await issueEffects()
+    assert.deepEqual(expect(await apply(proposed, headers), 200), confirmed)
+    expect(await issue(order, first.operationId, headers), 409, 'version_stale')
+    expect(await issue(newlyApproved, first.operationId), 409, 'version_stale')
     expect(await apply({ ...revisedRoute, operations: [
       { ...first, stage: stages[0] }, { ...revisedRoute.operations[1], predecessorIds: [first.operationId] },
     ] }), 409, 'version_stale')
     assert.deepEqual(await routeEffects(), after)
+    expect(await apply(revisedRoute), 200)
 
     const paused = expect(await decide(await submit(), 'approve'), 200)
+    const pausedRoute = routeFor(paused.currentVersionId)
+    expect(await apply(pausedRoute, header(session), root + '/' + paused.orderId + '/route'), 200)
+    const beforeWithdrawal = await routeEffects()
     expect(await decideCard('withdraw', 'noncritical'), 204)
+    expect(await issue(newlyApproved, revisedRoute.operations[0].operationId), 409, 'version_stale')
     expect(await apply(revisedRoute), 409, 'version_stale')
     expect(await decide(paused, 'pause_after_withdrawal'), 200)
     expect(await apply(routeFor(paused.currentVersionId), header(session), root + '/' + paused.orderId + '/route'), 409, 'version_stale')
     assert.deepEqual(expect(await apply(proposed, headers), 200), confirmed)
-    assert.deepEqual(await routeEffects(), after)
+    expect(await issue(paused, pausedRoute.operations[0].operationId), 409, 'version_stale')
+    assert.deepEqual(await issueEffects(), afterIssue)
+    assert.deepEqual(await routeEffects(), beforeWithdrawal)
     expect(await decide(newlyApproved, 'continue_after_withdrawal'), 200)
+    expect(await issue(newlyApproved, revisedRoute.operations[0].operationId), 200)
     const continued = expect(await apply(revisedRoute), 200)
     assert.equal(continued.routeConfirmation.versionId, newlyApproved.approvedVersionId)
 
@@ -1464,6 +1510,8 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     expect(await decideCard('publish', undefined, criticalCard.versionId), 204)
     const critical = expect(await decide(await submit(criticalCard.versionId), 'approve'), 200)
     const staleRace = expect(await decide(await submit(criticalCard.versionId), 'approve'), 200)
+    const criticalRoute = routeFor(critical.currentVersionId)
+    expect(await apply(criticalRoute, header(session), root + '/' + critical.orderId + '/route'), 200)
     const repeatableUrl = new URL(required('C11_TEST_APP_URL'))
     repeatableUrl.searchParams.set('options', '-c search_path=public,pg_catalog -c default_transaction_isolation=repeatable\\ read')
     const repeatable = connect(repeatableUrl.toString())
@@ -1519,7 +1567,10 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.deepEqual(await routeEffects(), beforeWaits)
     expect(await decide(critical, 'continue_after_withdrawal'), 200)
     expect(await apply(routeFor(critical.currentVersionId), header(session), root + '/' + critical.orderId + '/route'), 409, 'version_stale')
-    assert.deepEqual(await routeEffects(), { ...after, routes: '2', stages: '4', dependencies: '2', audit: '2' })
+    const beforeCriticalIssue = await issueEffects()
+    expect(await issue(critical, criticalRoute.operations[0].operationId), 409, 'version_stale')
+    assert.deepEqual(await issueEffects(), beforeCriticalIssue)
+    assert.deepEqual(await routeEffects(), beforeWaits)
 
     const parallelCardId = randomUUID()
     // A card code and stage labels must not impose implicit edges between parallel stages.
@@ -1595,6 +1646,17 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const legacyPath = root + '/' + legacyOrderId
     const oldSnapshot = expect(await request('GET', legacyPath, undefined, tech, remote), 200).versions[0].snapshot
     assert.equal(oldSnapshot.plan.requirements.stageDependencies, undefined)
+    const legacyRoute = routeFor(legacy.currentVersionId)
+    // Reproduce a historical confirmed root, without modifying the approved snapshot.
+    await owner.query('INSERT INTO route_confirmations (org_id,order_id,version_id,author_id) VALUES ($1,$2,$3,$4)',
+      [organizationId, legacyOrderId, legacy.currentVersionId, legacy.createdBy])
+    await owner.query(`
+      INSERT INTO operations (org_id,order_id,order_version_id,id,workshop_id,stage) VALUES ($1,$2,$3,$4,$5,$6)`,
+    [organizationId, legacyOrderId, legacy.currentVersionId, legacyRoute.operations[0].operationId, workshopId, stages[0]])
+    const issueBeforeLegacy = await issueEffects()
+    const legacyDenial = expect(await issue(legacy, legacyRoute.operations[0].operationId), 409, 'version_stale')
+    assert.match(legacyDenial.message, /явными зависимостями/)
+    assert.deepEqual(await issueEffects(), issueBeforeLegacy)
     const effectsBeforeLegacy = await routeEffects()
     expect(await apply(routeFor(legacy.currentVersionId), header(session), legacyPath + '/route'), 409, 'version_stale')
     assert.deepEqual(await routeEffects(), effectsBeforeLegacy)
@@ -1610,6 +1672,9 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.deepEqual(historicalVersion.snapshot, oldSnapshot)
     assert.deepEqual(progressed.versions[0].snapshot.plan.requirements.stageDependencies, [])
     assert.deepEqual((await originals()).rows, oldOriginal)
+    const beforeEmptyIssue = await routeEffects()
+    expect(await issue(approvedLegacy, emptyGraph.operations[0].operationId), 200)
+    assert.deepEqual(await routeEffects(), beforeEmptyIssue)
   })
 
 })

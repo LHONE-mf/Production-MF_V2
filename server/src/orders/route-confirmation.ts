@@ -45,16 +45,11 @@ export async function confirmedRoute(tx: PoolClient, org: string, order: string,
 }
 
 export async function confirmRoute(tx: PoolClient, actor: AuthorizedActor,
-  order: { id: string; versionId: string; stages: string[]; stageDependencies?: StageDependency[] },
+  order: { id: string; versionId: string; stages: string[]; stageDependencies: StageDependency[] },
   proposed: RouteOperation[], fail: RouteAccess['fail'],
 ) {
   const { org_id: org, employee_id: author } = actor
   const { id, versionId, stages, stageDependencies } = order
-  if (stageDependencies === undefined) {
-    return fail(409, 'version_stale', 'Утвердите новую версию ПЗ с явными зависимостями стадий')
-  }
-  const snapshotIssue = stageGraphIssue(stages, stageDependencies)
-  if (snapshotIssue) return fail(409, 'version_stale', snapshotIssue)
   const operations = proposed.map(operation => ({
     stage: operation.stage,
     operationId: operation.operationId.toLowerCase(),
@@ -106,4 +101,31 @@ export async function confirmRoute(tx: PoolClient, actor: AuthorizedActor,
     CROSS JOIN LATERAL unnest(o."predecessorIds") AS predecessor`, [org, id, versionId, rows])
   await audit(tx, org, 'production_order_route_confirmed', { actor: author, device: actor.device_id,
     detail: { orderId: id, versionId } })
+}
+
+export async function issueRouteOperation(tx: PoolClient, actor: AuthorizedActor, order: string, version: string,
+  operation: string, fail: RouteAccess['fail'],
+) {
+  const org = actor.org_id
+  const keys = [org, order, version, operation]
+  const planned = (await tx.query<{ workshopId: string; hasPredecessors: boolean }>(`
+    SELECT o.workshop_id AS "workshopId", EXISTS (
+      SELECT 1 FROM operation_dependencies d
+      WHERE (d.org_id,d.order_id,d.order_version_id,d.successor_id)=(o.org_id,o.order_id,o.order_version_id,o.id)
+    ) AS "hasPredecessors"
+    FROM operations o WHERE (o.org_id,o.order_id,o.order_version_id,o.id)=($1,$2,$3,$4)`, keys)).rows[0]
+  if (!planned) return fail(409, 'version_stale', 'Операция должна входить в подтверждённый маршрут текущей версии ПЗ')
+  if (planned.hasPredecessors) return fail(409, 'version_stale', 'В этом срезе доступны начальные операции маршрута')
+
+  const inserted = await tx.query(`
+    INSERT INTO operation_issues (org_id,order_id,order_version_id,operation_id,author_id) VALUES ($1,$2,$3,$4,$5)
+    ON CONFLICT (operation_id) DO NOTHING`, [...keys, actor.employee_id])
+  if (inserted.rowCount) {
+    await audit(tx, org, 'production_order_operation_issued', { actor: actor.employee_id, device: actor.device_id,
+      detail: { orderId: order, versionId: version, operationId: operation, workshopId: planned.workshopId } })
+  }
+  const { authorId, issuedAt } = (await tx.query<{ authorId: string; issuedAt: Date }>(`
+    SELECT author_id AS "authorId", at AS "issuedAt" FROM operation_issues
+    WHERE (org_id,order_id,order_version_id,operation_id)=($1,$2,$3,$4)`, keys)).rows[0]
+  return { orderId: order, versionId: version, operationId: operation, workshopId: planned.workshopId, authorId, issuedAt }
 }

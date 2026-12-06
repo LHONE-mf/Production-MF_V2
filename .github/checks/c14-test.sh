@@ -56,9 +56,10 @@ try {
 JS
 )
 db_query() { "$1" exec -T db psql -X -U postgres -d mf_test -At -v ON_ERROR_STOP=1 -c "$2"; }
-[[ "$(db_query source_test 'SELECT count(*) FROM c11_migrations')" = 9 ]]
+[[ "$(db_query source_test 'SELECT count(*) FROM c11_migrations')" = 10 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='008_production_orders.sql'")" = 1 ]]
 [[ "$(db_query source_test 'SELECT count(*) FROM route_confirmations')" = 0 ]]
+[[ "$(db_query source_test 'SELECT count(*) FROM operation_issues')" = 0 ]]
 [[ "$(db_query source_test 'SELECT count(*) FROM production_orders')" = 0 ]]
 [[ "$(db_query source_test "SELECT role || ':' || must_change_password FROM employees")" = chief:true ]]
 [[ "$(db_query source_test "SELECT NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls)
