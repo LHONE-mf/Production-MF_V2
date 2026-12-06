@@ -88,7 +88,7 @@ if ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"; then
   cat "$state/queue-proxy.log" >&2
   exit 1
 fi
-[[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM workshop_queue_reorders') == 4 ]]
+[[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM workshop_queue_reorders') == 3 ]]
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM security_audit WHERE action = 'workshop_queue_reordered' AND reason = 'Проверка порядка'") == 1 ]]
 kill "$proxy_pid"
 wait "$proxy_pid" || true

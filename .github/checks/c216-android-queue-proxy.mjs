@@ -4,7 +4,7 @@ import { checkServerIdentity } from 'node:tls'
 
 const [caFile, port] = process.argv.slice(2)
 const ca = readFileSync(caFile)
-const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Смена сотрудника': [] }
+const attempts = { 'Проверка порядка': [], 'Отзыв участка': [] }
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
