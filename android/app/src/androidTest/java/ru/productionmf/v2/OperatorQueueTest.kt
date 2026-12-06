@@ -19,10 +19,12 @@ import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.printToString
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -225,7 +227,11 @@ class OperatorQueueTest {
                 await("Причина перестановки")
                 compose.onNodeWithText("Причина перестановки").performTextInput("Проверка порядка")
                 confirmMove()
-                val firstReceipt = awaitReceipt("Проверка порядка", 1).getJSONObject(0)
+                val firstReceipt = try {
+                    awaitReceipt("Проверка порядка", 1).getJSONObject(0)
+                } catch (missing: IllegalStateException) {
+                    throw AssertionError(compose.onRoot().printToString(), missing)
+                }
                 wifi(false)
                 await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
                 compose.onNodeWithText("Порядок подтверждён сервером.").assertDoesNotExist()

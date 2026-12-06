@@ -19,6 +19,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   const body = queueMove ? Buffer.concat(chunks) : null
   const reason = body ? JSON.parse(body).reason : null
   const tracked = Object.hasOwn(attempts, reason) ? attempts[reason] : null
+  if (queueMove) process.stdout.write(`Queue request: ${JSON.stringify(reason)}\n`)
   const upstream = request({ host: '127.0.0.1', port: Number(process.env.PORT), method: incoming.method,
     path: incoming.url, headers: incoming.headers, ca,
     checkServerIdentity: (_, cert) => checkServerIdentity('10.0.2.2', cert) }, response => {
@@ -38,7 +39,10 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
       outgoing.end(Buffer.concat(reply))
     })
   })
-  upstream.on('error', () => outgoing.destroy())
+  upstream.on('error', error => {
+    if (queueMove) process.stderr.write(`Queue upstream: ${error.code}\n`)
+    outgoing.destroy()
+  })
   if (body) upstream.end(body)
   else incoming.pipe(upstream)
 }).listen(Number(port), '127.0.0.1')

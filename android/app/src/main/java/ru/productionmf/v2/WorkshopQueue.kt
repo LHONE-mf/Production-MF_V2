@@ -101,7 +101,8 @@ internal fun WorkshopQueueScreen(
         visible = true
         onPauseOrDispose { visible = false }
     }
-    val network by networkChanges.collectAsStateWithLifecycle()
+    val observedNetwork by networkChanges.collectAsStateWithLifecycle()
+    val network = observedNetwork
     val viewer = profile.name to profile.role
     var selected by remember(viewer) { mutableStateOf<String?>(null) }
     var attempt by remember { mutableStateOf(0) }
@@ -112,14 +113,17 @@ internal fun WorkshopQueueScreen(
     val workshopContext = selected ?: workshops.firstOrNull()?.id
     var proposal by remember(viewer, visible, workshopContext) { mutableStateOf<QueueMove?>(null) }
     var reason by remember(viewer, visible, workshopContext) { mutableStateOf("") }
-    var pending by remember(viewer, network, visible, workshopContext) { mutableStateOf<QueueCommand?>(null) }
+    var pending by remember(viewer, visible, workshopContext) { mutableStateOf<QueueCommand?>(null) }
     var unresolved by remember(viewer, workshopContext) { mutableStateOf<QueueCommand?>(null) }
     var notice by remember(viewer, network, visible, workshopContext) { mutableStateOf("") }
 
-    LaunchedEffect(viewer, network, visible, workshopContext, pending) {
+    LaunchedEffect(viewer, visible, workshopContext, pending) {
         val command = pending ?: return@LaunchedEffect
-        if (!visible || profile.role != "supervisor" || reorder == null ||
-            networkChanges.value != network || unresolved !== command) return@LaunchedEffect
+        if (!visible || profile.role != "supervisor" || reorder == null || unresolved !== command) return@LaunchedEffect
+        if (networkChanges.value != network) {
+            pending = null
+            return@LaunchedEffect
+        }
         notice = ""
         var keepCommand = false
         val message = try {
@@ -141,11 +145,12 @@ internal fun WorkshopQueueScreen(
             "Не удалось подтвердить перестановку."
         }
         currentCoroutineContext().ensureActive()
-        if (networkChanges.value != network || unresolved !== command) return@LaunchedEffect
+        if (unresolved !== command) return@LaunchedEffect
+        pending = null
+        if (networkChanges.value != network) return@LaunchedEffect
         if (!keepCommand) unresolved = null
         notice = message
         attempt += 1
-        pending = null
     }
 
     LaunchedEffect(viewer, network, visible, selected, workshopContext, attempt) {
