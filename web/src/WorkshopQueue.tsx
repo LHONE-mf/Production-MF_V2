@@ -93,9 +93,9 @@ export function WorkshopQueue({ csrf, orders }: { csrf: string; orders?: { order
         : <ul className="records">{view.entries.map(entry => <li key={entry.operationId} className="record-heading">
           <div><strong>{entry.stage}</strong><p className="muted">{orderNumbers.get(entry.orderId) ?? <>ПЗ <code>{entry.orderId}</code></>}</p></div>
           <span className="badge">Выдано</span>
-          <button type="button" className="secondary" onClick={() => setChoice(entry)}>Назначить оператора</button>
+          <button type="button" className="secondary" onClick={() => setChoice(entry)}>Назначить исполнителей</button>
         </li>)}</ul>)}
-    {choice && workshop && <OperationAssignment key={choice.operationId} csrf={csrf} operationId={choice.operationId}
+    {choice && workshop && <OperationAssignment key={workshop + ':' + choice.operationId} csrf={csrf} operationId={choice.operationId}
       workshopId={workshop}
       label={[orderNumbers.get(choice.orderId), choice.stage].filter(Boolean).join(' · ')}
       available={view.status === 'ready'} close={() => setChoice(undefined)} />}
