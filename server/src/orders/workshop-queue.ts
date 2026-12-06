@@ -48,7 +48,7 @@ export async function workshopQueue(tx: PoolClient, actor: AuthorizedActor, work
       ORDER BY r.revision DESC LIMIT 1
     ) r ON $4::uuid IS NULL
     WHERE (o.org_id,o.workshop_id)=($1,$2) AND p.status='approved' AND ($3::uuid IS NULL OR o.order_id=$3)
-      AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM operation_assignments a
+      AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM current_operation_assignments a
         WHERE (a.org_id,a.order_id,a.order_version_id,a.operation_id,a.employee_id)=
           (o.org_id,o.order_id,o.order_version_id,o.id,$4)))
     ORDER BY priority,

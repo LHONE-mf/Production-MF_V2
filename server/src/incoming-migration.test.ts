@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { bootstrap, connect, hashSecret, migrate, required, transaction } from './db.js'
 
-test('upgrades 001–006 → 007 → 008 → 009 → 010 → 011–012 preserve orders, stock, originals and restricted privileges', async t => {
+test('upgrades through 013 preserve assignments, orders, stock, originals and restricted privileges', async t => {
   const owner = connect(required('C213_TEST_UPGRADE_OWNER_URL'))
   const runtime = connect(required('C213_TEST_UPGRADE_APP_URL'))
   t.after(async () => { await owner.end(); await runtime.end() })
@@ -108,14 +108,31 @@ test('upgrades 001–006 → 007 → 008 → 009 → 010 → 011–012 preserve 
       INSERT INTO operation_issues (org_id,order_id,order_version_id,operation_id,author_id) VALUES ($1,$2,$3,$4,$5)`,
     [org, order, version, plannedOperation, actor])
   })
+  await transaction(owner, async tx => {
+    for (const filename of ['011_operation_assignments.sql', '012_workshop_queue_reorders.sql']) {
+      const sql = await readFile(new URL(filename, dir), 'utf8')
+      await tx.query(sql)
+      await tx.query('INSERT INTO c11_migrations (filename,checksum) VALUES ($1,$2)', [filename, hashSecret(sql)])
+    }
+    const operator = randomUUID()
+    await tx.query(`
+      INSERT INTO employees (org_id,id,login,name,role,password_hash,must_change_password)
+      SELECT org_id,$2,'migration-operator','Оператор миграции','operator',password_hash,false
+      FROM employees WHERE (org_id,id)=($1,$3)`, [org, operator, actor])
+    await tx.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$3)', [org, operator, workshop])
+    await tx.query(`
+      INSERT INTO operation_assignments (org_id,order_id,order_version_id,operation_id,employee_id,author_id,reason)
+      VALUES ($1,$2,$3,$4,$5,$6,'Проверка сохранности назначения')`, [org, order, version, plannedOperation, operator, actor])
+  })
+  const oldAssignment = (await owner.query('SELECT * FROM operation_assignments')).rows[0]
   const before = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
   const beforeQuality = await owner.query('SELECT * FROM incoming_quality_cases ORDER BY id')
-  assert.equal(before.rows.length, 10)
+  assert.equal(before.rows.length, 12)
   await migrate(owner, 'test', role)
   const after = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
   await migrate(owner, 'test', role)
-  assert.equal(after.rows.length, 12)
-  assert.deepEqual(after.rows.slice(0, 10), before.rows)
+  assert.equal(after.rows.length, 13)
+  assert.deepEqual(after.rows.slice(0, 12), before.rows)
   assert.deepEqual((await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')).rows, after.rows)
   assert.deepEqual((await runtime.query('SELECT * FROM incoming_quality_cases ORDER BY id')).rows, beforeQuality.rows)
   assert.deepEqual((await runtime.query('SELECT id,status,current_version_id,approved_version_id FROM production_orders')).rows,
@@ -126,7 +143,9 @@ test('upgrades 001–006 → 007 → 008 → 009 → 010 → 011–012 preserve 
   assert.deepEqual((await runtime.query('SELECT version_id FROM route_confirmations')).rows, [{ version_id: version }])
   assert.deepEqual((await runtime.query('SELECT id,workshop_id FROM operations')).rows, [{ id: plannedOperation, workshop_id: workshop }])
   assert.deepEqual((await runtime.query('SELECT operation_id FROM operation_issues')).rows, [{ operation_id: plannedOperation }])
-  assert.equal((await runtime.query('SELECT 1 FROM operation_assignments')).rowCount, 0)
+  assert.deepEqual((await runtime.query('SELECT * FROM operation_assignments')).rows, [{ ...oldAssignment, revision: 1 }])
+  assert.deepEqual((await runtime.query('SELECT * FROM current_operation_assignments')).rows, [{ ...oldAssignment, revision: 1 }])
+  await assert.rejects(runtime.query('UPDATE operation_assignments SET revision=2'), { code: '42501' })
   assert.equal((await runtime.query('SELECT 1 FROM workshop_queue_reorders')).rowCount, 0)
   await assert.rejects(runtime.query('UPDATE workshop_queue_reorders SET revision=1'), { code: '42501' })
   assert.deepEqual((await runtime.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [draftEvent])).rows,
