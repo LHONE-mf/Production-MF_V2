@@ -3,6 +3,7 @@ import type { FormEvent } from 'react'
 import type { CatalogItem } from './warehouse-model'
 import { StageDependenciesEditor, StageDependenciesSummary } from './StageDependencies'
 import type { StageDependency } from './StageDependencies'
+import { WorkshopQueue } from './WorkshopQueue'
 
 export const ordersPath = '/production-orders'
 const statusNames: Record<string, string> = { submitted: 'На рассмотрении', returned: 'На доработке', approved: 'Утверждено' }
@@ -245,8 +246,8 @@ function PlanSummary({ snapshot }: { snapshot: Snapshot }) {
   </>
 }
 
-export function ProductionOrders({ chief, busy, read, write, run }: {
-  chief: boolean; busy: boolean; read: Read; write: Write; run: Run
+export function ProductionOrders({ chief, busy, read, write, run, queueSession }: {
+  chief: boolean; busy: boolean; read: Read; write: Write; run: Run; queueSession?: string
 }) {
   const [references, setReferences] = useState<References>()
   const [order, setOrder] = useState<Order>()
@@ -349,5 +350,6 @@ export function ProductionOrders({ chief, busy, read, write, run }: {
       </form>}
       <OrderHistory order={order} />
     </article>}
+    {queueSession && <WorkshopQueue key={queueSession} csrf={queueSession} orders={references?.orders} />}
   </section>
 }

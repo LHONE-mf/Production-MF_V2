@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { TechCards } from './TechCards'
+import { RequestError, request } from './api'
 import { Originals } from './Originals'
 import { OrderPlanFields, ProductionOrders, orderReferences, ordersPath } from './ProductionOrders'
 import type { Planning, References } from './ProductionOrders'
@@ -27,31 +28,6 @@ type DraftSpec = {
 }
 type Draft = { draftId: string; revision: number; spec: DraftSpec }
 type Environment = { environment: 'test' | 'production' }
-
-class RequestError extends Error {
-  constructor(public status: number, message: string) {
-    super(message)
-  }
-}
-
-async function request<T>(path: string, options: {
-  method?: string; body?: object; csrf?: string; idempotent?: boolean; idempotencyKey?: string;
-} = {}): Promise<T> {
-  const headers: Record<string, string> = { 'X-MF-Draft-Plan': '3' }
-  if (options.body) headers['Content-Type'] = 'application/json'
-  if (options.csrf) headers['X-CSRF-Token'] = options.csrf
-  if (options.idempotencyKey) headers['Idempotency-Key'] = options.idempotencyKey
-  else if (options.idempotent) headers['Idempotency-Key'] = crypto.randomUUID()
-  const response = await fetch('/api/v1' + path, {
-    method: options.method ?? 'GET', credentials: 'same-origin', redirect: 'error',
-    headers, body: options.body ? JSON.stringify(options.body) : undefined,
-  })
-  if (!response.ok) {
-    const error = await response.json().catch(() => null)
-    throw new RequestError(response.status, error?.message ?? 'Сервер отклонил запрос')
-  }
-  return response.status === 204 ? undefined as T : response.json()
-}
 
 function App() {
   const [env, setEnv] = useState<Environment>()
@@ -234,6 +210,7 @@ function App() {
         {tab === 'drafts' && session.role === 'chief' && <PersonalDraft csrf={session.csrfToken} busy={busy} submit={submit} run={run}
           openOrders={() => setTab('orders')} />}
         {tab === 'orders' && <ProductionOrders chief={session.role === 'chief'} busy={busy} read={request} run={run}
+          queueSession={session.role === 'chief' ? session.csrfToken : undefined}
           write={(path, body, idempotencyKey) => request(path, { method: 'POST', csrf: session.csrfToken, body, idempotencyKey })} />}
         {tab === 'cards' && <TechCards busy={busy} read={request} run={run} submit={submit} write={(path, body, idempotencyKey) =>
           request(path, { method: 'POST', body, csrf: session.csrfToken, idempotencyKey })} />}
