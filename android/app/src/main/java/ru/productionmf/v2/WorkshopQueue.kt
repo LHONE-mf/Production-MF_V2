@@ -110,8 +110,8 @@ internal fun WorkshopQueueScreen(
     var error by remember(viewer, network, visible, selected, attempt) { mutableStateOf<String?>(null) }
 
     val workshopContext = selected ?: workshops.firstOrNull()?.id
-    var proposal by remember(viewer, network, visible, workshopContext) { mutableStateOf<QueueMove?>(null) }
-    var reason by remember(viewer, network, visible, workshopContext) { mutableStateOf("") }
+    var proposal by remember(viewer, visible, workshopContext) { mutableStateOf<QueueMove?>(null) }
+    var reason by remember(viewer, visible, workshopContext) { mutableStateOf("") }
     var pending by remember(viewer, network, visible, workshopContext) { mutableStateOf<QueueCommand?>(null) }
     var unresolved by remember(viewer, workshopContext) { mutableStateOf<QueueCommand?>(null) }
     var notice by remember(viewer, network, visible, workshopContext) { mutableStateOf("") }
@@ -161,6 +161,7 @@ internal fun WorkshopQueueScreen(
                 if (snapshot.denied || (previousWorkshop != null && snapshot.selected != previousWorkshop)) {
                     unresolved = null
                     pending = null
+                    proposal = null
                 }
                 workshops = snapshot.workshops
                 result = snapshot
@@ -172,6 +173,7 @@ internal fun WorkshopQueueScreen(
                 if (rejected.status in listOf(401, 403, 404)) {
                     unresolved = null
                     pending = null
+                    proposal = null
                     workshops = emptyList()
                     error = "Очередь участка недоступна. Проверьте права или войдите заново."
                 } else error = "Не удалось загрузить очередь участка."
@@ -180,6 +182,7 @@ internal fun WorkshopQueueScreen(
                 if (networkChanges.value != network) return@LaunchedEffect
                 unresolved = null
                 pending = null
+                proposal = null
                 workshops = emptyList()
                 error = "Серверная среда изменилась. Проверьте подключение."
             } catch (_: SSLException) {
@@ -202,6 +205,7 @@ internal fun WorkshopQueueScreen(
             if (workshop.id != workshopContext) {
                 unresolved = null
                 pending = null
+                proposal = null
             }
             selected = workshop.id
         }) {
@@ -211,8 +215,9 @@ internal fun WorkshopQueueScreen(
     OutlinedButton(onClick = { attempt += 1 }) { Text("Обновить очередь") }
     if (notice.isNotEmpty()) Text(notice)
     val snapshot = result
-    if (visible && pending == null && error == null && snapshot?.denied == false &&
-        snapshot.selected == workshopContext && snapshot.revision != null) {
+    val canSubmit = visible && pending == null && error == null && snapshot?.denied == false &&
+        snapshot.selected == workshopContext && snapshot.revision != null
+    if (canSubmit) {
         unresolved?.let { command ->
             Text("Квитанция не получена. Можно повторить тот же запрос.")
             OutlinedButton(onClick = { if (networkChanges.value == network) pending = command }) {
@@ -225,13 +230,13 @@ internal fun WorkshopQueueScreen(
             text = { OutlinedTextField(value = reason, onValueChange = { if (it.length <= 500) reason = it },
                 label = { Text("Причина перестановки") }) },
             confirmButton = {
-                OutlinedButton(enabled = reason.isNotBlank() && pending == null, onClick = {
+                OutlinedButton(enabled = reason.isNotBlank() && canSubmit, onClick = {
                     if (networkChanges.value == network && unresolved == null) {
                         val command = QueueCommand(move, reason.trim())
                         unresolved = command
                         pending = command
+                        proposal = null
                     }
-                    proposal = null
                 }) { Text("Подтвердить перестановку") }
             },
             dismissButton = { OutlinedButton(onClick = { proposal = null }) { Text("Отмена") } })

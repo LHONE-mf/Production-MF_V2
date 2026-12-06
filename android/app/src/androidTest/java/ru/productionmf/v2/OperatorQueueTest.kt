@@ -13,6 +13,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -20,6 +21,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -196,9 +198,16 @@ class OperatorQueueTest {
                     }
                 }
                 fun ids(rows: List<JSONObject>) = rows.map { it.getString("operationId") }
+                fun confirmMove() {
+                    val confirmation = hasText("Подтвердить перестановку") and isEnabled()
+                    compose.waitUntil(40_000) {
+                        compose.onAllNodes(confirmation).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+                    }
+                    compose.onNode(confirmation).performSemanticsAction(SemanticsActions.OnClick)
+                }
                 fun awaitReceipt(reason: String, count: Int): JSONArray = runBlocking {
                     WifiApi(application).use { api ->
-                        kotlinx.coroutines.withTimeout(10_000) {
+                        checkNotNull(kotlinx.coroutines.withTimeoutOrNull(10_000) {
                             var receipts = api.request(origin, "/__queue_probe").getJSONArray(reason)
                             while (receipts.length() < count) {
                                 kotlinx.coroutines.delay(100)
@@ -207,7 +216,7 @@ class OperatorQueueTest {
                             assertEquals(count, receipts.length())
                             assertEquals(200, receipts.getJSONObject(count - 1).getInt("status"))
                             receipts
-                        }
+                        }) { "Нет $count ответов сервера для причины «$reason»" }
                     }
                 }
                 val (before, _) = readQueue()
@@ -215,7 +224,7 @@ class OperatorQueueTest {
                 press("Ниже · ${before[1].getString("stage")}")
                 await("Причина перестановки")
                 compose.onNodeWithText("Причина перестановки").performTextInput("Проверка порядка")
-                compose.onNodeWithText("Подтвердить перестановку").performClick()
+                confirmMove()
                 val firstReceipt = awaitReceipt("Проверка порядка", 1).getJSONObject(0)
                 wifi(false)
                 await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
@@ -244,7 +253,7 @@ class OperatorQueueTest {
                         sendQueueCommand(api, settings, masterToken, command)
                     }
                 }
-                compose.onNodeWithText("Подтвердить перестановку").performClick()
+                confirmMove()
                 await("Очередь изменилась. Показан актуальный порядок.")
                 assertEquals(ids(before), ids(readQueue().first))
                 await("Ниже · ${before[1].getString("stage")}")
@@ -252,7 +261,7 @@ class OperatorQueueTest {
                 press("Ниже · ${before[1].getString("stage")}")
                 await("Причина перестановки")
                 compose.onNodeWithText("Причина перестановки").performTextInput("Отзыв участка")
-                compose.onNodeWithText("Подтвердить перестановку").performClick()
+                confirmMove()
                 awaitReceipt("Отзыв участка", 1)
                 wifi(false)
                 await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
@@ -298,7 +307,7 @@ class OperatorQueueTest {
                 press("Ниже · ${swapped[1].getString("stage")}")
                 await("Причина перестановки")
                 compose.onNodeWithText("Причина перестановки").performTextInput("Смена сотрудника")
-                compose.onNodeWithText("Подтвердить перестановку").performClick()
+                confirmMove()
                 awaitReceipt("Смена сотрудника", 1)
                 wifi(false)
                 await("Очередь участка доступна при подключении к серверу по Wi-Fi.")

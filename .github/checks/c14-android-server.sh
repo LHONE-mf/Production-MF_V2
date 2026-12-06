@@ -84,7 +84,10 @@ adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
 adb shell am instrument -w -e class ru.productionmf.v2.OperatorQueueTest \
   -e mfOperatorQueueFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
   ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/operator-queue.txt"
-grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"
+if ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"; then
+  cat "$state/queue-proxy.log" >&2
+  exit 1
+fi
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM workshop_queue_reorders') == 4 ]]
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM security_audit WHERE action = 'workshop_queue_reordered' AND reason = 'Проверка порядка'") == 1 ]]
 kill "$proxy_pid"
