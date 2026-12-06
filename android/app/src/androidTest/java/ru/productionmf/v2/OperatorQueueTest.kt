@@ -182,8 +182,6 @@ class OperatorQueueTest {
                 press("Выйти")
                 login("queue-master")
                 await(stage)
-                press("Выбран участок · А · Выдано")
-                await(stage)
                 compose.onNodeWithText("Назначено вам").assertDoesNotExist()
                 compose.onNodeWithText("Б · Пусто").assertDoesNotExist()
                 await("Приоритет ПЗ: Высокий")
@@ -262,6 +260,8 @@ class OperatorQueueTest {
                 awaitTestServer(origin)
                 await("Повторить перестановку")
 
+                press("Выбран участок · А · Выдано")
+                await("Повторить перестановку")
                 runBlocking {
                     val secret = checkNotNull(vault.session())
                     WifiApi(application).use { api ->

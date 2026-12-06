@@ -147,7 +147,7 @@ internal fun WorkshopQueueScreen(
         pending = null
     }
 
-    LaunchedEffect(viewer, network, visible, selected, attempt) {
+    LaunchedEffect(viewer, network, visible, selected, workshopContext, attempt) {
         if (!visible) return@LaunchedEffect
         while (true) {
             result = null
