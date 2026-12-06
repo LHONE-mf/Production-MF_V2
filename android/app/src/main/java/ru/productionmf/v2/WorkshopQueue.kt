@@ -102,48 +102,52 @@ internal fun WorkshopQueueScreen(
         onPauseOrDispose { visible = false }
     }
     val network by networkChanges.collectAsStateWithLifecycle()
-    var selected by remember(profile) { mutableStateOf<String?>(null) }
+    val viewer = profile.name to profile.role
+    var selected by remember(viewer) { mutableStateOf<String?>(null) }
     var attempt by remember { mutableStateOf(0) }
-    var workshops by remember(profile, visible) { mutableStateOf(emptyList<QueueWorkshop>()) }
-    var result by remember(profile, network, visible, selected, attempt) { mutableStateOf<OperatorQueueSnapshot?>(null) }
-    var error by remember(profile, network, visible, selected, attempt) { mutableStateOf<String?>(null) }
+    var workshops by remember(viewer) { mutableStateOf(emptyList<QueueWorkshop>()) }
+    var result by remember(viewer, network, visible, selected, attempt) { mutableStateOf<OperatorQueueSnapshot?>(null) }
+    var error by remember(viewer, network, visible, selected, attempt) { mutableStateOf<String?>(null) }
 
     val workshopContext = selected ?: workshops.firstOrNull()?.id
-    var proposal by remember(profile, network, visible, workshopContext) { mutableStateOf<QueueMove?>(null) }
-    var reason by remember(profile, network, visible, workshopContext) { mutableStateOf("") }
-    var pending by remember(profile, network, visible, workshopContext) { mutableStateOf<QueueCommand?>(null) }
-    var retry by remember(profile, network, visible, workshopContext) { mutableStateOf<QueueCommand?>(null) }
-    var notice by remember(profile, network, visible, workshopContext) { mutableStateOf("") }
+    var proposal by remember(viewer, network, visible, workshopContext) { mutableStateOf<QueueMove?>(null) }
+    var reason by remember(viewer, network, visible, workshopContext) { mutableStateOf("") }
+    var pending by remember(viewer, network, visible, workshopContext) { mutableStateOf<QueueCommand?>(null) }
+    var unresolved by remember(viewer, workshopContext) { mutableStateOf<QueueCommand?>(null) }
+    var notice by remember(viewer, network, visible, workshopContext) { mutableStateOf("") }
 
-    LaunchedEffect(pending) {
+    LaunchedEffect(viewer, network, visible, workshopContext, pending) {
         val command = pending ?: return@LaunchedEffect
         if (!visible || profile.role != "supervisor" || reorder == null) return@LaunchedEffect
-        retry = null
         notice = ""
-        try {
+        var keepCommand = false
+        val message = try {
             reorder(command)
-            currentCoroutineContext().ensureActive()
-            notice = "Порядок подтверждён сервером."
+            "Порядок подтверждён сервером."
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (rejected: ApiRejected) {
-            notice = if (rejected.status == 409) "Очередь изменилась. Показан актуальный порядок." else rejected.message.orEmpty()
+            if (rejected.status == 409) "Очередь изменилась. Показан актуальный порядок." else rejected.message.orEmpty()
         } catch (_: ServerScopeChanged) {
-            notice = "Серверная среда изменилась. Проверьте подключение."
+            "Серверная среда изменилась. Проверьте подключение."
         } catch (_: SSLException) {
-            notice = "Не удалось подтвердить подлинность HTTPS-сервера."
+            keepCommand = true
+            "Не удалось подтвердить подлинность HTTPS-сервера."
         } catch (_: IOException) {
-            notice = "Квитанция не получена. Можно повторить тот же запрос."
-            retry = command
+            keepCommand = true
+            ""
         } catch (_: IllegalStateException) {
-            notice = "Не удалось подтвердить перестановку."
+            "Не удалось подтвердить перестановку."
         }
         currentCoroutineContext().ensureActive()
+        if (networkChanges.value != network || unresolved !== command) return@LaunchedEffect
+        if (!keepCommand) unresolved = null
+        notice = message
         attempt += 1
         pending = null
     }
 
-    LaunchedEffect(profile, network, visible, selected, attempt) {
+    LaunchedEffect(viewer, network, visible, selected, attempt) {
         if (!visible) return@LaunchedEffect
         while (true) {
             result = null
@@ -151,16 +155,30 @@ internal fun WorkshopQueueScreen(
             try {
                 val snapshot = read(selected)
                 currentCoroutineContext().ensureActive()
+                if (networkChanges.value != network) return@LaunchedEffect
+                val previousWorkshop = selected ?: workshops.firstOrNull()?.id
+                if (snapshot.denied || (previousWorkshop != null && snapshot.selected != previousWorkshop)) {
+                    unresolved = null
+                    pending = null
+                }
                 workshops = snapshot.workshops
                 result = snapshot
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (rejected: ApiRejected) {
+                currentCoroutineContext().ensureActive()
+                if (networkChanges.value != network) return@LaunchedEffect
                 if (rejected.status in listOf(401, 403, 404)) {
+                    unresolved = null
+                    pending = null
                     workshops = emptyList()
                     error = "Очередь участка недоступна. Проверьте права или войдите заново."
                 } else error = "Не удалось загрузить очередь участка."
             } catch (_: ServerScopeChanged) {
+                currentCoroutineContext().ensureActive()
+                if (networkChanges.value != network) return@LaunchedEffect
+                unresolved = null
+                pending = null
                 workshops = emptyList()
                 error = "Серверная среда изменилась. Проверьте подключение."
             } catch (_: SSLException) {
@@ -178,18 +196,27 @@ internal fun WorkshopQueueScreen(
 
     Text("Очередь участка", style = MaterialTheme.typography.titleLarge)
     Text("Выданные операции. Выдача не разрешает запуск.")
-    val active = selected ?: workshops.firstOrNull()?.id
     workshops.forEach { workshop ->
-        OutlinedButton(onClick = { selected = workshop.id }) {
-            Text(if (workshop.id == active) "Выбран участок · ${workshop.code}" else workshop.code)
+        OutlinedButton(onClick = {
+            if (workshop.id != workshopContext) {
+                unresolved = null
+                pending = null
+            }
+            selected = workshop.id
+        }) {
+            Text(if (workshop.id == workshopContext) "Выбран участок · ${workshop.code}" else workshop.code)
         }
     }
     OutlinedButton(onClick = { attempt += 1 }) { Text("Обновить очередь") }
     if (notice.isNotEmpty()) Text(notice)
-    retry?.let { command ->
-        OutlinedButton(enabled = visible && pending == null && error == null && result?.denied == false &&
-            result?.selected != null, onClick = { pending = command }) {
-            Text("Повторить перестановку")
+    val snapshot = result
+    if (visible && pending == null && error == null && snapshot?.denied == false &&
+        snapshot.selected == workshopContext && snapshot.revision != null) {
+        unresolved?.let { command ->
+            Text("Квитанция не получена. Можно повторить тот же запрос.")
+            OutlinedButton(onClick = { if (networkChanges.value == network) pending = command }) {
+                Text("Повторить перестановку")
+            }
         }
     }
     proposal?.let { move ->
@@ -198,13 +225,16 @@ internal fun WorkshopQueueScreen(
                 label = { Text("Причина перестановки") }) },
             confirmButton = {
                 OutlinedButton(enabled = reason.isNotBlank() && pending == null, onClick = {
-                    pending = QueueCommand(move, reason.trim())
+                    if (networkChanges.value == network && unresolved == null) {
+                        val command = QueueCommand(move, reason.trim())
+                        unresolved = command
+                        pending = command
+                    }
                     proposal = null
                 }) { Text("Подтвердить перестановку") }
             },
             dismissButton = { OutlinedButton(onClick = { proposal = null }) { Text("Отмена") } })
     }
-    val snapshot = result
     when {
         !visible -> Unit
         error != null -> Text(checkNotNull(error), color = MaterialTheme.colorScheme.error)
@@ -223,7 +253,7 @@ internal fun WorkshopQueueScreen(
                 if (profile.role == "supervisor" && reorder != null && revision != null && operation.priority != null) {
                     for ((target, label) in listOf(rank - 1 to "Выше", rank + 1 to "Ниже")) {
                         if (snapshot.operations.getOrNull(target)?.priority == operation.priority) {
-                            OutlinedButton(enabled = pending == null, onClick = {
+                            OutlinedButton(enabled = unresolved == null, onClick = {
                                 reason = ""
                                 proposal = QueueMove(operation.operationId, target, revision)
                             }) { Text("$label · ${operation.stage}") }

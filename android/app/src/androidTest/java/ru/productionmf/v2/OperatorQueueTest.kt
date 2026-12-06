@@ -104,7 +104,7 @@ class OperatorQueueTest {
         val password = fixture.getString("password")
         val stage = fixture.getString("stage")
         val vault = Vault(application)
-        val office = ServerFlowTest.Office(origin)
+        val office = ServerFlowTest.Office(fixture.getString("officeOrigin"))
         val source = fixture.getString("source")
         val empty = fixture.getString("empty")
         val employee = fixture.getString("first")
@@ -198,13 +198,40 @@ class OperatorQueueTest {
                     }
                 }
                 fun ids(rows: List<JSONObject>) = rows.map { it.getString("operationId") }
+                fun awaitReceipt(reason: String, count: Int): JSONArray = runBlocking {
+                    WifiApi(application).use { api ->
+                        kotlinx.coroutines.withTimeout(10_000) {
+                            var receipts = api.request(origin, "/__queue_probe").getJSONArray(reason)
+                            while (receipts.length() < count) {
+                                kotlinx.coroutines.delay(100)
+                                receipts = api.request(origin, "/__queue_probe").getJSONArray(reason)
+                            }
+                            assertEquals(count, receipts.length())
+                            assertEquals(200, receipts.getJSONObject(count - 1).getInt("status"))
+                            receipts
+                        }
+                    }
+                }
                 val (before, _) = readQueue()
                 assertEquals(listOf("high", "normal", "normal"), before.map { it.getString("priority") })
                 press("Ниже · ${before[1].getString("stage")}")
                 await("Причина перестановки")
                 compose.onNodeWithText("Причина перестановки").performTextInput("Проверка порядка")
                 compose.onNodeWithText("Подтвердить перестановку").performClick()
+                val firstReceipt = awaitReceipt("Проверка порядка", 1).getJSONObject(0)
+                wifi(false)
+                await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
+                compose.onNodeWithText("Порядок подтверждён сервером.").assertDoesNotExist()
+                wifi(true)
+                awaitTestServer(origin)
+                await("Повторить перестановку")
+                awaitReceipt("Проверка порядка", 1)
+                press("Повторить перестановку")
                 await("Порядок подтверждён сервером.")
+                val replay = awaitReceipt("Проверка порядка", 2).getJSONObject(1)
+                for (field in listOf("key", "revision", "path", "body")) {
+                    assertEquals(firstReceipt.getString(field), replay.getString(field))
+                }
                 val (swapped, revision) = readQueue()
                 assertEquals(ids(listOf(before[0], before[2], before[1])), ids(swapped))
 
@@ -223,6 +250,17 @@ class OperatorQueueTest {
                 await("Очередь изменилась. Показан актуальный порядок.")
                 assertEquals(ids(before), ids(readQueue().first))
                 await("Ниже · ${before[1].getString("stage")}")
+
+                press("Ниже · ${before[1].getString("stage")}")
+                await("Причина перестановки")
+                compose.onNodeWithText("Причина перестановки").performTextInput("Отзыв участка")
+                compose.onNodeWithText("Подтвердить перестановку").performClick()
+                awaitReceipt("Отзыв участка", 1)
+                wifi(false)
+                await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
+                wifi(true)
+                awaitTestServer(origin)
+                await("Повторить перестановку")
 
                 runBlocking {
                     val secret = checkNotNull(vault.session())
@@ -247,11 +285,33 @@ class OperatorQueueTest {
                 press("Обновить очередь")
                 await("Участок больше не закреплён за вами.")
                 compose.onNodeWithText(stage).assertDoesNotExist()
+                compose.onNodeWithText("Повторить перестановку").assertDoesNotExist()
+                runBlocking {
+                    office.request("/employees/${fixture.getString("supervisor")}",
+                        JSONObject().put("workshopIds", JSONArray(listOf(source))), method = "PATCH")
+                }
+                press("Обновить очередь")
+                await(stage)
+                compose.onNodeWithText("Повторить перестановку").assertDoesNotExist()
+                awaitReceipt("Отзыв участка", 1)
+
+                press("Ниже · ${swapped[1].getString("stage")}")
+                await("Причина перестановки")
+                compose.onNodeWithText("Причина перестановки").performTextInput("Смена сотрудника")
+                compose.onNodeWithText("Подтвердить перестановку").performClick()
+                awaitReceipt("Смена сотрудника", 1)
+                wifi(false)
+                await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
+                wifi(true)
+                awaitTestServer(origin)
+                await("Повторить перестановку")
                 press("На главный экран")
                 press("Выйти")
                 login("queue-a")
                 await(stage)
                 await("Назначено вам")
+                compose.onNodeWithText("Повторить перестановку").assertDoesNotExist()
+                awaitReceipt("Смена сотрудника", 1)
                 compose.onNodeWithText("Приоритет ПЗ:", substring = true).assertDoesNotExist()
                 compose.onNodeWithText("Ниже ·", substring = true).assertDoesNotExist()
                 runBlocking {

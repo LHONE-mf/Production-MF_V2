@@ -11,9 +11,10 @@ internal class FoundationSession(
     private val wifi: WifiApi,
     private val vault: Vault,
 ) {
-    private data class Active(val token: String, val permit: OfflinePermit? = null)
+    private data class Active(val token: String, val permit: OfflinePermit? = null, val identity: Any = Any())
     @Volatile private var active: Active? = null
     val token get() = active?.token
+    val identity get() = active?.identity
     val permit get() = active?.permit
 
     suspend fun restore(): ServerSettings? = withContext(Dispatchers.IO) {
