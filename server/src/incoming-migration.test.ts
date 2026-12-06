@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { bootstrap, connect, hashSecret, migrate, required, transaction } from './db.js'
 
-test('upgrades 001–006 → 007 → 008 → 009 → 010 → 011 preserve orders, stock, originals and restricted privileges', async t => {
+test('upgrades 001–006 → 007 → 008 → 009 → 010 → 011–012 preserve orders, stock, originals and restricted privileges', async t => {
   const owner = connect(required('C213_TEST_UPGRADE_OWNER_URL'))
   const runtime = connect(required('C213_TEST_UPGRADE_APP_URL'))
   t.after(async () => { await owner.end(); await runtime.end() })
@@ -114,7 +114,7 @@ test('upgrades 001–006 → 007 → 008 → 009 → 010 → 011 preserve orders
   await migrate(owner, 'test', role)
   const after = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
   await migrate(owner, 'test', role)
-  assert.equal(after.rows.length, 11)
+  assert.equal(after.rows.length, 12)
   assert.deepEqual(after.rows.slice(0, 10), before.rows)
   assert.deepEqual((await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')).rows, after.rows)
   assert.deepEqual((await runtime.query('SELECT * FROM incoming_quality_cases ORDER BY id')).rows, beforeQuality.rows)
@@ -127,6 +127,8 @@ test('upgrades 001–006 → 007 → 008 → 009 → 010 → 011 preserve orders
   assert.deepEqual((await runtime.query('SELECT id,workshop_id FROM operations')).rows, [{ id: plannedOperation, workshop_id: workshop }])
   assert.deepEqual((await runtime.query('SELECT operation_id FROM operation_issues')).rows, [{ operation_id: plannedOperation }])
   assert.equal((await runtime.query('SELECT 1 FROM operation_assignments')).rowCount, 0)
+  assert.equal((await runtime.query('SELECT 1 FROM workshop_queue_reorders')).rowCount, 0)
+  await assert.rejects(runtime.query('UPDATE workshop_queue_reorders SET revision=1'), { code: '42501' })
   assert.deepEqual((await runtime.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [draftEvent])).rows,
     [{ original: draftOriginal, original_hash: hashSecret(draftOriginal) }])
   assert.deepEqual((await runtime.query('SELECT id,revision,spec FROM production_order_drafts')).rows,

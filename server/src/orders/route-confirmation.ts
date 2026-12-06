@@ -129,28 +129,3 @@ export async function issueRouteOperation(tx: PoolClient, actor: AuthorizedActor
     WHERE (org_id,order_id,order_version_id,operation_id)=($1,$2,$3,$4)`, keys)).rows[0]
   return { orderId: order, versionId: version, operationId: operation, workshopId: planned.workshopId, authorId, issuedAt }
 }
-
-export async function workshopQueue(tx: PoolClient, actor: AuthorizedActor, workshop: string,
-  filter: { orderId?: string; own?: true }, fail: RouteAccess['fail'],
-) {
-  const visible = await tx.query(`
-    SELECT 1 FROM workshops w WHERE (w.org_id,w.id)=($1,$2)
-      AND ($3 OR EXISTS (SELECT 1 FROM employee_workshops ew
-        WHERE (ew.org_id,ew.workshop_id,ew.employee_id)=(w.org_id,w.id,$4)))`,
-  [actor.org_id, workshop, actor.role === 'chief', actor.employee_id])
-  if (!visible.rowCount) return fail(404, 'not_found', 'Участок не найден')
-
-  const { rows } = await tx.query<{ operationId: string }>(`
-    SELECT o.id AS "operationId", o.order_id AS "orderId", o.order_version_id AS "versionId",
-      o.workshop_id AS "workshopId", o.stage, 'planned' AS status
-    FROM operations o
-    JOIN operation_issues i ON (i.org_id,i.order_id,i.order_version_id,i.operation_id)=(o.org_id,o.order_id,o.order_version_id,o.id)
-    JOIN production_orders p ON (p.org_id,p.id,p.current_version_id,p.approved_version_id)=
-      (o.org_id,o.order_id,o.order_version_id,o.order_version_id)
-    WHERE (o.org_id,o.workshop_id)=($1,$2) AND p.status='approved' AND ($3::uuid IS NULL OR o.order_id=$3)
-      AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM operation_assignments a
-        WHERE (a.org_id,a.order_id,a.order_version_id,a.operation_id,a.employee_id)=
-          (o.org_id,o.order_id,o.order_version_id,o.id,$4)))
-    ORDER BY o.id`, [actor.org_id, workshop, filter.orderId ?? null, filter.own ? actor.employee_id : null])
-  return rows
-}
