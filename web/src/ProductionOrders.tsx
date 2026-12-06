@@ -3,6 +3,7 @@ import type { FormEvent } from 'react'
 import type { CatalogItem } from './warehouse-model'
 import { StageDependenciesEditor, StageDependenciesSummary } from './StageDependencies'
 import type { StageDependency } from './StageDependencies'
+import { RouteConfirmation } from './RouteConfirmation'
 import { OperationIssue } from './OperationIssue'
 import type { ConfirmedRoute } from './OperationIssue'
 import { WorkshopQueue } from './WorkshopQueue'
@@ -351,6 +352,12 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
         <button disabled={busy}>Сохранить версию</button>
         <button type="button" className="secondary" onClick={() => setEdit(undefined)}>Закрыть</button>
       </form>}
+      {chief && queueSession && !edit && !action && order.status === 'approved' &&
+        order.approvedVersionId === current.versionId && !order.routeConfirmation &&
+        <RouteConfirmation<Order> key={queueSession + ':' + order.orderId + ':' + current.versionId}
+          csrf={queueSession} orderId={order.orderId} versionId={current.versionId} disabled={busy}
+          stages={current.snapshot.plan.requirements?.operations?.map(stage => typeof stage.stage === 'string' ? stage.stage : '') ?? []}
+          dependencies={current.snapshot.plan.requirements?.stageDependencies} onConfirmed={setOrder} />}
       {queueSession && !edit && !action && order.status === 'approved' && order.routeConfirmation &&
         order.routeConfirmation.versionId === current.versionId && order.approvedVersionId === current.versionId &&
         <OperationIssue key={queueSession + ':' + order.orderId + ':' + current.versionId} csrf={queueSession}
