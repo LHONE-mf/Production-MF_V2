@@ -115,7 +115,7 @@ internal fun WorkshopQueueScreen(
     var reason by remember(viewer, visible, workshopContext) { mutableStateOf("") }
     var pending by remember(viewer, visible, workshopContext) { mutableStateOf<QueueCommand?>(null) }
     var unresolved by remember(viewer, workshopContext) { mutableStateOf<QueueCommand?>(null) }
-    var notice by remember(viewer, network, visible, workshopContext) { mutableStateOf("") }
+    var notice by remember(viewer, visible, workshopContext) { mutableStateOf("") }
 
     LaunchedEffect(viewer, visible, workshopContext, pending) {
         val command = pending ?: return@LaunchedEffect
@@ -145,9 +145,8 @@ internal fun WorkshopQueueScreen(
             "Не удалось подтвердить перестановку."
         }
         currentCoroutineContext().ensureActive()
-        if (unresolved !== command) return@LaunchedEffect
+        if (pending !== command || unresolved !== command) return@LaunchedEffect
         pending = null
-        if (networkChanges.value != network) return@LaunchedEffect
         if (!keepCommand) unresolved = null
         notice = message
         attempt += 1
@@ -167,6 +166,7 @@ internal fun WorkshopQueueScreen(
                     unresolved = null
                     pending = null
                     proposal = null
+                    notice = ""
                 }
                 workshops = snapshot.workshops
                 result = snapshot
@@ -179,6 +179,7 @@ internal fun WorkshopQueueScreen(
                     unresolved = null
                     pending = null
                     proposal = null
+                    notice = ""
                     workshops = emptyList()
                     error = "Очередь участка недоступна. Проверьте права или войдите заново."
                 } else error = "Не удалось загрузить очередь участка."
@@ -188,6 +189,7 @@ internal fun WorkshopQueueScreen(
                 unresolved = null
                 pending = null
                 proposal = null
+                notice = ""
                 workshops = emptyList()
                 error = "Серверная среда изменилась. Проверьте подключение."
             } catch (_: SSLException) {
@@ -211,6 +213,7 @@ internal fun WorkshopQueueScreen(
                 unresolved = null
                 pending = null
                 proposal = null
+                notice = ""
             }
             selected = workshop.id
         }) {
