@@ -147,10 +147,13 @@ export async function workshopQueue(tx: PoolClient, actor: AuthorizedActor, work
     JOIN operation_issues i ON (i.org_id,i.order_id,i.order_version_id,i.operation_id)=(o.org_id,o.order_id,o.order_version_id,o.id)
     JOIN production_orders p ON (p.org_id,p.id,p.current_version_id,p.approved_version_id)=
       (o.org_id,o.order_id,o.order_version_id,o.order_version_id)
+    JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(p.org_id,p.id,p.approved_version_id)
     WHERE (o.org_id,o.workshop_id)=($1,$2) AND p.status='approved' AND ($3::uuid IS NULL OR o.order_id=$3)
       AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM operation_assignments a
         WHERE (a.org_id,a.order_id,a.order_version_id,a.operation_id,a.employee_id)=
           (o.org_id,o.order_id,o.order_version_id,o.id,$4)))
-    ORDER BY o.id`, [actor.org_id, workshop, filter.orderId ?? null, filter.own ? actor.employee_id : null])
+    ORDER BY CASE WHEN $4::uuid IS NULL THEN
+      CASE v.snapshot #>> '{plan,priority}' WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END
+    END, o.id`, [actor.org_id, workshop, filter.orderId ?? null, filter.own ? actor.employee_id : null])
   return rows
 }

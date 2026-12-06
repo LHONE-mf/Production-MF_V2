@@ -1813,6 +1813,54 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const beforeEmptyIssue = await routeEffects()
     expect(await issue(approvedLegacy, emptyGraph.operations[0].operationId), 200)
     assert.deepEqual(await routeEffects(), beforeEmptyIssue)
+
+    await routeTest.test('workshop queue orders issued operations by approved priority and stable UUID', async () => {
+      const site = randomUUID()
+      await owner.query("INSERT INTO workshops (id,org_id,code) VALUES ($1,$2,'Синтетический участок приоритета')",
+        [site, organizationId])
+      const target = '/operations?workshopId=' + site
+      const fixtures = [
+        { id: '00000000-0000-4000-8000-000000000001', priority: 'low' },
+        { id: '00000000-0000-4000-8000-000000000003', priority: 'normal' },
+        { id: '00000000-0000-4000-8000-000000000002', priority: undefined },
+        { id: '00000000-0000-4000-8000-000000000004', priority: 'high' },
+      ]
+      const planned = []
+      for (const { id, priority } of fixtures) {
+        const draftId = randomUUID()
+        const orderId = randomUUID()
+        expect(await request('PUT', root + '/drafts/' + draftId, { baseRevision: 0, spec: {
+          title: 'Проверка очереди', description: '',
+          orderPlan: { ...oldPlan, priority, requirements: { ...legacyRequirements, stageDependencies: [mandatory] } },
+        } }, header(session), remote), 200)
+        const submitted = expect(await request('POST', root, { orderId, draftId, draftRevision: 1 },
+          header(session), remote), 201)
+        const current = expect(await decide(submitted, 'approve'), 200)
+        assert.equal(current.versions[0].snapshot.plan.priority, priority ?? 'normal')
+        const versionId = current.approvedVersionId
+        const proposedRoute = { baseVersionId: versionId, selectedInputs: [], operations: [
+          { operationId: id, workshopId: site, stage: stages[0], predecessorIds: [] },
+          { operationId: randomUUID(), workshopId: site, stage: stages[1], predecessorIds: [id] },
+        ] }
+        expect(await apply(proposedRoute, header(session), root + '/' + orderId + '/route'), 200)
+        expect(await issue(current, id), 200)
+        // A historical fixture represents an approved snapshot saved before priority was populated.
+        if (priority === undefined) await owner.query(`
+          UPDATE production_order_versions SET snapshot=snapshot #- '{plan,priority}' WHERE id=$1`, [versionId])
+        planned.push({ operationId: id, orderId, versionId, workshopId: site, stage: stages[0], status: 'planned' })
+      }
+      const expected = [planned[3], planned[2], planned[1], planned[0]]
+      const login = expect(await androidRequest(await challenge(deviceId, remote), 'Synthetic-Role-operator-Changed',
+        'test-operator', deviceKey, organizationId, deviceId, remote), 200)
+      const mobile = bearer(login.sessionToken)
+      const { employee } = expect(await request('GET', '/me', undefined, mobile, remote), 200)
+      expect(await queue(mobile, target), 404)
+      expect(await queue(foreign, target), 404)
+      expect(await request('PATCH', '/employees/' + employee.employeeId, { workshopIds: [site] }, header(session), remote), 200)
+      assert.deepEqual(expect(await queue(mobile, target), 200), expected)
+      assert.deepEqual(expect(await queue(session, target), 200), expected)
+      expect(await queue(mobile, queuePath), 404)
+    })
   })
 
 })
