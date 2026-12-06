@@ -275,7 +275,17 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     if (actor.role !== 'chief' && actor.role !== 'supervisor' && actor.role !== 'operator') {
       return fail(403, 'permission_denied', 'Недостаточно полномочий для просмотра очереди участка')
     }
-    return workshopQueue(tx, actor, request.query.workshopId.toLowerCase(), request.query.orderId?.toLowerCase(), fail)
+    return workshopQueue(tx, actor, request.query.workshopId.toLowerCase(), { orderId: request.query.orderId?.toLowerCase() }, fail)
+  }))
+
+  api.get<{ Querystring: { workshopId: string } }>('/operations/my-assignments', {
+    schema: { querystring: object({ workshopId: uuid }) },
+  }, request => withAccess(request, 'read', 'active', async (tx, actor) => {
+    if (actor.role !== 'operator') {
+      return fail(403, 'permission_denied', 'Личные назначения доступны оператору')
+    }
+    const rows = await workshopQueue(tx, actor, request.query.workshopId.toLowerCase(), { own: true }, fail)
+    return rows.map(({ operationId }) => operationId)
   }))
 
   api.get(root, request => withAccess(request, 'read', 'engineering', async (tx, actor) => {

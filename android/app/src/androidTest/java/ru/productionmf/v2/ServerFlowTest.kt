@@ -475,7 +475,8 @@ class ServerFlowTest {
         private var cookie: String? = null
         private var csrf: String? = null
 
-        suspend fun request(path: String, body: JSONObject? = null, expected: Int = 200) = withContext(Dispatchers.IO) {
+        suspend fun request(path: String, body: JSONObject? = null, expected: Int = 200, method: String = "POST") =
+            withContext(Dispatchers.IO) {
             val connection = URI("$origin/api/v1$path").toURL().openConnection() as HttpsURLConnection
             try {
                 connection.connectTimeout = 5_000
@@ -486,7 +487,7 @@ class ServerFlowTest {
                 cookie?.let { connection.setRequestProperty("Cookie", it) }
                 csrf?.let { connection.setRequestProperty("X-CSRF-Token", it) }
                 if (body != null) {
-                    connection.requestMethod = "POST"
+                    connection.requestMethod = method
                     connection.setRequestProperty("Content-Type", "application/json")
                     connection.setRequestProperty("Idempotency-Key", UUID.randomUUID().toString())
                     connection.doOutput = true

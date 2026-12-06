@@ -1507,7 +1507,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     })
     const assign = (target: string, employeeId: string, access = header(session), reason = 'Учебное назначение') =>
       request('POST', '/operations/' + target + '/assignment', { employeeId, reason }, access, remote)
-    await routeTest.test('first individual assignment preserves workshop scope and writes once', async () => {
+    await routeTest.test('first individual assignment preserves workshop scope and writes once', async assignmentTest => {
       const employee = async (role: string) => (await owner.query<{ id: string; workshopId: string }>(`
         SELECT e.id, ew.workshop_id AS "workshopId" FROM employees e
         JOIN employee_workshops ew ON (ew.org_id,ew.employee_id)=(e.org_id,e.id)
@@ -1546,6 +1546,37 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       assert.deepEqual(expect(await assign(target, operator.id, key), 200), saved)
       expect(await assign(target, operator.id, key, 'Другая причина'), 409, 'idempotency_mismatch')
       expect(await assign(target, operator.id, header(session), 'Другая причина'), 409, 'version_stale')
+
+      await assignmentTest.test('only the assigned operator sees the personal mark', async () => {
+        const personal = '/operations/my-assignments?workshopId=' + workshopId
+        const password = 'Synthetic-Queue-Second-Temporary'
+        expect(await request('POST', '/employees', {
+          login: 'queue-second', name: 'Синтетический второй оператор', temporaryPassword: password,
+          role: 'operator', workshopIds: [workshopId],
+        }, header(session), remote), 201)
+        const signIn = async (name: string, secret: string) =>
+          expect(await androidRequest(await challenge(deviceId, remote), secret, name, deviceKey, organizationId, deviceId, remote), 200)
+        const assignedLogin = await signIn('test-operator', 'Synthetic-Role-operator-Changed')
+        const assigned = bearer(assignedLogin.sessionToken)
+        const temporary = await signIn('queue-second', password)
+        const otherLogin = expect(await request('POST', '/auth/password', { newPassword: password + '-Changed' },
+          bearer(temporary.sessionToken), remote), 200)
+        const secondOperator = bearer(otherLogin.sessionToken)
+        const marker = await queue(assigned, personal)
+        assert.equal(marker.headers['cache-control'], 'no-store')
+        assert.deepEqual(expect(marker, 200), [target])
+        assert.deepEqual(expect(await queue(secondOperator, personal), 200), [])
+        const common = expect(await queue(assigned), 200)
+        assert.deepEqual(common, expect(await queue(secondOperator), 200))
+        assert.deepEqual(common, [{ operationId: target, orderId: order.orderId, versionId: order.currentVersionId,
+          workshopId, stage: stages[0], status: 'planned' }])
+        expect(await queue(secondOperator, personal + '&employeeId=' + operator.id), 400)
+        expect(await queue(master, personal), 403)
+        expect(await update(operator.id, { workshopIds: [] }), 200)
+        expect(await queue(assigned, personal), 404)
+        assert.deepEqual(expect(await queue(secondOperator, personal), 200), [])
+        expect(await update(operator.id, { workshopIds: [workshopId] }), 200)
+      })
 
       expect(await update(supervisor.id, { workshopIds: [supervisor.workshopId] }), 200)
       expect(await assign(target, operator.id, key), 404)

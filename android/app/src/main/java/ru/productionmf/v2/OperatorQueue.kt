@@ -23,7 +23,7 @@ import java.io.IOException
 import javax.net.ssl.SSLException
 
 internal data class QueueWorkshop(val id: String, val code: String)
-internal data class QueueOperation(val stage: String, val orderId: String)
+internal data class QueueOperation(val stage: String, val orderId: String, val assignedToMe: Boolean = false)
 internal data class OperatorQueueSnapshot(
     val workshops: List<QueueWorkshop>,
     val selected: String?,
@@ -48,11 +48,13 @@ internal suspend fun readOperatorQueue(
     val workshop = selected ?: workshops.firstOrNull()?.id
     if (workshop == null) return OperatorQueueSnapshot(workshops, null, emptyList())
     if (workshops.none { it.id == workshop }) return OperatorQueueSnapshot(workshops, workshop, emptyList(), denied = true)
+    val personal = wifi.readArray(settings.origin, "/operations/my-assignments?workshopId=$workshop", token)
+    val assignedIds = (0 until personal.length()).map(personal::getString).toSet()
     val rows = wifi.readArray(settings.origin, "/operations?workshopId=$workshop", token)
     if (revision != wifi.networkChanges.value) throw WifiUnavailable()
     return OperatorQueueSnapshot(workshops, workshop, List(rows.length()) { index ->
         val row = rows.getJSONObject(index)
-        QueueOperation(row.getString("stage"), row.getString("orderId"))
+        QueueOperation(row.getString("stage"), row.getString("orderId"), row.getString("operationId") in assignedIds)
     })
 }
 
@@ -128,6 +130,7 @@ internal fun OperatorQueueScreen(
                 Text(operation.stage, style = MaterialTheme.typography.titleMedium)
                 Text("ПЗ ${operation.orderId}")
                 Text("Выдано")
+                if (operation.assignedToMe) Text("Назначено вам")
             }
         }
     }

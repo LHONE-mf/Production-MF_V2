@@ -21,7 +21,7 @@ try {
              ($1,$3,'Учебный оператор А','queue-a','operator',$5,false),
              ($1,$4,'Учебный оператор Б','queue-b','operator',$5,false)`, [org, chief, first, second, passwordHash])
     await tx.query("INSERT INTO workshops (org_id,id,code) VALUES ($1,$2,'А · Выдано'),($1,$3,'Б · Пусто')", [org, source, empty])
-    await tx.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$4),($1,$2,$5),($1,$3,$5)',
+    await tx.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$4),($1,$2,$5),($1,$3,$4)',
       [org, first, second, source, empty])
     await tx.query(`INSERT INTO server_events (org_id,event_id,author_id,draft_id,original,original_hash,scope_revision)
       VALUES ($1,$2,$3,$4,$5,$6,0)`, [org, event, chief, draft, original, hashSecret(original)])
@@ -44,7 +44,7 @@ try {
     await tx.query('INSERT INTO operation_issues (org_id,order_id,order_version_id,operation_id,author_id) VALUES ($1,$2,$3,$4,$5)',
       [org, order, version, operation, chief])
   })
-  process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, password, stage }))
+  process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, operation, password, stage }))
 } finally {
   await db.end()
 }

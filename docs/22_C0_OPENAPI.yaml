@@ -1370,6 +1370,42 @@ paths:
         schema:
           type: string
           format: uuid
+  /operations/my-assignments:
+    get:
+      x-delivery: C2.1.6
+      operationId: listMyOperationAssignments
+      tags:
+      - operations
+      description: >-
+        Идентификаторы выданных операций текущих утверждённых версий ПЗ, лично назначенных оператору
+        действующей сессии на закреплённом участке. Ответ подтверждает назначение, без допуска к запуску.
+      parameters:
+      - name: workshopId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Идентификаторы личных назначений
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { type: string, format: uuid }
+        '400':
+          $ref: '#/components/responses/E400'
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
   /operations/{operationId}/assignment:
     post:
       x-delivery: C2.1.6
