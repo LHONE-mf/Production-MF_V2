@@ -214,16 +214,16 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
 
     internal val queueNetworkChanges get() = wifi.networkChanges
 
-    internal suspend fun readOperatorQueue(workshop: String?): OperatorQueueSnapshot {
+    internal suspend fun readWorkshopQueue(workshop: String?): OperatorQueueSnapshot {
         val secret = checkNotNull(token)
         val settings = checkNotNull(ui.value.settings)
-        val result = readOperatorQueue(wifi, settings, secret, workshop)
+        val result = readWorkshopQueue(wifi, settings, secret, workshop)
         if (token != secret || ui.value.page != Page.WorkshopQueue) throw CancellationException()
         return result
     }
 
     fun openWorkshopQueue() {
-        if (!ui.value.busy && ui.value.profile?.role == "operator") ui.update { it.copy(page = Page.WorkshopQueue) }
+        if (!ui.value.busy && canReadWorkshopQueue(ui.value.profile?.role)) ui.update { it.copy(page = Page.WorkshopQueue) }
     }
 
     fun openOrders() {
@@ -562,7 +562,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     ui.profile?.let { Text(it.name) }
                     if (ui.otherPending > 0) Text("Ожидают отправки в других очередях: ${ui.otherPending}")
                     Button(enabled = !ui.busy, onClick = model::openProfile) { Text("Профиль") }
-                    if (ui.profile?.role == "operator") {
+                    if (canReadWorkshopQueue(ui.profile?.role)) {
                         Button(enabled = !ui.busy, onClick = model::openWorkshopQueue) { Text("Очередь участка") }
                     }
                     if (ui.profile?.role in techCardRoles) Button(enabled = !ui.busy, onClick = model::openOrders) { Text("ПЗ") }
@@ -604,8 +604,8 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
                 Page.WorkshopQueue -> {
-                    val operator = ui.profile?.takeIf { it.role == "operator" }
-                    if (operator != null) OperatorQueueScreen(operator, model.queueNetworkChanges, model::readOperatorQueue)
+                    val viewer = ui.profile?.takeIf { canReadWorkshopQueue(it.role) }
+                    if (viewer != null) WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::readWorkshopQueue)
                     else Text("Подтвердите полномочия по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }

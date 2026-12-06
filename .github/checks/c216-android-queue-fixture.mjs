@@ -8,8 +8,8 @@ const db = connect(required('MIGRATION_DATABASE_URL'))
 try {
   const password = randomUUID()
   const passwordHash = await hashPassword(password)
-  const [org, chief, first, second, source, empty, order, version, operation, event, draft] =
-    Array.from({ length: 11 }, randomUUID)
+  const [org, chief, first, second, source, empty, order, version, operation, event, draft, supervisor] =
+    Array.from({ length: 12 }, randomUUID)
   const stage = 'Учебная выданная операция'
   const spec = { title: 'Учебное ПЗ', description: '' }
   const original = JSON.stringify({ envelopeVersion: 1, eventId: event, type: 'draft_saved',
@@ -20,9 +20,11 @@ try {
       VALUES ($1,$2,'Учебный начальник','queue-chief','chief',$5,false),
              ($1,$3,'Учебный оператор А','queue-a','operator',$5,false),
              ($1,$4,'Учебный оператор Б','queue-b','operator',$5,false)`, [org, chief, first, second, passwordHash])
+    await tx.query(`INSERT INTO employees (org_id,id,name,login,role,password_hash,must_change_password)
+      VALUES ($1,$2,'Учебный мастер','queue-master','supervisor',$3,false)`, [org, supervisor, passwordHash])
     await tx.query("INSERT INTO workshops (org_id,id,code) VALUES ($1,$2,'А · Выдано'),($1,$3,'Б · Пусто')", [org, source, empty])
-    await tx.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$4),($1,$2,$5),($1,$3,$4)',
-      [org, first, second, source, empty])
+    await tx.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$4),($1,$2,$5),($1,$3,$4),($1,$6,$4)',
+      [org, first, second, source, empty, supervisor])
     await tx.query(`INSERT INTO server_events (org_id,event_id,author_id,draft_id,original,original_hash,scope_revision)
       VALUES ($1,$2,$3,$4,$5,$6,0)`, [org, event, chief, draft, original, hashSecret(original)])
     await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [event])
@@ -44,7 +46,7 @@ try {
     await tx.query('INSERT INTO operation_issues (org_id,order_id,order_version_id,operation_id,author_id) VALUES ($1,$2,$3,$4,$5)',
       [org, order, version, operation, chief])
   })
-  process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, operation, password, stage }))
+  process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, operation, password, stage, supervisor }))
 } finally {
   await db.end()
 }
