@@ -16,13 +16,18 @@ export function OperationAssignment({ csrf, operationId, workshopId, label, avai
 }) {
   const [operators, setOperators] = useState<Employee[]>()
   const [error, setError] = useState('')
+  const [kind, setKind] = useState<'individual' | 'crew'>('individual')
   const [operator, setOperator] = useState('')
+  const [members, setMembers] = useState<string[]>([])
+  const [responsible, setResponsible] = useState('')
   const [reason, setReason] = useState('')
   const [busy, setBusy] = useState(false)
   const [saved, setSaved] = useState(false)
   const lifetime = useRef<AbortController>(undefined)
   const pending = useRef<{ payload: string; key: string }>(undefined)
   const sending = useRef(false)
+  const selected = operators?.filter(employee => members.includes(employee.employeeId)) ?? []
+  const complete = kind === 'crew' ? selected.length >= 2 : Boolean(operators?.some(employee => employee.employeeId === operator))
 
   useEffect(() => {
     const controller = new AbortController()
@@ -45,15 +50,20 @@ export function OperationAssignment({ csrf, operationId, workshopId, label, avai
   async function assign(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const signal = lifetime.current?.signal
-    if (!available || !signal || signal.aborted || sending.current ||
-        !operators?.some(employee => employee.employeeId === operator) || !reason.trim()) return
-    const body = { employeeId: operator, reason: reason.trim() }
+    if (!available || !signal || signal.aborted || sending.current || !complete || !reason.trim()) return
+    const body = kind === 'crew'
+      ? { employeeIds: selected.map(employee => employee.employeeId).sort(),
+        ...(selected.some(employee => employee.employeeId === responsible) ? { responsibleEmployeeId: responsible } : {}),
+        reason: reason.trim() }
+      : { employeeId: operator, reason: reason.trim() }
     const payload = JSON.stringify(body)
     if (pending.current?.payload !== payload) pending.current = { payload, key: crypto.randomUUID() }
     sending.current = true
     setBusy(true)
     setError('')
     try {
+      await requireChiefSession(csrf, signal)
+      if (signal.aborted) return
       await request('/operations/' + operationId + '/assignment', {
         method: 'POST', csrf, body, idempotencyKey: pending.current.key, signal,
       })
@@ -74,13 +84,35 @@ export function OperationAssignment({ csrf, operationId, workshopId, label, avai
       {!operators && !error && <p role="status">Загрузка операторов участка…</p>}
       {operators?.length === 0 && <p>На участке нет действующих операторов.</p>}
       {operators && operators.length > 0 && <>
-        <label>Оператор<select required value={operator} disabled={busy || !available} onChange={event => setOperator(event.target.value)}>
+        <label>Кого назначить<select value={kind} disabled={busy || !available}
+          onChange={event => setKind(event.target.value === 'crew' ? 'crew' : 'individual')}>
+          <option value="individual">Одного оператора</option>
+          <option value="crew">Бригаду</option>
+        </select></label>
+        {kind === 'individual' ? <label>Оператор<select required value={operator} disabled={busy || !available} onChange={event => setOperator(event.target.value)}>
           <option value="">Выберите оператора</option>
           {operators.map(employee => <option key={employee.employeeId} value={employee.employeeId}>{employee.name}</option>)}
-        </select></label>
+        </select></label> : <>
+          <fieldset disabled={busy || !available}>
+            <legend>Участники бригады (не менее двух)</legend>
+            {operators.map(employee => <label key={employee.employeeId} className="checkbox">
+              <input type="checkbox" checked={members.includes(employee.employeeId)} onChange={event => {
+                const checked = event.target.checked
+                setMembers(current => checked ? [...current, employee.employeeId] : current.filter(id => id !== employee.employeeId))
+                if (!checked && responsible === employee.employeeId) setResponsible('')
+              }} />
+              {employee.name}
+            </label>)}
+          </fieldset>
+          <label>Ответственный (необязательно)<select value={responsible} disabled={busy || !available || selected.length === 0}
+            onChange={event => setResponsible(event.target.value)}>
+            <option value="">Без ответственного</option>
+            {selected.map(employee => <option key={employee.employeeId} value={employee.employeeId}>{employee.name}</option>)}
+          </select></label>
+        </>}
         <label>Причина назначения<textarea required maxLength={500} value={reason} disabled={busy || !available}
           onChange={event => setReason(event.target.value)} /></label>
-        <button type="submit" disabled={busy || !available || !operator || !reason.trim()}>
+        <button type="submit" disabled={busy || !available || !complete || !reason.trim()}>
           {busy ? 'Назначение…' : 'Подтвердить назначение'}
         </button>
       </>}

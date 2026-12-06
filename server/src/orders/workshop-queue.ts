@@ -49,8 +49,9 @@ export async function workshopQueue(tx: PoolClient, actor: AuthorizedActor, work
     ) r ON $4::uuid IS NULL
     WHERE (o.org_id,o.workshop_id)=($1,$2) AND p.status='approved' AND ($3::uuid IS NULL OR o.order_id=$3)
       AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM current_operation_assignments a
-        WHERE (a.org_id,a.order_id,a.order_version_id,a.operation_id,a.employee_id)=
-          (o.org_id,o.order_id,o.order_version_id,o.id,$4)))
+        WHERE (a.org_id,a.order_id,a.order_version_id,a.operation_id)=
+          (o.org_id,o.order_id,o.order_version_id,o.id)
+          AND (a.employee_id=$4 OR $4=ANY(a.crew_employee_ids))))
     ORDER BY priority,
       CASE WHEN $4::uuid IS NULL THEN COALESCE(r.position, o.id) ELSE o.id END`,
   [actor.org_id, workshop, filter.orderId ?? null, filter.own ? actor.employee_id : null])
