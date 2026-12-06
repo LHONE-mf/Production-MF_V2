@@ -1317,7 +1317,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     expect(await request('POST', root, { draftId: revokedCopy.draftId, draftRevision: 1, orderId: revokedCopy.orderId },
       header(session), remote), 409, 'version_stale')
   })
-  await t.test('route confirmation: approved raw plan, scope, withdrawal and atomic replay', async () => {
+  await t.test('route confirmation: approved raw plan, scope, withdrawal and atomic replay', async routeTest => {
     const remote = '192.0.2.16'
     const session = { ...webSession(await browserLogin(organizationId, 'chief', 'Chief-Locally-Set', browserOrigin, remote)),
       'x-mf-draft-plan': '3' }
@@ -1464,7 +1464,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.deepEqual(expect(await issue(order, first.operationId, issueKey), 200), receipt)
     assert.deepEqual(await issueEffects(), { issues: '1', audit: '1', commands: '2' })
     assert.deepEqual(await routeEffects(), after)
-    await t.test('workshop queue exposes only issued summaries to authorized workshop users', async () => {
+    await routeTest.test('workshop queue exposes only issued summaries to authorized workshop users', async () => {
       const summary = { operationId: first.operationId, orderId: order.orderId, versionId: order.currentVersionId,
         workshopId, stage: stages[0], status: 'planned' }
       const another = expect(await request('GET', '/workshops', undefined, session, remote), 200)
