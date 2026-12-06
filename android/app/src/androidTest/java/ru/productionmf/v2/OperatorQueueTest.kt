@@ -13,6 +13,8 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -64,8 +66,11 @@ class OperatorQueueTest {
     }
 
     private fun type(label: String, value: String) {
-        await(label)
-        compose.onNodeWithText(label).performScrollTo().performTextInput(value)
+        val enabledField = hasText(label) and isEnabled()
+        compose.waitUntil(40_000) {
+            compose.onAllNodes(enabledField).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
+        }
+        compose.onNode(enabledField).performScrollTo().performTextInput(value)
     }
 
     private fun wifi(enabled: Boolean) {
