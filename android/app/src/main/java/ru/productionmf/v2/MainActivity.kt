@@ -213,6 +213,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     }
 
     internal val queueNetworkChanges get() = wifi.networkChanges
+    internal val queueSessionIdentity get() = session.identity
 
     internal suspend fun readWorkshopQueue(workshop: String?): OperatorQueueSnapshot {
         val secret = checkNotNull(token)
@@ -221,6 +222,19 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         val result = readWorkshopQueue(wifi, settings, secret, workshop, role)
         if (token != secret || ui.value.profile?.role != role || ui.value.page != Page.WorkshopQueue) throw CancellationException()
         return result
+    }
+
+    internal suspend fun reorderWorkshopQueue(command: QueueCommand) {
+        val secret = checkNotNull(token)
+        val identity = session.identity
+        check(ui.value.profile?.role == "supervisor" && ui.value.page == Page.WorkshopQueue)
+        try {
+            sendQueueCommand(wifi, checkNotNull(ui.value.settings), secret, command)
+        } finally {
+            if (session.identity !== identity || ui.value.profile?.role != "supervisor" || ui.value.page != Page.WorkshopQueue) {
+                throw CancellationException()
+            }
+        }
     }
 
     fun openWorkshopQueue() {
@@ -606,7 +620,9 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                 }
                 Page.WorkshopQueue -> {
                     val viewer = ui.profile?.takeIf { canReadWorkshopQueue(it.role) }
-                    if (viewer != null) WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::readWorkshopQueue)
+                    if (viewer != null) key(model.queueSessionIdentity) {
+                        WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::reorderWorkshopQueue, model::readWorkshopQueue)
+                    }
                     else Text("Подтвердите полномочия по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }

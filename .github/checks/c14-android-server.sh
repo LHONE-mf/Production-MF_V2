@@ -10,7 +10,9 @@ debug_ca=android/app/src/debug/res/raw/mf_c14_test_ca.pem
 fixture=android/app/src/androidTest/assets/mf-c14-server.json
 cp "$debug_config" "$state/network_security_config.xml"
 server_pid=
+proxy_pid=
 cleanup() {
+  if [[ -n $proxy_pid ]]; then kill "$proxy_pid" 2>/dev/null || true; fi
   if [[ -n $server_pid ]]; then kill "$server_pid" 2>/dev/null || true; fi
   docker stop "$database" >/dev/null 2>&1 || true
   cp "$state/network_security_config.xml" "$debug_config"
@@ -69,14 +71,29 @@ adb shell svc wifi enable
 (cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest)
 # Exercise the operator UI through the installed test APK and the same restricted HTTPS server.
 node .github/checks/c216-android-queue-fixture.mjs > "$state/operator-queue.json"
+node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 > "$state/queue-proxy.log" 2>&1 &
+proxy_pid=$!
+curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
+  --cacert "$debug_ca" --connect-to '10.0.2.2:3444:127.0.0.1:3444' 'https://10.0.2.2:3444/api/v1/environment' |
+  jq -e '.environment == "test"' >/dev/null
+jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' "$state/operator-queue.json" > "$state/proxy-queue.json"
 [[ $(adb get-serialno) == emulator-* ]]
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk >/dev/null
 adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk >/dev/null
 adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
 adb shell am instrument -w -e class ru.productionmf.v2.OperatorQueueTest \
-  -e mfOperatorQueueFixture "$(base64 -w 0 "$state/operator-queue.json")" \
+  -e mfOperatorQueueFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
   ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/operator-queue.txt"
-grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"
+if ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"; then
+  cat "$state/queue-proxy.log" >&2
+  exit 1
+fi
+[[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM workshop_queue_reorders') == 3 ]]
+[[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM security_audit WHERE action = 'workshop_queue_reordered' AND reason = 'Проверка порядка'") == 1 ]]
+kill "$proxy_pid"
+wait "$proxy_pid" || true
+proxy_pid=
+
 kill "$server_pid"
 wait "$server_pid" || true
 server_pid=

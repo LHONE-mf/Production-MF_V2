@@ -13,6 +13,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -20,6 +21,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -104,7 +106,7 @@ class OperatorQueueTest {
         val password = fixture.getString("password")
         val stage = fixture.getString("stage")
         val vault = Vault(application)
-        val office = ServerFlowTest.Office(origin)
+        val office = ServerFlowTest.Office(fixture.getString("officeOrigin"))
         val source = fixture.getString("source")
         val empty = fixture.getString("empty")
         val employee = fixture.getString("first")
@@ -182,10 +184,105 @@ class OperatorQueueTest {
                 press("Выйти")
                 login("queue-master")
                 await(stage)
-                press("Выбран участок · А · Выдано")
-                await(stage)
                 compose.onNodeWithText("Назначено вам").assertDoesNotExist()
                 compose.onNodeWithText("Б · Пусто").assertDoesNotExist()
+                await("Приоритет ПЗ: Высокий")
+                compose.onNodeWithText("Ниже · Учебная стадия high").assertDoesNotExist()
+
+                val settings = checkNotNull(vault.settings())
+                val masterToken = checkNotNull(vault.session())
+                fun readQueue() = runBlocking {
+                    WifiApi(application).use { api ->
+                        val (rows, revision) = api.readQueue(origin, source, masterToken)
+                        List(rows.length(), rows::getJSONObject) to checkNotNull(revision)
+                    }
+                }
+                fun ids(rows: List<JSONObject>) = rows.map { it.getString("operationId") }
+                fun confirmMove() {
+                    val confirmation = hasText("Подтвердить перестановку") and isEnabled()
+                    compose.waitUntil(40_000) {
+                        val button = compose.onNode(confirmation)
+                        if (compose.onAllNodes(confirmation).fetchSemanticsNodes(atLeastOneRootRequired = false).isEmpty()) {
+                            false
+                        } else {
+                            try {
+                                button.performSemanticsAction(SemanticsActions.OnClick)
+                                true
+                            } catch (changed: AssertionError) {
+                                if (!changed.message.orEmpty().contains("could not find any node")) throw changed
+                                false
+                            }
+                        }
+                    }
+                    compose.onNodeWithText("Подтвердить перестановку").assertDoesNotExist()
+                }
+                fun awaitReceipt(reason: String, count: Int): JSONArray = runBlocking {
+                    WifiApi(application).use { api ->
+                        checkNotNull(kotlinx.coroutines.withTimeoutOrNull(10_000) {
+                            var receipts = api.request(origin, "/__queue_probe").getJSONArray(reason)
+                            while (receipts.length() < count) {
+                                kotlinx.coroutines.delay(100)
+                                receipts = api.request(origin, "/__queue_probe").getJSONArray(reason)
+                            }
+                            assertEquals(count, receipts.length())
+                            assertEquals(200, receipts.getJSONObject(count - 1).getInt("status"))
+                            receipts
+                        }) { "Нет $count ответов сервера для причины «$reason»" }
+                    }
+                }
+                val (before, _) = readQueue()
+                assertEquals(listOf("high", "normal", "normal"), before.map { it.getString("priority") })
+                press("Ниже · ${before[1].getString("stage")}")
+                await("Причина перестановки")
+                compose.onNodeWithText("Причина перестановки").performTextInput("Проверка порядка")
+                confirmMove()
+                val firstReceipt = awaitReceipt("Проверка порядка", 1).getJSONObject(0)
+                assertEquals(true, firstReceipt.getBoolean("waiting"))
+                wifi(false)
+                await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
+                compose.onNodeWithText("Порядок подтверждён сервером.").assertDoesNotExist()
+                wifi(true)
+                awaitTestServer(origin)
+                await("Повторить перестановку")
+                awaitReceipt("Проверка порядка", 1)
+                press("Повторить перестановку")
+                await("Порядок подтверждён сервером.")
+                val replay = awaitReceipt("Проверка порядка", 2).getJSONObject(1)
+                for (field in listOf("key", "revision", "path", "body")) {
+                    assertEquals(firstReceipt.getString(field), replay.getString(field))
+                }
+                val (swapped, revision) = readQueue()
+                assertEquals(ids(listOf(before[0], before[2], before[1])), ids(swapped))
+
+                press("Ниже · ${swapped[1].getString("stage")}")
+                await("Причина перестановки")
+                compose.onNodeWithText("Причина перестановки").performTextInput("Запоздалый запрос")
+                val command = QueueCommand(QueueMove(swapped[1].getString("operationId"), 2, revision),
+                    "Конкурирующая перестановка")
+                runBlocking {
+                    WifiApi(application).use { api ->
+                        sendQueueCommand(api, settings, masterToken, command)
+                        sendQueueCommand(api, settings, masterToken, command)
+                    }
+                }
+                confirmMove()
+                await("Очередь изменилась. Показан актуальный порядок.")
+                assertEquals(ids(before), ids(readQueue().first))
+                await("Ниже · ${before[1].getString("stage")}")
+
+                press("Ниже · ${before[1].getString("stage")}")
+                await("Причина перестановки")
+                compose.onNodeWithText("Причина перестановки").performTextInput("Отзыв участка")
+                confirmMove()
+                awaitReceipt("Отзыв участка", 1)
+                wifi(false)
+                await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
+                wifi(true)
+                awaitTestServer(origin)
+                await("Повторить перестановку")
+
+                press("Выбран участок · А · Выдано")
+                await("Повторить перестановку")
                 runBlocking {
                     val secret = checkNotNull(vault.session())
                     WifiApi(application).use { api ->
@@ -199,16 +296,42 @@ class OperatorQueueTest {
                     }
                     office.request("/employees/${fixture.getString("supervisor")}",
                         JSONObject().put("workshopIds", JSONArray(listOf(empty))), method = "PATCH")
+                    WifiApi(application).use { api ->
+                        val rejection = runCatching {
+                            sendQueueCommand(api, settings, masterToken, command)
+                        }.exceptionOrNull() as ApiRejected
+                        assertEquals(404, rejection.status)
+                    }
                 }
                 press("Обновить очередь")
                 await("Участок больше не закреплён за вами.")
                 compose.onNodeWithText(stage).assertDoesNotExist()
+                compose.onNodeWithText("Повторить перестановку").assertDoesNotExist()
+                runBlocking {
+                    office.request("/employees/${fixture.getString("supervisor")}",
+                        JSONObject().put("workshopIds", JSONArray(listOf(source))), method = "PATCH")
+                }
+                press("Обновить очередь")
+                await(stage)
+                compose.onNodeWithText("Повторить перестановку").assertDoesNotExist()
+                awaitReceipt("Отзыв участка", 1)
+
                 press("На главный экран")
                 press("Выйти")
                 login("queue-a")
                 await(stage)
                 await("Назначено вам")
-
+                compose.onNodeWithText("Повторить перестановку").assertDoesNotExist()
+                compose.onNodeWithText("Приоритет ПЗ:", substring = true).assertDoesNotExist()
+                compose.onNodeWithText("Ниже ·", substring = true).assertDoesNotExist()
+                runBlocking {
+                    WifiApi(application).use { api ->
+                        val rejection = runCatching {
+                            sendQueueCommand(api, settings, checkNotNull(vault.session()), command)
+                        }.exceptionOrNull() as ApiRejected
+                        assertEquals(403, rejection.status)
+                    }
+                }
             } finally {
                 wifi(true)
             }

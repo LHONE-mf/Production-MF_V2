@@ -1,0 +1,48 @@
+import { readFileSync } from 'node:fs'
+import { createServer, request } from 'node:https'
+import { checkServerIdentity } from 'node:tls'
+
+const [caFile, port] = process.argv.slice(2)
+const ca = readFileSync(caFile)
+const attempts = { 'Проверка порядка': [], 'Отзыв участка': [] }
+
+// Only this isolated test listener can hold a receipt after the real server commits it.
+createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
+  if (incoming.url === '/api/v1/__queue_probe') {
+    outgoing.setHeader('Content-Type', 'application/json')
+    outgoing.end(JSON.stringify(attempts))
+    return
+  }
+  const queueMove = incoming.method === 'PATCH' && /^\/api\/v1\/operations\/[a-f0-9-]+\/queue$/.test(incoming.url)
+  const chunks = []
+  if (queueMove) for await (const chunk of incoming) chunks.push(chunk)
+  const body = queueMove ? Buffer.concat(chunks) : null
+  const reason = body ? JSON.parse(body).reason : null
+  const tracked = Object.hasOwn(attempts, reason) ? attempts[reason] : null
+  if (queueMove) process.stdout.write(`Queue request: ${JSON.stringify(reason)}\n`)
+  const upstream = request({ host: '127.0.0.1', port: Number(process.env.PORT), method: incoming.method,
+    path: incoming.url, headers: incoming.headers, ca,
+    checkServerIdentity: (_, cert) => checkServerIdentity('10.0.2.2', cert) }, response => {
+    if (tracked === null) {
+      outgoing.writeHead(response.statusCode, response.headers)
+      response.pipe(outgoing)
+      return
+    }
+    const reply = []
+    response.on('data', chunk => reply.push(chunk))
+    response.on('end', () => {
+      process.stdout.write(`Queue receipt ${reason}: ${response.statusCode}\n`)
+      tracked.push({ key: incoming.headers['idempotency-key'], revision: incoming.headers['x-queue-revision'],
+        path: incoming.url, body: body.toString(), status: response.statusCode, waiting: !outgoing.destroyed })
+      if (tracked.length === 1 && response.statusCode === 200) return
+      outgoing.writeHead(response.statusCode, response.headers)
+      outgoing.end(Buffer.concat(reply))
+    })
+  })
+  upstream.on('error', error => {
+    if (queueMove) process.stderr.write(`Queue upstream: ${error.code}\n`)
+    outgoing.destroy()
+  })
+  if (body) upstream.end(body)
+  else incoming.pipe(upstream)
+}).listen(Number(port), '127.0.0.1')

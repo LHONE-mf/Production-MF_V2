@@ -116,10 +116,16 @@ class WifiApi(context: Context) : Closeable {
         idempotencyKey: String? = null,
         rawBody: String? = null,
         restoredProof: String? = null,
-    ): JSONObject = send(origin, path, method, body, token, idempotencyKey, rawBody, restoredProof, ::JSONObject)
+        queueRevision: String? = null,
+    ): JSONObject = send(origin, path, method, body, token, idempotencyKey, rawBody, restoredProof, queueRevision) { raw, _ -> JSONObject(raw) }
 
     internal suspend fun readArray(origin: String, path: String, token: String): JSONArray =
-        send(origin, path, "GET", null, token, null, null, null, ::JSONArray)
+        send(origin, path, "GET", null, token, null, null, null, null) { raw, _ -> JSONArray(raw) }
+
+    internal suspend fun readQueue(origin: String, workshop: String, token: String): Pair<JSONArray, String?> =
+        send(origin, "/operations?workshopId=$workshop", "GET", null, token, null, null, null, null) { raw, revision ->
+            JSONArray(raw) to revision
+        }
 
     private suspend fun <T> send(
         origin: String,
@@ -130,7 +136,8 @@ class WifiApi(context: Context) : Closeable {
         idempotencyKey: String?,
         rawBody: String?,
         restoredProof: String?,
-        decode: (String) -> T,
+        queueRevision: String?,
+        decode: (String, String?) -> T,
     ): T = withContext(Dispatchers.IO) {
         val network = selectWifi()
         val pool = ConnectionPool(0, 1, TimeUnit.SECONDS)
@@ -145,6 +152,7 @@ class WifiApi(context: Context) : Closeable {
             .header("X-MF-Draft-Plan", orderDraftEnvelope.toString())
         if (token != null) request.header("Authorization", "Bearer $token")
         if (idempotencyKey != null) request.header("Idempotency-Key", idempotencyKey)
+        if (queueRevision != null) request.header("X-Queue-Revision", queueRevision)
         if (restoredProof != null) request.header("X-Restored-Device-Proof", restoredProof)
         if (method != "GET") {
             request.method(method, (rawBody ?: body?.toString() ?: "{}").toRequestBody("application/json".toMediaType()))
@@ -163,7 +171,7 @@ class WifiApi(context: Context) : Closeable {
                     throw ApiRejected(response.code, error?.optString("code").orEmpty(),
                         error?.optString("message").orEmpty().ifBlank { "Сервер отклонил запрос" })
                 }
-                decode(if (response.code == 204) "{}" else raw)
+                decode(if (response.code == 204) "{}" else raw, response.header("X-Queue-Revision"))
             }
         } catch (error: IOException) {
             if (!isWifi(connectivity.getNetworkCapabilities(network)) || defaultIsVpn()) throw WifiUnavailable()

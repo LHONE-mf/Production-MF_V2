@@ -1,6 +1,8 @@
 package ru.productionmf.v2
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -19,16 +21,31 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONException
+import org.json.JSONObject
+import java.util.UUID
 import java.io.IOException
 import javax.net.ssl.SSLException
 
 internal data class QueueWorkshop(val id: String, val code: String)
-internal data class QueueOperation(val stage: String, val orderId: String, val assignedToMe: Boolean = false)
+internal data class QueueOperation(
+    val stage: String, val orderId: String, val assignedToMe: Boolean = false,
+    val operationId: String = "", val priority: String? = null,
+)
+internal data class QueueMove(val operationId: String, val rank: Int, val revision: String)
+internal data class QueueCommand(val move: QueueMove, val reason: String, val key: String = UUID.randomUUID().toString())
+
+internal suspend fun sendQueueCommand(wifi: WifiApi, settings: ServerSettings, token: String, command: QueueCommand) {
+    wifi.confirm(settings)
+    wifi.request(settings.origin, "/operations/${command.move.operationId}/queue", "PATCH",
+        JSONObject().put("queueRank", command.move.rank).put("reason", command.reason),
+        token = token, idempotencyKey = command.key, queueRevision = command.move.revision)
+}
 internal data class OperatorQueueSnapshot(
     val workshops: List<QueueWorkshop>,
     val selected: String?,
     val operations: List<QueueOperation>,
     val denied: Boolean = false,
+    val revision: String? = null,
 )
 
 internal fun canReadWorkshopQueue(role: String?) = role == "operator" || role == "supervisor"
@@ -55,7 +72,7 @@ internal suspend fun readWorkshopQueue(
         val personal = wifi.readArray(settings.origin, "/operations/my-assignments?workshopId=$workshop", token)
         (0 until personal.length()).map(personal::getString).toSet()
     } else emptySet()
-    val rows = wifi.readArray(settings.origin, "/operations?workshopId=$workshop", token)
+    val (rows, queueRevision) = wifi.readQueue(settings.origin, workshop, token)
     if (role == "supervisor") {
         val current = wifi.request(settings.origin, "/me", token = token)
         val scope = current.getJSONArray("workshops")
@@ -66,27 +83,76 @@ internal suspend fun readWorkshopQueue(
     if (revision != wifi.networkChanges.value) throw WifiUnavailable()
     return OperatorQueueSnapshot(workshops, workshop, List(rows.length()) { index ->
         val row = rows.getJSONObject(index)
-        QueueOperation(row.getString("stage"), row.getString("orderId"), row.getString("operationId") in assignedIds)
-    })
+        val id = row.getString("operationId")
+        QueueOperation(row.getString("stage"), row.getString("orderId"), id in assignedIds, id,
+            if (role == "supervisor") row.optString("priority").takeIf { it in priorityLabels } else null)
+    }, revision = queueRevision.takeIf { role == "supervisor" })
 }
+
+private val priorityLabels = mapOf("high" to "Высокий", "normal" to "Обычный", "low" to "Низкий")
 
 @Composable
 internal fun WorkshopQueueScreen(
-    profile: Profile, networkChanges: StateFlow<Long>, read: suspend (String?) -> OperatorQueueSnapshot,
+    profile: Profile, networkChanges: StateFlow<Long>, reorder: (suspend (QueueCommand) -> Unit)? = null,
+    read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
     var visible by remember { mutableStateOf(false) }
     LifecycleResumeEffect(Unit) {
         visible = true
         onPauseOrDispose { visible = false }
     }
-    val network by networkChanges.collectAsStateWithLifecycle()
-    var selected by remember(profile) { mutableStateOf<String?>(null) }
+    val observedNetwork by networkChanges.collectAsStateWithLifecycle()
+    val network = observedNetwork
+    val viewer = profile.name to profile.role
+    var selected by remember(viewer) { mutableStateOf<String?>(null) }
     var attempt by remember { mutableStateOf(0) }
-    var workshops by remember(profile, visible) { mutableStateOf(emptyList<QueueWorkshop>()) }
-    var result by remember(profile, network, visible, selected, attempt) { mutableStateOf<OperatorQueueSnapshot?>(null) }
-    var error by remember(profile, network, visible, selected, attempt) { mutableStateOf<String?>(null) }
+    var workshops by remember(viewer) { mutableStateOf(emptyList<QueueWorkshop>()) }
+    var result by remember(viewer, network, visible, selected, attempt) { mutableStateOf<OperatorQueueSnapshot?>(null) }
+    var error by remember(viewer, network, visible, selected, attempt) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(profile, network, visible, selected, attempt) {
+    val workshopContext = selected ?: workshops.firstOrNull()?.id
+    var proposal by remember(viewer, visible, workshopContext) { mutableStateOf<QueueMove?>(null) }
+    var reason by remember(viewer, visible, workshopContext) { mutableStateOf("") }
+    var pending by remember(viewer, visible, workshopContext) { mutableStateOf<QueueCommand?>(null) }
+    var unresolved by remember(viewer, workshopContext) { mutableStateOf<QueueCommand?>(null) }
+    var notice by remember(viewer, visible, workshopContext) { mutableStateOf("") }
+
+    LaunchedEffect(viewer, visible, workshopContext, pending) {
+        val command = pending ?: return@LaunchedEffect
+        if (!visible || profile.role != "supervisor" || reorder == null || unresolved !== command) return@LaunchedEffect
+        if (networkChanges.value != network) {
+            pending = null
+            return@LaunchedEffect
+        }
+        notice = ""
+        var keepCommand = false
+        val message = try {
+            reorder(command)
+            "Порядок подтверждён сервером."
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (rejected: ApiRejected) {
+            if (rejected.status == 409) "Очередь изменилась. Показан актуальный порядок." else rejected.message.orEmpty()
+        } catch (_: ServerScopeChanged) {
+            "Серверная среда изменилась. Проверьте подключение."
+        } catch (_: SSLException) {
+            keepCommand = true
+            "Не удалось подтвердить подлинность HTTPS-сервера."
+        } catch (_: IOException) {
+            keepCommand = true
+            ""
+        } catch (_: IllegalStateException) {
+            "Не удалось подтвердить перестановку."
+        }
+        currentCoroutineContext().ensureActive()
+        if (pending !== command || unresolved !== command) return@LaunchedEffect
+        pending = null
+        if (!keepCommand) unresolved = null
+        notice = message
+        attempt += 1
+    }
+
+    LaunchedEffect(viewer, network, visible, selected, workshopContext, attempt) {
         if (!visible) return@LaunchedEffect
         while (true) {
             result = null
@@ -94,16 +160,36 @@ internal fun WorkshopQueueScreen(
             try {
                 val snapshot = read(selected)
                 currentCoroutineContext().ensureActive()
+                if (networkChanges.value != network) return@LaunchedEffect
+                val previousWorkshop = selected ?: workshops.firstOrNull()?.id
+                if (snapshot.denied || (previousWorkshop != null && snapshot.selected != previousWorkshop)) {
+                    unresolved = null
+                    pending = null
+                    proposal = null
+                    notice = ""
+                }
                 workshops = snapshot.workshops
                 result = snapshot
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (rejected: ApiRejected) {
+                currentCoroutineContext().ensureActive()
+                if (networkChanges.value != network) return@LaunchedEffect
                 if (rejected.status in listOf(401, 403, 404)) {
+                    unresolved = null
+                    pending = null
+                    proposal = null
+                    notice = ""
                     workshops = emptyList()
                     error = "Очередь участка недоступна. Проверьте права или войдите заново."
                 } else error = "Не удалось загрузить очередь участка."
             } catch (_: ServerScopeChanged) {
+                currentCoroutineContext().ensureActive()
+                if (networkChanges.value != network) return@LaunchedEffect
+                unresolved = null
+                pending = null
+                proposal = null
+                notice = ""
                 workshops = emptyList()
                 error = "Серверная среда изменилась. Проверьте подключение."
             } catch (_: SSLException) {
@@ -121,14 +207,48 @@ internal fun WorkshopQueueScreen(
 
     Text("Очередь участка", style = MaterialTheme.typography.titleLarge)
     Text("Выданные операции. Выдача не разрешает запуск.")
-    val active = selected ?: workshops.firstOrNull()?.id
     workshops.forEach { workshop ->
-        OutlinedButton(onClick = { selected = workshop.id }) {
-            Text(if (workshop.id == active) "Выбран участок · ${workshop.code}" else workshop.code)
+        OutlinedButton(onClick = {
+            if (workshop.id != workshopContext) {
+                unresolved = null
+                pending = null
+                proposal = null
+                notice = ""
+            }
+            selected = workshop.id
+        }) {
+            Text(if (workshop.id == workshopContext) "Выбран участок · ${workshop.code}" else workshop.code)
         }
     }
     OutlinedButton(onClick = { attempt += 1 }) { Text("Обновить очередь") }
+    if (notice.isNotEmpty()) Text(notice)
     val snapshot = result
+    val canSubmit = visible && pending == null && error == null && snapshot?.denied == false &&
+        snapshot.selected == workshopContext && snapshot.revision != null
+    if (canSubmit) {
+        unresolved?.let { command ->
+            Text("Квитанция не получена. Можно повторить тот же запрос.")
+            OutlinedButton(onClick = { if (networkChanges.value == network) pending = command }) {
+                Text("Повторить перестановку")
+            }
+        }
+    }
+    proposal?.let { move ->
+        AlertDialog(onDismissRequest = { proposal = null }, title = { Text("Перестановка операции") },
+            text = { OutlinedTextField(value = reason, onValueChange = { if (it.length <= 500) reason = it },
+                label = { Text("Причина перестановки") }) },
+            confirmButton = {
+                OutlinedButton(enabled = reason.isNotBlank() && canSubmit, onClick = {
+                    if (networkChanges.value == network && unresolved == null) {
+                        val command = QueueCommand(move, reason.trim())
+                        unresolved = command
+                        pending = command
+                        proposal = null
+                    }
+                }) { Text("Подтвердить перестановку") }
+            },
+            dismissButton = { OutlinedButton(onClick = { proposal = null }) { Text("Отмена") } })
+    }
     when {
         !visible -> Unit
         error != null -> Text(checkNotNull(error), color = MaterialTheme.colorScheme.error)
@@ -136,12 +256,24 @@ internal fun WorkshopQueueScreen(
         snapshot.denied -> Text("Участок больше не закреплён за вами.", color = MaterialTheme.colorScheme.error)
         snapshot.workshops.isEmpty() -> Text("Участки не закреплены.")
         snapshot.operations.isEmpty() -> Text("На этот участок пока ничего не выдано.")
-        else -> snapshot.operations.forEach { operation ->
+        else -> snapshot.operations.forEachIndexed { rank, operation ->
             HorizontalDivider()
             Column {
                 Text(operation.stage, style = MaterialTheme.typography.titleMedium)
                 Text("ПЗ ${operation.orderId}")
                 Text("Выдано")
+                operation.priority?.let { Text("Приоритет ПЗ: ${priorityLabels[it]}") }
+                val revision = snapshot.revision
+                if (profile.role == "supervisor" && reorder != null && revision != null && operation.priority != null) {
+                    for ((target, label) in listOf(rank - 1 to "Выше", rank + 1 to "Ниже")) {
+                        if (snapshot.operations.getOrNull(target)?.priority == operation.priority) {
+                            OutlinedButton(enabled = unresolved == null, onClick = {
+                                reason = ""
+                                proposal = QueueMove(operation.operationId, target, revision)
+                            }) { Text("$label · ${operation.stage}") }
+                        }
+                    }
+                }
                 if (operation.assignedToMe) Text("Назначено вам")
             }
         }
