@@ -46,7 +46,7 @@ Chromium с доверенным синтетическим CA и PostgreSQL п�
 Код среза `bdd7f4aa42fbc47d663da82185d58250a27c502c`, [PR №28](https://github.com/LHONE-mf/Production-MF_V2/pull/28). Сквозной Android-тест на изолированном HTTPS/PostgreSQL с ограниченной ролью проверяет перестановку, границу приоритета, устаревшую ревизию, повтор без дублирования и отказы по роли и участку.
 
 - **Пройдено.** PostgreSQL 25/25, сборка сервера и веба, проверка OpenAPI, deslop, [C0](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/47703058939), сервер и веб, изолированная установка, контроль артефактов, сборка Android и JVM в [C1](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/47703058948).
-- **Не пройдено при первом запуске.** Android instrumentation завершилась исключением Compose при закрытии Activity. Результат адресной проверки и повторов ведётся в [PR №28](https://github.com/LHONE-mf/Production-MF_V2/pull/28).
+- **Не пройдено на начальном SHA.** Android instrumentation завершилась исключением Compose при закрытии Activity. Повтор выявил сбой при первом callback Wi-Fi в контрольном клиенте теста. Контрольный клиент теперь читает HTTPS-ответ напрямую через тот же `GET`. Результат повторной проверки ведётся в [PR №28](https://github.com/LHONE-mf/Production-MF_V2/pull/28).
 - **Пропущено.** Ручной повтор матрицы v3, браузер и сборка релизного APK.
 - **Физически недоступно.** Локальный эмулятор в Cloud. Эмулятор для проверки даёт GitHub Actions. Windows Test и физическая приёмка остаются открытыми.
 

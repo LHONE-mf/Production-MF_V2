@@ -192,23 +192,27 @@ class OperatorQueueTest {
                 val settings = checkNotNull(vault.settings())
                 val masterToken = checkNotNull(vault.session())
                 fun readQueue() = runBlocking {
-                    WifiApi(application).use { api -> readWorkshopQueue(api, settings, masterToken, source, "supervisor") }
+                    WifiApi(application).use { api ->
+                        val (rows, revision) = api.readQueue(origin, source, masterToken)
+                        List(rows.length(), rows::getJSONObject) to checkNotNull(revision)
+                    }
                 }
-                val before = readQueue()
-                assertEquals(listOf("high", "normal", "normal"), before.operations.map { it.priority })
-                press("Ниже · ${before.operations[1].stage}")
+                fun ids(rows: List<JSONObject>) = rows.map { it.getString("operationId") }
+                val (before, _) = readQueue()
+                assertEquals(listOf("high", "normal", "normal"), before.map { it.getString("priority") })
+                press("Ниже · ${before[1].getString("stage")}")
                 await("Причина перестановки")
                 compose.onNodeWithText("Причина перестановки").performTextInput("Проверка порядка")
                 compose.onNodeWithText("Подтвердить перестановку").performClick()
                 await("Порядок подтверждён сервером.")
-                val swapped = readQueue()
-                assertEquals(listOf(before.operations[0], before.operations[2], before.operations[1]), swapped.operations)
+                val (swapped, revision) = readQueue()
+                assertEquals(ids(listOf(before[0], before[2], before[1])), ids(swapped))
 
-                press("Ниже · ${swapped.operations[1].stage}")
+                press("Ниже · ${swapped[1].getString("stage")}")
                 await("Причина перестановки")
                 compose.onNodeWithText("Причина перестановки").performTextInput("Запоздалый запрос")
-                val command = QueueCommand(QueueMove(swapped.operations[1].operationId, 2,
-                    checkNotNull(swapped.revision)), "Конкурирующая перестановка")
+                val command = QueueCommand(QueueMove(swapped[1].getString("operationId"), 2, revision),
+                    "Конкурирующая перестановка")
                 runBlocking {
                     WifiApi(application).use { api ->
                         sendQueueCommand(api, settings, masterToken, command)
@@ -217,8 +221,8 @@ class OperatorQueueTest {
                 }
                 compose.onNodeWithText("Подтвердить перестановку").performClick()
                 await("Очередь изменилась. Показан актуальный порядок.")
-                assertEquals(before.operations, readQueue().operations)
-                await("Ниже · ${before.operations[1].stage}")
+                assertEquals(ids(before), ids(readQueue().first))
+                await("Ниже · ${before[1].getString("stage")}")
 
                 runBlocking {
                     val secret = checkNotNull(vault.session())
