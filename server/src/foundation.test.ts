@@ -1317,7 +1317,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     expect(await request('POST', root, { draftId: revokedCopy.draftId, draftRevision: 1, orderId: revokedCopy.orderId },
       header(session), remote), 409, 'version_stale')
   })
-  await t.test('route confirmation: approved raw plan, scope, withdrawal and atomic replay', async () => {
+  await t.test('route confirmation: approved raw plan, scope, withdrawal and atomic replay', async routeTest => {
     const remote = '192.0.2.16'
     const session = { ...webSession(await browserLogin(organizationId, 'chief', 'Chief-Locally-Set', browserOrigin, remote)),
       'x-mf-draft-plan': '3' }
@@ -1449,6 +1449,10 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     expect(await issue(order, next.operationId), 409, 'version_stale')
     assert.deepEqual(await issueEffects(), beforeIssue)
 
+    const queuePath = '/operations?workshopId=' + workshopId
+    const queue = (access: Record<string, string> = session, url = queuePath) => request('GET', url, undefined, access, remote)
+    assert.deepEqual(expect(await queue(), 200), [])
+
     const issueKey = header(session)
     const deliveries = await Promise.all([issue(order, first.operationId, issueKey), issue(order, first.operationId)])
     const receipt = expect(deliveries[0], 200)
@@ -1460,6 +1464,47 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.deepEqual(expect(await issue(order, first.operationId, issueKey), 200), receipt)
     assert.deepEqual(await issueEffects(), { issues: '1', audit: '1', commands: '2' })
     assert.deepEqual(await routeEffects(), after)
+    await routeTest.test('workshop queue exposes only issued summaries to authorized workshop users', async () => {
+      const summary = { operationId: first.operationId, orderId: order.orderId, versionId: order.currentVersionId,
+        workshopId, stage: stages[0], status: 'planned' }
+      const another = expect(await request('GET', '/workshops', undefined, session, remote), 200)
+        .find((row: { workshopId: string }) => row.workshopId !== workshopId).workshopId
+      const beforeReads = await issueEffects()
+      const read = await queue()
+      assert.equal(read.headers['cache-control'], 'no-store')
+      assert.deepEqual(expect(read, 200), [summary])
+      assert.deepEqual(expect(await queue(session, queuePath + '&orderId=' + order.orderId.toUpperCase()), 200), [summary])
+      assert.deepEqual(expect(await queue(session, queuePath + '&orderId=' + randomUUID()), 200), [])
+      assert.deepEqual(expect(await queue(session, '/operations?workshopId=' + another), 200), [])
+      expect(await queue({}, queuePath), 401)
+      expect(await queue(session, '/operations'), 400)
+      expect(await queue(session, '/operations?workshopId=invalid'), 400)
+      expect(await queue(session, '/operations?workshopId=' + otherWorkshop), 404)
+      expect(await queue(foreign), 404)
+
+      for (const role of ['supervisor', 'operator', 'technologist', 'qa', 'warehouse']) {
+        const login = expect(await androidRequest(await challenge(deviceId, remote), 'Synthetic-Role-' + role + '-Changed',
+          'test-' + role, deviceKey, organizationId, deviceId, remote), 200)
+        const mobile = bearer(login.sessionToken)
+        if (role !== 'supervisor' && role !== 'operator') {
+          expect(await queue(mobile), 403)
+          continue
+        }
+        const { employee } = expect(await request('GET', '/me', undefined, mobile, remote), 200)
+        const updateScope = (workshopIds: string[]) =>
+          request('PATCH', '/employees/' + employee.employeeId, { workshopIds }, header(session), remote)
+        expect(await queue(mobile), 404)
+        expect(await updateScope([workshopId]), 200)
+        assert.deepEqual(expect(await queue(mobile), 200), [summary])
+        expect(await queue(mobile, '/operations?workshopId=' + another), 404)
+        expect(await updateScope(employee.workshopIds), 200)
+        expect(await queue(mobile), 404)
+        expect(await request('POST', '/auth/logout', {}, mobile, remote), 204)
+        expect(await queue(mobile), 401)
+      }
+      assert.deepEqual(await issueEffects(), beforeReads)
+      assert.deepEqual(await routeEffects(), after)
+    })
     await assert.rejects(db.query('UPDATE operation_issues SET at=clock_timestamp()'), { code: '42501' })
     await assert.rejects(db.query('DELETE FROM operation_issues'), { code: '42501' })
     await assert.rejects(db.query(`
@@ -1474,6 +1519,8 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal(revision.routeConfirmation, undefined)
     const newlyApproved = expect(await decide(revision, 'approve'), 200)
     assert.equal(newlyApproved.routeConfirmation, undefined)
+    assert.deepEqual(expect(await queue(), 200), [])
+    assert.equal((await db.query('SELECT 1 FROM operation_issues WHERE operation_id=$1', [first.operationId])).rowCount, 1)
     expect(await apply(proposed), 409, 'version_stale')
     const revisedRoute = routeFor(newlyApproved.approvedVersionId)
     const afterIssue = await issueEffects()
@@ -1501,6 +1548,10 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.deepEqual(await routeEffects(), beforeWithdrawal)
     expect(await decide(newlyApproved, 'continue_after_withdrawal'), 200)
     expect(await issue(newlyApproved, revisedRoute.operations[0].operationId), 200)
+    assert.deepEqual(expect(await queue(), 200), [{
+      operationId: revisedRoute.operations[0].operationId, orderId: order.orderId,
+      versionId: newlyApproved.approvedVersionId, workshopId, stage: stages[0], status: 'planned',
+    }])
     const continued = expect(await apply(revisedRoute), 200)
     assert.equal(continued.routeConfirmation.versionId, newlyApproved.approvedVersionId)
 

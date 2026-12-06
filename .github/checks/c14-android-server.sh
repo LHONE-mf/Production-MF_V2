@@ -67,6 +67,16 @@ curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused -
   jq -e '.environment == "test"' >/dev/null
 adb shell svc wifi enable
 (cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest)
+# Exercise the operator UI through the installed test APK and the same restricted HTTPS server.
+node .github/checks/c216-android-queue-fixture.mjs > "$state/operator-queue.json"
+[[ $(adb get-serialno) == emulator-* ]]
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk >/dev/null
+adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk >/dev/null
+adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
+adb shell am instrument -w -e class ru.productionmf.v2.OperatorQueueTest \
+  -e mfOperatorQueueFixture "$(base64 -w 0 "$state/operator-queue.json")" \
+  ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/operator-queue.txt"
+grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"
 kill "$server_pid"
 wait "$server_pid" || true
 server_pid=

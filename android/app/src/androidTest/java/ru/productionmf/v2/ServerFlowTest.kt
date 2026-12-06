@@ -471,7 +471,7 @@ class ServerFlowTest {
         }
     }
 
-    private class Office(private val origin: String) {
+    internal class Office(private val origin: String) {
         private var cookie: String? = null
         private var csrf: String? = null
 

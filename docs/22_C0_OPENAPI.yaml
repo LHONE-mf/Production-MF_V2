@@ -1326,10 +1326,17 @@ paths:
               - reason
   /operations:
     get:
+      x-delivery: C2.1.6
       operationId: listOperations
       tags:
       - operations
-      description: Оператор видит статусы участка и подробности лишь разрешённых назначений. Мастер ограничен своим участком.
+      description: >-
+        Краткая очередь выданных начальных операций текущих утверждённых версий ПЗ одного участка.
+        Начальник видит участки своей организации. Мастер и оператор видят только закреплённые участки.
+        Planned обозначает выданную плановую операцию. Запуск и доступность к исполнению этой записью не подтверждаются.
+        При отзыве карты факт выдачи остаётся видимым, пока версия ПЗ актуальна.
+        Технологические требования и данные назначений в ответ не входят.
+        Сортировка по идентификатору поддерживает стабильный порядок ответа.
       responses:
         '200':
           description: Успешный ответ
@@ -1338,15 +1345,15 @@ paths:
               schema:
                 type: array
                 items:
-                  $ref: '#/components/schemas/Operation'
+                  $ref: '#/components/schemas/WorkshopQueueEntry'
         '400':
           $ref: '#/components/responses/E400'
         '401':
           $ref: '#/components/responses/E401'
         '403':
           $ref: '#/components/responses/E403'
-        '409':
-          $ref: '#/components/responses/E409'
+        '404':
+          $ref: '#/components/responses/E404'
         '429':
           $ref: '#/components/responses/E429'
         '503':
@@ -1359,6 +1366,7 @@ paths:
           format: uuid
       - name: workshopId
         in: query
+        required: true
         schema:
           type: string
           format: uuid
@@ -5030,6 +5038,28 @@ components:
       - baseVersionId
       - reason
       - requirements
+    WorkshopQueueEntry:
+      type: object
+      additionalProperties: false
+      required: [operationId, orderId, versionId, workshopId, stage, status]
+      properties:
+        operationId:
+          type: string
+          format: uuid
+        orderId:
+          type: string
+          format: uuid
+        versionId:
+          type: string
+          format: uuid
+        workshopId:
+          type: string
+          format: uuid
+        stage:
+          type: string
+          minLength: 1
+        status:
+          const: planned
     Operation:
       type: object
       properties:

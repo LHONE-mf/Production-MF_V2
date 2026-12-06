@@ -71,7 +71,7 @@ private val roleLabels = mapOf(
 )
 private val uuidPattern = Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 
-enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards, IncomingQuality, Orders }
+enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards, IncomingQuality, Orders, WorkshopQueue }
 data class UiState(
     val page: Page = Page.Loading, val settings: ServerSettings? = null, val profile: Profile? = null,
     val status: String? = null, val busy: Boolean = false, val error: String? = null,
@@ -212,6 +212,20 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         if (!ui.value.busy && token != null) ui.update { it.copy(page = Page.Home) }
     }
 
+    internal val queueNetworkChanges get() = wifi.networkChanges
+
+    internal suspend fun readOperatorQueue(workshop: String?): OperatorQueueSnapshot {
+        val secret = checkNotNull(token)
+        val settings = checkNotNull(ui.value.settings)
+        val result = readOperatorQueue(wifi, settings, secret, workshop)
+        if (token != secret || ui.value.page != Page.WorkshopQueue) throw CancellationException()
+        return result
+    }
+
+    fun openWorkshopQueue() {
+        if (!ui.value.busy && ui.value.profile?.role == "operator") ui.update { it.copy(page = Page.WorkshopQueue) }
+    }
+
     fun openOrders() {
         if (!ui.value.busy && ui.value.profile?.role in techCardRoles) ui.update { it.copy(page = Page.Orders) }
     }
@@ -325,7 +339,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun startSync() {
-        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.IncomingQuality, Page.Orders)) return
+        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.IncomingQuality, Page.Orders, Page.WorkshopQueue)) return
         val secret = token ?: return
         val settings = ui.value.settings ?: return
         val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
@@ -548,6 +562,9 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     ui.profile?.let { Text(it.name) }
                     if (ui.otherPending > 0) Text("Ожидают отправки в других очередях: ${ui.otherPending}")
                     Button(enabled = !ui.busy, onClick = model::openProfile) { Text("Профиль") }
+                    if (ui.profile?.role == "operator") {
+                        Button(enabled = !ui.busy, onClick = model::openWorkshopQueue) { Text("Очередь участка") }
+                    }
                     if (ui.profile?.role in techCardRoles) Button(enabled = !ui.busy, onClick = model::openOrders) { Text("ПЗ") }
                     if (ui.draftAccess) Button(enabled = !ui.busy, onClick = model::openDrafts) { Text("Личные черновики ПЗ") }
                     if (ui.catalog != null) Button(enabled = !ui.busy, onClick = model::openCatalog) { Text("Номенклатура") }
@@ -584,6 +601,12 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     ui.techCards?.let { cards ->
                         TechCardsScreen(cards, ui.catalog?.items.orEmpty().filter { it.kind != "finished" }, ui.busy, model)
                     } ?: Text("Подтвердите допуск по Wi-Fi")
+                    OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
+                }
+                Page.WorkshopQueue -> {
+                    val operator = ui.profile?.takeIf { it.role == "operator" }
+                    if (operator != null) OperatorQueueScreen(operator, model.queueNetworkChanges, model::readOperatorQueue)
+                    else Text("Подтвердите полномочия по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
                 Page.Orders -> {
