@@ -33,7 +33,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     response.on('end', () => {
       process.stdout.write(`Queue receipt ${reason}: ${response.statusCode}\n`)
       tracked.push({ key: incoming.headers['idempotency-key'], revision: incoming.headers['x-queue-revision'],
-        path: incoming.url, body: body.toString(), status: response.statusCode })
+        path: incoming.url, body: body.toString(), status: response.statusCode, waiting: !outgoing.destroyed })
       if (tracked.length === 1 && response.statusCode === 200) return
       outgoing.writeHead(response.statusCode, response.headers)
       outgoing.end(Buffer.concat(reply))
