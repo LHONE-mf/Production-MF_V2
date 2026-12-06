@@ -254,6 +254,8 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
 }) {
   const [references, setReferences] = useState<References>()
   const [order, setOrder] = useState<Order>()
+  const selection = useRef(0)
+  const displayedSelection = selection.current
   const [edit, setEdit] = useState<Snapshot & { baseVersionId: string }>()
   const [action, setAction] = useState<{ name: string; baseVersionId: string }>()
   const [issued, setIssued] = useState<{ csrf: string; workshopId: string }>()
@@ -285,11 +287,16 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
     <button className="secondary" disabled={busy} onClick={() => void run(refresh)}>Обновить ПЗ</button>
     {references?.orders.length === 0 && <p>Направленных ПЗ пока нет.</p>}
     <ul className="records">{references?.orders.map(entry => <li key={entry.orderId}>
-      <button className="secondary" disabled={busy} onClick={() => void run(async () => {
-        setOrder(await read<Order>(ordersPath + '/' + entry.orderId))
+      <button className="secondary" disabled={busy} onClick={() => {
+        const intent = ++selection.current
+        setOrder(undefined)
         setEdit(undefined)
         setAction(undefined)
-      })}>{entry.number} · {entry.title}</button>
+        void run(async () => {
+          const next = await read<Order>(ordersPath + '/' + entry.orderId)
+          setOrder(previous => selection.current === intent ? next : previous)
+        })
+      }}>{entry.number} · {entry.title}</button>
       <p className="muted">{statusNames[entry.status]} · Версия {entry.version} · {priorityLabels[entry.priority]}</p>
     </li>)}</ul>
     {order && current && references && <article>
@@ -357,7 +364,11 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
         <RouteConfirmation<Order> key={queueSession + ':' + order.orderId + ':' + current.versionId}
           csrf={queueSession} orderId={order.orderId} versionId={current.versionId} disabled={busy}
           stages={current.snapshot.plan.requirements?.operations?.map(stage => typeof stage.stage === 'string' ? stage.stage : '') ?? []}
-          dependencies={current.snapshot.plan.requirements?.stageDependencies} onConfirmed={setOrder} />}
+          dependencies={current.snapshot.plan.requirements?.stageDependencies} onConfirmed={confirmed => {
+            if (selection.current !== displayedSelection) return
+            setOrder(previous => selection.current === displayedSelection &&
+              previous?.orderId === order.orderId && previous.currentVersionId === current.versionId ? confirmed : previous)
+          }} />}
       {queueSession && !edit && !action && order.status === 'approved' && order.routeConfirmation &&
         order.routeConfirmation.versionId === current.versionId && order.approvedVersionId === current.versionId &&
         <OperationIssue key={queueSession + ':' + order.orderId + ':' + current.versionId} csrf={queueSession}
