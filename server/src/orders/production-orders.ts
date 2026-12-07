@@ -11,6 +11,7 @@ import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
 import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema } from './route-confirmation.js'
 import type { RouteConfirmationInput } from './route-confirmation.js'
 import { registerOperationAssignments } from './operation-assignments.js'
+import { workshopMaterialShortfall } from '../inventory.js'
 import { rawMaterialDemand } from './raw-material-demand.js'
 import { queueEntry, queueRevision, swapQueuePositions, workshopQueue } from './workshop-queue.js'
 
@@ -86,6 +87,12 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     return { stages, stageDependencies }
   }
 
+  function mixingOperation(plan: Snapshot['plan'], confirmation: Awaited<ReturnType<typeof confirmedRoute>>) {
+    const route = plan.route
+    const operation = route?.mixing && confirmation?.operations.find(row => row.stage === route.mixingStage)
+    return operation ? { operationId: operation.operationId, workshopId: operation.workshopId } : undefined
+  }
+
   async function detail(tx: PoolClient, org: string, id: string) {
     const { rows } = await tx.query<{
       status: OrderStatus; currentVersionId: string; approvedVersionId: string | null;
@@ -113,10 +120,9 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     if (order.status === 'approved' && version && version === order.currentVersionId) {
       const confirmation = await confirmedRoute(tx, org, id, version)
       if (confirmation) {
-        const planRoute = order.versions.find(entry => entry.versionId === version)?.snapshot.plan.route
-        const operation = planRoute?.mixing && confirmation.operations.find(row => row.stage === planRoute.mixingStage)
-        order.routeConfirmation = operation ? { ...confirmation,
-          mixingOperation: { operationId: operation.operationId, workshopId: operation.workshopId } } : confirmation
+        const plan = order.versions.find(entry => entry.versionId === version)?.snapshot.plan
+        const operation = plan && mixingOperation(plan, confirmation)
+        order.routeConfirmation = operation ? { ...confirmation, mixingOperation: operation } : confirmation
       }
     }
     return order
@@ -333,22 +339,39 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       return detail(tx, actor.org_id, request.params.orderId)
     }))
 
+  async function approvedMaterialDemand(tx: PoolClient, org: string, order: CurrentOrder) {
+    if (order.status !== 'approved' || order.approvedVersionId !== order.currentVersionId || !order.approvedSnapshot) {
+      return fail(409, 'version_stale', 'Требуется текущая утверждённая версия ПЗ')
+    }
+    const demand = rawMaterialDemand(order.approvedSnapshot.plan)
+    if (demand.error !== undefined) return fail(409, 'invalid_request', demand.error)
+    const { rows } = await tx.query<{ itemId: string; unit: string }>(`
+      SELECT id AS "itemId",unit FROM items WHERE org_id=$1 AND id=ANY($2::uuid[]) AND kind IN ('raw','material')`,
+    [org, demand.lines.map(line => line.itemId)])
+    const units = new Map(rows.map(item => [item.itemId, item.unit]))
+    if (units.size !== demand.lines.length) return fail(409, 'invalid_request', 'Расчёт доступен для рецептуры из сырья и материалов организации')
+    return { orderId: order.id, versionId: order.approvedVersionId,
+      materials: demand.lines.map(line => ({ ...line, unit: units.get(line.itemId)! })) }
+  }
+
   api.get<{ Params: { orderId: string } }>(root + '/:orderId/raw-material-demand', { schema: { params: orderParams } },
     request => withAccess(request, 'read', 'engineering', async (tx, actor) => {
       requireRole(actor.role)
-      const order = await currentOrder(tx, actor.org_id, request.params.orderId)
-      if (order.status !== 'approved' || order.approvedVersionId !== order.currentVersionId || !order.approvedSnapshot) {
-        return fail(409, 'version_stale', 'Требуется текущая утверждённая версия ПЗ')
-      }
-      const demand = rawMaterialDemand(order.approvedSnapshot.plan)
-      if (demand.error !== undefined) return fail(409, 'invalid_request', demand.error)
-      const { rows } = await tx.query<{ itemId: string; unit: string }>(`
-        SELECT id AS "itemId",unit FROM items WHERE org_id=$1 AND id=ANY($2::uuid[]) AND kind IN ('raw','material')`,
-      [actor.org_id, demand.lines.map(line => line.itemId)])
-      const units = new Map(rows.map(item => [item.itemId, item.unit]))
-      if (units.size !== demand.lines.length) return fail(409, 'invalid_request', 'Расчёт доступен для рецептуры из сырья и материалов организации')
-      return { orderId: order.id, versionId: order.approvedVersionId,
-        materials: demand.lines.map(line => ({ ...line, unit: units.get(line.itemId)! })) }
+      return approvedMaterialDemand(tx, actor.org_id, await currentOrder(tx, actor.org_id, request.params.orderId))
+    }))
+
+  api.get<{ Params: { orderId: string } }>(root + '/:orderId/raw-material-shortfall', { schema: { params: orderParams } },
+    request => withAccess(request, 'read', 'engineering', async (tx, actor) => {
+      requireRole(actor.role)
+      const org = actor.org_id
+      const order = await currentOrder(tx, org, request.params.orderId)
+      const demand = await approvedMaterialDemand(tx, org, order)
+      await routeRequirements(tx, org, order.id, demand.versionId)
+      const confirmation = await confirmedRoute(tx, org, order.id, demand.versionId)
+      const operation = mixingOperation(order.snapshot.plan, confirmation)
+      if (!operation) return fail(409, 'version_stale', 'Подтвердите маршрут текущей утверждённой версии с указанной стадией замеса')
+      const materials = await workshopMaterialShortfall(tx, org, operation.workshopId, demand.materials)
+      return { ...demand, ...operation, materials }
     }))
 
   api.post<{ Body: DraftInput }>(root + '/validate', { schema: { body: object(draftInputs, ['draftId', 'draftRevision']) } },

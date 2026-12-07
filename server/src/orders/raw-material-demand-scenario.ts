@@ -83,6 +83,7 @@ export async function verifyRawMaterialDemand({
   const currentPlan = revised.versions[0].snapshot.plan
   const [firstStage, mixingStage] = currentPlan.requirements.operations.map((row: { stage: string }) => row.stage)
   const orderPath = root + '/' + half.orderId
+  const getShortfall = (headers = session) => request('GET', orderPath + '/raw-material-shortfall', undefined, headers)
   const revise = (baseVersionId: string, route: object) => request('POST', orderPath + '/versions', {
     baseVersionId, reason: 'Уточнение стадии замеса', title: 'Учебный замес', description: '',
     plan: { ...currentPlan, route },
@@ -91,6 +92,8 @@ export async function verifyRawMaterialDemand({
   expect(await revise(revised.currentVersionId, { mixing: false, mixingStage }), 400)
   const marked = expect(await revise(revised.currentVersionId, { ...currentPlan.route, mixingStage }), 200)
   expect(await decide(marked, 'approve'), 200)
+  expect(await getShortfall(), 409)
+  expect(await getShortfall(foreign), 404)
   assert.equal(expect(await request('GET', orderPath, undefined, session), 200).routeConfirmation, undefined)
   const [firstWorkshop, mixingWorkshop] = expect(await request('GET', '/workshops', undefined, session), 200)
   const predecessorId = randomUUID()
@@ -103,12 +106,17 @@ export async function verifyRawMaterialDemand({
     request('PUT', orderPath + '/route', { baseVersionId, operations, selectedInputs: [] }, header(session))
   const confirmed = expect(await confirm(marked.currentVersionId), 200)
   assert.deepEqual(confirmed.routeConfirmation.mixingOperation, { operationId, workshopId: mixingWorkshop.workshopId })
+  assert.deepEqual(expect(await getShortfall(tech), 200), {
+    orderId: half.orderId, versionId: marked.currentVersionId, operationId, workshopId: mixingWorkshop.workshopId,
+    materials: [{ itemId: raw, quantity: '137.5', unit: 'г', creditedQuantity: '0', shortfallQuantity: '137.5' }],
+  })
   check(expect(await getDemand(half.orderId), 200), marked.currentVersionId, '137.5')
 
   const legacyEdit = expect(await revise(marked.currentVersionId, currentPlan.route), 200)
   assert.equal(legacyEdit.versions[0].snapshot.plan.route.mixingStage, mixingStage)
   const next = expect(await decide(legacyEdit, 'approve'), 200)
   assert.equal(next.routeConfirmation, undefined)
+  expect(await getShortfall(), 409)
   expect(await confirm(marked.currentVersionId), 409, 'version_stale')
   assert.deepEqual((await originals()).rows, signedBefore)
 }
