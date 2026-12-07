@@ -26,7 +26,7 @@ export type Planning = {
   priority?: string
   dueDate?: string
   requirements?: { construction?: string; operations?: Fields[]; stageDependencies?: StageDependency[]; materials?: Fields[]; targets?: Fields[]; criteria?: Fields[] }
-  route?: { mixing?: boolean; batches?: Fields[]; needs?: Fields[]; selections?: Fields[] }
+  route?: { mixing?: boolean; mixingStage?: string; batches?: Fields[]; needs?: Fields[]; selections?: Fields[] }
 }
 type OrderSummary = { orderId: string; number: string; title: string; status: string; version: number; priority: string }
 type Card = { cardId: string; code: string; defaultPublishedVersionId: string | null;
@@ -121,6 +121,7 @@ export function OrderPlanFields({ plan, update, references, proposed = [], edita
   const items = [...references.items, ...proposed.filter(item => !references.items.some(entry => entry.itemId === item.itemId))]
   const card = references.cards.find(entry => entry.cardId === source?.cardId)
   const isExplicit = !editableSource || source?.type === 'experimental' || !source
+  const stages = [...new Set((requirements.operations ?? []).map(row => String(row.stage ?? '')).filter(stage => stage.trim()))]
   const text = (value: string) => value.trim() ? value : undefined
   return <>
     {editableSource && <fieldset>
@@ -200,9 +201,19 @@ export function OrderPlanFields({ plan, update, references, proposed = [], edita
       <legend>План замесов</legend>
       <label>Применимость замеса<select value={route.mixing === undefined ? '' : String(route.mixing)} onChange={event =>
         update({ ...plan, route: { ...route, mixing: !event.target.value ? undefined : event.target.value === 'true',
+          mixingStage: event.target.value === 'true' ? route.mixingStage : undefined,
           batches: event.target.value === 'true' ? route.batches : undefined } })}>
         <option value="">Укажите</option><option value="true">Нужен</option><option value="false">Не нужен</option>
       </select></label>
+      {!editableSource && route.mixing && <label>Стадия замеса
+        <select value={route.mixingStage ?? ''} onChange={event =>
+          update({ ...plan, route: { ...route, mixingStage: event.target.value } })}>
+          <option value="" disabled>Выберите стадию</option>
+          {route.mixingStage && !stages.includes(route.mixingStage) &&
+            <option value={route.mixingStage} disabled>{route.mixingStage} · удалена из плана</option>}
+          {stages.map(stage => <option key={stage} value={stage}>{stage}</option>)}
+        </select>
+      </label>}
       {route.mixing && <PlanRows label="Замесы" fields={batchFields} rows={route.batches ?? []} items={items} maximum={32}
         update={batches => update({ ...plan, route: { ...route, batches } })} />}
     </fieldset>}
@@ -241,6 +252,7 @@ function PlanSummary({ snapshot }: { snapshot: Snapshot }) {
       {stage.stage} · {stage.requirements}{stage.critical && ' · Критическая стадия'}
     </li>)}</ol>
     <StageDependenciesSummary dependencies={requirements?.stageDependencies} />
+    {route?.mixingStage && <p>Стадия замеса · {route.mixingStage}</p>}
     {requirements?.materials?.map(material => <p key={String(material.itemId)}>Рецептура · {material.quantityPerBatch} на замес · {material.itemId}</p>)}
     {requirements?.targets?.map((target, i) => <p key={i}>{target.field} · {target.value} {target.unit}</p>)}
     {requirements?.criteria?.map((criterion, i) => <p key={i}>
