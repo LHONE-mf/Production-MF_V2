@@ -120,6 +120,7 @@ internal fun WorkshopQueueScreen(
     var pending by remember(viewer, visible, workshopContext) { mutableStateOf<QueueCommand?>(null) }
     var unresolved by remember(viewer, workshopContext) { mutableStateOf<QueueCommand?>(null) }
     var materialTarget by remember(viewer, workshopContext) { mutableStateOf<MaterialRequestTarget?>(null) }
+    var materialRetry by remember(viewer, workshopContext) { mutableStateOf<Pair<MaterialRequestTarget, String>?>(null) }
     var notice by remember(viewer, visible, workshopContext) { mutableStateOf("") }
 
     LaunchedEffect(viewer, visible, workshopContext, pending) {
@@ -169,16 +170,17 @@ internal fun WorkshopQueueScreen(
                 val previousWorkshop = selected ?: workshops.firstOrNull()?.id
                 if (snapshot.denied || (previousWorkshop != null && snapshot.selected != previousWorkshop)) {
                     materialTarget = null
+                    materialRetry = null
                     unresolved = null
                     pending = null
                     proposal = null
                     notice = ""
                 }
-                materialTarget?.let { target ->
-                    if (snapshot.operations.none {
-                            it.operationId == target.operationId && it.materialRequestVersion == target.versionId
-                        }) materialTarget = null
+                fun includes(target: MaterialRequestTarget) = snapshot.operations.any {
+                    it.operationId == target.operationId && it.materialRequestVersion == target.versionId
                 }
+                if (materialTarget?.let { !includes(it) } == true) materialTarget = null
+                if (materialRetry?.first?.let { !includes(it) } == true) materialRetry = null
                 workshops = snapshot.workshops
                 result = snapshot
             } catch (cancelled: CancellationException) {
@@ -188,6 +190,7 @@ internal fun WorkshopQueueScreen(
                 if (networkChanges.value != network) return@LaunchedEffect
                 if (rejected.status in listOf(401, 403, 404)) {
                     materialTarget = null
+                    materialRetry = null
                     unresolved = null
                     pending = null
                     proposal = null
@@ -199,6 +202,7 @@ internal fun WorkshopQueueScreen(
                 currentCoroutineContext().ensureActive()
                 if (networkChanges.value != network) return@LaunchedEffect
                 materialTarget = null
+                materialRetry = null
                 unresolved = null
                 pending = null
                 proposal = null
@@ -224,6 +228,7 @@ internal fun WorkshopQueueScreen(
         OutlinedButton(onClick = {
             if (workshop.id != workshopContext) {
                 materialTarget = null
+                materialRetry = null
                 unresolved = null
                 pending = null
                 proposal = null
@@ -252,9 +257,13 @@ internal fun WorkshopQueueScreen(
             it.operationId == target.operationId && it.materialRequestVersion == target.versionId
         } == true
         if (requestMaterials != null) {
-            MaterialRequestDialog(target, networkChanges, network, visible && currentOperation, requestMaterials) {
-                materialTarget = null
-            }
+            MaterialRequestDialog(target, networkChanges, network, visible && currentOperation, requestMaterials,
+                unresolvedKey = materialRetry?.takeIf { it.first == target }?.second,
+                updateKey = { key ->
+                    if (materialTarget == target) materialRetry = key?.let { target to it }
+                },
+                close = { materialTarget = null },
+            )
         }
     }
     proposal?.let { move ->
@@ -300,12 +309,9 @@ internal fun WorkshopQueueScreen(
                 }
                 val materialVersion = operation.materialRequestVersion
                 if (requestMaterials != null && materialVersion != null && workshopContext != null) {
-                    OutlinedButton(onClick = {
-                        if (networkChanges.value == network) {
-                            materialTarget = MaterialRequestTarget(
-                                operation.orderId, materialVersion, operation.operationId, workshopContext,
-                            )
-                        }
+                    val target = MaterialRequestTarget(operation.orderId, materialVersion, operation.operationId, workshopContext)
+                    OutlinedButton(enabled = materialRetry?.first?.let { it == target } ?: true, onClick = {
+                        if (networkChanges.value == network) materialTarget = target
                     }) { Text("Запрос материалов · ${operation.stage}") }
                 }
                 if (operation.assignedToMe) Text("Назначено вам")

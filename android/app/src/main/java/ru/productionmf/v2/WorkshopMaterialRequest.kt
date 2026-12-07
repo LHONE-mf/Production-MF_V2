@@ -54,9 +54,9 @@ internal suspend fun workshopMaterialRequest(
 @Composable
 internal fun MaterialRequestDialog(
     target: MaterialRequestTarget, networkChanges: StateFlow<Long>, network: Long, available: Boolean,
-    request: suspend (MaterialRequestTarget, String?) -> MaterialRequestReceipt?, close: () -> Unit,
+    request: suspend (MaterialRequestTarget, String?) -> MaterialRequestReceipt?,
+    unresolvedKey: String?, updateKey: (String?) -> Unit, close: () -> Unit,
 ) {
-    var unresolvedKey by remember(target) { mutableStateOf<String?>(null) }
     var pending by remember(target, network) { mutableStateOf<String?>(null) }
     var receipt by remember(target, network) { mutableStateOf<MaterialRequestReceipt?>(null) }
     var canSend by remember(target, network) { mutableStateOf(false) }
@@ -75,23 +75,24 @@ internal fun MaterialRequestDialog(
             currentCoroutineContext().ensureActive()
             if (networkChanges.value != network) return@LaunchedEffect
             receipt = result
-            if (key != null) unresolvedKey = null
+            if (key != null) updateKey(null)
             canSend = result == null && key == null
             message = if (result == null) "Подтверждённая квитанция не найдена." else ""
         } catch (rejected: ApiRejected) {
             currentCoroutineContext().ensureActive()
             if (networkChanges.value != network) return@LaunchedEffect
             if (key != null && rejected.status in 400..499 && rejected.status != 408 && rejected.status != 429) {
-                unresolvedKey = null
+                updateKey(null)
             }
             if (rejected.status in listOf(401, 403) || (key != null && rejected.status == 404)) {
                 receipt = null
-                unresolvedKey = null
+                updateKey(null)
                 message = "Операция или доступ к ней больше недоступны."
             } else message = rejected.message.orEmpty()
         } catch (_: ServerScopeChanged) {
             currentCoroutineContext().ensureActive()
             if (networkChanges.value != network) return@LaunchedEffect
+            updateKey(null)
             close()
         } catch (_: SSLException) {
             message = "Не удалось подтвердить подлинность HTTPS-сервера."
@@ -108,7 +109,7 @@ internal fun MaterialRequestDialog(
 
     val uncertain = unresolvedKey != null
     AlertDialog(
-        onDismissRequest = { if (!uncertain) close() },
+        onDismissRequest = close,
         title = { Text("Запрос материалов для замеса") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -129,7 +130,7 @@ internal fun MaterialRequestDialog(
                     if (networkChanges.value == network) {
                         if (canSend || uncertain) {
                             val key = unresolvedKey ?: UUID.randomUUID().toString()
-                            unresolvedKey = key
+                            updateKey(key)
                             pending = key
                         } else reading = true
                     }
@@ -142,6 +143,6 @@ internal fun MaterialRequestDialog(
                 }
             }
         },
-        dismissButton = { OutlinedButton(enabled = !uncertain, onClick = close) { Text("Закрыть") } },
+        dismissButton = { OutlinedButton(onClick = close) { Text("Закрыть") } },
     )
 }
