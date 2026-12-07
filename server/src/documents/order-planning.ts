@@ -17,6 +17,9 @@ const stage = object({ stage: text(80), critical: bool, requirements: text(2500)
 const material = object({ itemId: uuid, quantityPerBatch: quantity })
 const criterion = object({ field: text(100), unit: text(32), comparison: { enum: ['min', 'max', 'equal'] }, value: decimal, method: text(250) })
 const target = object({ field: text(100), unit: text(32), value: decimal })
+export const massInMilligrams = { mg: 1n, g: 1000n, kg: 1000000n, t: 1000000000n,
+  'мг': 1n, 'г': 1000n, 'кг': 1000000n, 'т': 1000000000n } as const
+export const recipeBasisSchema = object({ mass: quantity, unit: { enum: Object.keys(massInMilligrams) } })
 const batch = object({ count: { type: 'integer', minimum: 1, maximum: 1000000 }, mass: quantity, unit: text(32) })
 const need = object({ itemId: uuid, quantity, unit: text(32) })
 const selection = object({ positionId: uuid, quantity, unit: text(32) })
@@ -33,7 +36,7 @@ export const orderPlanSchema = object({
   priority, dueDate: { type: 'string', format: 'date' },
   requirements: object({
     construction: text(1000), operations: list(stage, 20), stageDependencies: list(stageDependency, 190), materials: list(material, 30), targets: list(target, 32),
-    criteria: list(criterion, 32),
+    criteria: list(criterion, 32), recipeBasis: recipeBasisSchema,
   }, []),
   route: object({ mixing: bool, batches: list(batch, 32), needs: list(need, 32), selections: list(selection, 32) }, []),
 }, [])
@@ -107,6 +110,7 @@ export function stageGraphIssue(stages: string[], dependencies: StageDependency[
 
 type Requirements = {
   construction?: string; operations?: Stage[]; stageDependencies?: StageDependency[]; materials?: Material[]; targets?: Target[];
+  recipeBasis?: { mass: string; unit: keyof typeof massInMilligrams };
   criteria?: (Target & { comparison: 'min' | 'max' | 'equal'; method: string })[];
 }
 type Route = {
