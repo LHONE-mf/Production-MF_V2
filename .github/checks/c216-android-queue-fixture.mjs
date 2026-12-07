@@ -10,6 +10,7 @@ try {
   const passwordHash = await hashPassword(password)
   const [org, chief, first, second, source, empty, order, version, operation, event, draft, supervisor] =
     Array.from({ length: 12 }, randomUUID)
+  const [item, location, lot, unit, position] = Array.from({ length: 5 }, randomUUID)
   const stage = 'Учебная выданная операция'
   const cases = [
     { order, version, operation, event, draft, stage, priority: 'normal' },
@@ -42,9 +43,25 @@ try {
       await tx.query('INSERT INTO server_changes VALUES ($1,$2,$5,$3,1,$4)', [org, chief, draft, spec, index + 1])
       await tx.query(`INSERT INTO production_orders (org_id,id,number,draft_id,draft_revision,created_by,source,status)
         VALUES ($1,$2,$5,$3,1,$4,'experimental','submitted')`, [org, order, draft, chief, index + 1])
+      const plan = { priority, requirements: { operations: [{ stage }], stageDependencies: [] } }
+      if (index === 0) {
+        plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: '5', unit: 'kg', count: 2 }] }
+        plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
+        plan.requirements.materials = [{ itemId: item, quantityPerBatch: '1' }]
+        await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
+          VALUES ($1,$2,'android-mix','Учебное сырьё','raw','kg',$3)`, [org, item, chief])
+        await tx.query("INSERT INTO locations (org_id,id,workshop_id,code) VALUES ($1,$2,$3,'Android mix')",
+          [org, location, source])
+        await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
+          VALUES ($1,$2,$3,'Android mix','Test',false,$4)`, [org, lot, item, event])
+        await tx.query("INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,'Android mix','package')",
+          [org, unit, lot])
+        await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
+          VALUES ($1,$2,$3,$4,$5,2)`, [org, position, lot, unit, location])
+      }
       await tx.query(`INSERT INTO production_order_versions (org_id,order_id,id,version,proposal,author_id,reason,snapshot)
         VALUES ($1,$2,$3,1,false,$4,'Учебная версия',$5)`, [org, order, version, chief,
-        { ...spec, plan: { priority, requirements: { operations: [{ stage }], stageDependencies: [] } }, proposedItems: [] }])
+        { ...spec, plan, proposedItems: [] }])
       await tx.query("UPDATE production_orders SET status='approved',current_version_id=$2,approved_version_id=$2 WHERE id=$1", [order, version])
       await tx.query(`INSERT INTO order_decisions (org_id,order_id,version_id,action,reason,author_id)
         VALUES ($1,$2,$3,'force_approve','Учебное решение',$4)`, [org, order, version, chief])
@@ -56,7 +73,7 @@ try {
         [org, order, version, operation, chief])
     }
   })
-  process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, operation, password, stage, supervisor }))
+  process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, operation, password, stage, supervisor, item }))
 } finally {
   await db.end()
 }

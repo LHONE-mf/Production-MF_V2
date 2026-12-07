@@ -71,6 +71,16 @@ adb shell svc wifi enable
 (cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest)
 # Exercise the operator UI through the installed test APK and the same restricted HTTPS server.
 node .github/checks/c216-android-queue-fixture.mjs > "$state/operator-queue.json"
+queue_org=$(jq -er .organizationId "$state/operator-queue.json")
+queue_database() {
+  docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "$1"
+}
+queue_stock_digest() {
+  for table in stock_positions stock_movements reservations; do
+    queue_database "SELECT md5(COALESCE(string_agg(to_jsonb(t)::text, ',' ORDER BY to_jsonb(t)::text), '')) FROM $table t WHERE org_id='$queue_org'" || return
+  done
+}
+stock_before=$(queue_stock_digest)
 node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 > "$state/queue-proxy.log" 2>&1 &
 proxy_pid=$!
 curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
@@ -90,6 +100,10 @@ if ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"; then
 fi
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM workshop_queue_reorders') == 3 ]]
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM security_audit WHERE action = 'workshop_queue_reordered' AND reason = 'Проверка порядка'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM material_requests WHERE org_id='$queue_org'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='material_request_created'") == 1 ]]
+stock_after=$(queue_stock_digest)
+[[ "$stock_before" == "$stock_after" ]]
 kill "$proxy_pid"
 wait "$proxy_pid" || true
 proxy_pid=

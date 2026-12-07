@@ -216,7 +216,7 @@ class OperatorQueueTest {
                     }
                     compose.onNodeWithText("Подтвердить перестановку").assertDoesNotExist()
                 }
-                fun awaitReceipt(reason: String, count: Int): JSONArray = runBlocking {
+                fun awaitReceipt(reason: String, count: Int, status: Int = 200): JSONArray = runBlocking {
                     WifiApi(application).use { api ->
                         checkNotNull(kotlinx.coroutines.withTimeoutOrNull(10_000) {
                             var receipts = api.request(origin, "/__queue_probe").getJSONArray(reason)
@@ -225,11 +225,39 @@ class OperatorQueueTest {
                                 receipts = api.request(origin, "/__queue_probe").getJSONArray(reason)
                             }
                             assertEquals(count, receipts.length())
-                            assertEquals(200, receipts.getJSONObject(count - 1).getInt("status"))
+                            assertEquals(status, receipts.getJSONObject(count - 1).getInt("status"))
                             receipts
                         }) { "Нет $count ответов сервера для причины «$reason»" }
                     }
                 }
+                val materialAction = "Запрос материалов · $stage"
+                press(materialAction)
+                await("Отправить запрос")
+                compose.onNodeWithText("Отправить запрос").performClick()
+                val committed = awaitReceipt("Запрос материалов", 1, 201).getJSONObject(0)
+                assertEquals(true, committed.getBoolean("waiting"))
+                wifi(false)
+                await("Ожидание актуальной очереди участка…")
+                compose.onNodeWithText("Повторить отправку").assertDoesNotExist()
+                wifi(true)
+                awaitTestServer(origin)
+                await("Повторить отправку")
+                awaitReceipt("Запрос материалов", 1, 201)
+                await("Повторить отправку")
+                compose.onNodeWithText("Повторить отправку").performClick()
+                val quantity = "${fixture.getString("item")} · 8 kg"
+                await(quantity)
+                val accepted = awaitReceipt("Запрос материалов", 2, 201).getJSONObject(1)
+                for (field in listOf("key", "path", "body")) {
+                    assertEquals(committed.getString(field), accepted.getString(field))
+                }
+                await("Закрыть")
+                compose.onNodeWithText("Закрыть").performClick()
+                press(materialAction)
+                await(quantity)
+                await("Закрыть")
+                compose.onNodeWithText("Закрыть").performClick()
+
                 val (before, _) = readQueue()
                 assertEquals(listOf("high", "normal", "normal"), before.map { it.getString("priority") })
                 press("Ниже · ${before[1].getString("stage")}")
@@ -307,6 +335,8 @@ class OperatorQueueTest {
                 await("Участок больше не закреплён за вами.")
                 compose.onNodeWithText(stage).assertDoesNotExist()
                 compose.onNodeWithText("Повторить перестановку").assertDoesNotExist()
+                compose.onNodeWithText(materialAction).assertDoesNotExist()
+                compose.onNodeWithText(quantity).assertDoesNotExist()
                 runBlocking {
                     office.request("/employees/${fixture.getString("supervisor")}",
                         JSONObject().put("workshopIds", JSONArray(listOf(source))), method = "PATCH")
@@ -322,6 +352,8 @@ class OperatorQueueTest {
                 await(stage)
                 await("Назначено вам")
                 compose.onNodeWithText("Повторить перестановку").assertDoesNotExist()
+                compose.onNodeWithText(materialAction).assertDoesNotExist()
+                compose.onNodeWithText(quantity).assertDoesNotExist()
                 compose.onNodeWithText("Приоритет ПЗ:", substring = true).assertDoesNotExist()
                 compose.onNodeWithText("Ниже ·", substring = true).assertDoesNotExist()
                 runBlocking {
