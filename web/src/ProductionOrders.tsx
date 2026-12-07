@@ -326,8 +326,8 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
       <p>{current.snapshot.description}</p>
       <PlanSummary snapshot={current.snapshot} />
       {order.status === 'approved' && order.approvedVersionId === current.versionId &&
-        <RawMaterialDemand key={displayedSelection + ':' + order.orderId + ':' + current.versionId}
-          path={ordersPath + '/' + order.orderId + '/raw-material-demand'} orderId={order.orderId}
+        <RawMaterialDemand key={[displayedSelection, order.orderId, current.versionId, order.routeConfirmation?.versionId].join(':')}
+          orderPath={ordersPath + '/' + order.orderId} orderId={order.orderId}
           versionId={current.versionId} items={references.items} />}
       {!edit && !action && <div className="button-row">
         {(order.status !== 'returned' || chief) && <button disabled={busy} onClick={() => setEdit({ ...current.snapshot, baseVersionId: current.versionId })}>Изменить требования</button>}
