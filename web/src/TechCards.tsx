@@ -5,9 +5,12 @@ import type { StageDependency } from './StageDependencies'
 
 type Stage = { stage: string; critical: boolean; requirements: string }
 type Material = { itemId: string; quantityPerBatch: string }
+const massUnits = ['мг', 'г', 'кг', 'т', 'mg', 'g', 'kg', 't'] as const
+type MassUnit = typeof massUnits[number]
 type Requirements = {
   applicability?: { product: string; format: string; resultKind: 'intermediate' | 'finished'; itemId?: string };
   operations?: Stage[]; stageDependencies?: StageDependency[]; materials?: Material[];
+  recipeBasis?: { mass: string; unit: MassUnit };
 }
 type Version = {
   versionId: string; version: number; status: 'draft' | 'proposal' | 'published' | 'withdrawn'; requirements: Requirements;
@@ -15,7 +18,7 @@ type Version = {
 }
 type Card = { cardId: string; code: string; headVersionId: string; defaultPublishedVersionId: string | null; versions: Version[] }
 type Item = { itemId: string; kind: string; sku: string; name: string; unit: string }
-type Edit = { cardId: string; code: string; baseVersionId?: string; sourceVersionId?: string; requirements: Requirements }
+type Edit = { cardId: string; code: string; baseVersionId?: string; sourceVersionId?: string; requirements: Requirements; requiresRecipeBasis?: boolean }
 type Decision = { cardId: string; versionId: string; action: 'publish' | 'withdraw' }
 type Props = {
   busy: boolean;
@@ -88,9 +91,12 @@ export function TechCards({ busy, read, write, run, submit }: Props) {
           {version.requirements.operations?.map(stage => <p key={stage.stage}>{stage.stage} · {stage.requirements}
             {stage.critical && ' · Критический старт'}</p>)}
           <StageDependenciesSummary dependencies={version.requirements.stageDependencies} />
+          {version.requirements.recipeBasis ? <p>Базовая масса рецептуры · {version.requirements.recipeBasis.mass} {version.requirements.recipeBasis.unit}</p>
+            : Boolean(version.requirements.materials?.length) && <p>Базовая масса рецептуры не задана</p>}
           {version.requirements.materials?.map(material => {
             const item = items.find(item => item.itemId === material.itemId)
-            return <p key={material.itemId}>{item?.sku ?? material.itemId} · {material.quantityPerBatch} {item?.unit} на замес</p>
+            return <p key={material.itemId}>{item?.sku ?? material.itemId} · {material.quantityPerBatch} {item?.unit}
+              {version.requirements.recipeBasis ? ' на базовую массу' : ' на замес'}</p>
           })}
           {version.decisions.map(result => <p key={result.status}>{result.status === 'published' ? 'Утверждение' : 'Отзыв'}
             {' · '}{result.reason} · {new Date(result.at).toLocaleString('ru-RU')} · {result.authorId}</p>)}
@@ -98,6 +104,7 @@ export function TechCards({ busy, read, write, run, submit }: Props) {
         <div className="actions">
           <button className="secondary" disabled={busy} onClick={() => open({ cardId: card.cardId, code: card.code,
             baseVersionId: card.headVersionId, sourceVersionId: version.versionId,
+            requiresRecipeBasis: Boolean(card.versions.find(entry => entry.versionId === card.headVersionId)?.requirements.recipeBasis),
             requirements: version.requirements })}>Подготовить новую версию</button>
           {version.status === 'draft' && card.headVersionId === version.versionId && <button disabled={busy} onClick={() => {
             setDecision({ cardId: card.cardId, versionId: version.versionId, action: 'publish' })
@@ -133,6 +140,7 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
   const [stages, setStages] = useState(edit.requirements.operations ?? [])
   const [stageDependencies, setStageDependencies] = useState(edit.requirements.stageDependencies)
   const [materials, setMaterials] = useState(edit.requirements.materials ?? [])
+  const requiresRecipeBasis = Boolean(edit.requirements.recipeBasis || edit.requiresRecipeBasis)
   const changeStage = (index: number, stage: Stage) => setStages(stages.map((value, position) => position === index ? stage : value))
   const changeMaterial = (index: number, material: Material) => setMaterials(materials.map((value, position) => position === index ? material : value))
   return <form className="inline-form" onSubmit={submit(async data => {
@@ -142,11 +150,18 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
     const resultKind = data.get('resultKind') as 'intermediate' | 'finished'
     const previous = edit.requirements.applicability
     const itemId = previous?.resultKind === resultKind && previous.product === product ? previous.itemId : undefined
+    const mass = String(data.get('recipeMass')).trim().replace(',', '.')
+    const unit = massUnits.find(value => value === data.get('recipeMassUnit'))
+    if (Boolean(mass) !== Boolean(unit)) throw new Error('Укажите базовую массу рецептуры и её единицу вместе')
+    if (mass && !/^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$/.test(mass)) {
+      throw new Error('Базовая масса рецептуры должна быть положительным десятичным числом')
+    }
     await onSave(data, {
       ...edit.requirements,
       applicability: product ? { product, format, resultKind, itemId } : undefined,
       operations: stages.map(stage => ({ ...stage, stage: stage.stage.trim(), requirements: stage.requirements.trim() })),
       stageDependencies,
+      recipeBasis: mass && unit ? { mass, unit } : undefined,
       materials: materials.map(material => ({ ...material, quantityPerBatch: material.quantityPerBatch.trim().replace(',', '.') })),
     })
   }, 'Черновик техкарты сохранён')}>
@@ -168,13 +183,23 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
       onClick={() => setStages([...stages, { stage: '', requirements: '', critical: false }])}>Добавить операцию</button>}
     <StageDependenciesEditor dependencies={stageDependencies} stages={stages.map(stage => stage.stage.trim())}
       update={setStageDependencies} disabled={busy} />
+    <fieldset disabled={busy}>
+      <legend>Основание рецептуры</legend>
+      <label>Базовая масса рецептуры<input name="recipeMass" inputMode="decimal" maxLength={36}
+        defaultValue={edit.requirements.recipeBasis?.mass} required={requiresRecipeBasis} /></label>
+      <label>Единица базовой массы<select name="recipeMassUnit" defaultValue={edit.requirements.recipeBasis?.unit ?? ''}
+        required={requiresRecipeBasis}>
+        <option value="">Выберите единицу</option>
+        {massUnits.map(unit => <option key={unit} value={unit}>{unit}</option>)}
+      </select></label>
+    </fieldset>
     {materials.map((material, index) => <fieldset key={index} disabled={busy}>
       <legend>Материал</legend>
       <label>Номенклатура<select value={material.itemId} required onChange={event => changeMaterial(index, { ...material, itemId: event.target.value })}>
         <option value="" disabled>Выберите материал</option>
         {items.map(item => <option key={item.itemId} value={item.itemId}>{item.sku} · {item.name} · {item.unit}</option>)}
       </select></label>
-      <label>Плановое количество на замес<input inputMode="decimal" value={material.quantityPerBatch} required maxLength={36}
+      <label>Количество материала на базовую массу<input inputMode="decimal" value={material.quantityPerBatch} required maxLength={36}
         onChange={event => changeMaterial(index, { ...material, quantityPerBatch: event.target.value })} /></label>
       <button type="button" className="secondary" onClick={() => setMaterials(materials.filter((_, position) => position !== index))}>Убрать материал</button>
     </fieldset>)}
