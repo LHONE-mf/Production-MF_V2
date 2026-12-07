@@ -123,6 +123,44 @@ export async function applyInbound(
 }
 
 export function registerInventory(api: FastifyInstance, { withAccess, command, fail }: RouteAccess) {
+  const roomPath = '/inventory/workshops/:workshopId/room'
+  const roomParams = object({ workshopId: uuid })
+  type RoomParams = { workshopId: string }
+  async function workshopRoom(tx: PoolClient, org: string, workshop: string) {
+    const result = await tx.query<{ workshopId: string; locationId: string | null }>(`
+      SELECT w.id AS "workshopId", r.location_id AS "locationId"
+      FROM workshops w LEFT JOIN workshop_rooms r ON (r.org_id,r.workshop_id)=(w.org_id,w.id)
+      WHERE w.org_id=$1 AND w.id=$2`, [org, workshop])
+    return result.rows[0] ?? fail(404, 'not_found', 'Участок не найден')
+  }
+
+  api.get<{ Params: RoomParams }>(roomPath, { schema: { params: roomParams } },
+    request => withAccess(request, 'read', 'chief', (tx, access) =>
+      workshopRoom(tx, access.org_id, request.params.workshopId)))
+
+  api.put<{ Params: RoomParams; Body: { locationId: string } }>(roomPath, {
+    schema: { params: roomParams, body: object({ locationId: uuid }) },
+  }, async (request, reply) => {
+    const result = await withAccess(request, 'write', 'chief', (tx, access) => {
+      const workshop = request.params.workshopId.toLowerCase()
+      const location = request.body.locationId.toLowerCase()
+      return command(tx, request, access.org_id, access.employee_id, 'workshop_room_bind', [workshop, location], async () => {
+        const current = await workshopRoom(tx, access.org_id, workshop)
+        if (current.locationId === location) return { status: 200, body: current }
+        if (current.locationId !== null) return fail(409, 'workshop_room_already_bound', 'Комната участка уже закреплена')
+        const inserted = await tx.query(`
+          INSERT INTO workshop_rooms (org_id,workshop_id,location_id)
+          SELECT org_id,workshop_id,id FROM locations WHERE org_id=$1 AND workshop_id=$2 AND id=$3`,
+        [access.org_id, workshop, location])
+        if (!inserted.rowCount) return fail(404, 'not_found', 'Место хранения на участке не найдено')
+        const body = { workshopId: workshop, locationId: location }
+        await audit(tx, access.org_id, 'workshop_room_bound', { actor: access.employee_id, device: access.device_id, detail: body })
+        return { status: 200, body }
+      })
+    })
+    return reply.code(result.status).send(result.body)
+  })
+
   function canRead(access: AuthorizedActor) {
     if (!['chief', 'warehouse', 'qa'].includes(access.role)) fail(403, 'permission_denied', 'Недостаточно полномочий')
   }

@@ -2361,6 +2361,50 @@ paths:
         '403': { $ref: '#/components/responses/E403' }
         '404': { $ref: '#/components/responses/E404' }
         '409': { $ref: '#/components/responses/E409' }
+  /inventory/workshops/{workshopId}/room:
+    get:
+      operationId: readWorkshopRoom
+      tags: [inventory]
+      description: Начальник читает закрепление места на участке своей организации. До явного закрепления locationId равен null.
+      parameters:
+      - {name: workshopId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Закрепление места на участке.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/WorkshopRoom'}}
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+    put:
+      operationId: bindWorkshopRoom
+      tags: [inventory]
+      description: Начальник впервые закрепляет существующее место хранения из того же участка своей организации. Для cookie обязателен CSRF-токен. Повтор с тем же местом возвращает действующее закрепление.
+      parameters:
+      - {name: workshopId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      - {name: X-CSRF-Token, in: header, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [locationId]
+              properties:
+                locationId: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Возвращено закрепление места.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/WorkshopRoom'}}
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
   /inventory/lots/{lotId}/genealogy:
     get:
       operationId: lotGenealogy
@@ -5762,6 +5806,13 @@ components:
         locationId: { type: string, format: uuid }
         workshopId: { type: string, format: uuid }
         code: { type: string, minLength: 1, maxLength: 120 }
+    WorkshopRoom:
+      type: object
+      additionalProperties: false
+      required: [workshopId, locationId]
+      properties:
+        workshopId: {type: string, format: uuid}
+        locationId: {type: [string, 'null'], format: uuid}
     SupplierCharacteristic:
       type: object
       required: [name]

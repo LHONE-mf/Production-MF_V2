@@ -6,13 +6,13 @@ import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import type { PoolClient } from 'pg'
 import { buildApp } from './app.js'
 import { verifyRawMaterialDemand } from './orders/raw-material-demand-scenario.js'
+import { verifyWorkshopRoom } from './orders/workshop-room-scenario.js'
 import { verifyCrewAssignment } from './orders/operation-crew-scenario.js'
 import { verifyOperationReassignment } from './operation-reassignment-scenario.js'
 import { signedDraftFields, signedEventFields } from './sync/sync-event.js'
 import type { DraftEvent, Event } from './sync/sync-event.js'
 import { manifestHash } from './sync/private-backups.js'
 import { bootstrap, canonicalJson, connect, hashPassword, hashSecret, lockOrganization, migrate, required, roles, transaction } from './db.js'
-
 const browserOrigin = 'https://mf-test.example'
 const path = (segment: string) => '/api/v1' + segment
 const keys = () => generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
@@ -34,7 +34,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 15)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 16)
   assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -85,7 +85,6 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const deviceId = randomUUID()
   const deviceKey = keys()
   const registration = { organizationId, deviceId, publicKey: publicKey(deviceKey) }
-
   async function challenge(id = deviceId, remoteAddress?: string) {
     return expect(await request('POST', `/devices/${id}/challenge`, {}, {}, remoteAddress), 200)
   }
@@ -676,7 +675,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
           expect(await request('POST', '/inventory/locations', { workshopId, code: 'Несогласованное место' }, header(mobile)), 403)
           assert.deepEqual(expect(await request('GET', '/inventory/snapshot', undefined, mobile), 200).locations.map(
             (location: { locationId: string }) => location.locationId), [store])
-
+          await verifyWorkshopRoom({ request, owner, db, chief: session, otherChief: otherSession, mobile, workshopId, otherWorkshop, store, outside })
           const permit = expect(await request('POST', '/auth/offline-permit', { bootMarker: '42' }, header(mobile)), 200)
           assert.equal(permit.scopes.includes('inventory.inbound'), true)
           const date = new Date(Date.parse(permit.issuedAt) - 60000).toISOString()
