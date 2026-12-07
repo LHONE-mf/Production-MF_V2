@@ -29,7 +29,7 @@ import javax.net.ssl.SSLException
 internal data class QueueWorkshop(val id: String, val code: String)
 internal data class QueueOperation(
     val stage: String, val orderId: String, val assignedToMe: Boolean = false,
-    val operationId: String = "", val priority: String? = null,
+    val operationId: String = "", val priority: String? = null, val materialRequestVersion: String? = null,
 )
 internal data class QueueMove(val operationId: String, val rank: Int, val revision: String)
 internal data class QueueCommand(val move: QueueMove, val reason: String, val key: String = UUID.randomUUID().toString())
@@ -85,7 +85,10 @@ internal suspend fun readWorkshopQueue(
         val row = rows.getJSONObject(index)
         val id = row.getString("operationId")
         QueueOperation(row.getString("stage"), row.getString("orderId"), id in assignedIds, id,
-            if (role == "supervisor") row.optString("priority").takeIf { it in priorityLabels } else null)
+            if (role == "supervisor") row.optString("priority").takeIf { it in priorityLabels } else null,
+            if (role == "supervisor" && row.optBoolean("materialRequestApplicable")) {
+                row.optString("versionId").takeIf { it.isNotBlank() }
+            } else null)
     }, revision = queueRevision.takeIf { role == "supervisor" })
 }
 
@@ -94,6 +97,7 @@ private val priorityLabels = mapOf("high" to "Высокий", "normal" to "Об
 @Composable
 internal fun WorkshopQueueScreen(
     profile: Profile, networkChanges: StateFlow<Long>, reorder: (suspend (QueueCommand) -> Unit)? = null,
+    requestMaterials: (suspend (MaterialRequestTarget, String?) -> MaterialRequestReceipt?)? = null,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
     var visible by remember { mutableStateOf(false) }
@@ -115,6 +119,7 @@ internal fun WorkshopQueueScreen(
     var reason by remember(viewer, visible, workshopContext) { mutableStateOf("") }
     var pending by remember(viewer, visible, workshopContext) { mutableStateOf<QueueCommand?>(null) }
     var unresolved by remember(viewer, workshopContext) { mutableStateOf<QueueCommand?>(null) }
+    var materialTarget by remember(viewer, workshopContext) { mutableStateOf<MaterialRequestTarget?>(null) }
     var notice by remember(viewer, visible, workshopContext) { mutableStateOf("") }
 
     LaunchedEffect(viewer, visible, workshopContext, pending) {
@@ -163,10 +168,16 @@ internal fun WorkshopQueueScreen(
                 if (networkChanges.value != network) return@LaunchedEffect
                 val previousWorkshop = selected ?: workshops.firstOrNull()?.id
                 if (snapshot.denied || (previousWorkshop != null && snapshot.selected != previousWorkshop)) {
+                    materialTarget = null
                     unresolved = null
                     pending = null
                     proposal = null
                     notice = ""
+                }
+                materialTarget?.let { target ->
+                    if (snapshot.operations.none {
+                            it.operationId == target.operationId && it.materialRequestVersion == target.versionId
+                        }) materialTarget = null
                 }
                 workshops = snapshot.workshops
                 result = snapshot
@@ -176,6 +187,7 @@ internal fun WorkshopQueueScreen(
                 currentCoroutineContext().ensureActive()
                 if (networkChanges.value != network) return@LaunchedEffect
                 if (rejected.status in listOf(401, 403, 404)) {
+                    materialTarget = null
                     unresolved = null
                     pending = null
                     proposal = null
@@ -186,6 +198,7 @@ internal fun WorkshopQueueScreen(
             } catch (_: ServerScopeChanged) {
                 currentCoroutineContext().ensureActive()
                 if (networkChanges.value != network) return@LaunchedEffect
+                materialTarget = null
                 unresolved = null
                 pending = null
                 proposal = null
@@ -210,6 +223,7 @@ internal fun WorkshopQueueScreen(
     workshops.forEach { workshop ->
         OutlinedButton(onClick = {
             if (workshop.id != workshopContext) {
+                materialTarget = null
                 unresolved = null
                 pending = null
                 proposal = null
@@ -230,6 +244,16 @@ internal fun WorkshopQueueScreen(
             Text("Квитанция не получена. Можно повторить тот же запрос.")
             OutlinedButton(onClick = { if (networkChanges.value == network) pending = command }) {
                 Text("Повторить перестановку")
+            }
+        }
+    }
+    materialTarget?.let { target ->
+        val currentOperation = snapshot?.operations?.any {
+            it.operationId == target.operationId && it.materialRequestVersion == target.versionId
+        } == true
+        if (requestMaterials != null) {
+            MaterialRequestDialog(target, networkChanges, network, visible && currentOperation, requestMaterials) {
+                materialTarget = null
             }
         }
     }
@@ -273,6 +297,16 @@ internal fun WorkshopQueueScreen(
                             }) { Text("$label · ${operation.stage}") }
                         }
                     }
+                }
+                val materialVersion = operation.materialRequestVersion
+                if (requestMaterials != null && materialVersion != null && workshopContext != null) {
+                    OutlinedButton(onClick = {
+                        if (networkChanges.value == network) {
+                            materialTarget = MaterialRequestTarget(
+                                operation.orderId, materialVersion, operation.operationId, workshopContext,
+                            )
+                        }
+                    }) { Text("Запрос материалов · ${operation.stage}") }
                 }
                 if (operation.assignedToMe) Text("Назначено вам")
             }
