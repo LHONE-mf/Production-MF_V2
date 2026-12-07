@@ -5439,6 +5439,11 @@ components:
           type: string
           enum: [high, normal, low]
           description: Приоритет утверждённого ПЗ. Возвращается мастеру без фильтра orderId.
+        materialRequestApplicable:
+          const: true
+          description: >
+            Выданная операция замеса текущей утверждённой версии на участке мастера.
+            Поле доступно только мастеру. Остаток, доступ и действующие ограничения повторно проверяются при отправке.
     Operation:
       type: object
       properties:
