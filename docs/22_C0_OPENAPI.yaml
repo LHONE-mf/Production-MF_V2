@@ -982,6 +982,51 @@ paths:
         '409': { $ref: '#/components/responses/E409' }
         '429': { $ref: '#/components/responses/E429' }
         '503': { $ref: '#/components/responses/E503' }
+  /production-orders/{orderId}/raw-material-shortfall:
+    get:
+      operationId: getRawMaterialShortfall
+      x-delivery: C2.1.7
+      tags: [operations]
+      description: >-
+        Начальник и технолог читают предварительный дефицит ПЗ своей организации.
+        Учитываются только доступные количества нужного материала на подтверждённом участке замеса
+        текущей утверждённой версии. Зачёт ограничен потребностью. Все количества точны и выражены
+        в единице материала. При отсутствии необходимых исходных данных возвращается 409.
+      parameters:
+      - {name: orderId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Потребность, зачтённый остаток и предварительный дефицит без складской записи.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [orderId, versionId, operationId, workshopId, materials]
+                properties:
+                  orderId: {type: string, format: uuid}
+                  versionId: {type: string, format: uuid}
+                  operationId: {type: string, format: uuid}
+                  workshopId: {type: string, format: uuid}
+                  materials:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [itemId, unit, quantity, creditedQuantity, shortfallQuantity]
+                      properties:
+                        itemId: {type: string, format: uuid}
+                        unit: {type: string}
+                        quantity: {type: string, pattern: '^[0-9]+(\.[0-9]+)?$'}
+                        creditedQuantity: {type: string, pattern: '^[0-9]+(\.[0-9]+)?$'}
+                        shortfallQuantity: {type: string, pattern: '^[0-9]+(\.[0-9]+)?$'}
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
   /production-orders/drafts/{draftId}:
     put:
       operationId: saveDraft

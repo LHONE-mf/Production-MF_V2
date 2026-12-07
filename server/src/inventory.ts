@@ -122,6 +122,46 @@ export async function applyInbound(
   }
 }
 
+const availableQuantity = `CASE WHEN q.state='eligible' THEN GREATEST(p.physical_quantity-reserved.quantity,0) ELSE 0 END`
+const stockProjection = `
+  FROM stock_positions p JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id)
+  JOIN lots lot ON (lot.org_id,lot.id)=(p.org_id,p.lot_id)
+  JOIN handling_units hu ON (hu.org_id,hu.lot_id,hu.id)=(p.org_id,p.lot_id,p.handling_unit_id)
+  JOIN items i ON (i.org_id,i.id)=(lot.org_id,lot.item_id)
+  CROSS JOIN LATERAL (
+    SELECT COALESCE(sum(remaining),0) AS quantity FROM reservations r
+    WHERE (r.org_id,r.position_id)=(p.org_id,p.id) AND r.remaining>0
+  ) reserved
+  LEFT JOIN LATERAL (
+    SELECT reason FROM active_quality_holds h WHERE (h.org_id,h.position_id)=(p.org_id,p.id)
+    ORDER BY CASE reason WHEN 'incoming_negative' THEN 1 WHEN 'incoming_time_review' THEN 2
+      WHEN 'incoming_legacy_review' THEN 3 WHEN 'incoming_pending' THEN 4 ELSE 0 END, reason LIMIT 1
+  ) h ON true
+  CROSS JOIN LATERAL (SELECT CASE
+    WHEN lot.original_expires_at <= statement_timestamp() THEN 'restricted'
+    WHEN h.reason IN ('incoming_pending','incoming_time_review','incoming_legacy_review') THEN 'unknown'
+    WHEN h.reason IS NOT NULL THEN 'restricted' ELSE 'eligible' END AS state,
+    CASE WHEN lot.original_expires_at <= statement_timestamp() THEN 'expired' ELSE h.reason END AS reason) q`
+
+export async function workshopMaterialShortfall(tx: PoolClient, org: string, workshop: string,
+  materials: { itemId: string; quantity: string; unit: string }[],
+) {
+  const { rows } = await tx.query<{ itemId: string; unit: string; quantity: string; creditedQuantity: string; shortfallQuantity: string }>(`
+    WITH available AS (
+      SELECT i.id AS item_id, SUM(${availableQuantity}) AS quantity
+      ${stockProjection}
+      WHERE l.org_id=$1 AND l.workshop_id=$2 AND i.id=ANY($3::uuid[])
+      GROUP BY i.id
+    )
+    SELECT d."itemId", d.unit, d.quantity::text AS quantity,
+      trim_scale(LEAST(d.quantity, COALESCE(a.quantity,0)))::text AS "creditedQuantity",
+      trim_scale(GREATEST(d.quantity-COALESCE(a.quantity,0),0))::text AS "shortfallQuantity"
+    FROM ROWS FROM (jsonb_to_recordset($4) AS ("itemId" uuid, quantity numeric, unit text)) WITH ORDINALITY d
+    LEFT JOIN available a ON a.item_id=d."itemId" ORDER BY d.ordinality`,
+  [org, workshop, materials.map(material => material.itemId), JSON.stringify(materials)])
+  return rows
+}
+
 export function registerInventory(api: FastifyInstance, { withAccess, command, fail }: RouteAccess) {
   function canRead(access: AuthorizedActor) {
     if (!['chief', 'warehouse', 'qa'].includes(access.role)) fail(403, 'permission_denied', 'Недостаточно полномочий')
@@ -135,30 +175,13 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
     const { rows } = await tx.query(`
       SELECT p.id AS "positionId", p.lot_id AS "lotId", p.handling_unit_id AS "handlingUnitId", p.location_id AS "locationId",
         p.physical_quantity::text AS "physicalQuantity", reserved.quantity::text AS "reservedQuantity",
-        CASE WHEN q.state='eligible' THEN GREATEST(p.physical_quantity-reserved.quantity,0)::text ELSE '0' END AS "availableQuantity",
+        (${availableQuantity})::text AS "availableQuantity",
         q.state AS "qualityState", i.unit, i.sku, i.name, i.id AS "itemId", l.code AS "locationCode",
         hu.code AS "packageCode", lot.number AS "lotNumber", lot.manufacturer,
         lot.manufactured_on::text AS "manufacturedOn", lot.original_expires_at AS "originalExpiresAt",
         q.reason IS NOT NULL AND q.reason LIKE 'incoming_%' AS "inputCheckRequired", q.reason AS "qualityReason",
         statement_timestamp() AS "asOf"
-      FROM stock_positions p JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id)
-      JOIN lots lot ON (lot.org_id,lot.id)=(p.org_id,p.lot_id)
-      JOIN handling_units hu ON (hu.org_id,hu.lot_id,hu.id)=(p.org_id,p.lot_id,p.handling_unit_id)
-      JOIN items i ON (i.org_id,i.id)=(lot.org_id,lot.item_id)
-      CROSS JOIN LATERAL (
-        SELECT COALESCE(sum(remaining),0) AS quantity FROM reservations r
-        WHERE (r.org_id,r.position_id)=(p.org_id,p.id) AND r.remaining>0
-      ) reserved
-      LEFT JOIN LATERAL (
-        SELECT reason FROM active_quality_holds h WHERE (h.org_id,h.position_id)=(p.org_id,p.id)
-        ORDER BY CASE reason WHEN 'incoming_negative' THEN 1 WHEN 'incoming_time_review' THEN 2
-          WHEN 'incoming_legacy_review' THEN 3 WHEN 'incoming_pending' THEN 4 ELSE 0 END, reason LIMIT 1
-      ) h ON true
-      CROSS JOIN LATERAL (SELECT CASE
-        WHEN lot.original_expires_at <= statement_timestamp() THEN 'restricted'
-        WHEN h.reason IN ('incoming_pending','incoming_time_review','incoming_legacy_review') THEN 'unknown'
-        WHEN h.reason IS NOT NULL THEN 'restricted' ELSE 'eligible' END AS state,
-        CASE WHEN lot.original_expires_at <= statement_timestamp() THEN 'expired' ELSE h.reason END AS reason) q
+      ${stockProjection}
       WHERE ${allowedLocation} AND ($4::uuid IS NULL OR p.lot_id=$4) AND ($5::uuid IS NULL OR p.location_id=$5)
       ORDER BY i.sku, lot.number, hu.code, p.id`, [...locationScope(access), filter.lotId ?? null, filter.locationId ?? null])
     return rows
