@@ -146,7 +146,8 @@ test('upgrades through 016 preserve assignments, orders, stock and originals wit
   assert.deepEqual((await runtime.query('SELECT * FROM incoming_quality_cases ORDER BY id')).rows, beforeQuality.rows)
   assert.deepEqual((await runtime.query('SELECT id,workshop_id,code FROM locations')).rows,
     [{ id: location, workshop_id: workshop, code: 'Shelf' }])
-  assert.equal((await runtime.query('SELECT 1 FROM workshop_rooms')).rowCount, 0)
+  assert.equal((await owner.query('SELECT 1 FROM workshop_rooms')).rowCount, 0)
+  await assert.rejects(runtime.query('SELECT 1 FROM workshop_rooms'), { code: '42501' })
   assert.deepEqual((await runtime.query('SELECT id,status,current_version_id,approved_version_id FROM production_orders')).rows,
     [{ id: order, status: 'approved', current_version_id: version, approved_version_id: version }])
   assert.deepEqual((await runtime.query('SELECT snapshot FROM production_order_versions')).rows, [{ snapshot }])
