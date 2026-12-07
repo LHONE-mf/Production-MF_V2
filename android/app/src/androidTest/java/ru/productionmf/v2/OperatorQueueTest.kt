@@ -72,12 +72,17 @@ class OperatorQueueTest {
         compose.onNodeWithText(text).performScrollTo().performClick()
     }
 
-    private fun type(label: String, value: String) {
+    private fun type(label: String, value: String, mark: (String) -> Unit = {}) {
         val enabledField = hasText(label) and isEnabled()
+        mark("first field semantics begin")
         compose.waitUntil(40_000) {
             compose.onAllNodes(enabledField).fetchSemanticsNodes(atLeastOneRootRequired = false).isNotEmpty()
         }
-        compose.onNode(enabledField).performScrollTo().performTextInput(value)
+        mark("first field semantics end; scroll begin")
+        val field = compose.onNode(enabledField).performScrollTo()
+        mark("first field scroll end; input begin")
+        field.performTextInput(value)
+        mark("first field input end")
     }
 
     private fun wifi(enabled: Boolean) {
@@ -127,10 +132,21 @@ class OperatorQueueTest {
             press("Войти")
             press("Очередь участка")
         }
+        val testThread = Thread.currentThread()
+        val uiThread = android.os.Looper.getMainLooper().thread
         ActivityScenario.launch(MainActivity::class.java).use {
+            val watchdog = java.util.Timer("queue-setup-diagnostics", true)
             try {
                 mark("device setup")
-                type("HTTPS-адрес", origin)
+                watchdog.schedule(object : java.util.TimerTask() {
+                    override fun run() {
+                        for ((role, thread) in listOf("UI" to uiThread, "instrumentation" to testThread)) {
+                            android.util.Log.i("MFQueueStack", "role=$role state=${thread.state}")
+                            thread.stackTrace.take(32).forEach { android.util.Log.i("MFQueueStack", "role=$role at $it") }
+                        }
+                    }
+                }, 60_000L)
+                type("HTTPS-адрес", origin, ::mark)
                 type("UUID организации", org)
                 press("Подключиться")
                 press("Зарегистрировать устройство")
@@ -145,6 +161,7 @@ class OperatorQueueTest {
                         .put("employeeId", employee).put("reason", "Учебное назначение"))
                 }
                 press("Проверить одобрение")
+                watchdog.cancel()
                 login("queue-a")
                 await(stage)
                 await("Выдано")
@@ -391,6 +408,7 @@ class OperatorQueueTest {
                     }
                 }
             } finally {
+                watchdog.cancel()
                 wifi(true)
             }
         }
