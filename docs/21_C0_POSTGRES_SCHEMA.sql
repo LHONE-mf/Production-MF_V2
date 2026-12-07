@@ -283,6 +283,7 @@ CREATE TABLE locations (
   UNIQUE (org_id, id),
   UNIQUE (org_id, workshop_id, id)
 );
+-- Historical data from migration 016. The application uses locations.workshop_id.
 CREATE TABLE workshop_rooms (
   org_id uuid NOT NULL,
   workshop_id uuid NOT NULL,

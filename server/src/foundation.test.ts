@@ -6,7 +6,6 @@ import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import type { PoolClient } from 'pg'
 import { buildApp } from './app.js'
 import { verifyRawMaterialDemand } from './orders/raw-material-demand-scenario.js'
-import { verifyWorkshopRoom } from './orders/workshop-room-scenario.js'
 import { verifyCrewAssignment } from './orders/operation-crew-scenario.js'
 import { verifyOperationReassignment } from './operation-reassignment-scenario.js'
 import { signedDraftFields, signedEventFields } from './sync/sync-event.js'
@@ -675,7 +674,9 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
           expect(await request('POST', '/inventory/locations', { workshopId, code: 'Несогласованное место' }, header(mobile)), 403)
           assert.deepEqual(expect(await request('GET', '/inventory/snapshot', undefined, mobile), 200).locations.map(
             (location: { locationId: string }) => location.locationId), [store])
-          await verifyWorkshopRoom({ request, owner, db, chief: session, otherChief: otherSession, mobile, workshopId, otherWorkshop, store, outside })
+          const retiredRoomPath = `/inventory/workshops/${workshopId}/room`
+          expect(await request('GET', retiredRoomPath, undefined, session), 404)
+          expect(await request('PUT', retiredRoomPath, { locationId: store }, header(session)), 404)
           const permit = expect(await request('POST', '/auth/offline-permit', { bootMarker: '42' }, header(mobile)), 200)
           assert.equal(permit.scopes.includes('inventory.inbound'), true)
           const date = new Date(Date.parse(permit.issuedAt) - 60000).toISOString()
