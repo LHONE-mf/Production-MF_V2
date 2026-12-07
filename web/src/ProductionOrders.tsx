@@ -7,6 +7,7 @@ import { RouteConfirmation } from './RouteConfirmation'
 import { OperationIssue } from './OperationIssue'
 import type { ConfirmedRoute } from './OperationIssue'
 import { WorkshopQueue } from './WorkshopQueue'
+import { RawMaterialDemand } from './RawMaterialDemand'
 
 export const ordersPath = '/production-orders'
 const statusNames: Record<string, string> = { submitted: 'На рассмотрении', returned: 'На доработке', approved: 'Утверждено' }
@@ -264,8 +265,13 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
   const lastReturn = order?.decisions.findLast(entry => entry.action === 'return')
   const withdrawalDecision = order?.decisions.find(entry => entry.versionId === order.currentVersionId && entry.action.endsWith('_after_withdrawal'))
   const refresh = async () => {
+    const intent = selection.current
+    if (order) setOrder(undefined)
     setReferences(await orderReferences(read))
-    if (order) setOrder(await read<Order>(ordersPath + '/' + order.orderId))
+    if (order) {
+      const refreshed = await read<Order>(ordersPath + '/' + order.orderId)
+      setOrder(previous => selection.current === intent ? refreshed : previous)
+    }
   }
   useEffect(() => { void run(refresh) }, [])
   function mutate(segment: string, body: object) {
@@ -307,6 +313,10 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
         'Техкарта отозвана. Незапущенные стадии требуют решения начальника или технолога.'}</p>}
       <p>{current.snapshot.description}</p>
       <PlanSummary snapshot={current.snapshot} />
+      {order.status === 'approved' && order.approvedVersionId === current.versionId &&
+        <RawMaterialDemand key={displayedSelection + ':' + order.orderId + ':' + current.versionId}
+          path={ordersPath + '/' + order.orderId + '/raw-material-demand'} orderId={order.orderId}
+          versionId={current.versionId} items={references.items} />}
       {!edit && !action && <div className="button-row">
         {(order.status !== 'returned' || chief) && <button disabled={busy} onClick={() => setEdit({ ...current.snapshot, baseVersionId: current.versionId })}>Изменить требования</button>}
         {order.status === 'submitted' && !chief && <>
