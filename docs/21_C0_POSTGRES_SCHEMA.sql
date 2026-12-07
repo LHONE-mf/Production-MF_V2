@@ -280,7 +280,15 @@ CREATE TABLE locations (
   code text NOT NULL, UNIQUE (workshop_id, code), CHECK (parent_id <> id),
   FOREIGN KEY (org_id, workshop_id) REFERENCES workshops (org_id, id),
   FOREIGN KEY (org_id, parent_id) REFERENCES locations (org_id, id),
-  UNIQUE (org_id, id)
+  UNIQUE (org_id, id),
+  UNIQUE (org_id, workshop_id, id)
+);
+CREATE TABLE workshop_rooms (
+  org_id uuid NOT NULL,
+  workshop_id uuid NOT NULL,
+  location_id uuid NOT NULL,
+  PRIMARY KEY (org_id, workshop_id),
+  FOREIGN KEY (org_id, workshop_id, location_id) REFERENCES locations (org_id, workshop_id, id)
 );
 CREATE TABLE stock_positions (
   org_id uuid NOT NULL REFERENCES organizations,
