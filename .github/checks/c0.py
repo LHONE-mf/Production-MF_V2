@@ -83,6 +83,11 @@ planned = {**draft, "envelopeVersion": 3, "payload": {
     **draft["payload"], "spec": {**draft["payload"]["spec"], "orderPlan": {"route": {"mixing": False}}}
 }}
 assert event_validator.is_valid(planned)
+assert not event_validator.is_valid({**planned, "payload": {
+    **planned["payload"], "spec": {
+        **planned["payload"]["spec"], "orderPlan": {"route": {"mixing": True, "mixingStage": "Замес"}},
+    },
+}})
 assert not event_validator.is_valid({**planned, "envelopeVersion": 1})
 assert not event_validator.is_valid({**draft, "envelopeVersion": 3})
 assert not event_validator.is_valid({**v2, "envelopeVersion": 3})
@@ -110,4 +115,4 @@ for number in range(20, 27):
     for link in re.findall(r"\]\((\d[^)#]+)", text) if path.suffix == ".md" else []:
         assert (docs / link).is_file(), link
 
-print(f"OpenAPI 3.1, {len(operations)} operations, {examples} examples, 17 event and receipt schema checks and 83 trace rows: OK")
+print(f"OpenAPI 3.1, {len(operations)} operations, {examples} examples, 18 event and receipt schema checks and 83 trace rows: OK")
