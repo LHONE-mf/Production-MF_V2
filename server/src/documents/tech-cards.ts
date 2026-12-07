@@ -14,11 +14,11 @@ const text = (maxLength: number) => ({
 })
 const object = (properties: object, required = Object.keys(properties)) =>
   ({ type: 'object', properties, required, additionalProperties: false })
-const { construction, targets, criteria, stageDependencies } = orderPlanSchema.properties.requirements.properties
+const { construction, targets, criteria, stageDependencies, recipeBasis } = orderPlanSchema.properties.requirements.properties
 const versionFields = {
   reason: text(500),
   requirements: object({
-    construction, targets, criteria, stageDependencies,
+    construction, targets, criteria, stageDependencies, recipeBasis,
     applicability: object({
       product: text(160), format: text(80), resultKind: { enum: ['intermediate', 'finished'] }, itemId: uuid,
     }, ['product', 'format', 'resultKind']),
@@ -163,15 +163,19 @@ export function registerTechCards(api: FastifyInstance, { withAccess, command, f
       requiredRole(access.role)
       return command(tx, request, access.org_id, access.employee_id, 'tech_card_revise',
         [card, base ?? null, input.reason.trim(), canonicalJson(input.requirements)], async () => {
-          const versions = (await tx.query<{ id: string; version: number; proposal: boolean }>(`
-            SELECT id,version,proposal FROM tech_card_versions WHERE (org_id,card_id)=($1,$2) ORDER BY version DESC`,
+          const versions = (await tx.query<{ id: string; version: number; proposal: boolean; recipeBasis?: Requirements['recipeBasis'] }>(`
+            SELECT id,version,proposal,requirements->'recipeBasis' AS "recipeBasis"
+            FROM tech_card_versions WHERE (org_id,card_id)=($1,$2) ORDER BY version DESC`,
           [access.org_id, card])).rows
           if (!versions.length) return missing()
-          if (!base || !versions.some(version => version.id === base)) return fail(400, 'invalid_request', 'Выберите базовую версию этой карты')
+          const previous = versions.find(version => version.id === base)
+          if (!base || !previous) return fail(400, 'invalid_request', 'Выберите базовую версию этой карты')
           await validateItems(tx, access.org_id, input.requirements)
           const head = versions.find(version => !version.proposal)!
           const proposal = head.id !== base
-          const versionId = await appendVersion(tx, access.org_id, access.employee_id, card, input, versions[0].version + 1, base, proposal)
+          const requirements = { ...input.requirements, recipeBasis: input.requirements.recipeBasis ?? previous.recipeBasis ?? undefined }
+          const versionId = await appendVersion(tx, access.org_id, access.employee_id, card,
+            { reason: input.reason, requirements }, versions[0].version + 1, base, proposal)
           return proposal ? {
             status: 409, body: { code: 'version_stale', message: 'Предложение сохранено. Сверьте его с текущей версией.',
               versionId, currentVersionId: head.id },

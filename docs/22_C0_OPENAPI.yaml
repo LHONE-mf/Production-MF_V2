@@ -932,6 +932,52 @@ paths:
         schema:
           type: string
           format: uuid
+  /production-orders/{orderId}/raw-material-demand:
+    get:
+      operationId: getRawMaterialDemand
+      x-delivery: C2.1.7
+      tags: [operations]
+      description: >-
+        Исходная потребность из текущего утверждённого снимка ПЗ. Начальник и технолог
+        читают ПЗ своей организации. Количество на базовую массу умножается на отношение
+        полной плановой массы всех групп к базовой массе. Единица строки — единица материала
+        в номенклатуре. Остатки, запросы, резервы и движения не изменяются.
+        При отсутствии основания в снимке или невозможности точной десятичной записи
+        возвращается 409.
+      parameters:
+      - name: orderId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Исходная потребность в сырье и материалах
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [orderId, versionId, materials]
+                properties:
+                  orderId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  materials:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [itemId, quantity, unit]
+                      properties:
+                        itemId: { type: string, format: uuid }
+                        quantity: { type: string, pattern: '^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$' }
+                        unit: { type: string }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
   /production-orders/drafts/{draftId}:
     put:
       operationId: saveDraft
@@ -4896,6 +4942,13 @@ components:
             versionId:
               type: string
               format: uuid
+    RecipeBasis:
+      type: object
+      additionalProperties: false
+      required: [mass, unit]
+      properties:
+        mass: { $ref: '#/components/schemas/OrderQuantity' }
+        unit: { enum: [mg, g, kg, t, мг, г, кг, т] }
     OrderQuantity:
       type: string
       maxLength: 36
@@ -4954,6 +5007,7 @@ components:
                   stage: { type: string, minLength: 1, maxLength: 80 }
                   critical: { type: boolean }
                   requirements: { type: string, minLength: 1, maxLength: 2500 }
+            recipeBasis: { $ref: '#/components/schemas/RecipeBasis' }
             materials:
               type: array
               maxItems: 30
@@ -5114,6 +5168,7 @@ components:
               stage: { type: string, minLength: 1, maxLength: 80 }
               critical: { type: boolean }
               requirements: { type: string, minLength: 1, maxLength: 2500 }
+        recipeBasis: { $ref: '#/components/schemas/RecipeBasis' }
         materials:
           type: array
           maxItems: 30

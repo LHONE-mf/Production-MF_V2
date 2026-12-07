@@ -5,12 +5,13 @@ import { normalizeItem, proposedItemsSchema, publishOrderItems } from '../catalo
 import type { CatalogItem } from '../catalog.js'
 import { audit, canonicalJson, uuidPattern } from '../db.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
-import { incompletePlanRows, orderPlanSchema, stageGraphIssue } from '../documents/order-planning.js'
+import { incompletePlanRows, massInMilligrams, orderPlanSchema, stageGraphIssue } from '../documents/order-planning.js'
 import type { OrderPlan } from '../documents/order-planning.js'
 import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
 import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema } from './route-confirmation.js'
 import type { RouteConfirmationInput } from './route-confirmation.js'
 import { registerOperationAssignments } from './operation-assignments.js'
+import { rawMaterialDemand } from './raw-material-demand.js'
 import { queueEntry, queueRevision, swapQueuePositions, workshopQueue } from './workshop-queue.js'
 
 const root = '/production-orders'
@@ -23,7 +24,6 @@ const object = (properties: object, required = Object.keys(properties)) =>
 const orderParams = object({ orderId: uuid })
 const draftInputs = { draftId: uuid, draftRevision: { type: 'integer', minimum: 1, maximum: 2147483647 } }
 const decisionActions = ['approve', 'force_approve', 'return', 'resubmit', 'continue_after_withdrawal', 'pause_after_withdrawal'] as const
-const massUnits = new Set(['mg', 'g', 'kg', 't', 'мг', 'г', 'кг', 'т'])
 
 type DraftInput = { draftId: string; draftRevision: number }
 type Submission = DraftInput & { orderId: string; action?: 'submit' | 'force_approve'; reason?: string }
@@ -125,6 +125,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       operations: requirements.operations,
       stageDependencies: requirements.stageDependencies,
       materials: requirements.materials,
+      recipeBasis: requirements.recipeBasis,
     }
   }
 
@@ -160,6 +161,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
         construction: copiedRequirements?.construction, operations: copiedRequirements?.operations,
         stageDependencies: copiedRequirements?.stageDependencies,
         materials: copiedRequirements?.materials, targets: copiedRequirements?.targets, criteria: copiedRequirements?.criteria,
+        recipeBasis: copiedRequirements?.recipeBasis,
       }
       plan.result = { kind: saved.result?.kind, itemId: saved.result?.itemId, format: saved.result?.format, ...plan.result }
       plan.route = { mixing: copiedRoute?.mixing, batches: copiedRoute?.batches, needs: copiedRoute?.needs, ...plan.route }
@@ -184,7 +186,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     if (route?.mixing && !route.batches?.length) absent.push('План замесов')
     if (absent.length) return invalid('Заполните: ' + absent.join(', '), absent)
     if (!route?.mixing && route?.batches?.length) return invalid('Замесы указаны для маршрута без замесов')
-    if (route?.batches?.some(batch => !massUnits.has(batch.unit))) return invalid('Для замесов укажите единицу массы')
+    if (route?.batches?.some(batch => !Object.hasOwn(massInMilligrams, batch.unit))) return invalid('Для замесов укажите единицу массы')
     const stages = requirements!.operations!.map(operation => operation.stage.trim().toLowerCase())
     if (new Set(stages).size !== stages.length) return invalid('Стадии маршрута должны иметь разные названия')
     if (requirements?.stageDependencies !== undefined) {
@@ -312,6 +314,24 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       return detail(tx, actor.org_id, request.params.orderId)
     }))
 
+  api.get<{ Params: { orderId: string } }>(root + '/:orderId/raw-material-demand', { schema: { params: orderParams } },
+    request => withAccess(request, 'read', 'engineering', async (tx, actor) => {
+      requireRole(actor.role)
+      const order = await currentOrder(tx, actor.org_id, request.params.orderId)
+      if (order.status !== 'approved' || order.approvedVersionId !== order.currentVersionId || !order.approvedSnapshot) {
+        return fail(409, 'version_stale', 'Требуется текущая утверждённая версия ПЗ')
+      }
+      const demand = rawMaterialDemand(order.approvedSnapshot.plan)
+      if (demand.error !== undefined) return fail(409, 'invalid_request', demand.error)
+      const { rows } = await tx.query<{ itemId: string; unit: string }>(`
+        SELECT id AS "itemId",unit FROM items WHERE org_id=$1 AND id=ANY($2::uuid[]) AND kind IN ('raw','material')`,
+      [actor.org_id, demand.lines.map(line => line.itemId)])
+      const units = new Map(rows.map(item => [item.itemId, item.unit]))
+      if (units.size !== demand.lines.length) return fail(409, 'invalid_request', 'Расчёт доступен для рецептуры из сырья и материалов организации')
+      return { orderId: order.id, versionId: order.approvedVersionId,
+        materials: demand.lines.map(line => ({ ...line, unit: units.get(line.itemId)! })) }
+    }))
+
   api.post<{ Body: DraftInput }>(root + '/validate', { schema: { body: object(draftInputs) } },
     request => withAccess(request, 'read', 'chief', async (tx, actor) => {
       const { snapshot, cardVersionId } = await draftSnapshot(tx, actor, request.body)
@@ -376,11 +396,18 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       if (replacement) applyCard(snapshot.plan, replacement)
       else if (card) {
         const stageDependencies = basis.snapshot.plan.requirements?.stageDependencies
+        const recipeBasis = basis.snapshot.plan.requirements?.recipeBasis
         const submitted = snapshot.plan.requirements?.stageDependencies
         if (submitted !== undefined && canonicalJson(submitted) !== canonicalJson(stageDependencies ?? null)) {
           return invalid('Измените зависимости в версии техкарты и выберите её для ПЗ', ['Зависимости стадий'])
         }
-        snapshot.plan.requirements = { ...snapshot.plan.requirements, stageDependencies }
+        const submittedBasis = snapshot.plan.requirements?.recipeBasis
+        if (submittedBasis !== undefined && canonicalJson(submittedBasis) !== canonicalJson(recipeBasis ?? null)) {
+          return invalid('Измените базовую массу в версии техкарты и выберите её для ПЗ', ['Базовая масса рецептуры'])
+        }
+        snapshot.plan.requirements = { ...snapshot.plan.requirements, stageDependencies, recipeBasis }
+      } else if (basis.snapshot.plan.requirements?.recipeBasis && !snapshot.plan.requirements?.recipeBasis) {
+        snapshot.plan.requirements = { ...snapshot.plan.requirements, recipeBasis: basis.snapshot.plan.requirements.recipeBasis }
       }
       snapshot.plan.priority ??= 'normal'
       await validatePlan(tx, actor.org_id, snapshot)

@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import type { PoolClient } from 'pg'
 import { buildApp } from './app.js'
+import { verifyRawMaterialDemand } from './orders/raw-material-demand-scenario.js'
 import { verifyCrewAssignment } from './orders/operation-crew-scenario.js'
 import { verifyOperationReassignment } from './operation-reassignment-scenario.js'
 import { signedDraftFields, signedEventFields } from './sync/sync-event.js'
@@ -1344,12 +1345,13 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       request('POST', root + '/tech-cards/' + cardId + '/versions/' + version + '/decision',
         { action, reason: 'Учебное решение', severity }, header(tech), remote)
     expect(await decideCard('publish'), 204)
-    const submit = async (versionId = card.versionId, sourceCardId = cardId) => {
+    const submit = async (versionId = card.versionId, sourceCardId: string = cardId,
+      batches = [{ count: 1, mass: '1', unit: 'g' }]) => {
       const draftId = randomUUID()
       const { revision } = expect(await request('PUT', root + '/drafts/' + draftId, { baseRevision: 0, spec: {
         title: 'Учебный маршрут из сырья', description: '', orderPlan: {
           source: { type: 'card', cardId: sourceCardId, versionId }, result: { quantity: '1', unit: 'шт' },
-          route: { mixing: true, batches: [{ count: 1, mass: '1', unit: 'g' }] },
+          route: { mixing: true, batches },
         },
       } }, header(session), remote), 200)
       return expect(await request('POST', root, { draftId, draftRevision: revision, orderId: randomUUID() },
@@ -1386,6 +1388,10 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         (SELECT count(*) FROM stock_movements) AS movements, (SELECT count(*) FROM reservations) AS reserves,
         (SELECT count(*) FROM lots) AS lots, (SELECT count(*) FROM items) AS items,
         (SELECT jsonb_object_agg(id,physical_quantity) FROM stock_positions) AS stock`)).rows[0]
+    await routeTest.test('raw material demand scales the approved snapshot without touching inventory', () => verifyRawMaterialDemand({
+      owner, organizationId, order, requirements, session, tech, foreign, submit, decide, routeEffects,
+      request: (method, path, body, headers) => request(method, path, body, headers, remote),
+    }))
     const before = await routeEffects()
     const apply = (input: object = proposed, headers: Record<string, string> = header(session), target = routePath) =>
       request('PUT', target, input, headers, remote)
