@@ -91,11 +91,17 @@ jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' "$state/operato
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk >/dev/null
 adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk >/dev/null
 adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
-adb shell am instrument -w -e class ru.productionmf.v2.OperatorQueueTest \
+echo 'Starting server-backed OperatorQueueTest (240-second limit)'
+queue_status=0
+timeout -k 5s 240s adb shell am instrument -w -r -e class ru.productionmf.v2.OperatorQueueTest \
   -e mfOperatorQueueFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
-  ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/operator-queue.txt"
-if ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"; then
-  cat "$state/queue-proxy.log" >&2
+  ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/operator-queue.txt" || queue_status=$?
+echo "Server-backed OperatorQueueTest exit: $queue_status (124 = timeout)"
+if (( queue_status != 0 )) || ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"; then
+  timeout 10s adb logcat -d -v threadtime -s MFQueueTest:I TestRunner:I '*:S' |
+    grep -E 'MFQueueTest.*stage=|TestRunner.*(started:|finished:|failed:)' | tail -60 >&2 || true
+  grep -E '^Queue receipt (Проверка порядка|Отзыв участка|Запрос материалов): [0-9]{3}$' \
+    "$state/queue-proxy.log" | tail -30 >&2 || true
   exit 1
 fi
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM workshop_queue_reorders') == 3 ]]

@@ -106,6 +106,8 @@ class OperatorQueueTest {
 
     @Test fun signedInStaffSeeOnlyTheirCurrentWorkshopQueue() {
         val fixture = fixture()
+        fun mark(stage: String) { android.util.Log.i("MFQueueTest", "stage=$stage") }
+        mark("fixture loaded")
         val origin = fixture.getString("origin")
         val org = fixture.getString("organizationId")
         val password = fixture.getString("password")
@@ -127,6 +129,7 @@ class OperatorQueueTest {
         }
         ActivityScenario.launch(MainActivity::class.java).use {
             try {
+                mark("device setup")
                 type("HTTPS-адрес", origin)
                 type("UUID организации", org)
                 press("Подключиться")
@@ -187,6 +190,7 @@ class OperatorQueueTest {
                 compose.onNodeWithText("Б · Пусто").assertDoesNotExist()
                 press("На главный экран")
                 press("Выйти")
+                mark("master login")
                 login("queue-master")
                 await(stage)
                 compose.onNodeWithText("Назначено вам").assertDoesNotExist()
@@ -235,27 +239,32 @@ class OperatorQueueTest {
                         }) { "Нет $count ответов сервера для причины «$reason»" }
                     }
                 }
+                mark("material request UI")
                 val materialAction = "Запрос материалов · $stage"
                 press(materialAction)
                 await("Отправить запрос")
                 compose.onNodeWithText("Отправить запрос").performClick()
+                mark("await committed POST")
                 val committed = awaitReceipt("Запрос материалов", 1, 201).getJSONObject(0)
                 assertEquals(true, committed.getBoolean("waiting"))
                 wifi(false)
                 await("Ожидание актуальной очереди участка…")
                 compose.onNodeWithText("Повторить отправку").assertDoesNotExist()
+                mark("offline back")
                 val back = instrumentation.uiAutomation.executeShellCommand("input keyevent KEYCODE_BACK")
                 ParcelFileDescriptor.AutoCloseInputStream(back).use { it.readBytes() }
                 await("На главный экран")
                 compose.onNodeWithText("Запрос материалов для замеса").assertDoesNotExist()
                 wifi(true)
                 awaitTestServer(origin)
+                mark("reopen after Wi-Fi")
                 press(materialAction)
                 await("Повторить отправку")
                 awaitReceipt("Запрос материалов", 1, 201)
                 compose.onNodeWithText("Повторить отправку").performClick()
                 val quantity = "${fixture.getString("item")} · 8 kg"
                 await(quantity)
+                mark("await replay")
                 val accepted = awaitReceipt("Запрос материалов", 2, 201).getJSONObject(1)
                 for (field in listOf("key", "path", "body")) {
                     assertEquals(committed.getString(field), accepted.getString(field))
@@ -267,6 +276,7 @@ class OperatorQueueTest {
                 await("Закрыть")
                 compose.onNodeWithText("Закрыть").performClick()
 
+                mark("reorder checks")
                 val (before, _) = readQueue()
                 assertEquals(listOf("high", "normal", "normal"), before.map { it.getString("priority") })
                 press("Ниже · ${before[1].getString("stage")}")
@@ -311,6 +321,7 @@ class OperatorQueueTest {
                 await("Причина перестановки")
                 compose.onNodeWithText("Причина перестановки").performTextInput("Отзыв участка")
                 confirmMove()
+                mark("workshop revocation")
                 awaitReceipt("Отзыв участка", 1)
                 wifi(false)
                 await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
@@ -362,6 +373,7 @@ class OperatorQueueTest {
                 await("Вход сотрудника")
                 wifi(true)
                 awaitTestServer(origin)
+                mark("operator after offline logout")
                 login("queue-a")
                 await(stage)
                 await("Назначено вам")
