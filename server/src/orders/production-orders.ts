@@ -12,6 +12,7 @@ import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSch
 import type { RouteConfirmationInput } from './route-confirmation.js'
 import { registerOperationAssignments } from './operation-assignments.js'
 import { workshopMaterialShortfall } from '../inventory.js'
+import { registerMaterialRequests } from './material-requests.js'
 import { rawMaterialDemand } from './raw-material-demand.js'
 import { queueEntry, queueRevision, swapQueuePositions, workshopQueue } from './workshop-queue.js'
 
@@ -87,7 +88,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     return { stages, stageDependencies }
   }
 
-  function mixingOperation(plan: Snapshot['plan'], confirmation: Awaited<ReturnType<typeof confirmedRoute>>) {
+  function mixingOperation(plan: Snapshot['plan'], confirmation: Awaited<ReturnType<typeof confirmedRoute>> | undefined) {
     const route = plan.route
     const operation = route?.mixing && confirmation?.operations.find(row => row.stage === route.mixingStage)
     return operation ? { operationId: operation.operationId, workshopId: operation.workshopId } : undefined
@@ -360,19 +361,35 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       return approvedMaterialDemand(tx, actor.org_id, await currentOrder(tx, actor.org_id, request.params.orderId))
     }))
 
+  async function mixingMaterialDemand(tx: PoolClient, org: string, orderId: string, supervisorId?: string) {
+    const order = await currentOrder(tx, org, orderId)
+    const version = order.approvedVersionId
+    const current = order.status === 'approved' && version && version === order.currentVersionId
+    const confirmation = current ? await confirmedRoute(tx, org, order.id, version) : undefined
+    const operation = mixingOperation(order.snapshot.plan, confirmation)
+    if (supervisorId) {
+      const allowed = operation && await tx.query(`
+        SELECT 1 FROM operation_issues i JOIN employee_workshops e ON e.org_id=i.org_id
+        WHERE (i.org_id,i.order_id,i.order_version_id,i.operation_id)=($1,$2,$3,$4)
+          AND (e.workshop_id,e.employee_id)=($5,$6)`,
+      [org, order.id, version, operation.operationId, operation.workshopId, supervisorId])
+      if (!allowed || !allowed.rowCount) return fail(404, 'not_found', 'Выданная операция замеса своего участка не найдена')
+    }
+    const demand = await approvedMaterialDemand(tx, org, order)
+    await routeRequirements(tx, org, order.id, demand.versionId)
+    if (!operation) return fail(409, 'version_stale', 'Подтвердите маршрут текущей утверждённой версии с указанной стадией замеса')
+    return { ...demand, ...operation }
+  }
+
   api.get<{ Params: { orderId: string } }>(root + '/:orderId/raw-material-shortfall', { schema: { params: orderParams } },
     request => withAccess(request, 'read', 'engineering', async (tx, actor) => {
       requireRole(actor.role)
-      const org = actor.org_id
-      const order = await currentOrder(tx, org, request.params.orderId)
-      const demand = await approvedMaterialDemand(tx, org, order)
-      await routeRequirements(tx, org, order.id, demand.versionId)
-      const confirmation = await confirmedRoute(tx, org, order.id, demand.versionId)
-      const operation = mixingOperation(order.snapshot.plan, confirmation)
-      if (!operation) return fail(409, 'version_stale', 'Подтвердите маршрут текущей утверждённой версии с указанной стадией замеса')
-      const materials = await workshopMaterialShortfall(tx, org, operation.workshopId, demand.materials)
-      return { ...demand, ...operation, materials }
+      const demand = await mixingMaterialDemand(tx, actor.org_id, request.params.orderId)
+      const materials = await workshopMaterialShortfall(tx, actor.org_id, demand.workshopId, demand.materials)
+      return { ...demand, materials }
     }))
+
+  registerMaterialRequests(api, { withAccess, command, fail }, mixingMaterialDemand)
 
   api.post<{ Body: DraftInput }>(root + '/validate', { schema: { body: object(draftInputs, ['draftId', 'draftRevision']) } },
     request => withAccess(request, 'read', 'chief', async (tx, actor) => {

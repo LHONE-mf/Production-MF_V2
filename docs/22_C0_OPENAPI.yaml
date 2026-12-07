@@ -982,6 +982,56 @@ paths:
         '409': { $ref: '#/components/responses/E409' }
         '429': { $ref: '#/components/responses/E429' }
         '503': { $ref: '#/components/responses/E503' }
+  /production-orders/{orderId}/material-request:
+    get:
+      operationId: getMaterialRequest
+      x-delivery: C2.1.7
+      tags: [operations]
+      description: Мастер участка читает первый запрос текущей выданной операции замеса.
+      parameters:
+      - {name: orderId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Неизменяемая квитанция запроса.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/MaterialRequest'}}
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '429': {$ref: '#/components/responses/E429'}
+        '503': {$ref: '#/components/responses/E503'}
+    post:
+      operationId: createMaterialRequest
+      x-delivery: C2.1.7
+      tags: [operations]
+      description: Мастер участка явно отправляет первый запрос при подготовке выданной операции замеса. Сервер фиксирует положительные строки точного дефицита без выдачи и резерва.
+      parameters:
+      - {name: orderId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [baseVersionId]
+              properties:
+                baseVersionId: {type: string, format: uuid}
+      responses:
+        '201':
+          description: Неизменяемая квитанция запроса.
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/MaterialRequest'}}
+        '400': {$ref: '#/components/responses/E400'}
+        '401': {$ref: '#/components/responses/E401'}
+        '403': {$ref: '#/components/responses/E403'}
+        '404': {$ref: '#/components/responses/E404'}
+        '409': {$ref: '#/components/responses/E409'}
+        '429': {$ref: '#/components/responses/E429'}
+        '503': {$ref: '#/components/responses/E503'}
   /production-orders/{orderId}/raw-material-shortfall:
     get:
       operationId: getRawMaterialShortfall
@@ -5032,6 +5082,28 @@ components:
         value: { $ref: '#/components/schemas/OrderDecimal' }
         comparison: { enum: [min, max, equal] }
         method: { type: string, minLength: 1, maxLength: 250 }
+    MaterialRequest:
+      type: object
+      additionalProperties: false
+      required: [orderId, versionId, operationId, workshopId, authorId, at, materials]
+      properties:
+        orderId: {type: string, format: uuid}
+        versionId: {type: string, format: uuid}
+        operationId: {type: string, format: uuid}
+        workshopId: {type: string, format: uuid}
+        authorId: {type: string, format: uuid}
+        at: {type: string, format: date-time}
+        materials:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [itemId, unit, quantity]
+            properties:
+              itemId: {type: string, format: uuid}
+              unit: {type: string}
+              quantity: {type: string, pattern: '^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$'}
     MixingStageReference:
       type: string
       minLength: 1
