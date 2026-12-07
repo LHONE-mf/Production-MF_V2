@@ -5067,7 +5067,9 @@ components:
                   unit: { type: string, minLength: 1, maxLength: 32 }
     PrivateOrderPlan:
       type: object
-      description: План личного черновика. Совпадает по полям с OrderPlan, добавляет source и допускает неполные строки до проверки полноты.
+      description: >-
+        План личного черновика signed v3 с источником source и неполными строками до проверки полноты.
+        requirements.recipeBasis относится к серверным версиям техкарты и ПЗ и отсутствует в схеме черновика.
       additionalProperties: false
       properties:
         source:
