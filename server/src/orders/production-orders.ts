@@ -22,10 +22,11 @@ const text = (maxLength: number) => ({
 const object = (properties: object, required = Object.keys(properties)) =>
   ({ type: 'object', properties, required, additionalProperties: false })
 const orderParams = object({ orderId: uuid })
-const draftInputs = { draftId: uuid, draftRevision: { type: 'integer', minimum: 1, maximum: 2147483647 } }
+const draftInputs = { draftId: uuid, draftRevision: { type: 'integer', minimum: 1, maximum: 2147483647 },
+  mixingStage: orderPlanSchema.properties.route.properties.mixingStage }
 const decisionActions = ['approve', 'force_approve', 'return', 'resubmit', 'continue_after_withdrawal', 'pause_after_withdrawal'] as const
 
-type DraftInput = { draftId: string; draftRevision: number }
+type DraftInput = { draftId: string; draftRevision: number; mixingStage?: string }
 type Submission = DraftInput & { orderId: string; action?: 'submit' | 'force_approve'; reason?: string }
 type Decision = { baseVersionId: string; action: typeof decisionActions[number]; reason?: string }
 type Revision = {
@@ -86,7 +87,13 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   }
 
   async function detail(tx: PoolClient, org: string, id: string) {
-    const { rows } = await tx.query(`
+    const { rows } = await tx.query<{
+      status: OrderStatus; currentVersionId: string; approvedVersionId: string | null;
+      versions: { versionId: string; snapshot: Snapshot }[];
+      routeConfirmation?: NonNullable<Awaited<ReturnType<typeof confirmedRoute>>> & {
+        mixingOperation?: { operationId: string; workshopId: string };
+      };
+    }>(`
       SELECT o.id AS "orderId", 'ПЗ-' || o.number AS number, o.created_by AS "createdBy",o.created_at AS "createdAt",
         o.source, o.copied_from_id AS "copiedFromId",o.status,o.current_version_id AS "currentVersionId",
         o.approved_version_id AS "approvedVersionId",
@@ -102,9 +109,15 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
           FROM order_decisions d WHERE (d.org_id,d.order_id)=(o.org_id,o.id)), '[]') AS decisions
       FROM production_orders o WHERE o.org_id=$1 AND o.id=$2`, [org, id])
     const order = rows[0] ?? missing()
-    if (order.status === 'approved') {
-      const confirmation = await confirmedRoute(tx, org, id, order.approvedVersionId)
-      if (confirmation) order.routeConfirmation = confirmation
+    const version = order.approvedVersionId
+    if (order.status === 'approved' && version && version === order.currentVersionId) {
+      const confirmation = await confirmedRoute(tx, org, id, version)
+      if (confirmation) {
+        const planRoute = order.versions.find(entry => entry.versionId === version)?.snapshot.plan.route
+        const operation = planRoute?.mixing && confirmation.operations.find(row => row.stage === planRoute.mixingStage)
+        order.routeConfirmation = operation ? { ...confirmation,
+          mixingOperation: { operationId: operation.operationId, workshopId: operation.workshopId } } : confirmation
+      }
     }
     return order
   }
@@ -165,7 +178,9 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       }
       plan.result = { kind: saved.result?.kind, itemId: saved.result?.itemId, format: saved.result?.format, ...plan.result }
       plan.route = { mixing: copiedRoute?.mixing, batches: copiedRoute?.batches, needs: copiedRoute?.needs, ...plan.route }
+      if (plan.route.mixing && copiedRoute?.mixingStage !== undefined) plan.route.mixingStage = copiedRoute.mixingStage
     }
+    if (input.mixingStage !== undefined) plan.route = { ...plan.route, mixingStage: input.mixingStage }
     plan.priority ??= 'normal'
     return { snapshot: { title: found.spec.title.trim(), description: found.spec.description, plan,
       proposedItems: found.spec.proposedItems ?? [] }, source, cardVersionId }
@@ -189,6 +204,10 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     if (route?.batches?.some(batch => !Object.hasOwn(massInMilligrams, batch.unit))) return invalid('Для замесов укажите единицу массы')
     const stages = requirements!.operations!.map(operation => operation.stage.trim().toLowerCase())
     if (new Set(stages).size !== stages.length) return invalid('Стадии маршрута должны иметь разные названия')
+    if (route?.mixingStage !== undefined && (!route.mixing ||
+        requirements!.operations!.filter(operation => operation.stage === route.mixingStage).length !== 1)) {
+      return invalid('Укажите одну существующую стадию в плане с замесом', ['Стадия замеса'])
+    }
     if (requirements?.stageDependencies !== undefined) {
       const issue = stageGraphIssue(requirements.operations?.map(operation => operation.stage) ?? [], requirements.stageDependencies)
       if (issue) return invalid(issue, ['Зависимости стадий'])
@@ -332,7 +351,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
         materials: demand.lines.map(line => ({ ...line, unit: units.get(line.itemId)! })) }
     }))
 
-  api.post<{ Body: DraftInput }>(root + '/validate', { schema: { body: object(draftInputs) } },
+  api.post<{ Body: DraftInput }>(root + '/validate', { schema: { body: object(draftInputs, ['draftId', 'draftRevision']) } },
     request => withAccess(request, 'read', 'chief', async (tx, actor) => {
       const { snapshot, cardVersionId } = await draftSnapshot(tx, actor, request.body)
       return { snapshot, cardVersionId, routeBlockers: await validatePlan(tx, actor.org_id, snapshot) }
@@ -408,6 +427,11 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
         snapshot.plan.requirements = { ...snapshot.plan.requirements, stageDependencies, recipeBasis }
       } else if (basis.snapshot.plan.requirements?.recipeBasis && !snapshot.plan.requirements?.recipeBasis) {
         snapshot.plan.requirements = { ...snapshot.plan.requirements, recipeBasis: basis.snapshot.plan.requirements.recipeBasis }
+      }
+      const route = snapshot.plan.route
+      const previousMixingStage = basis.snapshot.plan.route?.mixingStage
+      if (route?.mixing && route.mixingStage === undefined && previousMixingStage !== undefined) {
+        snapshot.plan.route = { ...route, mixingStage: previousMixingStage }
       }
       snapshot.plan.priority ??= 'normal'
       await validatePlan(tx, actor.org_id, snapshot)

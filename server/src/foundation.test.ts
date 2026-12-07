@@ -1413,7 +1413,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal(omitted.successor, mandatory.successor)
     expect(await apply({ ...proposed, selectedInputs: [{ positionId: randomUUID(), quantity: '1' }] }), 400)
     assert.deepEqual(await routeEffects(), before)
-    assert.equal((await db.query("SELECT 1 FROM command_idempotency WHERE operation='production_order_confirm_route'")).rowCount, 0)
+    assert.equal((await db.query("SELECT 1 FROM command_idempotency WHERE operation='production_order_confirm_route' AND response->>'orderId'=$1", [order.orderId])).rowCount, 0)
     assert.deepEqual(expect(await request('GET', root + '/' + order.orderId, undefined, tech, remote), 200), approved)
 
     const beforeIssue = await issueEffects()
@@ -1437,7 +1437,8 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.deepEqual(routeConfirmation.operations, [...proposed.operations].sort((a, b) => a.operationId.localeCompare(b.operationId)))
     assert.deepEqual(expect(await request('GET', root + '/' + order.orderId, undefined, tech, remote), 200), confirmed)
     const after = await routeEffects()
-    assert.deepEqual(after, { ...before, routes: '1', stages: '2', dependencies: '1', audit: '1' })
+    assert.deepEqual(after, { ...before, routes: String(BigInt(before.routes) + 1n), stages: String(BigInt(before.stages) + 2n),
+      dependencies: String(BigInt(before.dependencies) + 1n), audit: String(BigInt(before.audit) + 1n) })
     assert.deepEqual(expect(await apply(proposed, headers), 200), confirmed)
     assert.deepEqual(expect(await apply({ ...proposed, operations: [next, first] }), 200), confirmed)
     expect(await apply(routeFor(order.currentVersionId), headers), 409, 'idempotency_mismatch')

@@ -38,7 +38,8 @@ export const orderPlanSchema = object({
     construction: text(1000), operations: list(stage, 20), stageDependencies: list(stageDependency, 190), materials: list(material, 30), targets: list(target, 32),
     criteria: list(criterion, 32), recipeBasis: recipeBasisSchema,
   }, []),
-  route: object({ mixing: bool, batches: list(batch, 32), needs: list(need, 32), selections: list(selection, 32) }, []),
+  route: object({ mixing: bool, mixingStage: stage.properties.stage, batches: list(batch, 32), needs: list(need, 32),
+    selections: list(selection, 32) }, []),
 }, [])
 
 const optionalRows = <T extends { properties: object }>(schema: T, maxItems: number) =>
@@ -114,7 +115,7 @@ type Requirements = {
   criteria?: (Target & { comparison: 'min' | 'max' | 'equal'; method: string })[];
 }
 type Route = {
-  mixing?: boolean; batches?: { count: number; mass: string; unit: string }[];
+  mixing?: boolean; mixingStage?: string; batches?: { count: number; mass: string; unit: string }[];
   needs?: Need[]; selections?: { positionId: string; quantity: string; unit: string }[];
 }
 
