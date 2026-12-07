@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { bootstrap, connect, hashSecret, migrate, required, transaction } from './db.js'
 
-test('upgrades through 016 preserve assignments, orders, stock and originals without binding existing locations', async t => {
+test('upgrades through 017 preserve assignments, orders, stock and originals without binding existing locations', async t => {
   const owner = connect(required('C213_TEST_UPGRADE_OWNER_URL'))
   const runtime = connect(required('C213_TEST_UPGRADE_APP_URL'))
   t.after(async () => { await owner.end(); await runtime.end() })
@@ -140,13 +140,15 @@ test('upgrades through 016 preserve assignments, orders, stock and originals wit
   await migrate(owner, 'test', role)
   const after = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
   await migrate(owner, 'test', role)
-  assert.equal(after.rows.length, 16)
+  assert.equal(after.rows.length, 17)
   assert.deepEqual(after.rows.slice(0, 14), before.rows)
   assert.deepEqual((await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')).rows, after.rows)
   assert.deepEqual((await runtime.query('SELECT * FROM incoming_quality_cases ORDER BY id')).rows, beforeQuality.rows)
   assert.deepEqual((await runtime.query('SELECT id,workshop_id,code FROM locations')).rows,
     [{ id: location, workshop_id: workshop, code: 'Shelf' }])
   assert.equal((await owner.query('SELECT 1 FROM workshop_rooms')).rowCount, 0)
+  assert.equal((await runtime.query('SELECT 1 FROM material_requests')).rowCount, 0)
+  await assert.rejects(runtime.query("UPDATE material_requests SET materials='[]'"), { code: '42501' })
   await assert.rejects(runtime.query('SELECT 1 FROM workshop_rooms'), { code: '42501' })
   assert.deepEqual((await runtime.query('SELECT id,status,current_version_id,approved_version_id FROM production_orders')).rows,
     [{ id: order, status: 'approved', current_version_id: version, approved_version_id: version }])
