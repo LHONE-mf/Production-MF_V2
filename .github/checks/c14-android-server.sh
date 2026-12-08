@@ -71,6 +71,16 @@ adb shell svc wifi enable
 (cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest)
 # Exercise the operator UI through the installed test APK and the same restricted HTTPS server.
 node .github/checks/c216-android-queue-fixture.mjs > "$state/operator-queue.json"
+queue_org=$(jq -er .organizationId "$state/operator-queue.json")
+queue_database() {
+  docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "$1"
+}
+queue_stock_digest() {
+  for table in stock_positions stock_movements reservations; do
+    queue_database "SELECT md5(COALESCE(string_agg(to_jsonb(t)::text, ',' ORDER BY to_jsonb(t)::text), '')) FROM $table t WHERE org_id='$queue_org'" || return
+  done
+}
+stock_before=$(queue_stock_digest)
 node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 > "$state/queue-proxy.log" 2>&1 &
 proxy_pid=$!
 curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
@@ -81,15 +91,27 @@ jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' "$state/operato
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk >/dev/null
 adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk >/dev/null
 adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
-adb shell am instrument -w -e class ru.productionmf.v2.OperatorQueueTest \
+echo 'Starting server-backed OperatorQueueTest (240-second limit)'
+queue_status=0
+queue_tests=ru.productionmf.v2.OperatorQueueTest,ru.productionmf.v2.OperatorQueueSessionTest
+timeout -k 5s 240s adb shell am instrument -w -r -e class "$queue_tests" \
   -e mfOperatorQueueFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
-  ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/operator-queue.txt"
-if ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"; then
-  cat "$state/queue-proxy.log" >&2
+  ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/operator-queue.txt" || queue_status=$?
+echo "Server-backed OperatorQueueTest exit: $queue_status (124 = timeout)"
+if (( queue_status != 0 )) || ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"; then
+  timeout 10s adb logcat -d -v threadtime -s MFQueueTest:I TestRunner:I '*:S' |
+    grep -E 'MFQueueTest.*stage=|TestRunner.*(started:|finished:|failed:)' | tail -100 >&2 || true
+  grep -E '^Queue receipt (Проверка порядка|Отзыв участка|Запрос материалов): [0-9]{3}$' \
+    "$state/queue-proxy.log" | tail -30 >&2 || true
   exit 1
 fi
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM workshop_queue_reorders') == 3 ]]
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM security_audit WHERE action = 'workshop_queue_reordered' AND reason = 'Проверка порядка'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM material_requests WHERE org_id='$queue_org'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='material_request_created'") == 1 ]]
+stock_after=$(queue_stock_digest)
+[[ "$stock_before" == "$stock_after" ]]
+echo "Material request SQL: one request, one audit entry, unchanged positions, movements and reserves"
 kill "$proxy_pid"
 wait "$proxy_pid" || true
 proxy_pid=

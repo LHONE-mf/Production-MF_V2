@@ -9,6 +9,23 @@ type Context = { orderId: string; versionId: string; operationId: string; worksh
 type Receipt = { authorId: string; at: Date; materials: Material[] }
 const uuid = { type: 'string', pattern: uuidPattern }
 
+export async function issuedMixingOperations(tx: PoolClient, org: string, employeeId: string, operationIds: string[]) {
+  if (!operationIds.length) return new Set<string>()
+  const { rows } = await tx.query<{ operationId: string }>(`
+    SELECT o.id AS "operationId" FROM operations o
+    JOIN operation_issues i ON (i.org_id,i.order_id,i.order_version_id,i.operation_id)=
+      (o.org_id,o.order_id,o.order_version_id,o.id)
+    JOIN production_orders p ON (p.org_id,p.id,p.current_version_id,p.approved_version_id)=
+      (o.org_id,o.order_id,o.order_version_id,o.order_version_id)
+    JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(p.org_id,p.id,p.approved_version_id)
+    JOIN employee_workshops e ON (e.org_id,e.workshop_id,e.employee_id)=(o.org_id,o.workshop_id,$2)
+    WHERE o.org_id=$1 AND o.id=ANY($3::uuid[]) AND p.status='approved'
+      AND v.snapshot #> '{plan,route,mixing}' = 'true'::jsonb
+      AND v.snapshot #>> '{plan,route,mixingStage}' = o.stage`,
+  [org, employeeId, operationIds])
+  return new Set(rows.map(row => row.operationId))
+}
+
 export function registerMaterialRequests(api: FastifyInstance, { withAccess, command, fail }: RouteAccess,
   resolve: (tx: PoolClient, org: string, orderId: string, employeeId: string) => Promise<Context>,
 ) {

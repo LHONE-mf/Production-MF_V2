@@ -237,6 +237,19 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    internal suspend fun requestWorkshopMaterials(target: MaterialRequestTarget, key: String?): MaterialRequestReceipt? {
+        val secret = checkNotNull(token)
+        val identity = session.identity
+        check(ui.value.profile?.role == "supervisor" && ui.value.page == Page.WorkshopQueue)
+        try {
+            return workshopMaterialRequest(wifi, checkNotNull(ui.value.settings), secret, target, key)
+        } finally {
+            if (session.identity !== identity || ui.value.profile?.role != "supervisor" || ui.value.page != Page.WorkshopQueue) {
+                throw CancellationException()
+            }
+        }
+    }
+
     fun openWorkshopQueue() {
         if (!ui.value.busy && canReadWorkshopQueue(ui.value.profile?.role)) ui.update { it.copy(page = Page.WorkshopQueue) }
     }
@@ -621,7 +634,8 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                 Page.WorkshopQueue -> {
                     val viewer = ui.profile?.takeIf { canReadWorkshopQueue(it.role) }
                     if (viewer != null) key(model.queueSessionIdentity) {
-                        WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::reorderWorkshopQueue, model::readWorkshopQueue)
+                        WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::reorderWorkshopQueue,
+                            model::requestWorkshopMaterials, model::readWorkshopQueue)
                     }
                     else Text("Подтвердите полномочия по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }

@@ -12,7 +12,7 @@ import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSch
 import type { RouteConfirmationInput } from './route-confirmation.js'
 import { registerOperationAssignments } from './operation-assignments.js'
 import { workshopMaterialShortfall } from '../inventory.js'
-import { registerMaterialRequests } from './material-requests.js'
+import { issuedMixingOperations, registerMaterialRequests } from './material-requests.js'
 import { rawMaterialDemand } from './raw-material-demand.js'
 import { queueEntry, queueRevision, swapQueuePositions, workshopQueue } from './workshop-queue.js'
 
@@ -309,9 +309,14 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     const orderId = request.query.orderId?.toLowerCase()
     const rows = await workshopQueue(tx, actor, workshop, { orderId }, fail)
     if (!orderId && actor.role !== 'operator') reply.header('X-Queue-Revision', queueRevision(workshop, rows))
-    return rows.map(row => !orderId && actor.role === 'supervisor'
-      ? { ...queueEntry(row), priority: row.priority === 0 ? 'high' : row.priority === 2 ? 'low' : 'normal' }
-      : queueEntry(row))
+    const mixing = actor.role === 'supervisor'
+      ? await issuedMixingOperations(tx, actor.org_id, actor.employee_id, rows.map(row => row.operationId))
+      : undefined
+    return rows.map(row => ({
+      ...queueEntry(row),
+      ...(!orderId && actor.role === 'supervisor' ? { priority: row.priority === 0 ? 'high' : row.priority === 2 ? 'low' : 'normal' } : {}),
+      ...(mixing?.has(row.operationId) ? { materialRequestApplicable: true } : {}),
+    }))
   }))
 
   api.get<{ Querystring: { workshopId: string } }>('/operations/my-assignments', {
@@ -368,12 +373,8 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     const confirmation = current ? await confirmedRoute(tx, org, order.id, version) : undefined
     const operation = mixingOperation(order.snapshot.plan, confirmation)
     if (supervisorId) {
-      const allowed = operation && await tx.query(`
-        SELECT 1 FROM operation_issues i JOIN employee_workshops e ON e.org_id=i.org_id
-        WHERE (i.org_id,i.order_id,i.order_version_id,i.operation_id)=($1,$2,$3,$4)
-          AND (e.workshop_id,e.employee_id)=($5,$6)`,
-      [org, order.id, version, operation.operationId, operation.workshopId, supervisorId])
-      if (!allowed || !allowed.rowCount) return fail(404, 'not_found', 'Выданная операция замеса своего участка не найдена')
+      const issued = operation && await issuedMixingOperations(tx, org, supervisorId, [operation.operationId])
+      if (!issued || !issued.size) return fail(404, 'not_found', 'Выданная операция замеса своего участка не найдена')
     }
     const demand = await approvedMaterialDemand(tx, org, order)
     await routeRequirements(tx, org, order.id, demand.versionId)

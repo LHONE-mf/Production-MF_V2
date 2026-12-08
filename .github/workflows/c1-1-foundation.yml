@@ -126,7 +126,8 @@ jobs:
 
   android:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # Leave room for the server-backed instrumentation timeout and log collection.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
