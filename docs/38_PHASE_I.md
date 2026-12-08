@@ -180,7 +180,7 @@
 
 #### PR №41 — серверный Android-сценарий на штатном планировщике
 
-На контрольной точке `dd16c7da3ec99fcf3b0ffca3418eb5423b12a889` [C0](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/47902799612), server-web и изолированная установка прошли. [Android instrumentation](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/47902800306/job/146919911430) остановился при настройке: поток теста ждал `performScrollTo → waitForNextChoreographerFrame → Espresso.onIdle → FutureTask.get`. UI-поток был в `nativePollOnce`. Это наблюдавшееся ожидание. Причина отсутствия завершившего кадра остаётся неизвестной.
+На контрольной точке `dd16c7da3ec99fcf3b0ffca3418eb5423b12a889` [C0](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/47902799612), server-web и изолированная установка прошли. [Android instrumentation](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/47902800306/job/146919911430) остановился на кнопке «Подключиться» после ввода адреса и UUID организации. Поток теста ждал `performScrollTo → waitForNextChoreographerFrame → Espresso.onIdle → FutureTask.get`. UI-поток был в `nativePollOnce`. Это наблюдавшееся ожидание. Причина отсутствия завершившего кадра остаётся неизвестной.
 
 В Compose UI Test 1.8.0 прокрутка синхронизируется с Choreographer и Espresso при чтении элемента. Серверный сценарий теперь управляет установленным приложением через системный `UiAutomation`. Приложение выполняет Compose на обычном планировщике Android. Отдельная проверка запоздалого результата при смене сессии сохраняет Compose-правило со `StandardTestDispatcher`. Оба теста обязательны для запуска с фикстурой. Изменения ограничены тестом и тестовой обвязкой, миграций нет.
 
@@ -190,7 +190,15 @@
 | A5.4 и A5.17–A5.18 | Прокси получает 201 и удерживает ответ после записи. Проверяются «Назад» без Wi-Fi, ручной повтор с исходными ключом и телом, совпадение квитанции, отзыв участка и вход другого сотрудника после выхода без Wi-Fi. |
 | A4.1 и A8.4 | После instrumentation SQL требует один запрос, один аудит и совпадение снимков складских позиций, движений и резервов. |
 
-Локально проверены синтаксис тестового прокси и shell-обвязки, а также `git diff --check`. В Cloud нет KVM. Итоговое исполнение этих сценариев, SQL-сверки и независимое ревью ожидаются. [Проверки PR №41](https://github.com/LHONE-mf/Production-MF_V2/pull/41/checks)
+- **Пройдено локально.** `:app:testDebugUnitTest` (5/5), `:app:assembleDebugAndroidTest`, `node --check` для прокси и фикстуры, `bash -n` для Android-обвязки и `git diff --check`.
+- **Ограничения.** В Cloud нет KVM. Независимое ревью остаётся открытым. Ручная приёмка M1–M8/L1–L4 и положительный подбор полуфабриката остаются открытыми.
+- **Проектные Skills.** Обнаружены три `SKILL.md`, сверены метаданные и ссылки на файлы. Вручную применены `mf-contract-check` и `mf-offline-sync-check`, для `mf-safe-migration-release` проверена граница применимости. CLI не смог открыть базу состояния в текущей среде, поэтому автоподхват не подтверждён. Прочитан актуальный README deslop-please, проверен адресный diff. Бинарник deslop-please локально недоступен. [Правила проекта](../AGENTS.md) · [Репозиторий deslop-please](https://github.com/deterministic-machines/deslop-please)
+
+Код Android-проверки `97d37fff3a60f418a12e549928dc3fe28a8b5a0d`. [C0](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/47952916817) прошёл. В первой попытке [C1](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/47952917136/attempts/1) прошли server-web, установка и проверка политики артефактов. Android остановился в существующем `ServerFlowTest`. после попытки доставки ожидающего прихода снимок склада содержал `[]` вместо `[1.5, 2]`. Набор C2.1.7 не стартовал. Поскольку тот же общий Android-набор прошёл на `dd16c7d`, отдельно повторён Android job для проверки воспроизводимости. [Первая попытка Android](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/47952917136/job/147095402724) · [Повтор](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/47952917136/attempts/2)
+
+Во второй попытке C1 оба теста с серверной фикстурой выполнились (`OK (2 tests)`). Обычный Android-набор пропускает эти два теста без фикстуры. Подтверждены явная отправка дефицита 8 кг, закрытие через «Назад» без Wi-Fi, повтор с исходными ключом и квитанцией, потеря участка и смена сотрудника. SQL на изолированном PostgreSQL подтвердил один запрос, одну запись аудита и совпадение снимков складских позиций, движений и резервов. Проверка восстановления Room в этой попытке тоже прошла. [Android job второй попытки](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/47952917136/job/147101722525)
+
+Следующий шаг для приёмки — независимое ревью diff [PR №41](https://github.com/LHONE-mf/Production-MF_V2/pull/41). Физические испытания и интеграция в кандидата требуют отдельного подтверждения.
 
 ### Веб-выдача начальной операции
 
