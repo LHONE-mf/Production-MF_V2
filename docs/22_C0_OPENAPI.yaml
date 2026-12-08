@@ -2083,11 +2083,47 @@ paths:
         '409': { $ref: '#/components/responses/E409' }
         '429': { $ref: '#/components/responses/E429' }
         '503': { $ref: '#/components/responses/E503' }
+  /inventory/positions/{positionId}/damage:
+    post:
+      operationId: markWarehousePackageDamage
+      tags: [inventory]
+      description: >
+        Действующая веб-сессия кладовщика отмечает повреждение упаковки на единственном настроенном складе своей
+        организации. Изоляция относится к позиции этой упаковки, сохраняет физическое количество и исключает
+        её из подбора и подтверждения выдачи. Повтор не добавляет второй отметки.
+      security:
+      - webSession: []
+      parameters:
+      - {name: positionId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      - {name: X-CSRF-Token, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [description]
+              properties:
+                description:
+                  type: string
+                  minLength: 1
+                  maxLength: 800
+      responses:
+        '204':
+          description: Повреждение зафиксировано.
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '503': { $ref: '#/components/responses/E503' }
   /inventory/snapshot:
     get:
       operationId: readIndependentInventorySnapshot
       tags: [inventory]
-      description: Остатки, места и 200 последних движений. Начальник видит склад организации, кладовщик и ОТК — назначенные участки. Снимок доступен при нуле ПЗ.
+      description: Остатки, места и 200 последних движений. Начальник видит склад организации, ОТК и кладовщик видят назначенные участки. Веб-снимок кладовщика также включает позиции единственного склада своей организации. Снимок доступен при нуле ПЗ.
       responses:
         '200':
           description: Подтверждённый снимок склада.
@@ -5775,6 +5811,12 @@ components:
     Position:
       type: object
       properties:
+        canMarkWarehouseDamage:
+          type: boolean
+          description: В этой веб-сессии кладовщик может отметить повреждение складской упаковки.
+        warehouseDamaged:
+          type: boolean
+          description: Действует отметка о повреждении складской упаковки.
         qualityReason:
           type: [string, 'null']
           description: Действующее основание блокировки позиции. Входной ОТК, разбор времени, срок или независимое ограничение.

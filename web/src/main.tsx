@@ -39,6 +39,7 @@ function App() {
   const [inventory, setInventory] = useState<Inventory>()
   const [tab, setTab] = useState<'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory' | 'cards' | 'quality' | 'orders'>('employees')
   const [receiptFiles, setReceiptFiles] = useState<string>()
+  const [damagePosition, setDamagePosition] = useState<string>()
   const [edit, setEdit] = useState<string>()
   const [reset, setReset] = useState<string>()
   const [decide, setDecide] = useState<{ deviceId: string; status: 'approved' | 'revoked' }>()
@@ -54,6 +55,7 @@ function App() {
     setCatalog(undefined)
     setInventory(undefined)
     setReceiptFiles(undefined)
+    setDamagePosition(undefined)
     setEdit(undefined)
     setReset(undefined)
     setDecide(undefined)
@@ -246,7 +248,24 @@ function App() {
               <strong>{row.name} · {row.sku}</strong>
               <p className="muted">{row.lotNumber} · {row.packageCode} · {row.locationCode}</p>
               <p>Физически {row.physicalQuantity} · Зарезервировано {row.reservedQuantity} · Доступно {row.availableQuantity} {row.unit}</p>
-              {row.qualityReason && <span className="badge warning">{qualityReasons[row.qualityReason] ?? 'Выдача заблокирована'}</span>}
+              {row.warehouseDamaged
+                ? <span className="badge warning">Упаковка повреждена</span>
+                : row.qualityReason && <span className="badge warning">{qualityReasons[row.qualityReason] ?? 'Выдача заблокирована'}</span>}
+              {session.role === 'warehouse' && row.canMarkWarehouseDamage && (damagePosition === row.positionId
+                ? <form className="inline-form" onSubmit={submit(async data => {
+                  await request('/inventory/positions/' + row.positionId + '/damage', {
+                    method: 'POST', csrf: session.csrfToken, idempotent: true,
+                    body: { description: String(data.get('description') ?? '').trim() },
+                  })
+                  setDamagePosition(undefined)
+                  await loadInventory()
+                }, 'Повреждение отмечено. Упаковка исключена из выдачи.')}>
+                  <label>Описание повреждения<textarea name="description" required maxLength={800} disabled={busy} /></label>
+                  <button disabled={busy}>Подтвердить повреждение</button>
+                  <button type="button" className="secondary" disabled={busy} onClick={() => setDamagePosition(undefined)}>Отмена</button>
+                </form>
+                : <button type="button" className="secondary" disabled={busy}
+                  onClick={() => setDamagePosition(row.positionId)}>Отметить повреждение</button>)}
             </li>)}</ul>
           </Card>
           <Card title="Места хранения">

@@ -8,6 +8,13 @@ import { publishedCard } from './documents/tech-cards.js'
 
 const uuid = { type: 'string', pattern: uuidPattern }
 const warehouseDispatchCommand = 'warehouse_dispatch'
+const warehouseDamage = 'warehouse_damage'
+const warehouseSites = "SELECT id FROM workshops WHERE org_id=$1 AND translate(btrim(code),'СКЛАД','склад')='склад'"
+
+async function singleWarehouse(tx: PoolClient, org: string) {
+  const { rows } = await tx.query<{ id: string }>(warehouseSites, [org])
+  return rows.length === 1 ? rows[0].id : null
+}
 const text = (maxLength: number) => ({
   type: 'string', minLength: 1, maxLength, pattern: '^(?=[\\s\\S]*\\S)[^\\u0000\\uD800-\\uDFFF]+$',
 })
@@ -249,7 +256,7 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
     return (await tx.query(`SELECT ${columns} FROM locations l WHERE ${allowedLocation} ORDER BY l.code, l.id`,
       [...locationScope(access)])).rows
   }
-  async function stock(tx: PoolClient, access: AuthorizedActor, filter: { lotId?: string; locationId?: string } = {}) {
+  async function stock(tx: PoolClient, access: AuthorizedActor, filter: { lotId?: string; locationId?: string; warehouseId?: string | null } = {}) {
     const { rows } = await tx.query(`
       SELECT p.id AS "positionId", p.lot_id AS "lotId", p.handling_unit_id AS "handlingUnitId", p.location_id AS "locationId",
         p.physical_quantity::text AS "physicalQuantity", reserved.quantity::text AS "reservedQuantity",
@@ -258,10 +265,15 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
         hu.code AS "packageCode", lot.number AS "lotNumber", lot.manufacturer,
         lot.manufactured_on::text AS "manufacturedOn", lot.original_expires_at AS "originalExpiresAt",
         q.reason IS NOT NULL AND q.reason LIKE 'incoming_%' AS "inputCheckRequired", q.reason AS "qualityReason",
-        statement_timestamp() AS "asOf"
+        statement_timestamp() AS "asOf",
+        (COALESCE(l.workshop_id=$6::uuid,false) AND p.physical_quantity>0 AND NOT damage.marked) AS "canMarkWarehouseDamage",
+        damage.marked AS "warehouseDamaged"
       ${stockProjection}
-      WHERE ${allowedLocation} AND ($4::uuid IS NULL OR p.lot_id=$4) AND ($5::uuid IS NULL OR p.location_id=$5)
-      ORDER BY i.sku, lot.number, hu.code, p.id`, [...locationScope(access), filter.lotId ?? null, filter.locationId ?? null])
+      CROSS JOIN LATERAL (SELECT EXISTS (SELECT 1 FROM quality_holds d
+        WHERE (d.org_id,d.position_id,d.reason)=(p.org_id,p.id,'${warehouseDamage}')) AS marked) damage
+      WHERE (${allowedLocation} OR (l.org_id=$1 AND l.workshop_id=$6))
+        AND ($4::uuid IS NULL OR p.lot_id=$4) AND ($5::uuid IS NULL OR p.location_id=$5)
+      ORDER BY i.sku, lot.number, hu.code, p.id`, [...locationScope(access), filter.lotId ?? null, filter.locationId ?? null, filter.warehouseId ?? null])
     return rows
   }
   api.get<{ Querystring: { lotId?: string; locationId?: string } }>('/inventory', {
@@ -289,7 +301,7 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
       WITH saved AS (
         SELECT materials FROM material_requests WHERE (org_id,operation_id)=($1,$2)
       ), warehouse AS (
-        SELECT id FROM workshops WHERE org_id=$1 AND translate(btrim(code),'СКЛАД','склад')='склад'
+        ${warehouseSites}
       ), candidates AS (
         SELECT p.id AS "positionId", lot.id AS "lotId", i.id AS "itemId", hu.id AS "handlingUnitId", hu.code AS "packageCode",
           lot.number AS "lotNumber", l.code AS "locationCode", trim_scale(p.physical_quantity)::text AS quantity, i.unit
@@ -365,6 +377,36 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
       })
       return reply.code(outcome.status).send(outcome.body)
     })
+  api.post<{ Params: { positionId: string }; Body: { description: string } }>('/inventory/positions/:positionId/damage', {
+    schema: { params: object({ positionId: uuid }), body: object({ description: text(800) }) },
+  }, async (request, reply) => {
+    const outcome = await withAccess(request, 'write', 'inventory', async (tx, actor) => {
+      requireWarehouseWeb(actor)
+      const positionId = request.params.positionId.toLowerCase()
+      const description = request.body.description.trim()
+      return command(tx, request, actor.org_id, actor.employee_id, warehouseDamage, [positionId, description], async () => {
+        const warehouseId = await singleWarehouse(tx, actor.org_id)
+        const { rows: [position] } = await tx.query<{
+          locationId: string; handlingUnitId: string; quantity: string; marked: boolean;
+        }>(`
+          SELECT p.location_id AS "locationId",p.handling_unit_id AS "handlingUnitId",p.physical_quantity::text AS quantity,
+            EXISTS (SELECT 1 FROM quality_holds h WHERE (h.org_id,h.position_id,h.reason)=(p.org_id,p.id,$4)) AS marked
+          FROM stock_positions p JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id)
+          WHERE (p.org_id,p.id,l.workshop_id)=($1,$2,$3) AND p.physical_quantity>0`,
+        [actor.org_id, positionId, warehouseId, warehouseDamage])
+        if (!position) return fail(404, 'not_found', 'Упаковка на складе не найдена')
+        if (!position.marked) {
+          await tx.query('INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,$3)',
+            [actor.org_id, positionId, warehouseDamage])
+          const { marked: _marked, ...detail } = position
+          await audit(tx, actor.org_id, warehouseDamage, { actor: actor.employee_id, reason: description,
+            detail: { positionId, ...detail } })
+        }
+        return { status: 204 }
+      })
+    })
+    return reply.code(outcome.status).send(outcome.body)
+  })
   api.get('/inventory/snapshot', request => withAccess(request, 'read', 'inventory', async (tx, access) => {
     canRead(access)
     const movements = (await tx.query(`
@@ -380,7 +422,9 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
       LEFT JOIN incoming_quality_cases c ON (c.org_id,c.action_id)=(a.org_id,a.action_id)
       WHERE m.kind='inventory_inbound' AND ${allowedLocation} ORDER BY m.arrived_at DESC, m.id LIMIT 200`, [...locationScope(access)])).rows
     return { scopeRevision: Number(access.access_revision), asOf: new Date().toISOString(),
-      locations: await locations(tx, access), positions: await stock(tx, access), movements }
+      locations: await locations(tx, access), positions: await stock(tx, access, {
+        warehouseId: access.role === 'warehouse' && !access.device_id ? await singleWarehouse(tx, access.org_id) : null,
+      }), movements }
   }))
   api.post<{ Body: { workshopId: string; code: string } }>('/inventory/locations', {
     schema: { body: object({ workshopId: uuid, code: text(120) }) },

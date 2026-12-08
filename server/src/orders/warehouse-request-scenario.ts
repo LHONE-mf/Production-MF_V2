@@ -196,7 +196,8 @@ export async function verifyWarehouseMaterialRequests({
   assert.deepEqual(await state(), stocked)
 
   const path = url + '/' + secondOperation + '/dispatches'
-  const ids = optionsFixture.map(row => row.id)
+  const ids = optionsFixture.filter(row => row.code !== 'PICK-DAMAGE').map(row => row.id)
+  const damaged = optionsFixture.find(row => row.code === 'PICK-DAMAGE')!
   const dispatch = (handlingUnitIds: string[], access?: Headers, key = randomUUID()) => request('POST', path,
     access && { ...access, 'idempotency-key': key }, { handlingUnitIds })
   expect(await dispatch(ids, qa), 403)
@@ -212,6 +213,51 @@ export async function verifyWarehouseMaterialRequests({
     expect(await dispatch([ids[0], row.id], warehouse), 409, 'insufficient_quantity')
   }
   assert.deepEqual(await state(), stocked)
+
+  const stockSnapshot = () => request('GET', '/inventory/snapshot', warehouse)
+  const damagedRow = expect(await stockSnapshot(), 200).positions.find((row: { handlingUnitId: string }) => row.handlingUnitId === damaged.id)
+  assert.equal(damagedRow.canMarkWarehouseDamage, true)
+  const marker = '/inventory/positions/' + damagedRow.positionId + '/damage'
+  const damageKey = randomUUID()
+  const note = 'Учебное повреждение: трещина'
+  const mark = (target: string, access: Headers, key = randomUUID(), description = note) =>
+    request('POST', target, { ...access, 'idempotency-key': key }, { description })
+  expect(await mark(marker, warehouse, randomUUID(), '  '), 400)
+  expect(await mark(marker, qa), 403)
+  expect(await mark(marker, chief), 403)
+  expect(await mark(marker, foreignWarehouse), 404)
+  const { rows: [outsideWarehouse] } = await owner.query('SELECT id FROM stock_positions WHERE (org_id,location_id)=($1,$2)', [organizationId, room])
+  expect(await mark('/inventory/positions/' + outsideWarehouse.id + '/damage', warehouse), 404)
+  assert.deepEqual(await state(), stocked)
+
+  expect(await mark(marker, warehouse, damageKey), 204)
+  expect(await mark(marker, warehouse, damageKey), 204)
+  expect(await mark(marker, warehouse, damageKey, 'Другая причина'), 409, 'idempotency_mismatch')
+  expect(await mark(marker, warehouse), 204)
+  const afterMark = await state()
+  assert.deepEqual(afterMark.positions, stocked.positions)
+  assert.deepEqual(afterMark.movements, stocked.movements)
+  assert.deepEqual(afterMark.reservations, stocked.reservations)
+  assert.deepEqual(afterMark.requests, stocked.requests)
+  assert.equal((await owner.query("SELECT 1 FROM quality_holds WHERE position_id=$1 AND reason='warehouse_damage'",
+    [damagedRow.positionId])).rowCount, 1)
+  const { rows: [logged] } = await owner.query(`
+    SELECT a.reason,a.detail,e.login FROM security_audit a JOIN employees e ON (e.org_id,e.id)=(a.org_id,a.actor_id)
+    WHERE a.action='warehouse_damage' AND a.detail->>'positionId'=$1`, [damagedRow.positionId])
+  assert.equal(logged.reason, note)
+  assert.equal(logged.login, 'test-warehouse')
+  assert.deepEqual(logged.detail, { positionId: damagedRow.positionId, handlingUnitId: damaged.id, locationId: shelf, quantity: '2' })
+  const refreshed = expect(await stockSnapshot(), 200).positions
+  const marked = refreshed.find((row: { handlingUnitId: string }) => row.handlingUnitId === damaged.id)
+  assert.equal(marked.warehouseDamaged, true)
+  assert.equal(marked.canMarkWarehouseDamage, false)
+  assert.equal(marked.physicalQuantity, '2')
+  assert.equal(marked.availableQuantity, '0')
+  assert.equal(refreshed.find((row: { handlingUnitId: string }) => row.handlingUnitId === ids[0]).availableQuantity, '12.5')
+  assert.deepEqual(expect(await options(warehouse), 200).packages,
+    proposal.packages.filter((row: { handlingUnitId: string }) => row.handlingUnitId !== damaged.id))
+  expect(await dispatch([ids[0], damaged.id], warehouse), 409, 'insufficient_quantity')
+  assert.deepEqual(await state(), afterMark)
 
   const keys = [randomUUID(), randomUUID()]
   const race = await Promise.all(keys.map(key => dispatch(ids, warehouse, key)))
@@ -392,6 +438,7 @@ async function seedPackageOptions(owner: Pool, { org, action, lot, expiredLot, s
   const eligible = [
     { id: randomUUID(), code: 'PICK-12', physical: '12.5' },
     { id: randomUUID(), code: 'PICK-4', physical: '4' },
+    { id: randomUUID(), code: 'PICK-DAMAGE', physical: '2' },
   ]
   const cases = [
     ...eligible.map(row => ({ ...row, inbound: row.physical, location: shelf, lot, restricted: '', reserved: false })),
