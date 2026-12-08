@@ -205,6 +205,9 @@ export async function verifyWarehouseMaterialRequests({
   assert.equal(recovered.headers['cache-control'], 'no-store')
   assert.deepEqual(expect(recovered, 200), { receipts: [receipt] })
   assert.deepEqual(expect(await request('GET', path, colleague), 200), { receipts: [] })
+  const staleScreen = { ...renewed, 'x-csrf-token': colleague['x-csrf-token'] }
+  expect(await request('GET', path, staleScreen), 403, 'permission_denied')
+  expect(await request('GET', path, { cookie: renewed.cookie }), 403, 'permission_denied')
   expect(await request('GET', path, foreignWarehouse), 404, 'not_found')
   expect(await request('GET', path, qa), 403, 'permission_denied')
   expect(await request('GET', path), 401, 'authentication_required')

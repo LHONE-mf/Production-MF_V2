@@ -164,8 +164,26 @@ try {
   await poll(receiptVisible, 'receipt after page reload')
   assert.equal(sent, 1)
 
+  const changed = await command('Runtime.evaluate', {
+    expression: 'fetch("/api/v1/auth/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify('
+      + JSON.stringify(config.author) + ')}).then(r=>r.status)', awaitPromise: true, returnByValue: true,
+  })
+  assert.equal(changed.result.value, 200)
   await intercept()
   await toggle()
+  await toggle()
+  const stale = await nextPaused('GET')
+  assert.equal(stale.responseStatusCode, 403)
+  await command('Fetch.continueResponse', { requestId: stale.requestId })
+  await command('Fetch.disable')
+  await poll(() => contains('Не удалось прочитать квитанции'), 'stale document refused')
+  assert.equal(await receiptVisible(), false)
+  const beforeRenewal = pageLoads
+  await command('Page.reload', { ignoreCache: true })
+  await poll(() => pageLoads > beforeRenewal, 'renewed session document')
+  await cardVisible()
+
+  await intercept()
   await toggle()
   const previous = await nextPaused('GET')
   assert.equal(previous.responseStatusCode, 200)
@@ -188,7 +206,7 @@ try {
   await poll(() => contains('Запросов материалов пока нет.'), 'isolated organization')
   assert.equal(sent, 1)
   await verifyLedger(receipt)
-  console.log('201 recorded before response loss; original receipt recovered after reopen and reload; colleague and foreign organization isolated; one POST, one transfer, one movement.')
+  console.log('201 recorded before response loss; original receipt recovered after reopen and reload; stale session, colleague and foreign organization isolated; one POST, one transfer, one movement.')
 } finally {
   ws?.close()
   browser.kill()

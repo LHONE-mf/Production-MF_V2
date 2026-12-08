@@ -1949,6 +1949,11 @@ paths:
       - webSession: []
       parameters:
       - {name: operationId, in: path, required: true, schema: {type: string, format: uuid}}
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        description: Токен открытой веб-сессии. Сервер проверяет совпадение с сессией текущей cookie.
+        schema: {type: string}
       responses:
         '200':
           description: Квитанции отправок текущего автора.

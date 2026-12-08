@@ -80,11 +80,15 @@ export async function buildApp(options: {
     if (request.headers.origin !== webOrigin) denied()
   }
 
-  function requireCsrf(request: FastifyRequest, secret: string) {
-    requireOrigin(request)
+  function requireWebSessionToken(request: FastifyRequest, secret: string) {
     const header = request.headers['x-csrf-token']
     if (typeof header !== 'string' || !tokenPattern.test(header) ||
         !timingSafeEqual(Buffer.from(header), Buffer.from(csrf(secret)))) denied()
+  }
+
+  function requireCsrf(request: FastifyRequest, secret: string) {
+    requireOrigin(request)
+    requireWebSessionToken(request, secret)
   }
 
   async function withAccess<T>(
@@ -92,6 +96,7 @@ export async function buildApp(options: {
     mode: 'read' | 'write',
     requirement: 'session' | Parameters<RouteAccess['withAccess']>[2],
     run: (tx: PoolClient, access: Access) => Promise<T>,
+    options?: Parameters<RouteAccess['withAccess']>[4],
   ) {
     const authorization = request.headers.authorization
     const bearer = authorization !== undefined
@@ -123,6 +128,10 @@ export async function buildApp(options: {
         fail(403, 'password_change_required', 'Сначала установите новый пароль')
       }
       if (requirement === 'chief' && access.role !== 'chief') denied()
+      if (options?.bindWebSession) {
+        if (bearer) denied()
+        requireWebSessionToken(request, secret)
+      }
       return run(tx, { ...access, secret })
     }, mode === 'read' ? 'read-only' : 'read-committed')
   }

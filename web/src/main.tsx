@@ -555,7 +555,7 @@ function WarehouseRequestDetails({ row, items, csrf }: { row: WarehouseMaterialR
     setReceiptError('')
     try {
       const response = await request<{ receipts: WarehouseDispatchReceipt[] }>(
-        '/inventory/material-requests/' + row.operationId + '/dispatches', { signal: load.signal },
+        '/inventory/material-requests/' + row.operationId + '/dispatches', { csrf, signal: load.signal },
       )
       if (readingReceipts.current === load && details.current?.open && !load.signal.aborted) mergeReceipts(response.receipts)
     } catch {

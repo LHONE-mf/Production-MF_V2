@@ -344,7 +344,7 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
     [actor.org_id, request.params.operationId, actor.employee_id, warehouseDispatchCommand])
     if (!result) return fail(404, 'not_found', 'Запрос материалов не найден')
     return result
-  }))
+  }, { bindWebSession: true }))
   api.post<{ Params: { operationId: string }; Body: { handlingUnitIds: string[] } }>(
     '/inventory/material-requests/:operationId/dispatches', { schema: {
       params: object({ operationId: uuid }),
