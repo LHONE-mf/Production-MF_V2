@@ -22,15 +22,16 @@ export async function openWarehouseScenarioApp(build: (https?: { key: Buffer; ce
     key: await readFile(join(tlsDirectory, 'key.pem')), cert: await readFile(join(tlsDirectory, 'cert.pem')),
   } : undefined
   const app = await build(https)
-  const scenarioOrigin = https ? await app.listen({ host: '127.0.0.1', port: 0 }) : undefined
+  let scenarioOrigin: Promise<string> | undefined
   const path = (segment: string) => '/api/v1' + segment
-  const warehouseScenarioRequest = (
+  const warehouseScenarioRequest = async (
     method: 'GET' | 'POST', segment: string, headers?: Record<string, string>, body?: object,
   ): Promise<Pick<LightMyRequestResponse, 'statusCode' | 'headers' | 'body' | 'json'>> => {
-    if (!scenarioOrigin || !https) return app.inject({ method, url: path(segment), payload: body, headers, remoteAddress: '192.0.2.24' })
+    if (!https) return app.inject({ method, url: path(segment), payload: body, headers, remoteAddress: '192.0.2.24' })
+    const origin = await (scenarioOrigin ??= app.listen({ host: '127.0.0.1', port: 0 }))
     return new Promise((resolve, reject) => {
       const data = body === undefined ? undefined : JSON.stringify(body)
-      const outgoing = httpsRequest(scenarioOrigin + path(segment), {
+      const outgoing = httpsRequest(origin + path(segment), {
         method, ca: https.cert, headers: data === undefined ? headers
           : { ...headers, 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) },
       }, incoming => {
