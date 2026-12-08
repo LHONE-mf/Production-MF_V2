@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import type { PoolClient } from 'pg'
 import { buildApp } from './app.js'
+import { verifyWarehouseMaterialRequests } from './warehouse-request-scenario.js'
 import { verifyRawMaterialDemand } from './orders/raw-material-demand-scenario.js'
 import { verifyCrewAssignment } from './orders/operation-crew-scenario.js'
 import { verifyOperationReassignment } from './operation-reassignment-scenario.js'
@@ -1744,7 +1745,6 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     expect(await issue(critical, criticalRoute.operations[0].operationId), 409, 'version_stale')
     assert.deepEqual(await issueEffects(), beforeCriticalIssue)
     assert.deepEqual(await routeEffects(), beforeWaits)
-
     const parallelCardId = randomUUID()
     // A card code and stage labels must not impose implicit edges between parallel stages.
     const parallelStages = [...stages, 'Общий учебный контроль']
@@ -1789,7 +1789,6 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal(approvedWithReplacement.versions[0].cardVersionId, updatedCard.versionId)
     assert.deepEqual(approvedWithReplacement.versions[0].snapshot.plan.requirements.stageDependencies, [])
     assert.deepEqual(approvedWithReplacement.versions[1].snapshot, parallelResult.versions[0].snapshot)
-
     const cycle = { predecessor: stages[1], successor: stages[0] }
     expect(await request('POST', root + '/tech-cards', {
       cardId: randomUUID(), code: 'SYNTHETIC-CYCLIC-GRAPH', reason: 'Проверка цикла',
@@ -1848,7 +1847,6 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const beforeEmptyIssue = await routeEffects()
     expect(await issue(approvedLegacy, emptyGraph.operations[0].operationId), 200)
     assert.deepEqual(await routeEffects(), beforeEmptyIssue)
-
     await routeTest.test('workshop queue orders issued operations by approved priority and stable UUID', async priorityTest => {
       const site = randomUUID()
       await owner.query("INSERT INTO workshops (id,org_id,code) VALUES ($1,$2,'Синтетический участок приоритета')",
@@ -1897,7 +1895,6 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       assert.deepEqual(expect(await queue(mobile, target), 200), expected)
       assert.deepEqual(expect(await queue(session, target), 200), expected)
       expect(await queue(mobile, queuePath), 404)
-
       await priorityTest.test('supervisor swaps two issued operations once against a fresh workshop revision', async () => {
         const masterLogin = expect(await androidRequest(await challenge(deviceId, remote), 'Synthetic-Role-supervisor-Changed',
           'test-supervisor', deviceKey, organizationId, deviceId, remote), 200)
@@ -1932,7 +1929,6 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         assert.equal((await queue(mobile, target)).headers['x-queue-revision'], undefined)
         assert.equal((await queue(master, target + '&orderId=' + planned[2].orderId)).headers['x-queue-revision'], undefined)
         expect(await send(header(master), revision, 0), 400)
-
         const otherKey = header(master)
         const replies = await Promise.all([send(key), send(otherKey)])
         const winner = replies.findIndex(response => response.statusCode === 200)
@@ -1961,7 +1957,6 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         [supervisor.employeeId, reason])).rows[0]
         assert.deepEqual(effects, { reorders: '1', audit: '1', commands: '1' })
         await assert.rejects(db.query('DELETE FROM workshop_queue_reorders'), { code: '42501' })
-
         // A changed approved version invalidates a separate command even if it still names an issued operation.
         expect(await setScope([site]), 200)
         const detail = expect(await request('GET', root + '/' + planned[1].orderId, undefined, session, remote), 200)
@@ -1974,80 +1969,15 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         assert.equal((await db.query('SELECT 1 FROM workshop_queue_reorders')).rowCount, 1)
         expect(await setScope(supervisor.workshopIds), 200)
       })
-
-      await priorityTest.test('warehouse web reads saved requests across its organization without writing stock', async () => {
-        const login = async (role: string) => webSession(await browserLogin(organizationId, 'test-' + role,
-          'Synthetic-Role-' + role + '-Changed', browserOrigin, '192.0.2.18'))
-        const warehouse = await login('warehouse')
-        const qa = await login('qa')
-        const url = '/inventory/material-requests'
-        const read = (access?: Record<string, string>) => request('GET', url, undefined, access, remote)
-        assert.deepEqual(expect(await read(warehouse), 200), [])
-
-        const workshops = expect(await request('GET', '/workshops', undefined, session, remote), 200)
-        const firstSite = workshops.find((row: { workshopId: string }) => row.workshopId === workshopId)
-        const secondSite = workshops.find((row: { workshopId: string }) => row.workshopId === site)
-        const warehouseScope = (await owner.query(`
-          SELECT ew.workshop_id FROM employee_workshops ew
-          JOIN employees e ON (e.org_id,e.id)=(ew.org_id,ew.employee_id)
-          WHERE (e.org_id,e.login)=($1,'test-warehouse')`, [organizationId])).rows
-        assert.equal(warehouseScope.length, 1)
-        assert.notEqual(warehouseScope[0].workshop_id, site)
-        const secondOperation = planned[0].operationId
-
-        // Seed immutable receipts for two issued operations. This scenario exercises warehouse reading.
-        const material = { itemId: requirements.materials[0].itemId, quantity: '8', unit: 'г' }
-        for (const [operation, at] of [[first.operationId, '2026-01-01T10:00:00.000Z'],
-          [secondOperation, '2026-01-01T11:00:00.000Z']]) {
-          await owner.query(`
-            INSERT INTO material_requests (org_id,order_id,order_version_id,operation_id,author_id,at,materials)
-            SELECT org_id,order_id,order_version_id,operation_id,author_id,$2,$3
-            FROM operation_issues WHERE (org_id,operation_id)=($1,$4)`,
-          [organizationId, at, JSON.stringify([material]), operation])
-        }
-
-        const foreignPassword = 'Synthetic-Foreign-Warehouse'
-        await owner.query(`
-          INSERT INTO employees (org_id,id,login,name,role,password_hash,must_change_password)
-          VALUES ($1,$2,'warehouse','Чужой кладовщик','warehouse',$3,false)`,
-        [otherOrg, randomUUID(), await hashPassword(foreignPassword)])
-        const foreignWarehouse = webSession(await browserLogin(otherOrg, 'warehouse', foreignPassword, browserOrigin, '192.0.2.18'))
-
-        const state = async () => (await owner.query(`SELECT
-          (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.id) FROM stock_positions p) AS positions,
-          (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM stock_movements m) AS movements,
-          (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM reservations r) AS reservations,
-          (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.operation_id) FROM material_requests r) AS requests,
-          (SELECT count(*) FROM security_audit) AS audit,
-          (SELECT count(*) FROM command_idempotency) AS commands`)).rows[0]
-        const beforeRead = await state()
-        const result = await read(warehouse)
-        assert.equal(result.headers['cache-control'], 'no-store')
-        const expected = [
-          [secondOperation, secondSite.code, '2026-01-01T11:00:00.000Z', [material]],
-          [first.operationId, firstSite.code, '2026-01-01T10:00:00.000Z', [material]],
-        ]
-        const rows = expect(result, 200)
-        assert.deepEqual(rows.map((row: { operationId: string; workshopCode: string; at: string; materials: unknown }) =>
-          [row.operationId, row.workshopCode, row.at, row.materials]), expected)
-        for (const row of rows) {
-          assert.match(row.orderNumber, /^\d+$/)
-          assert.deepEqual(Object.keys(row).sort(), ['at', 'materials', 'operationId', 'orderNumber', 'workshopCode'])
-        }
-        assert.deepEqual(expect(await read(warehouse), 200), rows)
-        assert.deepEqual(expect(await read(foreignWarehouse), 200), [])
-        expect(await read(qa), 403, 'permission_denied')
-        expect(await read(session), 403, 'permission_denied')
-        expect(await read(tech), 403, 'permission_denied')
-        expect(await read(), 401)
-        expect(await request('POST', url, {}, header(warehouse), remote), 404)
-        assert.deepEqual(await state(), beforeRead)
-      })
+      await priorityTest.test('warehouse requests are scoped to the organization and read-only', () => verifyWarehouseMaterialRequests({
+        owner, organizationId, otherOrg, firstOperation: first.operationId, secondOperation: planned[0].operationId,
+        firstSite: workshopId, secondSite: site, materialId: requirements.materials[0].itemId, chief: session, tech,
+        login: async (org, name, password) => webSession(await browserLogin(org, name, password, browserOrigin, '192.0.2.18')),
+        request: (method, path, access) => request(method, path, undefined, access, remote),
+      }))
     })
   })
-
 })
-
 test('draft signature vectors preserve v1 and cover the canonical v3 plan', () => {
   const legacy: DraftEvent = {
     type: 'draft_saved', envelopeVersion: 1, eventId: 'event', authorId: 'author', deviceId: 'device',
