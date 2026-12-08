@@ -7,7 +7,7 @@ import { Originals } from './Originals'
 import { OrderPlanFields, ProductionOrders, orderReferences, ordersPath } from './ProductionOrders'
 import type { Planning, References } from './ProductionOrders'
 import { itemKinds } from './warehouse-model'
-import type { CatalogItem, Inventory } from './warehouse-model'
+import type { CatalogItem, Inventory, WarehouseMaterialRequest } from './warehouse-model'
 import { IncomingQuality, ReceiptForm, qualityReasons } from './IncomingQuality'
 import './style.css'
 
@@ -226,6 +226,8 @@ function App() {
           send={(method, path, body) => request(path, { method, body, csrf: session.csrfToken })}
           write={(path, body, idempotencyKey) => request(path, { method: 'POST', body, csrf: session.csrfToken, idempotencyKey })} />}
         {tab === 'inventory' && inventory && <>
+          {session.role === 'warehouse' && <WarehouseMaterialRequests key={session.csrfToken}
+            snapshot={inventory} items={catalog ?? []} />}
           {session.role === 'warehouse' && <ReceiptForm items={catalog ?? []} locations={inventory.locations} busy={busy}
             submit={submit} write={async (body, key) => {
               await request('/inventory/receipts', { method: 'POST', body, csrf: session.csrfToken, idempotencyKey: key })
@@ -487,6 +489,36 @@ function PersonalDraft({ csrf, busy, submit, run, openOrders }: {
         </>}
       </form>
     </>}
+  </Card>
+}
+
+function WarehouseMaterialRequests({ snapshot, items }: { snapshot: Inventory; items: CatalogItem[] }) {
+  const [rows, setRows] = useState<WarehouseMaterialRequest[]>()
+  const [error, setError] = useState(false)
+
+  useEffect(() => {
+    const load = new AbortController()
+    setRows(undefined)
+    setError(false)
+    void request<WarehouseMaterialRequest[]>('/inventory/material-requests', { signal: load.signal }).then(next => {
+      if (!load.signal.aborted) setRows(next)
+    }).catch(() => {
+      if (!load.signal.aborted) setError(true)
+    })
+    return () => load.abort()
+  }, [snapshot])
+
+  return <Card title="Запросы материалов">
+    {error && <p role="alert">Запросы материалов не удалось загрузить.</p>}
+    {!error && !rows && <p role="status">Загрузка запросов…</p>}
+    {rows?.length === 0 && <p>Запросов материалов пока нет.</p>}
+    {rows && rows.length > 0 && <ul className="records">{rows.map(row => <li key={row.operationId}>
+      <strong>ПЗ №{row.orderNumber} · {row.workshopCode}</strong>
+      <p className="muted"><time dateTime={row.at}>{new Date(row.at).toLocaleString('ru-RU')}</time></p>
+      <ul>{row.materials.map(material => <li key={material.itemId}>
+        {items.find(item => item.itemId === material.itemId)?.name ?? material.itemId} · {material.quantity} {material.unit}
+      </li>)}</ul>
+    </li>)}</ul>}
   </Card>
 }
 

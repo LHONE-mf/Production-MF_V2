@@ -192,6 +192,22 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
     canRead(access)
     return stock(tx, access, request.query)
   }))
+  api.get('/inventory/material-requests', request => withAccess(request, 'read', 'inventory', async (tx, access) => {
+    if (access.role !== 'warehouse' || access.device_id !== null) {
+      return fail(403, 'permission_denied', 'Запросы материалов доступны кладовщику в веб-приложении')
+    }
+    const { rows } = await tx.query(`
+      SELECT r.operation_id AS "operationId", p.number::text AS "orderNumber", w.code AS "workshopCode",
+        r.at, r.materials
+      FROM material_requests r
+      JOIN operations o ON (o.org_id,o.order_id,o.order_version_id,o.id)=
+        (r.org_id,r.order_id,r.order_version_id,r.operation_id)
+      JOIN production_orders p ON (p.org_id,p.id)=(r.org_id,r.order_id)
+      JOIN workshops w ON (w.org_id,w.id)=(o.org_id,o.workshop_id)
+      WHERE r.org_id=$1
+      ORDER BY r.at DESC, r.operation_id`, [access.org_id])
+    return rows
+  }))
   api.get('/inventory/snapshot', request => withAccess(request, 'read', 'inventory', async (tx, access) => {
     canRead(access)
     const movements = (await tx.query(`

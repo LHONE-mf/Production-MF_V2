@@ -14,3 +14,8 @@ export type Inventory = {
     packageCode: string; locationCode: string; supplier: string; quantity: string; arrivedAt: string;
   }[];
 }
+
+export type WarehouseMaterialRequest = {
+  operationId: string; orderNumber: string; workshopCode: string; at: string;
+  materials: { itemId: string; unit: string; quantity: string }[];
+}

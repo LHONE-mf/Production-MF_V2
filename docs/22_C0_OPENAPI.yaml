@@ -1858,6 +1858,37 @@ paths:
         schema:
           type: string
           format: uuid
+  /inventory/material-requests:
+    get:
+      operationId: listWarehouseMaterialRequests
+      x-delivery: C2.1.8
+      tags: [inventory]
+      description: >-
+        Кладовщик в действующей веб-сессии читает сохранённые запросы всех участков своей организации
+        в порядке от новых к старым. Чтение не меняет состояние запроса или складской учёт.
+      security:
+      - webSession: []
+      responses:
+        '200':
+          description: Сохранённые запросы материалов.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [operationId, orderNumber, workshopCode, at, materials]
+                  properties:
+                    operationId: {type: string, format: uuid}
+                    orderNumber: {type: string}
+                    workshopCode: {type: string}
+                    at: {type: string, format: date-time}
+                    materials:
+                      $ref: '#/components/schemas/MaterialRequest/properties/materials'
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '503': { $ref: '#/components/responses/E503' }
   /inventory/snapshot:
     get:
       operationId: readIndependentInventorySnapshot
