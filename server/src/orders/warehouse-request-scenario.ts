@@ -18,7 +18,7 @@ export async function verifyWarehouseMaterialRequests({
   owner: Pool; organizationId: string; otherOrg: string; firstOperation: string; secondOperation: string;
   firstSite: string; secondSite: string; materialId: string; chief: Headers; tech: Headers;
   login: (org: string, name: string, password: string) => Promise<Headers>;
-  request: (method: 'GET' | 'POST', path: string, access?: Headers) => Promise<LightMyRequestResponse>;
+  request: (method: 'GET' | 'POST', path: string, access?: Headers, body?: object) => Promise<LightMyRequestResponse>;
 }) {
   const warehouse = await login(organizationId, 'test-warehouse', 'Synthetic-Role-warehouse-Changed')
   const qa = await login(organizationId, 'test-qa', 'Synthetic-Role-qa-Changed')
@@ -130,6 +130,68 @@ export async function verifyWarehouseMaterialRequests({
   expect(await options(warehouse), 409, 'warehouse_ambiguous')
   await owner.query('DELETE FROM workshops WHERE (org_id,id)=($1,$2)', [organizationId, ambiguous])
   assert.deepEqual(await state(), stocked)
+
+  const path = url + '/' + secondOperation + '/dispatches'
+  const ids = optionsFixture.map(row => row.id)
+  const dispatch = (handlingUnitIds: string[], access?: Headers, key = randomUUID()) => request('POST', path,
+    access && { ...access, 'idempotency-key': key }, { handlingUnitIds })
+  expect(await dispatch(ids, qa), 403)
+  expect(await dispatch(ids, chief), 403)
+  expect(await dispatch(ids, foreignWarehouse), 404, 'not_found')
+  expect(await dispatch([ids[0], ids[0].toUpperCase()], warehouse), 400)
+  const excluded = (await owner.query<{ code: string; id: string }>(`
+    SELECT code,id FROM handling_units WHERE org_id=$1
+      AND code IN ('PICK-ROOM','PICK-PARTIAL','PICK-EXPIRED','PICK-HOLD','PICK-RESERVED') ORDER BY code`,
+  [organizationId])).rows
+  assert.equal(excluded.length, 5)
+  for (const row of excluded) {
+    expect(await dispatch([ids[0], row.id], warehouse), 409, 'insufficient_quantity')
+  }
+  assert.deepEqual(await state(), stocked)
+
+  const keys = [randomUUID(), randomUUID()]
+  const race = await Promise.all(keys.map(key => dispatch(ids, warehouse, key)))
+  assert.deepEqual(race.map(response => response.statusCode).sort(), [201, 409], race.map(response => response.body).join('\n'))
+  const winner = race.findIndex(response => response.statusCode === 201)
+  const receipt = expect(race[winner], 201)
+  assert.equal(receipt.destinationWorkshopId, secondSite)
+  assert.equal(receipt.destinationWorkshopCode, second.code)
+  assert.equal(receipt.operationId, secondOperation)
+  assert.deepEqual(receipt.transfers.map((row: { handlingUnitId: string }) => row.handlingUnitId), ids)
+  assert.deepEqual(receipt.transfers.map((row: { quantity: string }) => row.quantity), ['12.5', '4'])
+  assert.deepEqual(expect(await dispatch([...ids].reverse(), warehouse, keys[winner]), 201), receipt)
+  expect(await dispatch([ids[0]], warehouse, keys[winner]), 409, 'idempotency_mismatch')
+  expect(await dispatch(ids, warehouse), 409, 'insufficient_quantity')
+  const { rows: ledger } = await owner.query(`
+    SELECT t.id,t.destination_workshop_id,p.handling_unit_id,p.lot_id,p.location_id,
+      p.physical_quantity::text,m.quantity::text,m.kind,e.original::jsonb AS original
+    FROM transfers t
+    JOIN stock_movements m ON (m.org_id,m.action_id,m.position_id)=(t.org_id,t.id,t.source_position_id)
+    JOIN stock_positions p ON (p.org_id,p.id)=(m.org_id,m.position_id)
+    JOIN physical_actions a ON (a.org_id,a.action_id)=(t.org_id,t.id)
+    JOIN server_events e ON (e.org_id,e.event_id)=(a.org_id,a.event_id)
+    WHERE t.org_id=$1 ORDER BY m.quantity`, [organizationId])
+  assert.equal(ledger.length, 2)
+  for (const [index, row] of ledger.entries()) {
+    assert.equal(row.id, receipt.transfers[index].transferId)
+    assert.equal(row.destination_workshop_id, secondSite)
+    assert.equal(row.handling_unit_id, ids[index])
+    assert.equal(row.lot_id, lot)
+    assert.equal(row.location_id, shelf)
+    assert.equal(row.physical_quantity, '0')
+    assert.equal(row.quantity, '-' + optionsFixture[index].physical)
+    assert.equal(row.kind, 'warehouse_dispatch')
+    assert.equal(row.original.payload.destinationWorkshopId, secondSite)
+    assert.equal(row.original.payload.destinationId, undefined)
+  }
+  assert.deepEqual(expect(await options(warehouse), 200), { packages: [] })
+  const afterDispatch = await state()
+  assert.equal(afterDispatch.positions.length, stocked.positions.length)
+  assert.equal(afterDispatch.movements.length, stocked.movements.length + 2)
+  assert.deepEqual(afterDispatch.requests, stocked.requests)
+  assert.deepEqual(afterDispatch.reservations, stocked.reservations)
+  const warehouseSnapshot = expect(await request('GET', '/inventory/snapshot', warehouse), 200)
+  assert.ok(warehouseSnapshot.movements.every((row: { kind: string }) => row.kind === 'inventory_inbound'))
 }
 
 async function seedPackageOptions(owner: Pool, { org, action, lot, expiredLot, shelf, room }: {

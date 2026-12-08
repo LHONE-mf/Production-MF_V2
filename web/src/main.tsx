@@ -7,7 +7,7 @@ import { Originals } from './Originals'
 import { OrderPlanFields, ProductionOrders, orderReferences, ordersPath } from './ProductionOrders'
 import type { Planning, References } from './ProductionOrders'
 import { itemKinds } from './warehouse-model'
-import type { CatalogItem, Inventory, WarehouseMaterialRequest, WarehousePackageOption } from './warehouse-model'
+import type { CatalogItem, Inventory, WarehouseDispatchReceipt, WarehouseMaterialRequest, WarehousePackageOption } from './warehouse-model'
 import { IncomingQuality, ReceiptForm, qualityReasons } from './IncomingQuality'
 import './style.css'
 
@@ -227,7 +227,7 @@ function App() {
           write={(path, body, idempotencyKey) => request(path, { method: 'POST', body, csrf: session.csrfToken, idempotencyKey })} />}
         {tab === 'inventory' && inventory && <>
           {session.role === 'warehouse' && <WarehouseMaterialRequests key={session.csrfToken}
-            snapshot={inventory} items={catalog ?? []} />}
+            snapshot={inventory} items={catalog ?? []} csrf={session.csrfToken} />}
           {session.role === 'warehouse' && <ReceiptForm items={catalog ?? []} locations={inventory.locations} busy={busy}
             submit={submit} write={async (body, key) => {
               await request('/inventory/receipts', { method: 'POST', body, csrf: session.csrfToken, idempotencyKey: key })
@@ -492,7 +492,7 @@ function PersonalDraft({ csrf, busy, submit, run, openOrders }: {
   </Card>
 }
 
-function WarehouseMaterialRequests({ snapshot, items }: { snapshot: Inventory; items: CatalogItem[] }) {
+function WarehouseMaterialRequests({ snapshot, items, csrf }: { snapshot: Inventory; items: CatalogItem[]; csrf: string }) {
   const [rows, setRows] = useState<WarehouseMaterialRequest[]>()
   const [error, setError] = useState(false)
 
@@ -513,21 +513,28 @@ function WarehouseMaterialRequests({ snapshot, items }: { snapshot: Inventory; i
     {!error && !rows && <p role="status">Загрузка запросов…</p>}
     {rows?.length === 0 && <p>Запросов материалов пока нет.</p>}
     {rows && rows.length > 0 && <ul className="records">{rows.map(row => <li key={row.operationId}>
-      <WarehouseRequestDetails row={row} items={items} />
+      <WarehouseRequestDetails row={row} items={items} csrf={csrf} />
     </li>)}</ul>}
   </Card>
 }
 
-function WarehouseRequestDetails({ row, items }: { row: WarehouseMaterialRequest; items: CatalogItem[] }) {
+function WarehouseRequestDetails({ row, items, csrf }: { row: WarehouseMaterialRequest; items: CatalogItem[]; csrf: string }) {
   const active = useRef<AbortController | null>(null)
   const details = useRef<HTMLDetailsElement>(null)
+  const sending = useRef<AbortController | null>(null)
+  const retry = useRef<{ key: string; selection: string } | undefined>(undefined)
   const [packages, setPackages] = useState<WarehousePackageOption[]>()
   const [selected, setSelected] = useState<string[]>([])
   const [verified, setVerified] = useState(false)
+  const [dispatching, setDispatching] = useState(false)
+  const [receipts, setReceipts] = useState<WarehouseDispatchReceipt[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
-  useEffect(() => () => active.current?.abort(), [])
+  useEffect(() => () => {
+    active.current?.abort()
+    sending.current?.abort()
+  }, [])
 
   function resetSuggestion() {
     active.current?.abort()
@@ -546,7 +553,7 @@ function WarehouseRequestDetails({ row, items }: { row: WarehouseMaterialRequest
   }
 
   async function readPackageOptions(recheck: boolean) {
-    if (!details.current?.open || active.current) return
+    if (!details.current?.open || active.current || sending.current) return
     const load = new AbortController()
     active.current = load
     setBusy(true)
@@ -581,6 +588,38 @@ function WarehouseRequestDetails({ row, items }: { row: WarehouseMaterialRequest
     }
   }
 
+  async function confirmDispatch() {
+    if (!details.current?.open || active.current || sending.current || selected.length === 0) return
+    const handlingUnitIds = [...selected].sort()
+    const selection = handlingUnitIds.join(',')
+    if (retry.current?.selection !== selection) retry.current = { key: crypto.randomUUID(), selection }
+    const load = new AbortController()
+    sending.current = load
+    setDispatching(true)
+    setError('')
+    try {
+      const receipt = await request<WarehouseDispatchReceipt>(
+        '/inventory/material-requests/' + row.operationId + '/dispatches', {
+          method: 'POST', csrf, idempotencyKey: retry.current.key, body: { handlingUnitIds }, signal: load.signal,
+        },
+      )
+      if (load.signal.aborted) return
+      setReceipts(previous => [...previous, receipt])
+      setPackages(previous => previous?.filter(option => !handlingUnitIds.includes(option.handlingUnitId)))
+      setSelected([])
+      setVerified(false)
+      retry.current = undefined
+    } catch (problem) {
+      if (!load.signal.aborted) {
+        setVerified(false)
+        setError(problem instanceof Error ? problem.message : 'Не удалось подтвердить отправку')
+      }
+    } finally {
+      sending.current = null
+      if (!load.signal.aborted) setDispatching(false)
+    }
+  }
+
   return <details ref={details} onToggle={event => { if (!event.currentTarget.open) resetSuggestion() }}>
     <summary onClick={() => { if (details.current?.open) resetSuggestion() }}>
       <strong>ПЗ №{row.orderNumber} · {row.workshopCode}</strong>
@@ -593,16 +632,26 @@ function WarehouseRequestDetails({ row, items }: { row: WarehouseMaterialRequest
         {options?.length === 0 && <p>Доступных целых упаковок на складе нет.</p>}
         {options && options.length > 0 && <ul>{options.map(option => <li key={option.handlingUnitId}>
           <label className="checkbox">
-            <input type="checkbox" checked={selected.includes(option.handlingUnitId)} disabled={busy}
+            <input type="checkbox" checked={selected.includes(option.handlingUnitId)} disabled={busy || dispatching}
               onChange={event => selectPackage(option.handlingUnitId, event.target.checked)} />
             {option.packageCode} · партия {option.lotNumber} · {option.locationCode} · {option.quantity} {option.unit}
           </label>
         </li>)}</ul>}
       </li>
     })}</ul>
-    <button type="button" className="secondary" disabled={busy} onClick={() => void readPackageOptions(false)}>Подобрать упаковки</button>
-    {packages && packages.length > 0 && <button type="button" className="secondary" disabled={busy || selected.length === 0}
-      onClick={() => void readPackageOptions(true)}>Проверить доступность</button>}
+    {!dispatching && <button type="button" className="secondary" disabled={busy}
+      onClick={() => void readPackageOptions(false)}>Подобрать упаковки</button>}
+    {packages && packages.length > 0 && <>
+      <button type="button" className="secondary" disabled={busy || dispatching || selected.length === 0}
+        onClick={() => void readPackageOptions(true)}>Проверить доступность</button>
+      <button type="button" disabled={busy || dispatching || selected.length === 0} onClick={() => void confirmDispatch()}>
+        Подтвердить отправку
+      </button>
+    </>}
+    {dispatching && <p role="status">Подтверждение отправки…</p>}
+    {receipts.map(receipt => <p key={receipt.transfers[0].transferId} role="status">
+      Отправлено на участок {receipt.destinationWorkshopCode}: {receipt.transfers.map(transfer => transfer.packageCode).join(', ')}.
+    </p>)}
     {busy && <p role="status">{selected.length ? 'Проверка доступности…' : 'Подбор упаковок…'}</p>}
     {verified && <p role="status">Проверена доступность выбранных упаковок.</p>}
     {error && <p role="alert">{error}</p>}

@@ -34,7 +34,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 17)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 18)
   assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -1973,7 +1973,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         owner, organizationId, otherOrg, firstOperation: first.operationId, secondOperation: planned[0].operationId,
         firstSite: workshopId, secondSite: site, materialId: requirements.materials[0].itemId, chief: session, tech,
         login: async (org, name, password) => webSession(await browserLogin(org, name, password, browserOrigin, '192.0.2.18')),
-        request: (method, path, access) => request(method, path, undefined, access, remote),
+        request: (method, path, access, payload) => request(method, path, payload, access, remote),
       }))
     })
   })
