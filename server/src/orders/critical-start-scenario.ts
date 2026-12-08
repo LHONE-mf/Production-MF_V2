@@ -38,13 +38,21 @@ export async function verifyCriticalStart({
       [org, action, inbound, hashSecret(original)])
     await tx.query(`INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity,supplier,arrived_at)
       VALUES ($1,$2,$3,$4,'inventory_inbound',10,'Test',clock_timestamp())`, [org, randomUUID(), position, action])
+    const [itemB, lotB] = Array.from({ length: 2 }, randomUUID)
+    await tx.query(`INSERT INTO items (id,org_id,sku,name,kind,unit,created_by)
+      VALUES ($1,$2,'T03-RAW-B','Учебное сырьё B','raw','kg',$3)`, [itemB, org, author])
+    await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
+      VALUES ($1,$2,$3,'T03-B','Test',false,$4)`, [org, lotB, itemB, inbound])
     const operations = []
     const stage = 'Учебный критический замес'
-    const plan = { requirements: {
-      operations: [{ stage, critical: true, requirements: 'Учебная рецептура' }],
-      materials: [{ itemId: item, quantityPerBatch: '1' }], stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
-    }, route: { mixing: true, mixingStage: stage, batches: [{ count: 1, mass: '8', unit: 'kg' }] } }
-    for (let index = 0; index < 2; index++) {
+    for (let index = 0; index < 3; index++) {
+      const materials = index < 2
+        ? [{ itemId: item, quantityPerBatch: '1' }]
+        : [{ itemId: item, quantityPerBatch: '0.5' }, { itemId: itemB, quantityPerBatch: '0.375' }]
+      const plan = { requirements: {
+        operations: [{ stage, critical: true, requirements: 'Учебная рецептура' }],
+        materials, stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
+      }, route: { mixing: true, mixingStage: stage, batches: [{ count: 1, mass: '8', unit: 'kg' }] } }
       const [draft, event, order, version, operation] = Array.from({ length: 5 }, randomUUID)
       const spec = { title: 'Учебный T03', description: '' }
       const draftOriginal = JSON.stringify({ eventId: event, type: 'draft_saved', payload: { draftId: draft, spec } })
@@ -73,9 +81,9 @@ export async function verifyCriticalStart({
         VALUES ($1,$2,$3,$4,$5,$6,'Назначение T03',1)`, [org, order, version, operation, receiver, author])
       operations.push({ operation, version })
     }
-    return { location, position, operations }
+    return { location, position, operations, lot, lotB, action }
   })
-  const [first, second] = fixture.operations
+  const [first, second, multiMaterial] = fixture.operations
   const send = (target: typeof first, key = randomUUID(), existingAuthorizationId?: string, access = operator,
     versionId = target.version, requestedQuantity = '8',
   ) => request('POST', '/operations/' + target.operation + '/critical-start',
@@ -133,4 +141,46 @@ export async function verifyCriticalStart({
   expect(await send(winner), 409, 'version_stale')
   assert.deepEqual(await totals(), unchanged)
   console.log('T03: one reserve 8/10 kg, available 2 kg; replay historical, revalidation reuses reserve; quality change and used marker block restart.')
+
+  async function inboundPosition(lot: string, code: string, quantity: number) {
+    return transaction(owner, async tx => {
+      const [id, position] = Array.from({ length: 2 }, randomUUID)
+      await tx.query("INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,$4,'package')", [org, id, lot, code])
+      await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
+        VALUES ($1,$2,$3,$4,$5,$6)`, [org, position, lot, id, fixture.location, quantity])
+      await tx.query(`INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity,supplier,arrived_at)
+        VALUES ($1,$2,$3,$4,'inventory_inbound',$5,'Test',clock_timestamp())`,
+      [org, randomUUID(), position, fixture.action, quantity])
+      return position
+    })
+  }
+
+  // A needs 4 kg from two available positions, B needs 3 kg and initially has 1 kg.
+  const secondA = await inboundPosition(fixture.lot, 'T03-A-2', 2)
+  const firstB = await inboundPosition(fixture.lotB, 'T03-B-1', 1)
+  const effects = async () => (await owner.query(`
+    SELECT (SELECT jsonb_agg(a ORDER BY a.id) FROM start_authorizations a WHERE a.org_id=$1) AS authorizations,
+      (SELECT jsonb_agg(r ORDER BY r.id) FROM reservations r WHERE r.org_id=$1) AS reserves,
+      (SELECT jsonb_agg(m ORDER BY m.id) FROM stock_movements m WHERE m.org_id=$1) AS movements`, [org])).rows[0]
+  const before = await effects()
+  const rejectedKey = randomUUID()
+  expect(await send(multiMaterial, rejectedKey), 409, 'insufficient_quantity')
+  assert.deepEqual(await effects(), before)
+
+  const secondB = await inboundPosition(fixture.lotB, 'T03-B-2', 2)
+  const replenished = await effects()
+  const complete = expect(await send(multiMaterial, randomUUID()), 200)
+  assert.equal(complete.replayed, false)
+  const { rows: lines } = await owner.query(`
+    SELECT id,position_id,remaining::text AS quantity FROM reservations
+    WHERE (org_id,authorization_id)=($1,$2)`, [org, complete.startAuthorizationId])
+  assert.deepEqual(lines.map(line => line.id).sort(), [...complete.reservationIds].sort())
+  assert.deepEqual(new Map(lines.map(line => [line.position_id, line.quantity])), new Map([
+    [fixture.position, '2'], [secondA, '2'], [firstB, '1'], [secondB, '2'],
+  ]))
+  const finished = await effects()
+  assert.equal(finished.authorizations.length, replenished.authorizations.length + 1)
+  assert.equal(finished.reserves.length, replenished.reserves.length + 4)
+  assert.deepEqual(finished.movements, replenished.movements)
+  console.log('T03 multi-material: missing B leaves authorizations, reserves and movements intact; after replenishment, A reserves 4 kg across two positions and B reserves 3 kg in full.')
 }
