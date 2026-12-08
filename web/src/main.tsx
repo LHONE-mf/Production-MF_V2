@@ -522,6 +522,8 @@ function WarehouseRequestDetails({ row, items }: { row: WarehouseMaterialRequest
   const active = useRef<AbortController | null>(null)
   const details = useRef<HTMLDetailsElement>(null)
   const [packages, setPackages] = useState<WarehousePackageOption[]>()
+  const [selected, setSelected] = useState<string[]>([])
+  const [verified, setVerified] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -531,22 +533,42 @@ function WarehouseRequestDetails({ row, items }: { row: WarehouseMaterialRequest
     active.current?.abort()
     active.current = null
     setPackages(undefined)
+    setSelected([])
+    setVerified(false)
     setBusy(false)
     setError('')
   }
 
-  async function suggestPackages() {
+  function selectPackage(id: string, checked: boolean) {
+    setSelected(previous => checked ? [...previous, id] : previous.filter(value => value !== id))
+    setVerified(false)
+    setError('')
+  }
+
+  async function readPackageOptions(recheck: boolean) {
     if (!details.current?.open || active.current) return
     const load = new AbortController()
     active.current = load
     setBusy(true)
     setError('')
-    setPackages(undefined)
+    setVerified(false)
+    if (!recheck) {
+      setPackages(undefined)
+      setSelected([])
+    }
     try {
       const response = await request<{ packages: WarehousePackageOption[] }>(
         '/inventory/material-requests/' + row.operationId + '/package-options', { signal: load.signal },
       )
-      if (active.current === load && details.current?.open && !load.signal.aborted) setPackages(response.packages)
+      if (active.current !== load || !details.current?.open || load.signal.aborted) return
+      setPackages(response.packages)
+      if (recheck) {
+        const available = new Set(response.packages.map(option => option.handlingUnitId))
+        const stillAvailable = selected.filter(id => available.has(id))
+        setSelected(stillAvailable)
+        if (stillAvailable.length === selected.length) setVerified(true)
+        else setError('Некоторые выбранные упаковки больше недоступны. Проверьте обновлённый список.')
+      }
     } catch (problem) {
       if (active.current === load && details.current?.open && !load.signal.aborted) {
         setError(problem instanceof Error ? problem.message : 'Не удалось подобрать упаковки')
@@ -570,12 +592,19 @@ function WarehouseRequestDetails({ row, items }: { row: WarehouseMaterialRequest
         {items.find(item => item.itemId === material.itemId)?.name ?? material.itemId} · {material.quantity} {material.unit}
         {options?.length === 0 && <p>Доступных целых упаковок на складе нет.</p>}
         {options && options.length > 0 && <ul>{options.map(option => <li key={option.handlingUnitId}>
-          {option.packageCode} · партия {option.lotNumber} · {option.locationCode} · {option.quantity} {option.unit}
+          <label className="checkbox">
+            <input type="checkbox" checked={selected.includes(option.handlingUnitId)} disabled={busy}
+              onChange={event => selectPackage(option.handlingUnitId, event.target.checked)} />
+            {option.packageCode} · партия {option.lotNumber} · {option.locationCode} · {option.quantity} {option.unit}
+          </label>
         </li>)}</ul>}
       </li>
     })}</ul>
-    <button type="button" className="secondary" disabled={busy} onClick={() => void suggestPackages()}>Подобрать упаковки</button>
-    {busy && <p role="status">Подбор упаковок…</p>}
+    <button type="button" className="secondary" disabled={busy} onClick={() => void readPackageOptions(false)}>Подобрать упаковки</button>
+    {packages && packages.length > 0 && <button type="button" className="secondary" disabled={busy || selected.length === 0}
+      onClick={() => void readPackageOptions(true)}>Проверить доступность</button>}
+    {busy && <p role="status">{selected.length ? 'Проверка доступности…' : 'Подбор упаковок…'}</p>}
+    {verified && <p role="status">Проверена доступность выбранных упаковок.</p>}
     {error && <p role="alert">{error}</p>}
   </details>
 }
