@@ -513,11 +513,13 @@ function WarehouseMaterialRequests({ snapshot, items }: { snapshot: Inventory; i
     {!error && !rows && <p role="status">Загрузка запросов…</p>}
     {rows?.length === 0 && <p>Запросов материалов пока нет.</p>}
     {rows && rows.length > 0 && <ul className="records">{rows.map(row => <li key={row.operationId}>
-      <strong>ПЗ №{row.orderNumber} · {row.workshopCode}</strong>
-      <p className="muted"><time dateTime={row.at}>{new Date(row.at).toLocaleString('ru-RU')}</time></p>
-      <ul>{row.materials.map(material => <li key={material.itemId}>
-        {items.find(item => item.itemId === material.itemId)?.name ?? material.itemId} · {material.quantity} {material.unit}
-      </li>)}</ul>
+      <details>
+        <summary><strong>ПЗ №{row.orderNumber} · {row.workshopCode}</strong></summary>
+        <p className="muted"><time dateTime={row.at}>{new Date(row.at).toLocaleString('ru-RU')}</time></p>
+        <ul>{row.materials.map(material => <li key={material.itemId}>
+          {items.find(item => item.itemId === material.itemId)?.name ?? material.itemId} · {material.quantity} {material.unit}
+        </li>)}</ul>
+      </details>
     </li>)}</ul>}
   </Card>
 }
