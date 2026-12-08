@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { FormEvent, ReactNode } from 'react'
+import type { FormEvent, MouseEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { TechCards } from './TechCards'
 import { RequestError, request } from './api'
@@ -520,14 +520,26 @@ function WarehouseMaterialRequests({ snapshot, items }: { snapshot: Inventory; i
 
 function WarehouseRequestDetails({ row, items }: { row: WarehouseMaterialRequest; items: CatalogItem[] }) {
   const active = useRef<AbortController | null>(null)
+  const [open, setOpen] = useState(false)
   const [packages, setPackages] = useState<WarehousePackageOption[]>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
   useEffect(() => () => active.current?.abort(), [])
 
+  function toggleDetails(event: MouseEvent<HTMLElement>) {
+    event.preventDefault()
+    setOpen(!open)
+    if (!open) return
+    active.current?.abort()
+    active.current = null
+    setPackages(undefined)
+    setBusy(false)
+    setError('')
+  }
+
   async function suggestPackages() {
-    if (active.current) return
+    if (!open || active.current) return
     const load = new AbortController()
     active.current = load
     setBusy(true)
@@ -537,17 +549,21 @@ function WarehouseRequestDetails({ row, items }: { row: WarehouseMaterialRequest
       const response = await request<{ packages: WarehousePackageOption[] }>(
         '/inventory/material-requests/' + row.operationId + '/package-options', { signal: load.signal },
       )
-      if (!load.signal.aborted) setPackages(response.packages)
+      if (active.current === load && !load.signal.aborted) setPackages(response.packages)
     } catch (problem) {
-      if (!load.signal.aborted) setError(problem instanceof Error ? problem.message : 'Не удалось подобрать упаковки')
+      if (active.current === load && !load.signal.aborted) {
+        setError(problem instanceof Error ? problem.message : 'Не удалось подобрать упаковки')
+      }
     } finally {
-      active.current = null
-      if (!load.signal.aborted) setBusy(false)
+      if (active.current === load) {
+        active.current = null
+        if (!load.signal.aborted) setBusy(false)
+      }
     }
   }
 
-  return <details>
-    <summary><strong>ПЗ №{row.orderNumber} · {row.workshopCode}</strong></summary>
+  return <details open={open}>
+    <summary onClick={toggleDetails}><strong>ПЗ №{row.orderNumber} · {row.workshopCode}</strong></summary>
     <p className="muted"><time dateTime={row.at}>{new Date(row.at).toLocaleString('ru-RU')}</time></p>
     <ul>{row.materials.map(material => {
       const options = packages?.filter(option => option.itemId === material.itemId)
