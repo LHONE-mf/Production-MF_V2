@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
 import { createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
 import test from 'node:test'
+import { readFile } from 'node:fs/promises'
+import { request as httpsRequest } from 'node:https'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import type { PoolClient } from 'pg'
@@ -18,7 +21,7 @@ const path = (segment: string) => '/api/v1' + segment
 const keys = () => generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
 const publicKey = (pair: ReturnType<typeof keys>) => pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
 
-function expect(response: LightMyRequestResponse, status: number, code?: string) {
+function expect(response: Pick<LightMyRequestResponse, 'statusCode' | 'body' | 'json'>, status: number, code?: string) {
   assert.equal(response.statusCode, status, response.body)
   if (code) assert.equal(response.json().code, code)
   return response.body ? response.json() : undefined
@@ -34,7 +37,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 18)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 19)
   assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -58,16 +61,44 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   await assert.rejects(db.query('CREATE TABLE unauthorized (id integer)'), { code: '42501' })
   const appOptions = { db, webOrigin: browserOrigin, signingSecret: randomBytes(32) }
   await assert.rejects(buildApp({ ...appOptions, environment: 'production' }), /different environment/)
-  const app = await buildApp({ ...appOptions, environment: 'test' })
+  const tlsDirectory = process.env.C218_TEST_TLS_DIR
+  const https = tlsDirectory ? {
+    key: await readFile(join(tlsDirectory, 'key.pem')), cert: await readFile(join(tlsDirectory, 'cert.pem')),
+  } : undefined
+  const app = await buildApp({ ...appOptions, environment: 'test', https })
   t.after(() => app.close())
+  const scenarioOrigin = https ? await app.listen({ host: '127.0.0.1', port: 0 }) : undefined
   const request = (method: InjectOptions['method'], segment: string, payload?: object, headers?: Record<string, string>,
     remoteAddress = '192.0.2.1') => app.inject({ method, url: path(segment), payload, headers, remoteAddress })
+  const warehouseScenarioRequest = (
+    method: 'GET' | 'POST', segment: string, headers?: Record<string, string>, body?: object,
+  ): Promise<Pick<LightMyRequestResponse, 'statusCode' | 'headers' | 'body' | 'json'>> => {
+    if (!scenarioOrigin || !https) return request(method, segment, body, headers, '192.0.2.24')
+    return new Promise((resolve, reject) => {
+      const data = body === undefined ? undefined : JSON.stringify(body)
+      const outgoing = httpsRequest(scenarioOrigin + path(segment), {
+        method, ca: https.cert, headers: data === undefined ? headers
+          : { ...headers, 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) },
+      }, incoming => {
+        incoming.setEncoding('utf8')
+        let response = ''
+        incoming.on('data', chunk => { response += chunk })
+        incoming.on('error', reject)
+        incoming.on('end', () => resolve({
+          statusCode: incoming.statusCode!, headers: incoming.headers, body: response, json: () => JSON.parse(response),
+        }))
+      }).on('error', reject)
+      outgoing.end(data)
+    })
+  }
   const browserLogin = (org: string, login: string, password: string, origin = browserOrigin, remoteAddress?: string) =>
     request('POST', '/auth/login', { organizationId: org, login, password }, { origin }, remoteAddress)
-  function webSession(response: LightMyRequestResponse) {
+  function webSession(response: Pick<LightMyRequestResponse, 'statusCode' | 'headers' | 'body' | 'json'>) {
     const session = expect(response, 200)
     assert.equal(session.sessionToken, undefined)
-    const cookie = response.headers['set-cookie']
+    const setCookie = response.headers['set-cookie']
+    if (Array.isArray(setCookie)) assert.equal(setCookie.length, 1)
+    const cookie = Array.isArray(setCookie) ? setCookie[0] : setCookie
     assert.equal(typeof cookie, 'string')
     assert.match(String(cookie), /; HttpOnly\b/)
     assert.match(String(cookie), /; Secure\b/)
@@ -89,7 +120,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     return expect(await request('POST', `/devices/${id}/challenge`, {}, {}, remoteAddress), 200)
   }
   function androidRequest(nonce: { challengeId: string; nonce: string }, password: string, login = 'operator',
-    pair = deviceKey, org = organizationId, id = deviceId, remoteAddress = '192.0.2.2') {
+    pair = deviceKey, org: string = organizationId, id = deviceId, remoteAddress = '192.0.2.2') {
     return request('POST', '/auth/login', {
       organizationId: org, login, password, deviceId: id, challengeId: nonce.challengeId,
       deviceSignature: sign('sha256', Buffer.from(nonce.nonce, 'base64url'), pair.privateKey).toString('base64'),
@@ -1972,8 +2003,26 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       await priorityTest.test('warehouse requests are scoped to the organization and read-only', () => verifyWarehouseMaterialRequests({
         owner, organizationId, otherOrg, firstOperation: first.operationId, secondOperation: planned[0].operationId,
         firstSite: workshopId, secondSite: site, materialId: requirements.materials[0].itemId, chief: session, tech,
-        login: async (org, name, password) => webSession(await browserLogin(org, name, password, browserOrigin, '192.0.2.18')),
-        request: (method, path, access, payload) => request(method, path, payload, access, remote),
+        login: async (org, login, password) => webSession(await warehouseScenarioRequest('POST', '/auth/login',
+          { origin: browserOrigin }, { organizationId: org, login, password })),
+        loginRecipient: async (org, employeeRole, workshop) => {
+          const author = randomUUID()
+          const id = randomUUID()
+          const pair = keys()
+          const login = 'receipt-' + author
+          const password = 'Synthetic-Transfer-Receipt'
+          await owner.query(`INSERT INTO employees (org_id,id,login,name,role,password_hash,must_change_password)
+            VALUES ($1,$2,$3,'Учебный получатель',$4,$5,false)`, [org, author, login, employeeRole, await hashPassword(password)])
+          if (workshop) await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, author, workshop])
+          await owner.query("INSERT INTO devices VALUES ($1,$2,$3,'approved',1)", [id, org, Buffer.from(publicKey(pair), 'base64')])
+          const nonce = expect(await warehouseScenarioRequest('POST', '/devices/' + id + '/challenge', undefined, {}), 200)
+          const result = expect(await warehouseScenarioRequest('POST', '/auth/login', undefined, {
+            organizationId: org, login, password, deviceId: id, challengeId: nonce.challengeId,
+            deviceSignature: sign('sha256', Buffer.from(nonce.nonce, 'base64url'), pair.privateKey).toString('base64'),
+          }), 200)
+          return { access: bearer(result.sessionToken), author }
+        },
+        request: warehouseScenarioRequest,
       }))
     })
   })

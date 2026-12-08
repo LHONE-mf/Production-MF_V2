@@ -15,6 +15,7 @@ import type { Environment } from './db.js'
 import { registerDraftSync } from './sync/drafts.js'
 import { registerCatalog } from './catalog.js'
 import { registerIncomingQuality } from './incoming-quality.js'
+import { registerWarehouseTransferReceipts } from './warehouse-transfer-receipts.js'
 import { registerInventory } from './inventory.js'
 import { registerProductionOrders } from './orders/production-orders.js'
 import { registerTechCards } from './documents/tech-cards.js'
@@ -326,6 +327,7 @@ export async function buildApp(options: {
     registerDraftSync(api, { db, environment, instanceId: instance.id, syncEpoch: instance.sync_epoch, backupKey, mac, fail, withAccess, command, profile })
     registerCatalog(api, { fail, withAccess, command })
     registerInventory(api, { fail, withAccess, command })
+    registerWarehouseTransferReceipts(api, { fail, withAccess, command })
     registerIncomingQuality(api, { fail, withAccess, command })
     registerTechCards(api, { fail, withAccess, command })
     registerProductionOrders(api, { fail, withAccess, command })

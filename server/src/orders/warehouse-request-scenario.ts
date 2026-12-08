@@ -5,20 +5,22 @@ import type { Pool } from 'pg'
 import { hashPassword, hashSecret } from '../db.js'
 
 type Headers = Record<string, string>
+type Response = Pick<LightMyRequestResponse, 'statusCode' | 'headers' | 'body' | 'json'>
 
-function expect(response: LightMyRequestResponse, status: number, code?: string) {
+function expect(response: Response, status: number, code?: string) {
   assert.equal(response.statusCode, status, response.body)
   if (code) assert.equal(response.json().code, code)
   return response.body ? response.json() : undefined
 }
 
 export async function verifyWarehouseMaterialRequests({
-  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, tech, login, request,
+  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, tech, login, loginRecipient, request,
 }: {
   owner: Pool; organizationId: string; otherOrg: string; firstOperation: string; secondOperation: string;
   firstSite: string; secondSite: string; materialId: string; chief: Headers; tech: Headers;
   login: (org: string, name: string, password: string) => Promise<Headers>;
-  request: (method: 'GET' | 'POST', path: string, access?: Headers, body?: object) => Promise<LightMyRequestResponse>;
+  loginRecipient: (org: string, employeeRole: string, workshop?: string) => Promise<{ access: Headers; author: string }>;
+  request: (method: 'GET' | 'POST', path: string, access?: Headers, body?: object) => Promise<Response>;
 }) {
   const warehouse = await login(organizationId, 'test-warehouse', 'Synthetic-Role-warehouse-Changed')
   const qa = await login(organizationId, 'test-qa', 'Synthetic-Role-qa-Changed')
@@ -216,6 +218,109 @@ export async function verifyWarehouseMaterialRequests({
   const revoked = await state()
   expect(await request('GET', path, renewed), 401, 'authentication_required')
   assert.deepEqual(await state(), revoked)
+
+  const recipientLocation = randomUUID()
+  const alternativeLocation = randomUUID()
+  await owner.query(`INSERT INTO locations (org_id,id,workshop_id,code)
+    VALUES ($1,$2,$3,'Полка приёмки'),($1,$4,$3,'Другая полка')`,
+  [organizationId, recipientLocation, secondSite, alternativeLocation])
+  const operator = await loginRecipient(organizationId, 'operator', secondSite)
+  const supervisor = await loginRecipient(organizationId, 'supervisor', secondSite)
+  const otherWorkshop = await loginRecipient(organizationId, 'operator', firstSite)
+  const foreign = await loginRecipient(otherOrg, 'supervisor')
+  const queue = '/inventory/warehouse-transfers'
+  const readQueue = async (access: Headers) => expect(await request('GET', queue, access), 200)
+  const sendReceipt = (
+    transfer: { transferId: string; dispatchEventId: string; operationId: string }, access: Headers,
+    locationId = recipientLocation, key = randomUUID(),
+  ) => request('POST', queue + '/' + transfer.transferId + '/receipts',
+    { ...access, 'idempotency-key': key }, { operationId: transfer.operationId, dispatchEventId: transfer.dispatchEventId, locationId })
+  const arriving = await readQueue(operator.access)
+  assert.deepEqual(await readQueue(supervisor.access), arriving)
+  assert.equal(arriving.transfers.length, 2)
+  assert.ok(arriving.transfers.every((row: { receivedAt: unknown }) => row.receivedAt === null))
+  assert.deepEqual((await readQueue(otherWorkshop.access)).transfers, [])
+  assert.deepEqual((await readQueue(foreign.access)).transfers, [])
+  expect(await request('GET', queue, warehouse), 403)
+  const chosen = arriving.transfers.find((row: { quantity: string }) => row.quantity === '12.5')
+  const unreceived = arriving.transfers.find((row: { quantity: string }) => row.quantity === '4')
+  assert.ok(chosen && unreceived)
+  expect(await sendReceipt(chosen, otherWorkshop.access), 404)
+  expect(await sendReceipt(chosen, foreign.access), 404)
+  expect(await sendReceipt(chosen, operator.access, room), 404)
+  expect(await sendReceipt(chosen, warehouse), 403)
+  const receivedStock = async () => (await owner.query(`
+    SELECT trim_scale(COALESCE(SUM(physical_quantity),0))::text AS quantity
+    FROM stock_positions WHERE (org_id,location_id)=($1,$2)`, [organizationId, recipientLocation])).rows[0].quantity
+  assert.equal(await receivedStock(), '0')
+
+  // A quality hold recorded while the package is travelling follows the original package.
+  await owner.query(`
+    INSERT INTO quality_holds (org_id,position_id,reason)
+    SELECT org_id,source_position_id,'isolated' FROM transfers WHERE id=$1`, [chosen.transferId])
+  const firstKey = randomUUID()
+  const appliedReceipt = expect(await sendReceipt(chosen, operator.access, recipientLocation, firstKey), 200)
+  assert.equal(appliedReceipt.processingStatus, 'applied')
+  assert.deepEqual(expect(await sendReceipt(chosen, operator.access, recipientLocation, firstKey), 200), appliedReceipt)
+  expect(await sendReceipt(chosen, operator.access, alternativeLocation, firstKey), 409, 'idempotency_mismatch')
+  expect(await sendReceipt(chosen, supervisor.access), 409, 'transfer_already_received')
+  assert.equal(await receivedStock(), '12.5')
+  const confirmed = (await readQueue(supervisor.access)).transfers
+  assert.ok(confirmed.find((row: { transferId: string }) => row.transferId === unreceived.transferId).receivedAt === null)
+  assert.ok(confirmed.find((row: { transferId: string }) => row.transferId === chosen.transferId).receivedAt)
+  assert.equal(confirmed.find((row: { transferId: string }) => row.transferId === chosen.transferId).receivedBy, operator.author)
+  const { rows: [credit] } = await owner.query(`
+    SELECT m.quantity::text,m.kind,m.arrived_at,e.author_id,p.handling_unit_id,h.reason
+    FROM warehouse_transfer_receipts r
+    JOIN stock_movements m ON (m.org_id,m.action_id,m.position_id)=(r.org_id,r.action_id,r.position_id)
+    JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
+    JOIN server_events e ON (e.org_id,e.event_id)=(r.org_id,r.action_id)
+    JOIN active_quality_holds h ON (h.org_id,h.position_id)=(p.org_id,p.id) AND h.reason='isolated'
+    WHERE r.transfer_id=$1`, [chosen.transferId])
+  assert.equal(credit.quantity, '12.5')
+  assert.equal(credit.kind, 'warehouse_transfer_receipt')
+  assert.equal(credit.author_id, operator.author)
+  assert.equal(credit.handling_unit_id, ids[0])
+  assert.equal(credit.reason, 'isolated')
+  assert.equal(credit.arrived_at.toISOString(), confirmed.find((row: { transferId: string }) => row.transferId === chosen.transferId).receivedAt)
+  assert.equal((await owner.query("SELECT count(*)::int AS count FROM stock_movements WHERE kind='warehouse_transfer_receipt'")).rows[0].count, 1)
+  assert.deepEqual((await state()).requests, afterDispatch.requests)
+  assert.deepEqual((await state()).reservations, afterDispatch.reservations)
+
+  // Deliver the original confirmation first, then import its matching already-known dispatch identity.
+  // The production dispatch endpoint generates IDs at confirmation; pin the later ID here to test network order.
+  const early = { ...unreceived, transferId: randomUUID(), dispatchEventId: randomUUID() }
+  const earlyKey = randomUUID()
+  const earlyReceipt = expect(await sendReceipt(early, supervisor.access, recipientLocation, earlyKey), 202)
+  assert.equal(earlyReceipt.processingStatus, 'waiting_dependency')
+  assert.equal(await receivedStock(), '12.5')
+  const [newUnit, newPosition] = Array.from({ length: 2 }, randomUUID)
+  await owner.query("INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,'PICK-DELAYED','package')",
+    [organizationId, newUnit, lot])
+  await owner.query(`
+    INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
+    VALUES ($1,$2,$3,$4,$5,0)`, [organizationId, newPosition, lot, newUnit, shelf])
+  const delayedOriginal = JSON.stringify({ type: 'warehouse_dispatch', eventId: early.dispatchEventId })
+  await owner.query(`
+    INSERT INTO server_events (org_id,event_id,author_id,kind,original,original_hash,scope_revision)
+    VALUES ($1,$2,$3,'warehouse_dispatch',$4,$5,0)`,
+  [organizationId, early.dispatchEventId, author.author_id, delayedOriginal, hashSecret(delayedOriginal)])
+  await owner.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [early.dispatchEventId])
+  await owner.query('INSERT INTO physical_actions (org_id,action_id,event_id,input_hash) VALUES ($1,$2,$3,$4)',
+    [organizationId, early.transferId, early.dispatchEventId, hashSecret(delayedOriginal)])
+  await owner.query(`INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity,dispatched_at)
+    VALUES ($1,$2,$3,$4,'warehouse_dispatch',-4,statement_timestamp())`,
+  [organizationId, randomUUID(), newPosition, early.transferId])
+  await owner.query(`INSERT INTO transfers (org_id,id,operation_id,source_position_id,destination_workshop_id,sent_quantity,dispatched_at)
+    VALUES ($1,$2,$3,$4,$5,4,statement_timestamp())`, [organizationId, early.transferId, secondOperation, newPosition, secondSite])
+  const resumed = expect(await sendReceipt(early, supervisor.access, recipientLocation, earlyKey), 200)
+  assert.equal(resumed.processingStatus, 'applied')
+  assert.equal(resumed.eventId, earlyReceipt.eventId)
+  assert.equal(await receivedStock(), '16.5')
+  assert.equal((await owner.query(`SELECT count(*)::int AS count FROM stock_movements
+    WHERE kind='warehouse_transfer_receipt' AND action_id=$1`, [earlyKey])).rows[0].count, 1)
+  assert.equal((await readQueue(operator.access)).transfers.find((row: { transferId: string }) =>
+    row.transferId === unreceived.transferId).receivedAt, null)
 }
 
 async function seedPackageOptions(owner: Pool, { org, action, lot, expiredLot, shelf, room }: {

@@ -125,7 +125,7 @@ export async function migrate(pool: Pool, environment: Environment, runtimeRole:
       GRANT SELECT, INSERT ON items TO ${roleName};
       GRANT SELECT, INSERT ON locations, lots, handling_units, stock_positions, physical_actions, stock_movements TO ${roleName};
       GRANT UPDATE (physical_quantity) ON stock_positions TO ${roleName};
-      GRANT SELECT, INSERT ON transfers TO ${roleName};
+      GRANT SELECT, INSERT ON transfers, warehouse_transfer_receipts TO ${roleName};
       REVOKE ALL PRIVILEGES ON workshop_rooms FROM ${roleName};
       REVOKE UPDATE (input_check_required) ON lots FROM ${roleName};
       GRANT SELECT, INSERT ON incoming_quality_versions, incoming_quality_cases, incoming_quality_reviews,

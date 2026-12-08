@@ -71,7 +71,7 @@ private val roleLabels = mapOf(
 )
 private val uuidPattern = Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 
-enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards, IncomingQuality, Orders, WorkshopQueue }
+enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards, IncomingQuality, Orders, WorkshopQueue, TransferReceipts }
 data class UiState(
     val page: Page = Page.Loading, val settings: ServerSettings? = null, val profile: Profile? = null,
     val status: String? = null, val busy: Boolean = false, val error: String? = null,
@@ -254,6 +254,33 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         if (!ui.value.busy && canReadWorkshopQueue(ui.value.profile?.role)) ui.update { it.copy(page = Page.WorkshopQueue) }
     }
 
+    fun openTransferReceipts() {
+        if (!ui.value.busy && canReadWorkshopQueue(ui.value.profile?.role)) ui.update { it.copy(page = Page.TransferReceipts) }
+    }
+
+    internal suspend fun readTransferReceipts(): TransferReceiptQueue = withReceiptSession { settings, secret ->
+        loadTransferReceipts(wifi, settings, secret)
+    }
+
+    internal suspend fun confirmTransferReceipt(command: TransferReceiptCommand): String = withReceiptSession { settings, secret ->
+        sendTransferReceipt(wifi, settings, secret, command)
+    }
+
+    private suspend fun <T> withReceiptSession(action: suspend (ServerSettings, String) -> T): T {
+        val secret = checkNotNull(token)
+        val identity = session.identity
+        val role = ui.value.profile?.role
+        val network = wifi.networkChanges.value
+        check(canReadWorkshopQueue(role) && ui.value.page == Page.TransferReceipts)
+        try {
+            return action(checkNotNull(ui.value.settings), secret)
+        } finally {
+            if (session.identity !== identity || ui.value.profile?.role != role ||
+                ui.value.page != Page.TransferReceipts || wifi.networkChanges.value != network
+            ) throw CancellationException()
+        }
+    }
+
     fun openOrders() {
         if (!ui.value.busy && ui.value.profile?.role in techCardRoles) ui.update { it.copy(page = Page.Orders) }
     }
@@ -367,7 +394,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun startSync() {
-        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.IncomingQuality, Page.Orders, Page.WorkshopQueue)) return
+        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.IncomingQuality, Page.Orders, Page.WorkshopQueue, Page.TransferReceipts)) return
         val secret = token ?: return
         val settings = ui.value.settings ?: return
         val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
@@ -592,6 +619,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     Button(enabled = !ui.busy, onClick = model::openProfile) { Text("Профиль") }
                     if (canReadWorkshopQueue(ui.profile?.role)) {
                         Button(enabled = !ui.busy, onClick = model::openWorkshopQueue) { Text("Очередь участка") }
+                        Button(enabled = !ui.busy, onClick = model::openTransferReceipts) { Text("Приёмка упаковок") }
                     }
                     if (ui.profile?.role in techCardRoles) Button(enabled = !ui.busy, onClick = model::openOrders) { Text("ПЗ") }
                     if (ui.draftAccess) Button(enabled = !ui.busy, onClick = model::openDrafts) { Text("Личные черновики ПЗ") }
@@ -638,6 +666,12 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                             model::requestWorkshopMaterials, model::readWorkshopQueue)
                     }
                     else Text("Подтвердите полномочия по Wi-Fi")
+                    OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
+                }
+                Page.TransferReceipts -> {
+                    if (canReadWorkshopQueue(ui.profile?.role)) key(model.queueSessionIdentity, ui.profile?.role) {
+                        TransferReceiptScreen(model.queueNetworkChanges, model::readTransferReceipts, model::confirmTransferReceipt)
+                    }
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
                 Page.Orders -> {

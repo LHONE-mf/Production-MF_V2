@@ -3,6 +3,8 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, lockOrganization, transaction, uuidPattern } from '../db.js'
 import type { Environment } from '../db.js'
+import { applyTransferReceipt, canReceiveAt, mayReceiveTransfer } from '../warehouse-transfer-receipts.js'
+import type { TransferReceiptEvent } from '../warehouse-transfer-receipts.js'
 import { registerPrivateBackups } from './private-backups.js'
 import type { PrivateBackupOptions } from './private-backups.js'
 import { normalizeItem } from '../catalog.js'
@@ -20,6 +22,9 @@ const object = <T extends object>(properties: T, required = Object.keys(properti
 const cursorSchema = string(1024, 1)
 const draftBodyLimit = 48 * 1024
 const writeLimit = { rateLimit: { max: 180, timeWindow: '1 minute' } }
+
+type StoredEvent = Event | TransferReceiptEvent
+const eventAuditPrefix = (event: StoredEvent) => event.type === 'draft_saved' ? 'draft_event_' : event.type + '_'
 
 type Draft = { draftId: string; revision: number; ownerId: string; updatedAt: string; spec: Spec }
 type Permit = {
@@ -113,7 +118,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     return { ...rest, ...(reasonCode ? { reasonCode } : {}), ...(conflictId ? { conflictId } : {}) }
   }
 
-  async function receipt(tx: PoolClient, org: string, author: string, eventId: string, deliveryDevice?: string, kinds?: Event['type'][]) {
+  async function receipt(tx: PoolClient, org: string, author: string, eventId: string, deliveryDevice?: string, kinds?: StoredEvent['type'][]) {
     const row = (await tx.query<Receipt>(`
       SELECT ${receiptColumns} FROM server_events e JOIN event_processing p USING (event_id)
       WHERE e.org_id=$1 AND e.author_id=$2 AND e.event_id=$3 AND ($4::uuid IS NULL OR e.device_id=$4)
@@ -122,7 +127,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     return row ? cleanReceipt(row) : notFound()
   }
 
-  async function receive(tx: PoolClient, org: string, event: Event, scopeRevision: string, original = JSON.stringify(event)) {
+  async function receive(tx: PoolClient, org: string, event: StoredEvent, scopeRevision: string, original = JSON.stringify(event)) {
     const id = event.eventId.toLowerCase()
     const author = event.authorId
     const fingerprint = hashSecret(canonicalJson(event))
@@ -133,7 +138,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       event.dependencies[0] ?? null, original, fingerprint, scopeRevision, event.type])
     if (inserted.rowCount) {
       await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'received')", [id])
-      await audit(tx, org, event.type === 'draft_saved' ? 'draft_event_received' : 'inventory_inbound_received',
+      await audit(tx, org, eventAuditPrefix(event) + 'received',
         { actor: author, device: event.deviceId, detail: { eventId: id } })
       return { status: 202, body: await receipt(tx, org, author, id) }
     }
@@ -151,7 +156,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       const conflictId = rows[0]?.id ?? (await tx.query<{ id: string }>(
         'SELECT id FROM event_variants WHERE event_id=$1 AND original_hash=$2', [id, fingerprint],
       )).rows[0].id
-      if (rows[0]) await audit(tx, org, event.type === 'draft_saved' ? 'draft_event_variant' : 'inventory_inbound_variant',
+      if (rows[0]) await audit(tx, org, eventAuditPrefix(event) + 'variant',
         { actor: author, device: event.deviceId, detail: { eventId: id, conflictId } })
       return { status: 409, body: { code: 'idempotency_mismatch', message: 'Сохранён вариант исходного события', conflictId } }
     }
@@ -165,7 +170,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       if (!['received', 'waiting_dependency'].includes(previous.processingStatus)) return previous
       const row = (await tx.query<EventRow>(`
         SELECT * FROM server_events WHERE event_id=$1 AND org_id=$2 AND author_id=$3`, [id, org, author])).rows[0]
-      const event = JSON.parse(row.original) as Event
+      const event = JSON.parse(row.original) as StoredEvent
       const current = (await tx.query<{
         role: string; blocked_at: Date | null; must_change_password: boolean; access_revision: string;
         approval_epoch: string | null; status: string | null;
@@ -178,14 +183,21 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
         const conflictId = status === 'conflict' ? id : null
         await tx.query(`UPDATE event_processing SET status=$2, revision=revision+1, reason_code=$3, conflict_id=$4
           WHERE event_id=$1`, [id, status, reason ?? null, conflictId])
-        const auditKind = event.type === 'draft_saved' ? 'draft_event_' : 'inventory_inbound_'
+        const auditKind = eventAuditPrefix(event)
         await audit(tx, org, auditKind + status, { actor: author, device: event.deviceId, reason, detail: { eventId: id } })
         return receipt(tx, org, author, id)
       }
 
       if (current.blocked_at) return finish('conflict', 'account_blocked')
-      if (!mayWriteEvent(current.role, event) || current.must_change_password || current.access_revision !== row.scope_revision) {
+      const allowed = event.type === 'warehouse_transfer_receipt' ? mayReceiveTransfer(current.role) && current.status === 'approved' && current.approval_epoch === event.approvalEpoch : mayWriteEvent(current.role, event)
+      if (!allowed || current.must_change_password || current.access_revision !== row.scope_revision) {
         return finish('conflict', 'permission_denied')
+      }
+
+      if (event.type === 'warehouse_transfer_receipt') {
+        const conflict = await applyTransferReceipt(tx, org, event, row.original)
+        if (conflict === 'dependency_missing') return finish('waiting_dependency', conflict)
+        return conflict ? finish('conflict', conflict) : finish('applied')
       }
 
       let estimatedTime: number | undefined
@@ -276,7 +288,8 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       SELECT e.org_id,e.author_id,e.event_id FROM event_processing p JOIN server_events e USING (event_id)
       WHERE p.status IN ('received', 'waiting_dependency') AND (p.status='received' OR EXISTS (
         SELECT 1 FROM server_events d JOIN event_processing q USING (event_id)
-        WHERE d.event_id=e.dependency_id AND (d.org_id,d.author_id,d.draft_id)=(e.org_id,e.author_id,e.draft_id)
+        WHERE d.event_id=e.dependency_id AND d.org_id=e.org_id
+          AND (e.kind='warehouse_transfer_receipt' OR (d.author_id,d.draft_id)=(e.author_id,e.draft_id))
           AND q.status IN ('applied','rejected','conflict')
       ))
       ORDER BY e.received_at,e.event_id LIMIT 25`)
@@ -284,7 +297,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       try {
         await process(event.org_id, event.author_id, event.event_id)
       } catch {
-        api.log.warn('Draft event processing will retry')
+        api.log.warn('Event processing will retry')
       }
     }
   }
@@ -292,7 +305,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
   api.addHook('onListen', async () => {
     function tick() {
       if (sweep) return
-      sweep = processPending().catch(() => api.log.warn('Draft event queue unavailable')).finally(() => { sweep = undefined })
+      sweep = processPending().catch(() => api.log.warn('Event queue unavailable')).finally(() => { sweep = undefined })
     }
     tick()
     timer = setInterval(tick, 5_000).unref()
@@ -397,6 +410,52 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     return reply.code(result.processingStatus === 'applied' ? 200 : 409).send(result)
   })
 
+  api.post<{ Params: { transferId: string }; Body: { operationId: string; locationId: string; dispatchEventId: string } }>(
+    '/inventory/warehouse-transfers/:transferId/receipts', {
+      config: writeLimit, schema: {
+        params: object({ transferId: uuid }), body: object({ operationId: uuid, locationId: uuid, dispatchEventId: uuid }),
+      },
+    }, async (request, reply) => {
+      const key = request.headers['idempotency-key']
+      if (typeof key !== 'string' || !new RegExp(uuidPattern).test(key)) {
+        return fail(400, 'invalid_request', 'Требуется Idempotency-Key (UUID)')
+      }
+      const eventId = key.toLowerCase()
+      const dependency = request.body.dispatchEventId.toLowerCase()
+      if (eventId === dependency) return fail(400, 'invalid_request', 'Идентификаторы отправки и приёмки должны различаться')
+      const payload = {
+        transferId: request.params.transferId.toLowerCase(),
+        operationId: request.body.operationId.toLowerCase(),
+        locationId: request.body.locationId.toLowerCase(),
+      }
+      const { access, accepted } = await withAccess(request, 'write', 'active', async (tx, access) => {
+        if (!access.device_id || !access.approval_epoch || !mayReceiveTransfer(access.role)) return denied()
+        if (!await canReceiveAt(tx, access.org_id, access.employee_id, payload)) return notFound()
+        const { rows: [old] } = await tx.query<{ kind: string; original: string }>(`
+          SELECT kind,original FROM server_events WHERE (org_id,author_id,event_id,device_id)=($1,$2,$3,$4)`,
+        [access.org_id, access.employee_id, eventId, access.device_id])
+        if (old && old.kind !== 'warehouse_transfer_receipt') {
+          return fail(409, 'idempotency_mismatch', 'Ключ уже использован другим действием')
+        }
+        const event: TransferReceiptEvent = {
+          eventId, type: 'warehouse_transfer_receipt', authorId: access.employee_id,
+          deviceId: access.device_id, approvalEpoch: old
+            ? (JSON.parse(old.original) as TransferReceiptEvent).approvalEpoch : access.approval_epoch,
+          occurredAt: old ? (JSON.parse(old.original) as TransferReceiptEvent).occurredAt : new Date().toISOString(),
+          dependencies: [dependency], payload,
+        }
+        return { access, accepted: await receive(tx, access.org_id, event, access.access_revision) }
+      })
+      if (accepted.status === 409) return reply.code(409).send(accepted.body)
+      const result = await process(access.org_id, access.employee_id, eventId)
+      if (result.processingStatus === 'applied') return reply.code(200).send(result)
+      if (result.processingStatus === 'waiting_dependency') return reply.code(202).send(result)
+      const message = result.reasonCode === 'transfer_already_received'
+        ? 'Упаковка уже принята. Обновите список.' : 'Не удалось подтвердить приёмку. Обновите список.'
+      return reply.code(409).send({ ...result, code: result.reasonCode, message })
+    },
+  )
+
   api.get<{ Params: { eventId: string } }>('/sync/events/:eventId', { schema: { params: object({ eventId: uuid }) } }, async request => {
     const delivery = deliveryToken(request)
     if (delivery) {
@@ -413,9 +472,10 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       }, 'read-only')
     }
     return withAccess(request, 'read', 'active', (tx, access) => {
-      if (access.role !== 'chief' && access.role !== 'warehouse') return denied()
-      return receipt(tx, access.org_id, access.employee_id, request.params.eventId, undefined,
-        [access.role === 'chief' ? 'draft_saved' : 'inventory_inbound'])
+      const kind = access.role === 'chief' ? 'draft_saved' : access.role === 'warehouse' ? 'inventory_inbound'
+        : access.device_id && mayReceiveTransfer(access.role) ? 'warehouse_transfer_receipt' : undefined
+      if (!kind) return denied()
+      return receipt(tx, access.org_id, access.employee_id, request.params.eventId, undefined, [kind])
     })
   })
 

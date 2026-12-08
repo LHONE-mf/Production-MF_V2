@@ -2013,6 +2013,76 @@ paths:
         '404': { $ref: '#/components/responses/E404' }
         '409': { $ref: '#/components/responses/E409' }
         '503': { $ref: '#/components/responses/E503' }
+  /inventory/warehouse-transfers:
+    get:
+      operationId: listWarehouseTransfersForReceipt
+      tags: [inventory]
+      description: Подтверждённые отправки и фактические приёмки по участкам действующей Android-сессии оператора или мастера. До приёмки поле receivedAt равно null.
+      security:
+      - bearerSession: []
+      responses:
+        '200':
+          description: Отправки и места хранения принимающих участков.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [transfers, locations]
+                properties:
+                  transfers:
+                    type: array
+                    items: { $ref: '#/components/schemas/WarehouseTransferForReceipt' }
+                  locations:
+                    type: array
+                    items: { $ref: '#/components/schemas/StorageLocation' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '503': { $ref: '#/components/responses/E503' }
+  /inventory/warehouse-transfers/{transferId}/receipts:
+    post:
+      operationId: confirmWarehouseTransferReceipt
+      tags: [inventory]
+      description: >
+        Оператор или мастер принимающего участка подтверждает фактическое получение одной целой упаковки
+        в существующее место этого участка. Сервер записывает автора и время подтверждения, переносит исходную
+        упаковку и партию в остаток в количестве отправки и сохраняет ограничения качества.
+        Каждая упаковка приходуется один раз. Остальные упаковки продолжают ожидать приёмки.
+        Подтверждение, пришедшее до зависимой отправки, не увеличивает остаток до её применения.
+      security:
+      - bearerSession: []
+      parameters:
+      - {name: transferId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operationId, dispatchEventId, locationId]
+              properties:
+                operationId: {type: string, format: uuid}
+                dispatchEventId: {type: string, format: uuid}
+                locationId: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Приёмка применена. Повтор неизменного подтверждения возвращает исходную квитанцию.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReceiptStatus' }
+        '202':
+          description: Подтверждение записано. Приёмка ожидает связанную отправку.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReceiptStatus' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
   /inventory/snapshot:
     get:
       operationId: readIndependentInventorySnapshot
@@ -2927,7 +2997,7 @@ paths:
       tags:
       - sync
       description: Автор или уполномоченный по объекту. Ограниченный канал устройства — только квитанция передачи доказанного
-        оригинала.
+        оригинала. Квитанция приёмки складской упаковки доступна её автору с действующей Android-сессией.
       responses:
         '200':
           description: Успешный ответ
@@ -4619,6 +4689,8 @@ components:
       - insufficient_quantity
       - quality_restricted
       - dependency_missing
+      - transfer_mismatch
+      - transfer_already_received
       - file_required
       - checksum_mismatch
       - idempotency_mismatch
@@ -5777,6 +5849,25 @@ components:
       - remaining
       - status
       description: Резерв уменьшает доступность, не создаёт физического расхода и не истекает по времени.
+    WarehouseTransferForReceipt:
+      type: object
+      required: [transferId, dispatchEventId, operationId, workshopId, workshopCode, orderNumber, itemName, unit, packageCode, lotNumber, quantity, dispatchedAt, receivedAt, receivedBy, receivedLocation]
+      properties:
+        transferId: {type: string, format: uuid}
+        dispatchEventId: {type: string, format: uuid}
+        operationId: {type: string, format: uuid}
+        workshopId: {type: string, format: uuid}
+        workshopCode: {type: string}
+        orderNumber: {type: string}
+        itemName: {type: string}
+        unit: {type: string}
+        packageCode: {type: string}
+        lotNumber: {type: string}
+        quantity: {type: string}
+        dispatchedAt: {type: string, format: date-time}
+        receivedAt: {type: [string, 'null'], format: date-time}
+        receivedBy: {type: [string, 'null'], format: uuid}
+        receivedLocation: {type: [string, 'null']}
     WarehouseDispatchReceipt:
       type: object
       required: [operationId, destinationWorkshopId, destinationWorkshopCode, dispatchedAt, transfers]

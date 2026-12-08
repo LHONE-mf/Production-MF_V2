@@ -72,6 +72,32 @@ try {
       await tx.query('INSERT INTO operation_issues (org_id,order_id,order_version_id,operation_id,author_id) VALUES ($1,$2,$3,$4,$5)',
         [org, order, version, operation, chief])
     }
+
+    const warehouse = randomUUID()
+    const shelf = randomUUID()
+    const target = cases[1]
+    await tx.query("INSERT INTO workshops (org_id,id,code) VALUES ($1,$2,'Склад')", [org, warehouse])
+    await tx.query("INSERT INTO locations (org_id,id,workshop_id,code) VALUES ($1,$2,$3,'Полка отправки')", [org, shelf, warehouse])
+    await tx.query(`INSERT INTO material_requests (org_id,order_id,order_version_id,operation_id,author_id,at,materials)
+      VALUES ($1,$2,$3,$4,$5,statement_timestamp(),$6)`,
+    [org, target.order, target.version, target.operation, supervisor, JSON.stringify([{ itemId: item, quantity: '5', unit: 'kg' }])])
+    for (const [code, quantity] of [['Учебная упаковка A', '2'], ['Учебная упаковка B', '3']]) {
+      const [packageId, sourcePosition, transferId, dispatchEvent] = Array.from({ length: 4 }, randomUUID)
+      const original = JSON.stringify({ type: 'warehouse_dispatch', eventId: dispatchEvent, physicalActionId: transferId })
+      await tx.query("INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,$4,'package')", [org, packageId, lot, code])
+      await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
+        VALUES ($1,$2,$3,$4,$5,0)`, [org, sourcePosition, lot, packageId, shelf])
+      await tx.query(`INSERT INTO server_events (org_id,event_id,author_id,kind,original,original_hash,scope_revision)
+        VALUES ($1,$2,$3,'warehouse_dispatch',$4,$5,0)`, [org, dispatchEvent, chief, original, hashSecret(original)])
+      await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [dispatchEvent])
+      await tx.query('INSERT INTO physical_actions (org_id,action_id,event_id,input_hash) VALUES ($1,$2,$3,$4)',
+        [org, transferId, dispatchEvent, hashSecret(original)])
+      await tx.query(`INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity,dispatched_at)
+        VALUES ($1,$2,$3,$4,'warehouse_dispatch',-$5::numeric,statement_timestamp())`,
+      [org, randomUUID(), sourcePosition, transferId, quantity])
+      await tx.query(`INSERT INTO transfers (org_id,id,operation_id,source_position_id,destination_workshop_id,sent_quantity,dispatched_at)
+        VALUES ($1,$2,$3,$4,$5,$6,statement_timestamp())`, [org, transferId, target.operation, sourcePosition, source, quantity])
+    }
   })
   process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, operation, password, stage, supervisor, item }))
 } finally {

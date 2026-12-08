@@ -344,6 +344,27 @@ class OperatorQueueTest {
                     }
                 }
                 mark("material request and queue assertions passed")
+                press("На главный экран")
+                press("Приёмка упаковок")
+                await("Ожидает приёмки")
+                press("Принять · Учебная упаковка A")
+                await("Место фактической приёмки")
+                press("Android mix")
+                press("Подтвердить приёмку упаковки")
+                await("Принята · Android mix")
+                await("Принять · Учебная упаковка B")
+                assertMissing("Принять · Учебная упаковка A")
+                mark("operator received one whole package")
+
+                press("На главный экран")
+                press("Выйти")
+                login("queue-master")
+                press("На главный экран")
+                press("Приёмка упаковок")
+                await("Принята · Android mix")
+                await("Принять · Учебная упаковка B")
+                assertMissing("Принять · Учебная упаковка A")
+                mark("master sees the accepted and waiting packages")
             } finally {
                 wifi(true)
             }
