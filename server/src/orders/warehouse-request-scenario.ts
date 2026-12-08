@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { LightMyRequestResponse } from 'fastify'
 import type { Pool } from 'pg'
-import { hashPassword } from './db.js'
+import { hashPassword } from '../db.js'
 
 type Headers = Record<string, string>
 
