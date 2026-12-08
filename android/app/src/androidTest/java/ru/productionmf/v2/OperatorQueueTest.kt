@@ -164,9 +164,9 @@ class OperatorQueueTest {
                     press("Подтвердить перестановку")
                     awaitGone("Подтвердить перестановку")
                 }
-                fun receipts(reason: String): JSONArray = runBlocking {
+                fun receivedMaterialPosts(): Int = runBlocking {
                     WifiApi(application).use { api ->
-                        api.request(origin, "/__queue_probe").getJSONArray(reason)
+                        api.request(origin, "/__queue_probe").getInt("materialPostsReceived")
                     }
                 }
                 fun awaitReceipt(reason: String, count: Int, status: Int = 200): JSONArray = runBlocking {
@@ -187,7 +187,7 @@ class OperatorQueueTest {
                 val materialAction = "Запрос материалов · $stage"
                 press(materialAction)
                 await("Отправить запрос")
-                assertEquals(0, receipts("Запрос материалов").length())
+                assertEquals("Material POSTs before explicit submission", 0, receivedMaterialPosts())
                 press("Отправить запрос")
                 mark("await committed POST")
                 val committed = awaitReceipt("Запрос материалов", 1, 201).getJSONObject(0)
@@ -206,6 +206,7 @@ class OperatorQueueTest {
                 press(materialAction)
                 await("Повторить отправку")
                 awaitReceipt("Запрос материалов", 1, 201)
+                assertEquals("Material POSTs before explicit retry", 1, receivedMaterialPosts())
                 press("Повторить отправку")
                 val quantity = "${fixture.getString("item")} · 8 kg"
                 await(quantity)

@@ -4,18 +4,20 @@ import { checkServerIdentity } from 'node:tls'
 
 const [caFile, port] = process.argv.slice(2)
 const ca = readFileSync(caFile)
+let materialPostsReceived = 0
 const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [] }
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
   if (incoming.url === '/api/v1/__queue_probe') {
     outgoing.setHeader('Content-Type', 'application/json')
-    outgoing.end(JSON.stringify(attempts))
+    outgoing.end(JSON.stringify({ ...attempts, materialPostsReceived }))
     return
   }
   const queueMove = incoming.method === 'PATCH' && /^\/api\/v1\/operations\/[a-f0-9-]+\/queue$/.test(incoming.url)
   const materialRequest = incoming.method === 'POST' &&
     /^\/api\/v1\/production-orders\/[a-f0-9-]+\/material-request$/.test(incoming.url)
+  if (materialRequest) materialPostsReceived += 1
   const chunks = []
   if (queueMove || materialRequest) for await (const chunk of incoming) chunks.push(chunk)
   const body = queueMove || materialRequest ? Buffer.concat(chunks) : null
