@@ -192,6 +192,27 @@ export async function verifyWarehouseMaterialRequests({
   assert.deepEqual(afterDispatch.reservations, stocked.reservations)
   const warehouseSnapshot = expect(await request('GET', '/inventory/snapshot', warehouse), 200)
   assert.ok(warehouseSnapshot.movements.every((row: { kind: string }) => row.kind === 'inventory_inbound'))
+
+  const colleaguePassword = 'Synthetic-Colleague-Warehouse'
+  await owner.query(`
+    INSERT INTO employees (org_id,id,login,name,role,password_hash,must_change_password)
+    VALUES ($1,$2,'warehouse-colleague','Другой кладовщик','warehouse',$3,false)`,
+  [organizationId, randomUUID(), await hashPassword(colleaguePassword)])
+  const colleague = await login(organizationId, 'warehouse-colleague', colleaguePassword)
+  const renewed = await login(organizationId, 'test-warehouse', 'Synthetic-Role-warehouse-Changed')
+  const beforeReceipts = await state()
+  const recovered = await request('GET', path, renewed)
+  assert.equal(recovered.headers['cache-control'], 'no-store')
+  assert.deepEqual(expect(recovered, 200), { receipts: [receipt] })
+  assert.deepEqual(expect(await request('GET', path, colleague), 200), { receipts: [] })
+  expect(await request('GET', path, foreignWarehouse), 404, 'not_found')
+  expect(await request('GET', path, qa), 403, 'permission_denied')
+  expect(await request('GET', path), 401, 'authentication_required')
+  assert.deepEqual(await state(), beforeReceipts)
+  expect(await request('POST', '/auth/logout', renewed), 204)
+  const revoked = await state()
+  expect(await request('GET', path, renewed), 401, 'authentication_required')
+  assert.deepEqual(await state(), revoked)
 }
 
 async function seedPackageOptions(owner: Pool, { org, action, lot, expiredLot, shelf, room }: {

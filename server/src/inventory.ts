@@ -7,6 +7,7 @@ import { recordIncomingCase } from './incoming-quality.js'
 import { publishedCard } from './documents/tech-cards.js'
 
 const uuid = { type: 'string', pattern: uuidPattern }
+const warehouseDispatchCommand = 'warehouse_dispatch'
 const text = (maxLength: number) => ({
   type: 'string', minLength: 1, maxLength, pattern: '^(?=[\\s\\S]*\\S)[^\\u0000\\uD800-\\uDFFF]+$',
 })
@@ -328,6 +329,22 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
     const { packages } = await packageOptions(tx, access.org_id, request.params.operationId)
     return { packages: packages.map(({ positionId: _position, lotId: _lot, ...option }) => option) }
   }))
+  api.get<{ Params: { operationId: string } }>('/inventory/material-requests/:operationId/dispatches', {
+    schema: { params: object({ operationId: uuid }) },
+  }, request => withAccess(request, 'read', 'inventory', async (tx, actor) => {
+    requireWarehouseWeb(actor)
+    const { rows: [result] } = await tx.query<{ receipts: unknown[] }>(`
+      SELECT COALESCE((
+        SELECT jsonb_agg(c.response ORDER BY c.response->>'dispatchedAt',c.request_id)
+        FROM command_idempotency c
+        WHERE (c.org_id,c.actor_scope,c.operation)=(r.org_id,$3,$4)
+          AND c.response->>'operationId'=r.operation_id::text AND c.status_code=201
+      ),'[]'::jsonb) AS receipts
+      FROM material_requests r WHERE (r.org_id,r.operation_id)=($1,$2)`,
+    [actor.org_id, request.params.operationId, actor.employee_id, warehouseDispatchCommand])
+    if (!result) return fail(404, 'not_found', 'Запрос материалов не найден')
+    return result
+  }))
   api.post<{ Params: { operationId: string }; Body: { handlingUnitIds: string[] } }>(
     '/inventory/material-requests/:operationId/dispatches', { schema: {
       params: object({ operationId: uuid }),
@@ -338,7 +355,7 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
         const operationId = request.params.operationId.toLowerCase()
         const selected = request.body.handlingUnitIds.map(id => id.toLowerCase()).sort()
         if (new Set(selected).size !== selected.length) return fail(400, 'invalid_request', 'Упаковки должны быть уникальны')
-        return command(tx, request, actor.org_id, actor.employee_id, 'warehouse_dispatch', [operationId, selected], async () => {
+        return command(tx, request, actor.org_id, actor.employee_id, warehouseDispatchCommand, [operationId, selected], async () => {
           const target = await warehouseDispatchTarget(tx, actor.org_id, operationId, fail)
           const { warehouseId, asOf, packages } = await packageOptions(tx, actor.org_id, operationId, selected)
           if (target.workshopId === warehouseId) return fail(409, 'invalid_request', 'Участок замеса совпадает со складом')

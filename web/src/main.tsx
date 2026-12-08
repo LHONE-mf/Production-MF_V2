@@ -522,19 +522,51 @@ function WarehouseRequestDetails({ row, items, csrf }: { row: WarehouseMaterialR
   const active = useRef<AbortController | null>(null)
   const details = useRef<HTMLDetailsElement>(null)
   const sending = useRef<AbortController | null>(null)
+  const readingReceipts = useRef<AbortController | null>(null)
   const retry = useRef<{ key: string; selection: string } | undefined>(undefined)
   const [packages, setPackages] = useState<WarehousePackageOption[]>()
   const [selected, setSelected] = useState<string[]>([])
   const [verified, setVerified] = useState(false)
   const [dispatching, setDispatching] = useState(false)
   const [receipts, setReceipts] = useState<WarehouseDispatchReceipt[]>([])
+  const [receiptError, setReceiptError] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
   useEffect(() => () => {
     active.current?.abort()
     sending.current?.abort()
+    readingReceipts.current?.abort()
   }, [])
+
+  function mergeReceipts(incoming: WarehouseDispatchReceipt[]) {
+    setReceipts(previous => {
+      const byId = new Map(previous.map(receipt => [receipt.transfers[0].transferId, receipt]))
+      for (const receipt of incoming) byId.set(receipt.transfers[0].transferId, receipt)
+      return [...byId.values()]
+    })
+  }
+
+  async function readReceipts() {
+    if (!details.current?.open) return
+    readingReceipts.current?.abort()
+    const load = new AbortController()
+    readingReceipts.current = load
+    setReceiptError('')
+    try {
+      const response = await request<{ receipts: WarehouseDispatchReceipt[] }>(
+        '/inventory/material-requests/' + row.operationId + '/dispatches', { signal: load.signal },
+      )
+      if (readingReceipts.current === load && details.current?.open && !load.signal.aborted) mergeReceipts(response.receipts)
+    } catch {
+      if (readingReceipts.current === load && details.current?.open && !load.signal.aborted) {
+        setReceipts([])
+        setReceiptError('Не удалось прочитать квитанции отправки.')
+      }
+    } finally {
+      if (readingReceipts.current === load) readingReceipts.current = null
+    }
+  }
 
   function resetSuggestion() {
     active.current?.abort()
@@ -544,6 +576,10 @@ function WarehouseRequestDetails({ row, items, csrf }: { row: WarehouseMaterialR
     setVerified(false)
     setBusy(false)
     setError('')
+    readingReceipts.current?.abort()
+    readingReceipts.current = null
+    setReceipts([])
+    setReceiptError('')
   }
 
   function selectPackage(id: string, checked: boolean) {
@@ -604,7 +640,7 @@ function WarehouseRequestDetails({ row, items, csrf }: { row: WarehouseMaterialR
         },
       )
       if (load.signal.aborted) return
-      setReceipts(previous => [...previous, receipt])
+      if (details.current?.open) mergeReceipts([receipt])
       setPackages(previous => previous?.filter(option => !handlingUnitIds.includes(option.handlingUnitId)))
       setSelected([])
       setVerified(false)
@@ -612,7 +648,10 @@ function WarehouseRequestDetails({ row, items, csrf }: { row: WarehouseMaterialR
     } catch (problem) {
       if (!load.signal.aborted) {
         setVerified(false)
-        setError(problem instanceof Error ? problem.message : 'Не удалось подтвердить отправку')
+        if (!(problem instanceof RequestError) || problem.status >= 500) {
+          setError('Ответ об отправке не получен. Проверьте квитанции отправки.')
+          void readReceipts()
+        } else setError(problem.message)
       }
     } finally {
       sending.current = null
@@ -620,7 +659,10 @@ function WarehouseRequestDetails({ row, items, csrf }: { row: WarehouseMaterialR
     }
   }
 
-  return <details ref={details} onToggle={event => { if (!event.currentTarget.open) resetSuggestion() }}>
+  return <details ref={details} onToggle={event => {
+    if (event.currentTarget.open) void readReceipts()
+    else resetSuggestion()
+  }}>
     <summary onClick={() => { if (details.current?.open) resetSuggestion() }}>
       <strong>ПЗ №{row.orderNumber} · {row.workshopCode}</strong>
     </summary>
@@ -655,6 +697,7 @@ function WarehouseRequestDetails({ row, items, csrf }: { row: WarehouseMaterialR
     {busy && <p role="status">{selected.length ? 'Проверка доступности…' : 'Подбор упаковок…'}</p>}
     {verified && <p role="status">Проверена доступность выбранных упаковок.</p>}
     {error && <p role="alert">{error}</p>}
+    {receiptError && <p role="alert">{receiptError}</p>}
   </details>
 }
 

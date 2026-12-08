@@ -1937,6 +1937,36 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
         '503': { $ref: '#/components/responses/E503' }
   /inventory/material-requests/{operationId}/dispatches:
+    get:
+      operationId: readWarehouseDispatchReceipts
+      x-delivery: C2.1.8
+      tags: [inventory]
+      description: >-
+        Читает исходные квитанции отправок по сохранённому запросу. Видны только квитанции
+        автора в его действующей веб-сессии кладовщика и в пределах его организации.
+        Выбор упаковок и ключ идемпотентности для чтения не требуются.
+      security:
+      - webSession: []
+      parameters:
+      - {name: operationId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Квитанции отправок текущего автора.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [receipts]
+                properties:
+                  receipts:
+                    type: array
+                    items: { $ref: '#/components/schemas/WarehouseDispatchReceipt' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '503': { $ref: '#/components/responses/E503' }
     post:
       operationId: dispatchWarehousePackages
       x-delivery: C2.1.8
