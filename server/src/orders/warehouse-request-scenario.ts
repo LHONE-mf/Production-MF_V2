@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto'
 import type { LightMyRequestResponse } from 'fastify'
+import { readFile } from 'node:fs/promises'
+import { request as httpsRequest } from 'node:https'
+import { join } from 'node:path'
+import { buildApp } from '../app.js'
 import type { Pool } from 'pg'
 import { hashPassword, hashSecret } from '../db.js'
 
@@ -13,15 +17,73 @@ function expect(response: Response, status: number, code?: string) {
   return response.body ? response.json() : undefined
 }
 
+export async function openWarehouseScenarioApp(appOptions: Omit<Parameters<typeof buildApp>[0], 'environment'>) {
+  const tlsDirectory = process.env.C218_TEST_TLS_DIR
+  const https = tlsDirectory ? {
+    key: await readFile(join(tlsDirectory, 'key.pem')), cert: await readFile(join(tlsDirectory, 'cert.pem')),
+  } : undefined
+  const app = await buildApp({ ...appOptions, environment: 'test', https })
+  const scenarioOrigin = https ? await app.listen({ host: '127.0.0.1', port: 0 }) : undefined
+  const path = (segment: string) => '/api/v1' + segment
+  const warehouseScenarioRequest = (
+    method: 'GET' | 'POST', segment: string, headers?: Record<string, string>, body?: object,
+  ): Promise<Pick<LightMyRequestResponse, 'statusCode' | 'headers' | 'body' | 'json'>> => {
+    if (!scenarioOrigin || !https) return app.inject({ method, url: path(segment), payload: body, headers, remoteAddress: '192.0.2.24' })
+    return new Promise((resolve, reject) => {
+      const data = body === undefined ? undefined : JSON.stringify(body)
+      const outgoing = httpsRequest(scenarioOrigin + path(segment), {
+        method, ca: https.cert, headers: data === undefined ? headers
+          : { ...headers, 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) },
+      }, incoming => {
+        incoming.setEncoding('utf8')
+        let response = ''
+        incoming.on('data', chunk => { response += chunk })
+        incoming.on('error', reject)
+        incoming.on('end', () => resolve({
+          statusCode: incoming.statusCode!, headers: incoming.headers, body: response, json: () => JSON.parse(response),
+        }))
+      }).on('error', reject)
+      outgoing.end(data)
+    })
+  }
+  return { app, warehouseScenarioRequest }
+}
+
 export async function verifyWarehouseMaterialRequests({
-  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, tech, login, loginRecipient, request,
+  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, tech, browserOrigin, request,
 }: {
   owner: Pool; organizationId: string; otherOrg: string; firstOperation: string; secondOperation: string;
   firstSite: string; secondSite: string; materialId: string; chief: Headers; tech: Headers;
-  login: (org: string, name: string, password: string) => Promise<Headers>;
-  loginRecipient: (org: string, employeeRole: string, workshop?: string) => Promise<{ access: Headers; author: string }>;
+  browserOrigin: string;
   request: (method: 'GET' | 'POST', path: string, access?: Headers, body?: object) => Promise<Response>;
 }) {
+  async function login(organizationId: string, login: string, password: string) {
+    const response = await request('POST', '/auth/login', { origin: browserOrigin }, { organizationId, login, password })
+    const session = expect(response, 200)
+    const header = response.headers['set-cookie']
+    if (Array.isArray(header)) assert.equal(header.length, 1)
+    const cookie = Array.isArray(header) ? header[0] : header
+    assert.ok(cookie)
+    return { cookie: cookie.split(';')[0], origin: browserOrigin, 'x-csrf-token': session.csrfToken }
+  }
+  async function loginRecipient(org: string, employeeRole: string, workshop?: string) {
+    const author = randomUUID()
+    const id = randomUUID()
+    const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+    const login = 'receipt-' + author
+    const password = 'Synthetic-Transfer-Receipt'
+    await owner.query(`INSERT INTO employees (org_id,id,login,name,role,password_hash,must_change_password)
+      VALUES ($1,$2,$3,'Учебный получатель',$4,$5,false)`, [org, author, login, employeeRole, await hashPassword(password)])
+    if (workshop) await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, author, workshop])
+    await owner.query("INSERT INTO devices VALUES ($1,$2,$3,'approved',1)", [id, org, pair.publicKey.export({ type: 'spki', format: 'der' })])
+    const nonce = expect(await request('POST', '/devices/' + id + '/challenge', undefined, {}), 200)
+    const result = expect(await request('POST', '/auth/login', undefined, {
+      organizationId: org, login, password, deviceId: id, challengeId: nonce.challengeId,
+      deviceSignature: sign('sha256', Buffer.from(nonce.nonce, 'base64url'), pair.privateKey).toString('base64'),
+    }), 200)
+    return { access: { authorization: 'Bearer ' + result.sessionToken }, author }
+  }
+
   const warehouse = await login(organizationId, 'test-warehouse', 'Synthetic-Role-warehouse-Changed')
   const qa = await login(organizationId, 'test-qa', 'Synthetic-Role-qa-Changed')
   const url = '/inventory/material-requests'
@@ -258,6 +320,7 @@ export async function verifyWarehouseMaterialRequests({
   await owner.query(`
     INSERT INTO quality_holds (org_id,position_id,reason)
     SELECT org_id,source_position_id,'isolated' FROM transfers WHERE id=$1`, [chosen.transferId])
+  expect(await sendReceipt(chosen, operator.access, recipientLocation, chosen.transferId), 409, 'physical_action_mismatch')
   const firstKey = randomUUID()
   const appliedReceipt = expect(await sendReceipt(chosen, operator.access, recipientLocation, firstKey), 200)
   assert.equal(appliedReceipt.processingStatus, 'applied')

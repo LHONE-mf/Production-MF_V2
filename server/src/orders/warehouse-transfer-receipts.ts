@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
-import { hashSecret } from './db.js'
-import type { AuthorizedActor, RouteAccess } from './identity/route-access.js'
+import { hashSecret } from '../db.js'
+import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 
 export type TransferReceiptInput = { transferId: string; operationId: string; locationId: string }
 export type TransferReceiptEvent = {
@@ -49,6 +49,9 @@ export async function applyTransferReceipt(tx: PoolClient, org: string, event: T
   [org, transferId, operationId, locationId, dependency])
   if (!sent) return 'transfer_mismatch'
   if (sent.received) return 'transfer_already_received'
+  if ((await tx.query('SELECT 1 FROM physical_actions WHERE (org_id,action_id)=($1,$2)', [org, eventId])).rowCount) {
+    return 'physical_action_mismatch'
+  }
 
   const { rows: [position] } = await tx.query<{ id: string }>(`
     INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
