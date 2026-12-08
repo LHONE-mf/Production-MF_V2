@@ -93,13 +93,14 @@ adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-android
 adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
 echo 'Starting server-backed OperatorQueueTest (240-second limit)'
 queue_status=0
-timeout -k 5s 240s adb shell am instrument -w -r -e class ru.productionmf.v2.OperatorQueueTest \
+queue_tests=ru.productionmf.v2.OperatorQueueTest,ru.productionmf.v2.OperatorQueueSessionTest
+timeout -k 5s 240s adb shell am instrument -w -r -e class "$queue_tests" \
   -e mfOperatorQueueFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
   ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/operator-queue.txt" || queue_status=$?
 echo "Server-backed OperatorQueueTest exit: $queue_status (124 = timeout)"
 if (( queue_status != 0 )) || ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"; then
-  timeout 10s adb logcat -d -v threadtime -s MFQueueTest:I MFQueueStack:I TestRunner:I '*:S' |
-    grep -E 'MFQueueTest.*stage=|MFQueueStack.*role=|TestRunner.*(started:|finished:|failed:)' | tail -100 >&2 || true
+  timeout 10s adb logcat -d -v threadtime -s MFQueueTest:I TestRunner:I '*:S' |
+    grep -E 'MFQueueTest.*stage=|TestRunner.*(started:|finished:|failed:)' | tail -100 >&2 || true
   grep -E '^Queue receipt (Проверка порядка|Отзыв участка|Запрос материалов): [0-9]{3}$' \
     "$state/queue-proxy.log" | tail -30 >&2 || true
   exit 1
@@ -110,6 +111,7 @@ fi
 [[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='material_request_created'") == 1 ]]
 stock_after=$(queue_stock_digest)
 [[ "$stock_before" == "$stock_after" ]]
+echo "Material request SQL: one request, one audit entry, unchanged positions, movements and reserves"
 kill "$proxy_pid"
 wait "$proxy_pid" || true
 proxy_pid=

@@ -34,11 +34,12 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     response.on('data', chunk => reply.push(chunk))
     response.on('end', () => {
       process.stdout.write(`Queue receipt ${reason}: ${response.statusCode}\n`)
+      const receipt = Buffer.concat(reply)
       tracked.push({ key: incoming.headers['idempotency-key'], revision: incoming.headers['x-queue-revision'],
-        path: incoming.url, body: body.toString(), status: response.statusCode, waiting: !outgoing.destroyed })
+        path: incoming.url, body: body.toString(), status: response.statusCode, waiting: !outgoing.destroyed, ...(materialRequest && { receipt: receipt.toString() }) })
       if (tracked.length === 1 && response.statusCode === (materialRequest ? 201 : 200)) return
       outgoing.writeHead(response.statusCode, response.headers)
-      outgoing.end(Buffer.concat(reply))
+      outgoing.end(receipt)
     })
   })
   upstream.on('error', error => {
