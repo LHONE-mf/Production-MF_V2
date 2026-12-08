@@ -6,6 +6,7 @@ import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 import type { Pool } from 'pg'
 import { hashPassword, hashSecret } from '../db.js'
+import { verifyCriticalStart } from './critical-start-scenario.js'
 
 type Headers = Record<string, string>
 type Response = Pick<LightMyRequestResponse, 'statusCode' | 'headers' | 'body' | 'json'>
@@ -430,6 +431,8 @@ export async function verifyWarehouseMaterialRequests({
     WHERE kind='warehouse_transfer_receipt' AND action_id=$1`, [earlyKey])).rows[0].count, 1)
   assert.equal((await readQueue(operator.access)).transfers.find((row: { transferId: string }) =>
     row.transferId === unreceived.transferId).receivedAt, null)
+  await verifyCriticalStart({ owner, org: organizationId, workshop: secondSite, author: author.author_id,
+    receiver: operator.author, operator: operator.access, otherOperator: otherWorkshop.access, chief, request })
 }
 
 async function seedPackageOptions(owner: Pool, { org, action, lot, expiredLot, shelf, room }: {

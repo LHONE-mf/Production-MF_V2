@@ -157,6 +157,42 @@ const stockProjection = `
     WHEN h.reason IS NOT NULL THEN 'restricted' ELSE 'eligible' END AS state,
     CASE WHEN lot.original_expires_at <= statement_timestamp() THEN 'expired' ELSE h.reason END AS reason) q`
 
+export async function criticalMaterialReservation(
+  tx: PoolClient, org: string, workshop: string, materials: { itemId: string; quantity: string; unit: string }[],
+  authorizationId?: string,
+) {
+  const { rows: [result] } = await tx.query<{
+    complete: boolean; lines: { positionId: string; reservationId: string | null; quantity: string }[];
+  }>(`
+    WITH demand AS (
+      SELECT "itemId" AS item_id,unit,sum(quantity) AS quantity
+      FROM jsonb_to_recordset($3) AS d("itemId" uuid,unit text,quantity numeric)
+      GROUP BY "itemId",unit
+    ), positions AS (
+      SELECT p.id AS position_id,i.id AS item_id,mine.id AS reservation_id,d.quantity AS needed,
+        CASE WHEN $4::uuid IS NULL THEN ${availableQuantity} ELSE mine.remaining END AS capacity
+      ${stockProjection}
+      JOIN demand d ON (d.item_id,d.unit)=(i.id,i.unit)
+      LEFT JOIN reservations mine ON (mine.org_id,mine.position_id,mine.authorization_id)=(p.org_id,p.id,$4)
+      WHERE (l.org_id,l.workshop_id)=($1,$2) AND q.state='eligible'
+        AND ($4 IS NULL OR (mine.remaining=mine.quantity AND p.physical_quantity>=reserved.quantity))
+    ), distribution AS (
+      SELECT *,CASE WHEN $4::uuid IS NOT NULL THEN capacity ELSE least(capacity,greatest(needed-COALESCE(
+        sum(capacity) OVER (PARTITION BY item_id ORDER BY position_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0),0)) END AS allocated
+      FROM positions
+    ), picked AS (
+      SELECT * FROM distribution WHERE allocated>0
+    )
+    SELECT NOT EXISTS (SELECT 1 FROM demand d WHERE d.quantity IS DISTINCT FROM (
+      SELECT sum(p.allocated) FROM picked p WHERE p.item_id=d.item_id
+    )) AND ($4::uuid IS NULL OR (SELECT count(*) FROM reservations WHERE (org_id,authorization_id)=($1,$4))
+      =(SELECT count(*) FROM picked)) AS complete,
+      COALESCE(jsonb_agg(jsonb_build_object('positionId',position_id,'quantity',trim_scale(allocated)::text,
+        'reservationId',reservation_id) ORDER BY position_id),'[]'::jsonb) AS lines FROM picked`,
+  [org, workshop, JSON.stringify(materials), authorizationId ?? null])
+  return result.complete && result.lines.length ? result.lines : null
+}
+
 export async function workshopMaterialShortfall(tx: PoolClient, org: string, workshop: string,
   materials: { itemId: string; quantity: string; unit: string }[],
 ) {

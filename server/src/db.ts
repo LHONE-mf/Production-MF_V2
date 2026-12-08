@@ -131,7 +131,8 @@ export async function migrate(pool: Pool, environment: Environment, runtimeRole:
       GRANT SELECT, INSERT ON incoming_quality_versions, incoming_quality_cases, incoming_quality_reviews,
         quality_holds, quality_reports, quality_decisions, file_attachments, file_chunks, quality_report_files TO ${roleName};
       GRANT UPDATE (verified_at) ON file_attachments TO ${roleName};
-      GRANT SELECT ON active_quality_holds, reservations TO ${roleName};
+      GRANT SELECT ON active_quality_holds TO ${roleName};
+      GRANT SELECT, INSERT ON reservations, start_authorizations TO ${roleName};
       GRANT SELECT, INSERT ON tech_cards, tech_card_versions, tech_card_version_decisions TO ${roleName};
       GRANT SELECT, INSERT ON production_orders, production_order_versions, order_decisions TO ${roleName};
       GRANT UPDATE (status,current_version_id,approved_version_id) ON production_orders TO ${roleName};

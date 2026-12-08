@@ -10,6 +10,7 @@ import type { OrderPlan } from '../documents/order-planning.js'
 import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
 import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema } from './route-confirmation.js'
 import type { RouteConfirmationInput } from './route-confirmation.js'
+import { registerCriticalStart } from './critical-start.js'
 import { registerOperationAssignments } from './operation-assignments.js'
 import { workshopMaterialShortfall } from '../inventory.js'
 import { issuedMixingOperations, registerMaterialRequests } from './material-requests.js'
@@ -63,12 +64,13 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     return found ?? missing()
   }
 
-  async function routeRequirements(tx: PoolClient, org: string, id: string, version: string) {
+  async function routeRequirements(tx: PoolClient, org: string, id: string, version: string, starting = false) {
     const order = await currentOrder(tx, org, id)
     if (order.status !== 'approved' || order.approvedVersionId !== version || order.currentVersionId !== version) {
       return fail(409, 'version_stale', 'Требуется текущая утверждённая версия ПЗ', { currentVersionId: order.currentVersionId })
     }
     if (order.cardVersionId && !await publishedCard(tx, org, undefined, order.cardVersionId)) {
+      if (starting) return withdrawn()
       const continuation = await tx.query(`
         SELECT 1 FROM tech_card_version_decisions c
         JOIN order_decisions d ON d.org_id=c.org_id
@@ -391,6 +393,20 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     }))
 
   registerMaterialRequests(api, { withAccess, command, fail }, mixingMaterialDemand)
+  registerCriticalStart(api, { withAccess, command, fail }, async (tx, org, orderId, operationId, versionId) => {
+    const order = await currentOrder(tx, org, orderId)
+    await routeRequirements(tx, org, orderId, versionId, true)
+    const plan = order.snapshot.plan
+    const route = plan.route
+    const operation = mixingOperation(plan, await confirmedRoute(tx, org, orderId, versionId))
+    const critical = plan.requirements?.operations?.some(stage => stage.stage === route?.mixingStage && stage.critical)
+    const batch = route?.batches?.[0]
+    if (!critical || !operation || operation.operationId !== operationId || !batch || batch.count !== 1 ||
+        route?.batches?.length !== 1 || route.needs?.length || route.selections?.length) {
+      return fail(409, 'invalid_request', 'Доступен критический замес одной утверждённой партии из сырья')
+    }
+    return { ...await approvedMaterialDemand(tx, org, order), workshopId: operation.workshopId, batch }
+  })
 
   api.post<{ Body: DraftInput }>(root + '/validate', { schema: { body: object(draftInputs, ['draftId', 'draftRevision']) } },
     request => withAccess(request, 'read', 'chief', async (tx, actor) => {

@@ -171,7 +171,7 @@ export async function buildApp(options: {
       if (!timingSafeEqual(row.request_fingerprint, fingerprint)) {
         fail(409, 'idempotency_mismatch', 'Этот ключ уже использован для другой команды')
       }
-      return { status: row.status_code, body: row.response }
+      return { status: row.status_code, body: row.response, replayed: true as const }
     }
     const result = await run()
     await tx.query(`

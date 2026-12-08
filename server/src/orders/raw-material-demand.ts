@@ -9,6 +9,13 @@ function scaled(value: string) {
   return BigInt(whole) * scale + BigInt(fractional.padEnd(36, '0'))
 }
 
+export function matchesPlannedMixingQuantity(batch: { mass: string; unit: string }, quantity: string, unit: string) {
+  if (!Object.hasOwn(massInMilligrams, unit) || !Object.hasOwn(massInMilligrams, batch.unit)) return false
+  const factor = massInMilligrams[unit as keyof typeof massInMilligrams]
+  const plannedFactor = massInMilligrams[batch.unit as keyof typeof massInMilligrams]
+  return scaled(quantity) * factor === scaled(batch.mass) * plannedFactor
+}
+
 function finiteDecimal(numerator: bigint, denominator: bigint) {
   let a = numerator
   let b = denominator
