@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto'
-import type { LightMyRequestResponse } from 'fastify'
+import type { FastifyInstance, LightMyRequestResponse } from 'fastify'
 import { readFile } from 'node:fs/promises'
 import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
-import { buildApp } from '../app.js'
 import type { Pool } from 'pg'
 import { hashPassword, hashSecret } from '../db.js'
 
@@ -17,12 +16,12 @@ function expect(response: Response, status: number, code?: string) {
   return response.body ? response.json() : undefined
 }
 
-export async function openWarehouseScenarioApp(appOptions: Omit<Parameters<typeof buildApp>[0], 'environment'>) {
+export async function openWarehouseScenarioApp(build: (https?: { key: Buffer; cert: Buffer }) => Promise<FastifyInstance>) {
   const tlsDirectory = process.env.C218_TEST_TLS_DIR
   const https = tlsDirectory ? {
     key: await readFile(join(tlsDirectory, 'key.pem')), cert: await readFile(join(tlsDirectory, 'cert.pem')),
   } : undefined
-  const app = await buildApp({ ...appOptions, environment: 'test', https })
+  const app = await build(https)
   const scenarioOrigin = https ? await app.listen({ host: '127.0.0.1', port: 0 }) : undefined
   const path = (segment: string) => '/api/v1' + segment
   const warehouseScenarioRequest = (

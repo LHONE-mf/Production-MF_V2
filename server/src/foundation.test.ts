@@ -58,7 +58,8 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   await assert.rejects(db.query('CREATE TABLE unauthorized (id integer)'), { code: '42501' })
   const appOptions = { db, webOrigin: browserOrigin, signingSecret: randomBytes(32) }
   await assert.rejects(buildApp({ ...appOptions, environment: 'production' }), /different environment/)
-  const { app, warehouseScenarioRequest } = await openWarehouseScenarioApp(appOptions)
+  const { app, warehouseScenarioRequest } = await openWarehouseScenarioApp(https =>
+    buildApp({ ...appOptions, environment: 'test', https }))
   t.after(() => app.close())
   const request = (method: InjectOptions['method'], segment: string, payload?: object, headers?: Record<string, string>,
     remoteAddress = '192.0.2.1') => app.inject({ method, url: path(segment), payload, headers, remoteAddress })
