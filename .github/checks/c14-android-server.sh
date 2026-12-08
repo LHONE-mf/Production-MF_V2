@@ -72,14 +72,26 @@ adb shell svc wifi enable
 # Exercise the operator UI through the installed test APK and the same restricted HTTPS server.
 node .github/checks/c216-android-queue-fixture.mjs > "$state/operator-queue.json"
 queue_org=$(jq -er .organizationId "$state/operator-queue.json")
+queue_operation=$(jq -er .operation "$state/operator-queue.json")
 queue_database() {
   docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "$1"
 }
 queue_stock_digest() {
-  for table in stock_positions stock_movements reservations; do
-    queue_database "SELECT md5(COALESCE(string_agg(to_jsonb(t)::text, ',' ORDER BY to_jsonb(t)::text), '')) FROM $table t WHERE org_id='$queue_org'" || return
-  done
+  # The receipt assertions below account for the expected new position and movement.
+  queue_database "SELECT md5(COALESCE(string_agg(to_jsonb(t)::text, ',' ORDER BY to_jsonb(t)::text), ''))
+    FROM stock_positions t WHERE org_id='$queue_org' AND NOT EXISTS (
+      SELECT 1 FROM warehouse_transfer_receipts r WHERE (r.org_id,r.position_id)=(t.org_id,t.id))" || return
+  queue_database "SELECT md5(COALESCE(string_agg(to_jsonb(t)::text, ',' ORDER BY to_jsonb(t)::text), ''))
+    FROM stock_movements t WHERE org_id='$queue_org' AND kind<>'warehouse_transfer_receipt'" || return
+  queue_database "SELECT md5(COALESCE(string_agg(to_jsonb(t)::text, ',' ORDER BY to_jsonb(t)::text), ''))
+    FROM reservations t WHERE org_id='$queue_org'" || return
 }
+[[ $(queue_database "SELECT count(*) FROM transfers WHERE org_id='$queue_org'") == 2 ]]
+[[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts WHERE org_id='$queue_org'") == 0 ]]
+[[ $(queue_database "SELECT count(*) FROM stock_positions placed JOIN locations l ON (l.org_id,l.id)=(placed.org_id,placed.location_id)
+  JOIN transfers t ON (t.org_id,t.destination_workshop_id)=(l.org_id,l.workshop_id)
+  JOIN stock_positions sent ON (sent.org_id,sent.id)=(t.org_id,t.source_position_id)
+  WHERE placed.org_id='$queue_org' AND placed.handling_unit_id=sent.handling_unit_id") == 0 ]]
 stock_before=$(queue_stock_digest)
 node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 > "$state/queue-proxy.log" 2>&1 &
 proxy_pid=$!
@@ -107,11 +119,28 @@ if (( queue_status != 0 )) || ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.
 fi
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM workshop_queue_reorders') == 3 ]]
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM security_audit WHERE action = 'workshop_queue_reordered' AND reason = 'Проверка порядка'") == 1 ]]
-[[ $(queue_database "SELECT count(*) FROM material_requests WHERE org_id='$queue_org'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM material_requests WHERE org_id='$queue_org'") == 2 ]]
+[[ $(queue_database "SELECT count(*) FROM material_requests WHERE org_id='$queue_org' AND operation_id='$queue_operation'") == 1 ]]
 [[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='material_request_created'") == 1 ]]
 stock_after=$(queue_stock_digest)
 [[ "$stock_before" == "$stock_after" ]]
-echo "Material request SQL: one request, one audit entry, unchanged positions, movements and reserves"
+echo "Material request SQL: one new request, one audit entry, unchanged stock outside the tested receipt"
+[[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts WHERE org_id='$queue_org'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='warehouse_transfer_receipt'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts r
+  JOIN transfers t ON (t.org_id,t.id)=(r.org_id,r.transfer_id)
+  JOIN stock_positions sent ON (sent.org_id,sent.id)=(t.org_id,t.source_position_id)
+  JOIN stock_positions placed ON (placed.org_id,placed.id)=(r.org_id,r.position_id)
+  JOIN locations l ON (l.org_id,l.id)=(placed.org_id,placed.location_id)
+  JOIN handling_units u ON (u.org_id,u.id)=(placed.org_id,placed.handling_unit_id)
+  JOIN stock_movements m ON (m.org_id,m.action_id,m.position_id)=(r.org_id,r.action_id,r.position_id)
+  JOIN server_events e ON (e.org_id,e.event_id)=(r.org_id,r.action_id)
+  JOIN employees receiver ON (receiver.org_id,receiver.id)=(e.org_id,e.author_id)
+  WHERE r.org_id='$queue_org' AND l.workshop_id=t.destination_workshop_id AND l.code='Android mix'
+    AND (placed.handling_unit_id,placed.lot_id)=(sent.handling_unit_id,sent.lot_id) AND sent.physical_quantity=0
+    AND m.kind='warehouse_transfer_receipt' AND m.quantity=t.sent_quantity AND placed.physical_quantity=m.quantity
+    AND m.quantity=2 AND m.arrived_at IS NOT NULL AND receiver.login='queue-a' AND u.code='Учебная упаковка A'") == 1 ]]
+echo "Transfer receipt SQL: one accepted package and one credit of 2 kg, with the other package still waiting"
 kill "$proxy_pid"
 wait "$proxy_pid" || true
 proxy_pid=
