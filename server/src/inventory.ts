@@ -166,6 +166,11 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
   function canRead(access: AuthorizedActor) {
     if (!['chief', 'warehouse', 'qa'].includes(access.role)) fail(403, 'permission_denied', 'Недостаточно полномочий')
   }
+  function requireWarehouseWeb(access: AuthorizedActor) {
+    if (access.role !== 'warehouse' || access.device_id !== null) {
+      fail(403, 'permission_denied', 'Запросы материалов доступны кладовщику в веб-приложении')
+    }
+  }
   const columns = 'l.id AS "locationId", l.code, l.workshop_id AS "workshopId"'
   async function locations(tx: PoolClient, access: AuthorizedActor) {
     return (await tx.query(`SELECT ${columns} FROM locations l WHERE ${allowedLocation} ORDER BY l.code, l.id`,
@@ -193,9 +198,7 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
     return stock(tx, access, request.query)
   }))
   api.get('/inventory/material-requests', request => withAccess(request, 'read', 'inventory', async (tx, access) => {
-    if (access.role !== 'warehouse' || access.device_id !== null) {
-      return fail(403, 'permission_denied', 'Запросы материалов доступны кладовщику в веб-приложении')
-    }
+    requireWarehouseWeb(access)
     const { rows } = await tx.query(`
       SELECT r.operation_id AS "operationId", p.number::text AS "orderNumber", w.code AS "workshopCode",
         r.at, r.materials
@@ -207,6 +210,45 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
       WHERE r.org_id=$1
       ORDER BY r.at DESC, r.operation_id`, [access.org_id])
     return rows
+  }))
+  api.get<{ Params: { operationId: string } }>('/inventory/material-requests/:operationId/package-options', {
+    schema: { params: object({ operationId: uuid }) },
+  }, request => withAccess(request, 'read', 'inventory', async (tx, access) => {
+    requireWarehouseWeb(access)
+    const { rows: [result] } = await tx.query<{ warehouseCount: number; packages: unknown[] }>(`
+      WITH saved AS (
+        SELECT materials FROM material_requests WHERE (org_id,operation_id)=($1,$2)
+      ), warehouse AS (
+        SELECT id FROM workshops WHERE org_id=$1 AND translate(btrim(code),'СКЛАД','склад')='склад'
+      ), candidates AS (
+        SELECT i.id AS "itemId", hu.id AS "handlingUnitId", hu.code AS "packageCode",
+          lot.number AS "lotNumber", l.code AS "locationCode", trim_scale(p.physical_quantity)::text AS quantity, i.unit
+        ${stockProjection}
+        JOIN warehouse w ON w.id=l.workshop_id
+        WHERE l.org_id=$1 AND (SELECT count(*) FROM warehouse)=1
+          AND q.state='eligible' AND reserved.quantity=0
+          AND EXISTS (
+            SELECT 1 FROM saved, jsonb_to_recordset(saved.materials) AS d("itemId" uuid, unit text)
+            WHERE (d."itemId",d.unit)=(i.id,i.unit)
+          )
+          AND p.physical_quantity=(
+            SELECT min(m.quantity) FROM stock_movements m
+            WHERE (m.org_id,m.position_id)=(p.org_id,p.id) AND m.kind='inventory_inbound'
+            HAVING count(*)=1
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM stock_positions other
+            WHERE (other.org_id,other.handling_unit_id)=(p.org_id,p.handling_unit_id)
+              AND other.id<>p.id AND other.physical_quantity>0
+          )
+      )
+      SELECT (SELECT count(*)::int FROM warehouse) AS "warehouseCount",
+        COALESCE((SELECT jsonb_agg(c ORDER BY c."itemId",c."packageCode") FROM candidates c),'[]'::jsonb) AS packages
+      FROM saved`, [access.org_id, request.params.operationId])
+    if (!result) return fail(404, 'not_found', 'Запрос материалов не найден')
+    if (!result.warehouseCount) return fail(409, 'warehouse_not_configured', 'В организации не найден участок «Склад»')
+    if (result.warehouseCount > 1) return fail(409, 'warehouse_ambiguous', 'В организации найдено несколько участков с названием «Склад»')
+    return { packages: result.packages }
   }))
   api.get('/inventory/snapshot', request => withAccess(request, 'read', 'inventory', async (tx, access) => {
     canRead(access)

@@ -1889,6 +1889,53 @@ paths:
         '401': { $ref: '#/components/responses/E401' }
         '403': { $ref: '#/components/responses/E403' }
         '503': { $ref: '#/components/responses/E503' }
+  /inventory/material-requests/{operationId}/package-options:
+    get:
+      operationId: listWarehousePackageOptions
+      x-delivery: C2.1.8
+      tags: [inventory]
+      description: >-
+        Справочное предложение отдельно по каждому запрошенному материалу. Кладовщик запрашивает его
+        явным действием в веб-сессии. Источник — места единственного участка «Склад» в организации сессии.
+        Варианты не формируют готовый комплект. Записи запроса и склада не меняются.
+      security:
+      - webSession: []
+      parameters:
+      - {name: operationId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Доступные целые исходные упаковки.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [packages]
+                properties:
+                  packages:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [itemId, handlingUnitId, packageCode, lotNumber, locationCode, quantity, unit]
+                      properties:
+                        itemId: {type: string, format: uuid}
+                        handlingUnitId: {type: string, format: uuid}
+                        packageCode: {type: string}
+                        lotNumber: {type: string}
+                        locationCode: {type: string}
+                        quantity: {type: string}
+                        unit: {type: string}
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409':
+          description: Участок «Склад» не найден или найдено несколько совпадений.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503': { $ref: '#/components/responses/E503' }
   /inventory/snapshot:
     get:
       operationId: readIndependentInventorySnapshot
@@ -4507,6 +4554,8 @@ components:
       - storage_unavailable
       - maintenance
       - rate_limited
+      - warehouse_not_configured
+      - warehouse_ambiguous
     Error:
       type: object
       properties:

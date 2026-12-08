@@ -19,3 +19,7 @@ export type WarehouseMaterialRequest = {
   operationId: string; orderNumber: string; workshopCode: string; at: string;
   materials: { itemId: string; unit: string; quantity: string }[];
 }
+
+export type WarehousePackageOption = {
+  itemId: string; handlingUnitId: string; packageCode: string; lotNumber: string; locationCode: string; quantity: string; unit: string;
+}

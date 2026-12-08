@@ -7,7 +7,7 @@ import { Originals } from './Originals'
 import { OrderPlanFields, ProductionOrders, orderReferences, ordersPath } from './ProductionOrders'
 import type { Planning, References } from './ProductionOrders'
 import { itemKinds } from './warehouse-model'
-import type { CatalogItem, Inventory, WarehouseMaterialRequest } from './warehouse-model'
+import type { CatalogItem, Inventory, WarehouseMaterialRequest, WarehousePackageOption } from './warehouse-model'
 import { IncomingQuality, ReceiptForm, qualityReasons } from './IncomingQuality'
 import './style.css'
 
@@ -513,15 +513,56 @@ function WarehouseMaterialRequests({ snapshot, items }: { snapshot: Inventory; i
     {!error && !rows && <p role="status">Загрузка запросов…</p>}
     {rows?.length === 0 && <p>Запросов материалов пока нет.</p>}
     {rows && rows.length > 0 && <ul className="records">{rows.map(row => <li key={row.operationId}>
-      <details>
-        <summary><strong>ПЗ №{row.orderNumber} · {row.workshopCode}</strong></summary>
-        <p className="muted"><time dateTime={row.at}>{new Date(row.at).toLocaleString('ru-RU')}</time></p>
-        <ul>{row.materials.map(material => <li key={material.itemId}>
-          {items.find(item => item.itemId === material.itemId)?.name ?? material.itemId} · {material.quantity} {material.unit}
-        </li>)}</ul>
-      </details>
+      <WarehouseRequestDetails row={row} items={items} />
     </li>)}</ul>}
   </Card>
+}
+
+function WarehouseRequestDetails({ row, items }: { row: WarehouseMaterialRequest; items: CatalogItem[] }) {
+  const active = useRef<AbortController | null>(null)
+  const [packages, setPackages] = useState<WarehousePackageOption[]>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => () => active.current?.abort(), [])
+
+  async function suggestPackages() {
+    if (active.current) return
+    const load = new AbortController()
+    active.current = load
+    setBusy(true)
+    setError('')
+    setPackages(undefined)
+    try {
+      const response = await request<{ packages: WarehousePackageOption[] }>(
+        '/inventory/material-requests/' + row.operationId + '/package-options', { signal: load.signal },
+      )
+      if (!load.signal.aborted) setPackages(response.packages)
+    } catch (problem) {
+      if (!load.signal.aborted) setError(problem instanceof Error ? problem.message : 'Не удалось подобрать упаковки')
+    } finally {
+      active.current = null
+      if (!load.signal.aborted) setBusy(false)
+    }
+  }
+
+  return <details>
+    <summary><strong>ПЗ №{row.orderNumber} · {row.workshopCode}</strong></summary>
+    <p className="muted"><time dateTime={row.at}>{new Date(row.at).toLocaleString('ru-RU')}</time></p>
+    <ul>{row.materials.map(material => {
+      const options = packages?.filter(option => option.itemId === material.itemId)
+      return <li key={material.itemId}>
+        {items.find(item => item.itemId === material.itemId)?.name ?? material.itemId} · {material.quantity} {material.unit}
+        {options?.length === 0 && <p>Доступных целых упаковок на складе нет.</p>}
+        {options && options.length > 0 && <ul>{options.map(option => <li key={option.handlingUnitId}>
+          {option.packageCode} · партия {option.lotNumber} · {option.locationCode} · {option.quantity} {option.unit}
+        </li>)}</ul>}
+      </li>
+    })}</ul>
+    <button type="button" className="secondary" disabled={busy} onClick={() => void suggestPackages()}>Подобрать упаковки</button>
+    {busy && <p role="status">Подбор упаковок…</p>}
+    {error && <p role="alert">{error}</p>}
+  </details>
 }
 
 function Card({ title, children }: { title: string; children: ReactNode }) {

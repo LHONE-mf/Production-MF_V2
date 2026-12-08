@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { LightMyRequestResponse } from 'fastify'
 import type { Pool } from 'pg'
-import { hashPassword } from '../db.js'
+import { hashPassword, hashSecret } from '../db.js'
 
 type Headers = Record<string, string>
 
@@ -84,4 +84,81 @@ export async function verifyWarehouseMaterialRequests({
   expect(await read(), 401)
   expect(await request('POST', url, warehouse), 404)
   assert.deepEqual(await state(), beforeRead)
+
+  const optionsPath = url + '/' + firstOperation + '/package-options'
+  const options = (access?: Headers) => request('GET', optionsPath, access)
+  expect(await options(warehouse), 409, 'warehouse_not_configured')
+  expect(await options(qa), 403, 'permission_denied')
+  expect(await options(chief), 403, 'permission_denied')
+  expect(await options(foreignWarehouse), 404, 'not_found')
+  expect(await options(), 401)
+  expect(await request('POST', optionsPath, warehouse), 404)
+  assert.deepEqual(await state(), beforeRead)
+
+  const [central, foreignCentral, room, shelf] = Array.from({ length: 4 }, randomUUID)
+  await owner.query(`INSERT INTO workshops (org_id,id,code) VALUES ($1,$2,' Склад '),($3,$4,'Склад')`,
+    [organizationId, central, otherOrg, foreignCentral])
+  await owner.query(`INSERT INTO locations (org_id,id,workshop_id,code)
+    VALUES ($1,$2,$3,'Полка подбора'),($1,$4,$5,'Комната замеса')`, [organizationId, shelf, central, room, firstSite])
+  const { rows: [author] } = await owner.query(`SELECT author_id FROM material_requests WHERE (org_id,operation_id)=($1,$2)`,
+    [organizationId, firstOperation])
+  const [event, action, lot, expiredLot] = Array.from({ length: 4 }, randomUUID)
+  const original = JSON.stringify({ type: 'inventory_inbound', eventId: event })
+  await owner.query(`INSERT INTO server_events (org_id,event_id,author_id,kind,original,original_hash,scope_revision)
+    VALUES ($1,$2,$3,'inventory_inbound',$4,$5,0)`, [organizationId, event, author.author_id, original, hashSecret(original)])
+  await owner.query(`INSERT INTO physical_actions (org_id,action_id,event_id,input_hash) VALUES ($1,$2,$3,$4)`,
+    [organizationId, action, event, hashSecret(original)])
+  await owner.query(`INSERT INTO lots
+    (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id,original_expires_at)
+    VALUES ($1,$2,$3,'Учебная партия подбора','Test',false,$4,NULL),
+           ($1,$5,$3,'Просроченная учебная партия','Test',false,$4,'2000-01-01T00:00:00Z')`,
+  [organizationId, lot, materialId, event, expiredLot])
+  const optionsFixture = await seedPackageOptions(owner, { org: organizationId, action, lot, expiredLot, shelf, room })
+  const stocked = await state()
+  const preview = await options(warehouse)
+  assert.equal(preview.headers['cache-control'], 'no-store')
+  const proposal = expect(preview, 200)
+  assert.deepEqual(proposal, { packages: optionsFixture.map(({ id, code, physical }) => ({
+    itemId: materialId, handlingUnitId: id, packageCode: code, lotNumber: 'Учебная партия подбора',
+    locationCode: 'Полка подбора', quantity: physical, unit: 'г',
+  })) })
+  assert.deepEqual(expect(await options(warehouse), 200), proposal)
+  expect(await options(foreignWarehouse), 404, 'not_found')
+  expect(await request('GET', url + '/' + randomUUID() + '/package-options', warehouse), 404, 'not_found')
+  const ambiguous = randomUUID()
+  await owner.query(`INSERT INTO workshops (org_id,id,code) VALUES ($1,$2,'СКЛАД')`, [organizationId, ambiguous])
+  expect(await options(warehouse), 409, 'warehouse_ambiguous')
+  await owner.query('DELETE FROM workshops WHERE (org_id,id)=($1,$2)', [organizationId, ambiguous])
+  assert.deepEqual(await state(), stocked)
+}
+
+async function seedPackageOptions(owner: Pool, { org, action, lot, expiredLot, shelf, room }: {
+  org: string; action: string; lot: string; expiredLot: string; shelf: string; room: string;
+}) {
+  const eligible = [
+    { id: randomUUID(), code: 'PICK-12', physical: '12.5' },
+    { id: randomUUID(), code: 'PICK-4', physical: '4' },
+  ]
+  const cases = [
+    ...eligible.map(row => ({ ...row, inbound: row.physical, location: shelf, lot, restricted: '', reserved: false })),
+    { id: randomUUID(), code: 'PICK-ROOM', physical: '20', inbound: '20', location: room, lot, restricted: '', reserved: false },
+    { id: randomUUID(), code: 'PICK-PARTIAL', physical: '6', inbound: '20', location: shelf, lot, restricted: '', reserved: false },
+    { id: randomUUID(), code: 'PICK-EXPIRED', physical: '20', inbound: '20', location: shelf, lot: expiredLot, restricted: '', reserved: false },
+    { id: randomUUID(), code: 'PICK-HOLD', physical: '20', inbound: '20', location: shelf, lot, restricted: 'isolated', reserved: false },
+    { id: randomUUID(), code: 'PICK-RESERVED', physical: '20', inbound: '20', location: shelf, lot, restricted: '', reserved: true },
+  ]
+  for (const row of cases) {
+    const position = randomUUID()
+    await owner.query(`INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,$4,'package')`,
+      [org, row.id, row.lot, row.code])
+    await owner.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
+      VALUES ($1,$2,$3,$4,$5,$6)`, [org, position, row.lot, row.id, row.location, row.physical])
+    await owner.query(`INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity,supplier,arrived_at)
+      VALUES ($1,$2,$3,$4,'inventory_inbound',$5,'Test',statement_timestamp())`, [org, randomUUID(), position, action, row.inbound])
+    if (row.restricted) await owner.query('INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,$3)',
+      [org, position, row.restricted])
+    if (row.reserved) await owner.query('INSERT INTO reservations (org_id,id,position_id,quantity,remaining) VALUES ($1,$2,$3,1,1)',
+      [org, randomUUID(), position])
+  }
+  return eligible
 }
