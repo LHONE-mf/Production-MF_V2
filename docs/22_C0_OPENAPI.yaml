@@ -1869,7 +1869,9 @@ paths:
         schema: { type: string, format: uuid }
       - name: recover
         in: query
-        description: Только восстановить исходную квитанцию по неизменным ключу и телу.
+        description: >-
+          Восстановить исходную квитанцию по неизменным ключу и телу. Пока исходный запрос может поступить,
+          возвращается start_confirmation_pending. Окончательное отсутствие закрывает этот ключ.
         schema: { type: string, enum: ['true'] }
       requestBody:
         required: true
@@ -1902,7 +1904,9 @@ paths:
         '400': { $ref: '#/components/responses/E400' }
         '401': { $ref: '#/components/responses/E401' }
         '403': { $ref: '#/components/responses/E403' }
-        '409': { $ref: '#/components/responses/E409' }
+        '409':
+          $ref: '#/components/responses/E409'
+          description: В режиме восстановления start_confirmation_pending означает, что исходный запрос ещё может быть принят.
         '429': { $ref: '#/components/responses/E429' }
         '503': { $ref: '#/components/responses/E503' }
   /inventory:
@@ -4807,6 +4811,7 @@ components:
       - account_blocked
       - password_change_required
       - version_stale
+      - start_confirmation_pending
       - insufficient_quantity
       - quality_restricted
       - dependency_missing

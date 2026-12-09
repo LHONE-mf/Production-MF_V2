@@ -78,7 +78,7 @@ export function registerCriticalStart(api: FastifyInstance, { withAccess, comman
       return { operationId, versionId: context.versionId, requestedQuantity: context.batch.mass, unit: context.batch.unit }
     }))
 
-  async function requireLiveReceipt(tx: PoolClient, actor: AuthorizedActor, scope: string,
+  async function findLiveReceipt(tx: PoolClient, actor: AuthorizedActor, scope: string,
     operationId: string, body: ConfirmInput) {
     const { rows: [receipt] } = await tx.query<{ valid: boolean; response: StartReceipt }>(`
       SELECT response, (response->>'authorizedAt')::timestamptz
@@ -86,9 +86,9 @@ export function registerCriticalStart(api: FastifyInstance, { withAccess, comman
       FROM command_idempotency WHERE (org_id,actor_scope,operation,request_id)=($1,$2,'critical_start',$3)
         AND status_code=200`, [actor.org_id, scope, body.startRequestId, confirmationWindowSeconds])
     if (!receipt?.valid || receipt.response.confirmationToken !== body.confirmationToken ||
-        receipt.response.confirmationSessionId !== actor.id || receipt.response.operationId !== operationId ||
+        receipt.response.operationId !== operationId ||
         receipt.response.versionId !== body.versionId || receipt.response.startAuthorizationId !== body.startAuthorizationId) {
-      return fail(409, 'version_stale', 'Для подтверждения старта нужна свежая онлайн-проверка')
+      return undefined
     }
     return receipt.response
   }
@@ -109,10 +109,19 @@ export function registerCriticalStart(api: FastifyInstance, { withAccess, comman
       const org = actor.org_id
       return command(tx, request, org, scope, 'critical_start_confirm',
         [operationId, versionId, authorizationId, body.startRequestId, body.confirmationToken], async () => {
-          if (request.query.recover) return fail(404, 'not_found', 'Подтверждение старта не зарегистрировано')
+          if (request.query.recover) {
+            if (await findLiveReceipt(tx, actor, scope, operationId, body)) {
+              return fail(409, 'start_confirmation_pending', 'Исходное подтверждение старта ещё может поступить')
+            }
+            // Persist the final outcome under this key while the same lock excludes the original command.
+            return { status: 404, body: { code: 'not_found', message: 'Подтверждение старта не зарегистрировано' } }
+          }
           const { assigned, context } = await checkedContext(tx, actor, operationId, versionId)
           await requireDependencies(tx, org, operationId)
-          const receipt = await requireLiveReceipt(tx, actor, scope, operationId, body)
+          const receipt = await findLiveReceipt(tx, actor, scope, operationId, body)
+          if (!receipt || receipt.confirmationSessionId !== actor.id) {
+            return fail(409, 'version_stale', 'Для подтверждения старта нужна свежая онлайн-проверка')
+          }
           const { rows: [prior] } = await tx.query<Authorization>(`
             SELECT * FROM start_authorizations WHERE (org_id,operation_id,id)=($1,$2,$3)`, [org, operationId, authorizationId])
           if (!prior || prior.used_at || !matchesActor(prior, actor, versionId, assigned.revision) ||
@@ -130,6 +139,7 @@ export function registerCriticalStart(api: FastifyInstance, { withAccess, comman
           return { status: 200, body: { operationId, versionId, startAuthorizationId: authorizationId, startedAt } }
         })
     })
+    if (outcome.status === 404) return reply.code(404).send(outcome.body)
     return reply.code(outcome.status).send({ ...outcome.body as object, replayed: outcome.replayed === true })
   })
 

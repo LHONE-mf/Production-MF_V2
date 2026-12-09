@@ -66,7 +66,7 @@ internal suspend fun criticalStart(
         wifi.request(settings.origin, route, "POST", token = session,
             idempotencyKey = command.getString("id"), rawBody = command.getString("body"))
     } catch (failure: ApiRejected) {
-        if (failure.status in listOf(400, 404, 409)) {
+        if (failure.code != "start_confirmation_pending" && failure.status in listOf(400, 404, 409)) {
             saved.remove("pending")
             store()
         }
@@ -123,7 +123,7 @@ internal fun CriticalStartControls(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                view = null
+                if (failure !is ApiRejected || failure.code != "start_confirmation_pending") view = null
                 error = failure.message ?: "Не удалось получить ответ сервера"
             } finally {
                 working = false

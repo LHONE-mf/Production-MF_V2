@@ -153,7 +153,21 @@ export async function verifyCriticalStart({
   await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold])
 
   const confirmationKey = randomUUID()
-  expect(await confirm(winner, freshKey, fresh, confirmationKey, true), 404, 'not_found')
+  expect(await confirm(winner, freshKey, fresh, confirmationKey, true), 409, 'start_confirmation_pending')
+  assert.deepEqual(await totals(), unchanged)
+
+  // Make the first grant expire without delaying the synthetic test.
+  await owner.query(`UPDATE command_idempotency
+    SET response=jsonb_set(response, '{authorizedAt}', to_jsonb((clock_timestamp() - interval '2 minutes')::text))
+    WHERE (org_id,operation,request_id)=($1,'critical_start',$2)`, [org, key])
+  const expiredConfirmationKey = randomUUID()
+  const absent = expect(await confirm(winner, key, receipt, expiredConfirmationKey, true), 404, 'not_found')
+  // Even if the clock lets the old grant through again, a delayed original cannot pass the closed key.
+  await owner.query(`UPDATE command_idempotency
+    SET response=jsonb_set(response, '{authorizedAt}', to_jsonb($3::text))
+    WHERE (org_id,operation,request_id)=($1,'critical_start',$2)`, [org, key, receipt.authorizedAt])
+  assert.deepEqual(expect(await confirm(winner, key, receipt, expiredConfirmationKey), 404, 'not_found'),
+    absent)
   assert.equal((await owner.query('SELECT used_at FROM start_authorizations WHERE id=$1', [authorization])).rows[0].used_at, null)
   const started = expect(await confirm(winner, freshKey, fresh, confirmationKey), 200)
   assert.equal(started.replayed, false)
@@ -220,6 +234,6 @@ export async function verifyCriticalStart({
   expect(await reassign(losingOperation), 200)
   expect(await confirm(losingOperation, preReplacementKey, preReplacementGrant), 403, 'permission_denied')
   assert.deepEqual(await effects(), beforeReplacement)
-  console.log('T03 actual start: confirmation is single-use, recovery is read-only, quality blocks it, and reassignment serialized with confirmation preserves the reserve.')
+  console.log('T03 actual start: early recovery waits, final absence closes the key, one confirmation is applied, quality blocks it, and reassignment preserves the reserve.')
   console.log('T03 multi-material: missing B leaves authorizations, reserves and movements intact; after replenishment, A reserves 4 kg across two positions and B reserves 3 kg in full.')
 }
