@@ -16,6 +16,13 @@ type Authorization = {
   id: string; employee_id: string; device_id: string; access_revision: string; approval_epoch: string;
   assignment_revision: number; order_version_id: string; authorized_at: Date; used_at: Date | null; same_quantity: boolean;
 }
+type StartReceipt = {
+  startAuthorizationId: string; operationId: string; versionId: string; authorizedQuantity: string;
+  unit: string; authorizedAt: string; confirmationToken?: string; confirmationSessionId?: string;
+}
+type ConfirmInput = { versionId: string; startAuthorizationId: string; startRequestId: string; confirmationToken: string }
+
+const confirmationWindowSeconds = 60
 const uuid = { type: 'string', pattern: uuidPattern }
 
 export function registerCriticalStart(api: FastifyInstance, { withAccess, command, fail }: RouteAccess,
@@ -36,10 +43,100 @@ export function registerCriticalStart(api: FastifyInstance, { withAccess, comman
     return assigned ?? denied()
   }
 
+  function operatorScope(actor: AuthorizedActor) {
+    if (actor.role !== 'operator' || !actor.device_id || !actor.approval_epoch) return denied()
+    return actor.employee_id + ':' + actor.device_id
+  }
+
+  function matchesActor(prior: Authorization, actor: AuthorizedActor, versionId: string, revision: number) {
+    return prior.order_version_id === versionId && prior.employee_id === actor.employee_id &&
+      prior.device_id === actor.device_id && prior.access_revision === actor.access_revision &&
+      prior.approval_epoch === actor.approval_epoch && prior.assignment_revision === revision
+  }
+
+  async function checkedContext(tx: PoolClient, actor: AuthorizedActor, operationId: string, versionId?: string) {
+    const assigned = await assignment(tx, actor, operationId)
+    if (versionId && assigned.order_version_id !== versionId) return stale()
+    const context = await resolve(tx, actor.org_id, assigned.order_id, operationId, assigned.order_version_id)
+    return { assigned, context }
+  }
+
+  async function requireDependencies(tx: PoolClient, org: string, operationId: string) {
+    if ((await tx.query('SELECT 1 FROM operation_dependencies WHERE (org_id,successor_id)=($1,$2)',
+      [org, operationId])).rowCount) {
+      return fail(409, 'dependency_missing', 'Зависимость операции ещё не подтверждена')
+    }
+  }
+
+  const params = { type: 'object', properties: { operationId: uuid }, required: ['operationId'], additionalProperties: false }
+
+  api.get<{ Params: { operationId: string } }>('/operations/:operationId/critical-start', { schema: { params } },
+    request => withAccess(request, 'read', 'active', async (tx, actor) => {
+      operatorScope(actor)
+      const operationId = request.params.operationId.toLowerCase()
+      const { context } = await checkedContext(tx, actor, operationId)
+      return { operationId, versionId: context.versionId, requestedQuantity: context.batch.mass, unit: context.batch.unit }
+    }))
+
+  async function requireLiveReceipt(tx: PoolClient, actor: AuthorizedActor, scope: string,
+    operationId: string, body: ConfirmInput) {
+    const { rows: [receipt] } = await tx.query<{ valid: boolean; response: StartReceipt }>(`
+      SELECT response, (response->>'authorizedAt')::timestamptz
+        >= clock_timestamp() - make_interval(secs => $4) AS valid
+      FROM command_idempotency WHERE (org_id,actor_scope,operation,request_id)=($1,$2,'critical_start',$3)
+        AND status_code=200`, [actor.org_id, scope, body.startRequestId, confirmationWindowSeconds])
+    if (!receipt?.valid || receipt.response.confirmationToken !== body.confirmationToken ||
+        receipt.response.confirmationSessionId !== actor.id || receipt.response.operationId !== operationId ||
+        receipt.response.versionId !== body.versionId || receipt.response.startAuthorizationId !== body.startAuthorizationId) {
+      return fail(409, 'version_stale', 'Для подтверждения старта нужна свежая онлайн-проверка')
+    }
+    return receipt.response
+  }
+
+  api.post<{ Params: { operationId: string }; Body: ConfirmInput; Querystring: { recover?: 'true' } }>('/operations/:operationId/critical-start/confirm', {
+    config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+    schema: { params, querystring: { type: 'object', properties: { recover: { const: 'true' } }, additionalProperties: false },
+      body: { type: 'object', additionalProperties: false, required: ['versionId', 'startAuthorizationId', 'startRequestId', 'confirmationToken'],
+      properties: { versionId: uuid, startAuthorizationId: uuid, startRequestId: uuid, confirmationToken: uuid },
+    } },
+  }, async (request, reply) => {
+    const operationId = request.params.operationId.toLowerCase()
+    const body = request.body
+    const versionId = body.versionId.toLowerCase()
+    const authorizationId = body.startAuthorizationId.toLowerCase()
+    const outcome = await withAccess(request, 'write', 'active', async (tx, actor) => {
+      const scope = operatorScope(actor)
+      const org = actor.org_id
+      return command(tx, request, org, scope, 'critical_start_confirm',
+        [operationId, versionId, authorizationId, body.startRequestId, body.confirmationToken], async () => {
+          if (request.query.recover) return fail(404, 'not_found', 'Подтверждение старта не зарегистрировано')
+          const { assigned, context } = await checkedContext(tx, actor, operationId, versionId)
+          await requireDependencies(tx, org, operationId)
+          const receipt = await requireLiveReceipt(tx, actor, scope, operationId, body)
+          const { rows: [prior] } = await tx.query<Authorization>(`
+            SELECT * FROM start_authorizations WHERE (org_id,operation_id,id)=($1,$2,$3)`, [org, operationId, authorizationId])
+          if (!prior || prior.used_at || !matchesActor(prior, actor, versionId, assigned.revision) ||
+              !matchesPlannedMixingQuantity(context.batch, receipt.authorizedQuantity, receipt.unit)) return stale()
+          if (!await criticalMaterialReservation(tx, org, context.workshopId, context.materials, authorizationId)) {
+            return fail(409, 'quality_restricted', 'Не удалось подтвердить действующий резерв и качество')
+          }
+          const { rows: [fact] } = await tx.query<{ used_at: Date }>(`
+            UPDATE start_authorizations SET used_at=clock_timestamp() WHERE (org_id,id)=($1,$2) AND used_at IS NULL
+            RETURNING used_at`, [org, authorizationId])
+          if (!fact) return stale()
+          const startedAt = fact.used_at.toISOString()
+          await audit(tx, org, 'critical_start_confirmed', { actor: actor.employee_id, device: actor.device_id,
+            detail: { operationId, versionId, startAuthorizationId: authorizationId, startedAt } })
+          return { status: 200, body: { operationId, versionId, startAuthorizationId: authorizationId, startedAt } }
+        })
+    })
+    return reply.code(outcome.status).send({ ...outcome.body as object, replayed: outcome.replayed === true })
+  })
+
   api.post<{ Params: { operationId: string }; Body: StartInput }>('/operations/:operationId/critical-start', {
     config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
     schema: {
-      params: { type: 'object', properties: { operationId: uuid }, required: ['operationId'], additionalProperties: false },
+      params,
       body: { type: 'object', additionalProperties: false, required: ['versionId', 'requestedQuantity', 'unit'],
         properties: { versionId: uuid, existingAuthorizationId: uuid,
           requestedQuantity: { type: 'string', maxLength: 36, pattern: '^([1-9][0-9]*(\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)$' },
@@ -52,29 +149,21 @@ export function registerCriticalStart(api: FastifyInstance, { withAccess, comman
     const versionId = request.body.versionId.toLowerCase()
     const existing = request.body.existingAuthorizationId?.toLowerCase()
     const outcome = await withAccess(request, 'write', 'active', async (tx, actor) => {
-      if (actor.role !== 'operator' || !actor.device_id || !actor.approval_epoch) return denied()
+      const scope = operatorScope(actor)
       const org = actor.org_id
-      const scope = actor.employee_id + ':' + actor.device_id
       return command(tx, request, org, scope, 'critical_start', [operationId, versionId, requestedQuantity, unit, existing], async () => {
-        const assigned = await assignment(tx, actor, operationId)
-        if (assigned.order_version_id !== versionId) return stale()
-        const context = await resolve(tx, org, assigned.order_id, operationId, versionId)
+        const { assigned, context } = await checkedContext(tx, actor, operationId, versionId)
         if (!matchesPlannedMixingQuantity(context.batch, requestedQuantity, unit)) {
           return fail(409, 'quantity_exceeds_authorization', 'Объём должен совпадать с одной утверждённой партией замеса')
         }
-        if ((await tx.query('SELECT 1 FROM operation_dependencies WHERE (org_id,successor_id)=($1,$2)',
-          [org, operationId])).rowCount) {
-          return fail(409, 'dependency_missing', 'Зависимость операции ещё не подтверждена')
-        }
+        await requireDependencies(tx, org, operationId)
 
         const { rows: [prior] } = await tx.query<Authorization>(`
           SELECT *, ($3::numeric=max_quantity AND $4=unit) AS same_quantity
           FROM start_authorizations WHERE (org_id,operation_id)=($1,$2)`, [org, operationId, requestedQuantity, unit])
         if (prior || existing) {
           if (!prior || prior.id !== existing || prior.used_at || !prior.same_quantity ||
-              prior.order_version_id !== versionId || prior.employee_id !== actor.employee_id || prior.device_id !== actor.device_id ||
-              prior.access_revision !== actor.access_revision || prior.approval_epoch !== actor.approval_epoch ||
-              prior.assignment_revision !== assigned.revision) return stale()
+              !matchesActor(prior, actor, versionId, assigned.revision)) return stale()
         }
         const lines = await criticalMaterialReservation(tx, org, context.workshopId, context.materials, prior?.id)
         if (!lines) return fail(409, prior ? 'quality_restricted' : 'insufficient_quantity',
@@ -113,9 +202,12 @@ export function registerCriticalStart(api: FastifyInstance, { withAccess, comman
           actor: actor.employee_id, device: actor.device_id, detail: { operationId, versionId, startAuthorizationId, reservationIds },
         })
         return { status: 200, body: { startAuthorizationId, operationId, versionId,
-          authorizedQuantity: requestedQuantity, unit, reservationIds, authorizedAt: authorizedAt.toISOString() } }
+          authorizedQuantity: requestedQuantity, unit, reservationIds, authorizedAt: authorizedAt.toISOString(),
+          confirmationToken: randomUUID(), confirmationSessionId: actor.id } }
       })
     })
-    return reply.code(outcome.status).send({ ...outcome.body as object, replayed: outcome.replayed === true })
+    const { confirmationSessionId: _, confirmationToken, ...receipt } = outcome.body as StartReceipt
+    const replayed = outcome.replayed === true
+    return reply.code(outcome.status).send({ ...receipt, replayed, ...(replayed ? {} : { confirmationToken }) })
   })
 }

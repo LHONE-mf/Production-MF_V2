@@ -67,6 +67,7 @@ class OperatorQueueTest {
         val office = ServerFlowTest.Office(fixture.getString("officeOrigin"))
         val source = fixture.getString("source")
         val empty = fixture.getString("empty")
+        val criticalStage = fixture.getString("criticalStage")
         val employee = fixture.getString("first")
         fun scope(vararg workshops: String) = runBlocking {
             office.request("/employees/$employee", JSONObject()
@@ -79,7 +80,7 @@ class OperatorQueueTest {
             press("Войти")
             press("Очередь участка")
         }
-        ActivityScenario.launch(MainActivity::class.java).use {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             try {
                 mark("device setup")
                 type("HTTPS-адрес", origin)
@@ -95,6 +96,8 @@ class OperatorQueueTest {
                         .put("status", "approved").put("reason", "Synthetic operator queue"))
                     office.request("/operations/${fixture.getString("operation")}/assignment", JSONObject()
                         .put("employeeId", employee).put("reason", "Учебное назначение"))
+                    office.request("/operations/${fixture.getString("criticalOperation")}/assignment", JSONObject()
+                        .put("employeeId", employee).put("reason", "Учебный критический замес"))
                 }
                 press("Проверить одобрение")
                 mark("operator login")
@@ -344,6 +347,73 @@ class OperatorQueueTest {
                     }
                 }
                 mark("material request and queue assertions passed")
+                fun criticalAttempts(kind: String, count: Int): JSONArray = runBlocking {
+                    WifiApi(application).use { api ->
+                        kotlinx.coroutines.withTimeout(20_000) {
+                            var rows: JSONArray
+                            do {
+                                rows = api.request(origin, "/__queue_probe").getJSONArray(kind)
+                                if (rows.length() < count) kotlinx.coroutines.delay(150)
+                            } while (rows.length() < count)
+                            assertEquals(count, rows.length())
+                            rows
+                        }
+                    }
+                }
+                fun unpack(row: JSONObject) = JSONObject(row.getString("receipt"))
+                val parameters = "Параметры запуска · $criticalStage"
+                val freshCheck = "Проверить допуск онлайн"
+                val confirmStart = "Подтвердить старт онлайн"
+                val recoverReceipt = "Восстановить квитанцию"
+                press(parameters)
+                await("Партия: 1 kg")
+                press(freshCheck)
+                criticalAttempts("criticalCheck", 1)
+                scenario.recreate()
+                await(parameters)
+                assertMissing(confirmStart)
+                press("На главный экран")
+                press("Выйти")
+                login("queue-b")
+                await(criticalStage)
+                assertMissing(parameters)
+                assertMissing(recoverReceipt)
+                criticalAttempts("criticalCheck", 1)
+                press("На главный экран")
+                press("Выйти")
+                login("queue-a")
+                press(parameters)
+                press(recoverReceipt)
+                val checks = criticalAttempts("criticalCheck", 2)
+                val initialResponse = unpack(checks.getJSONObject(0))
+                val historic = unpack(checks.getJSONObject(1))
+                assertEquals(true, historic.getBoolean("replayed"))
+                assertEquals(false, historic.has("confirmationToken"))
+                assertEquals(checks.getJSONObject(0).getString("key"), checks.getJSONObject(1).getString("key"))
+                assertEquals(checks.getJSONObject(0).getString("body"), checks.getJSONObject(1).getString("body"))
+                assertMissing(confirmStart)
+                press(freshCheck)
+                val live = unpack(criticalAttempts("criticalCheck", 3).getJSONObject(2))
+                assertEquals(false, live.getBoolean("replayed"))
+                assertEquals(initialResponse.getString("startAuthorizationId"), live.getString("startAuthorizationId"))
+                assertEquals(initialResponse.getJSONArray("reservationIds").toString(), live.getJSONArray("reservationIds").toString())
+                press(confirmStart)
+                criticalAttempts("criticalConfirm", 1)
+                scenario.recreate()
+                press(parameters)
+                assertMissing(confirmStart)
+                press(recoverReceipt)
+                await("Подтверждение старта уже зарегистрировано")
+                val confirmations = criticalAttempts("criticalConfirm", 2)
+                val sent = confirmations.getJSONObject(0)
+                val restored = confirmations.getJSONObject(1)
+                assertEquals(sent.getString("key"), restored.getString("key"))
+                assertEquals(sent.getString("body"), restored.getString("body"))
+                assertEquals(unpack(sent).getString("startedAt"), unpack(restored).getString("startedAt"))
+                assertEquals(live.getString("startAuthorizationId"), unpack(restored).getString("startAuthorizationId"))
+                assertEquals(true, unpack(restored).getBoolean("replayed"))
+                assertMissing(confirmStart)
+                mark("critical start receipts recovered with the original keys after Activity recreation")
                 press("На главный экран")
                 press("Приёмка упаковок")
                 await("Ожидает приёмки")

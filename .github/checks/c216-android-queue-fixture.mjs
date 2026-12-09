@@ -13,10 +13,10 @@ try {
   const [item, location, lot, unit, position] = Array.from({ length: 5 }, randomUUID)
   const stage = 'Учебная выданная операция'
   const cases = [
-    { order, version, operation, event, draft, stage, priority: 'normal' },
+    { order, version, operation, event, draft, stage, priority: 'normal', critical: false },
     ...['normal', 'high'].map(priority => {
       const [order, version, operation, event, draft] = Array.from({ length: 5 }, randomUUID)
-      return { order, version, operation, event, draft, stage: 'Учебная стадия ' + priority, priority }
+      return { order, version, operation, event, draft, stage: 'Учебная стадия ' + priority, priority, critical: priority === 'high' }
     }),
   ]
   await transaction(db, async tx => {
@@ -31,7 +31,7 @@ try {
     await tx.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$4),($1,$2,$5),($1,$3,$4),($1,$6,$4)',
       [org, first, second, source, empty, supervisor])
     for (const [index, entry] of cases.entries()) {
-      const { order, version, operation, event, draft, stage, priority } = entry
+      const { order, version, operation, event, draft, stage, priority, critical } = entry
       const spec = { title: 'Учебное ПЗ', description: '' }
       const original = JSON.stringify({ envelopeVersion: 1, eventId: event, type: 'draft_saved',
         authorId: chief, payload: { draftId: draft, baseRevision: 0, spec } })
@@ -43,7 +43,7 @@ try {
       await tx.query('INSERT INTO server_changes VALUES ($1,$2,$5,$3,1,$4)', [org, chief, draft, spec, index + 1])
       await tx.query(`INSERT INTO production_orders (org_id,id,number,draft_id,draft_revision,created_by,source,status)
         VALUES ($1,$2,$5,$3,1,$4,'experimental','submitted')`, [org, order, draft, chief, index + 1])
-      const plan = { priority, requirements: { operations: [{ stage }], stageDependencies: [] } }
+      const plan = { priority, requirements: { operations: [{ stage, ...(critical && { critical: true }) }], stageDependencies: [] } }
       if (index === 0) {
         plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: '5', unit: 'kg', count: 2 }] }
         plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
@@ -58,6 +58,11 @@ try {
           [org, unit, lot])
         await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
           VALUES ($1,$2,$3,$4,$5,2)`, [org, position, lot, unit, location])
+      }
+      if (critical) {
+        plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: '1', unit: 'kg', count: 1 }] }
+        plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
+        plan.requirements.materials = [{ itemId: item, quantityPerBatch: '1' }]
       }
       await tx.query(`INSERT INTO production_order_versions (org_id,order_id,id,version,proposal,author_id,reason,snapshot)
         VALUES ($1,$2,$3,1,false,$4,'Учебная версия',$5)`, [org, order, version, chief,
@@ -99,7 +104,8 @@ try {
         VALUES ($1,$2,$3,$4,$5,$6,statement_timestamp())`, [org, transferId, target.operation, sourcePosition, source, quantity])
     }
   })
-  process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, operation, password, stage, supervisor, item }))
+  process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, operation, password, stage, supervisor, item,
+    criticalOperation: cases[2].operation, criticalStage: cases[2].stage }))
 } finally {
   await db.end()
 }

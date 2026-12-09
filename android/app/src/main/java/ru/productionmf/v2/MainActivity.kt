@@ -52,6 +52,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.IOException
 import java.util.UUID
@@ -213,6 +215,25 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     }
 
     internal val queueNetworkChanges get() = wifi.networkChanges
+    private val criticalStartLock = Mutex()
+
+    internal suspend fun workshopCriticalStart(operationId: String, action: StartAction, live: LiveStart?): StartView =
+        criticalStartLock.withLock {
+            val secret = checkNotNull(token)
+            val identity = session.identity
+            val network = wifi.networkChanges.value
+            val settings = checkNotNull(ui.value.settings)
+            val author = checkNotNull(permit).author
+            check(ui.value.page == Page.WorkshopQueue && ui.value.profile?.role == "operator")
+            try {
+                withContext(Dispatchers.IO) { criticalStart(wifi, vault, settings, secret, author, operationId, action, live) }
+            } finally {
+                if (session.identity !== identity || ui.value.page != Page.WorkshopQueue || wifi.networkChanges.value != network) {
+                    throw CancellationException()
+                }
+            }
+        }
+
     internal val queueSessionIdentity get() = session.identity
 
     internal suspend fun readWorkshopQueue(workshop: String?): OperatorQueueSnapshot {
@@ -663,7 +684,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     val viewer = ui.profile?.takeIf { canReadWorkshopQueue(it.role) }
                     if (viewer != null) key(model.queueSessionIdentity) {
                         WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::reorderWorkshopQueue,
-                            model::requestWorkshopMaterials, model::readWorkshopQueue)
+                            model::requestWorkshopMaterials, model::workshopCriticalStart, model::readWorkshopQueue)
                     }
                     else Text("Подтвердите полномочия по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }

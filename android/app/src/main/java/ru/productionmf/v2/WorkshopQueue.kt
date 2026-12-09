@@ -10,6 +10,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -98,6 +99,7 @@ private val priorityLabels = mapOf("high" to "Высокий", "normal" to "Об
 internal fun WorkshopQueueScreen(
     profile: Profile, networkChanges: StateFlow<Long>, reorder: (suspend (QueueCommand) -> Unit)? = null,
     requestMaterials: (suspend (MaterialRequestTarget, String?) -> MaterialRequestReceipt?)? = null,
+    start: (suspend (String, StartAction, LiveStart?) -> StartView)? = null,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
     var visible by remember { mutableStateOf(false) }
@@ -314,7 +316,12 @@ internal fun WorkshopQueueScreen(
                         if (networkChanges.value == network) materialTarget = target
                     }) { Text("Запрос материалов · ${operation.stage}") }
                 }
-                if (operation.assignedToMe) Text("Назначено вам")
+                if (operation.assignedToMe) {
+                    Text("Назначено вам")
+                    if (start != null) key(operation.operationId, network) {
+                        CriticalStartControls(operation.operationId, operation.stage, start)
+                    }
+                }
             }
         }
     }

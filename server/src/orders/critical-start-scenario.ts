@@ -6,7 +6,7 @@ import { hashSecret, transaction } from '../db.js'
 
 type Headers = Record<string, string>
 type Response = Pick<LightMyRequestResponse, 'statusCode' | 'body' | 'json'>
-type Request = (method: 'GET' | 'POST', path: string, headers?: Headers, body?: object) => Promise<Response>
+type Request = (method: 'GET' | 'POST' | 'PATCH', path: string, headers?: Headers, body?: object) => Promise<Response>
 
 function expect(response: Response, status: number, code?: string) {
   assert.equal(response.statusCode, status, response.body)
@@ -16,9 +16,9 @@ function expect(response: Response, status: number, code?: string) {
 }
 
 export async function verifyCriticalStart({
-  owner, org, workshop, author, receiver, operator, otherOperator, chief, request,
+  owner, org, workshop, author, receiver, replacement, operator, otherOperator, chief, request,
 }: {
-  owner: Pool; org: string; workshop: string; author: string; receiver: string;
+  owner: Pool; org: string; workshop: string; author: string; receiver: string; replacement: string;
   operator: Headers; otherOperator: Headers; chief: Headers; request: Request;
 }) {
   const fixture = await transaction(owner, async tx => {
@@ -88,6 +88,19 @@ export async function verifyCriticalStart({
     versionId = target.version, requestedQuantity = '8',
   ) => request('POST', '/operations/' + target.operation + '/critical-start',
     { ...access, 'idempotency-key': key }, { versionId, requestedQuantity, unit: 'kg', existingAuthorizationId })
+  const confirm = (target: typeof first, startRequestId: string, receipt: { startAuthorizationId: string; confirmationToken: string },
+    key = randomUUID(), recover = false, access = operator,
+  ) => request('POST', '/operations/' + target.operation + '/critical-start/confirm' + (recover ? '?recover=true' : ''),
+    { ...access, 'idempotency-key': key }, { versionId: target.version, startAuthorizationId: receipt.startAuthorizationId,
+      confirmationToken: receipt.confirmationToken, startRequestId })
+  const reassign = (target: typeof first) => request('PATCH', '/operations/' + target.operation + '/assignment',
+    { ...chief, 'idempotency-key': randomUUID() }, { employeeId: replacement, baseRevision: 1 })
+  const contextPath = '/operations/' + first.operation + '/critical-start'
+  assert.deepEqual(expect(await request('GET', contextPath, operator), 200),
+    { operationId: first.operation, versionId: first.version, requestedQuantity: '8', unit: 'kg' })
+  expect(await request('GET', contextPath, otherOperator), 403, 'permission_denied')
+  expect(await request('GET', contextPath, chief), 403, 'permission_denied')
+
   const totals = async () => (await owner.query(`
     SELECT (SELECT count(*)::int FROM start_authorizations WHERE org_id=$1) AS authorizations,
       (SELECT count(*)::int FROM reservations WHERE (org_id,position_id)=($1,$2)) AS reserves,
@@ -118,25 +131,42 @@ export async function verifyCriticalStart({
   assert.equal(visible.physicalQuantity, '10')
 
   const authorization = receipt.startAuthorizationId
-  assert.deepEqual(expect(await send(winner, key), 200), { ...receipt, replayed: true })
+  const { confirmationToken: _, ...historical } = receipt
+  assert.deepEqual(expect(await send(winner, key), 200), { ...historical, replayed: true })
   expect(await send(winner, key, authorization), 409, 'idempotency_mismatch')
   expect(await send(winner), 409, 'version_stale')
   const freshKey = randomUUID()
   const fresh = expect(await send(winner, freshKey, authorization), 200)
-  assert.deepEqual(fresh, { ...receipt, authorizedAt: fresh.authorizedAt })
+  const { confirmationToken: newToken, ...freshHistory } = fresh
+  assert.notEqual(newToken, receipt.confirmationToken)
+  assert.deepEqual(freshHistory, { ...historical, authorizedAt: fresh.authorizedAt })
   assert.ok(Date.parse(fresh.authorizedAt) >= Date.parse(receipt.authorizedAt))
-  assert.deepEqual(expect(await send(winner, freshKey, authorization), 200), { ...fresh, replayed: true })
+  assert.deepEqual(expect(await send(winner, freshKey, authorization), 200), { ...freshHistory, replayed: true })
   assert.deepEqual(await totals(), unchanged)
 
   const hold = randomUUID()
   await owner.query("INSERT INTO quality_holds (org_id,id,position_id,reason) VALUES ($1,$2,$3,'isolation')", [org, hold, fixture.position])
   expect(await send(winner, randomUUID(), authorization), 409, 'quality_restricted')
-  assert.deepEqual(expect(await send(winner, key), 200), { ...receipt, replayed: true })
+  expect(await confirm(winner, freshKey, fresh), 409, 'quality_restricted')
+  assert.deepEqual(expect(await send(winner, key), 200), { ...historical, replayed: true })
   assert.deepEqual(await totals(), unchanged)
   await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold])
 
-  // The producer of the used marker belongs to the later execution slice.
-  await owner.query('UPDATE start_authorizations SET used_at=clock_timestamp() WHERE id=$1', [authorization])
+  const confirmationKey = randomUUID()
+  expect(await confirm(winner, freshKey, fresh, confirmationKey, true), 404, 'not_found')
+  assert.equal((await owner.query('SELECT used_at FROM start_authorizations WHERE id=$1', [authorization])).rows[0].used_at, null)
+  const started = expect(await confirm(winner, freshKey, fresh, confirmationKey), 200)
+  assert.equal(started.replayed, false)
+  assert.equal(started.startAuthorizationId, authorization)
+  assert.deepEqual(expect(await confirm(winner, freshKey, fresh, confirmationKey, true), 200), { ...started, replayed: true })
+  expect(await confirm(winner, freshKey, fresh), 409, 'version_stale')
+  expect(await confirm(winner, freshKey, fresh, confirmationKey, true, otherOperator), 404, 'not_found')
+  expect(await reassign(winner), 409, 'version_stale')
+  const { rows: [fact] } = await owner.query(`SELECT a.employee_id, a.used_at,
+    (SELECT count(*)::int FROM security_audit WHERE org_id=$1 AND actor_id=$3
+      AND action='critical_start_confirmed' AND detail->>'startAuthorizationId'=$2::uuid::text) AS confirmations
+    FROM start_authorizations a WHERE (a.org_id,a.id)=($1,$2)`, [org, authorization, receiver])
+  assert.deepEqual([fact.employee_id, fact.used_at.toISOString(), fact.confirmations], [receiver, started.startedAt, 1])
   expect(await send(winner, randomUUID(), authorization), 409, 'version_stale')
   expect(await send(winner), 409, 'version_stale')
   assert.deepEqual(await totals(), unchanged)
@@ -182,5 +212,14 @@ export async function verifyCriticalStart({
   assert.equal(finished.authorizations.length, replenished.authorizations.length + 1)
   assert.equal(finished.reserves.length, replenished.reserves.length + 4)
   assert.deepEqual(finished.movements, replenished.movements)
+  const losingOperation = fixture.operations[1-winningIndex]
+  await inboundPosition(fixture.lot, 'T03-after-multi', 8)
+  const preReplacementKey = randomUUID()
+  const preReplacementGrant = expect(await send(losingOperation, preReplacementKey), 200)
+  const beforeReplacement = await effects()
+  expect(await reassign(losingOperation), 200)
+  expect(await confirm(losingOperation, preReplacementKey, preReplacementGrant), 403, 'permission_denied')
+  assert.deepEqual(await effects(), beforeReplacement)
+  console.log('T03 actual start: confirmation is single-use, recovery is read-only, quality blocks it, and reassignment serialized with confirmation preserves the reserve.')
   console.log('T03 multi-material: missing B leaves authorizations, reserves and movements intact; after replenishment, A reserves 4 kg across two positions and B reserves 3 kg in full.')
 }
