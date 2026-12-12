@@ -30,7 +30,7 @@ export type Planning = {
 }
 type OrderSummary = { orderId: string; number: string; title: string; status: string; version: number; priority: string }
 type Card = { cardId: string; code: string; defaultPublishedVersionId: string | null;
-  versions: { versionId: string; version: number; status: string }[] }
+  versions: { versionId: string; version: number; status: string; decisions?: { status: string; severity?: string }[] }[] }
 type Snapshot = { title: string; description: string; plan: Planning; proposedItems: CatalogItem[] }
 type Version = { versionId: string; version: number; reason: string; authorId: string; at: string; proposal: boolean;
   cardWithdrawn: boolean; cardVersionId: string | null; cardDraftVersionId: string | null; snapshot: Snapshot }
@@ -276,6 +276,10 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
   const current = order?.versions.find(version => version.versionId === order.currentVersionId)
   const lastReturn = order?.decisions.findLast(entry => entry.action === 'return')
   const withdrawalDecision = order?.decisions.find(entry => entry.versionId === order.currentVersionId && entry.action.endsWith('_after_withdrawal'))
+  const severity = current?.cardWithdrawn ? references?.cards.flatMap(card => card.versions)
+    .find(version => version.versionId === current.cardVersionId)?.decisions?.find(entry => entry.status === 'withdrawn')?.severity : undefined
+  const routeAllowed = !current?.cardWithdrawn ||
+    (severity === 'noncritical' && withdrawalDecision?.action === 'continue_after_withdrawal')
   const refresh = async () => {
     const intent = selection.current
     if (order) setOrder(undefined)
@@ -321,7 +325,9 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
       <h2>{order.number} · {current.snapshot.title}</h2>
       <p>{statusNames[order.status]} · Версия {current.version} · Подтверждено сервером</p>
       {order.approvedVersionId && order.approvedVersionId !== current.versionId && <p>Предыдущая утверждённая версия сохранена в истории.</p>}
-      {current.cardWithdrawn && <p role="status">{withdrawalDecision ? actionNames[withdrawalDecision.action] :
+      {current.cardWithdrawn && <p role="status">{severity === 'critical'
+        ? 'Критический отзыв техкарты. Требуются безопасная остановка и изоляция. Маршрут и выдача заблокированы.'
+        : withdrawalDecision ? actionNames[withdrawalDecision.action] :
         'Техкарта отозвана. Незапущенные стадии требуют решения начальника или технолога.'}</p>}
       <p>{current.snapshot.description}</p>
       <PlanSummary snapshot={current.snapshot} />
@@ -340,7 +346,7 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
         {order.status === 'returned' && chief && <button disabled={busy || lastReturn?.versionId === current.versionId || current.cardWithdrawn}
           onClick={() => setAction({ name: 'resubmit', baseVersionId: current.versionId })}>Направить повторно</button>}
         {order.status === 'approved' && current.cardWithdrawn && !withdrawalDecision && <>
-          <button disabled={busy} onClick={() => setAction({ name: 'continue_after_withdrawal', baseVersionId: current.versionId })}>Разрешить продолжение</button>
+          {severity === 'noncritical' && <button disabled={busy} onClick={() => setAction({ name: 'continue_after_withdrawal', baseVersionId: current.versionId })}>Разрешить продолжение</button>}
           <button disabled={busy} onClick={() => setAction({ name: 'pause_after_withdrawal', baseVersionId: current.versionId })}>Приостановить</button>
         </>}
       </div>}
@@ -381,7 +387,7 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
         <button disabled={busy}>Сохранить версию</button>
         <button type="button" className="secondary" onClick={() => setEdit(undefined)}>Закрыть</button>
       </form>}
-      {chief && queueSession && !edit && !action && order.status === 'approved' &&
+      {routeAllowed && chief && queueSession && !edit && !action && order.status === 'approved' &&
         order.approvedVersionId === current.versionId && !order.routeConfirmation &&
         <RouteConfirmation<Order> key={queueSession + ':' + order.orderId + ':' + current.versionId}
           csrf={queueSession} orderId={order.orderId} versionId={current.versionId} disabled={busy}
@@ -391,7 +397,7 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
             setOrder(previous => selection.current === displayedSelection &&
               previous?.orderId === order.orderId && previous.currentVersionId === current.versionId ? confirmed : previous)
           }} />}
-      {queueSession && !edit && !action && order.status === 'approved' && order.routeConfirmation &&
+      {routeAllowed && queueSession && !edit && !action && order.status === 'approved' && order.routeConfirmation &&
         order.routeConfirmation.versionId === current.versionId && order.approvedVersionId === current.versionId &&
         <OperationIssue key={queueSession + ':' + order.orderId + ':' + current.versionId} csrf={queueSession}
           orderId={order.orderId} route={order.routeConfirmation} disabled={busy} onIssued={workshopId => setIssued({ csrf: queueSession, workshopId })} />}

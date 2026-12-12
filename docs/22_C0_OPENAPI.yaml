@@ -1293,6 +1293,7 @@ paths:
                   type: string
                   format: uuid
                 action:
+                  description: Продолжение допускается только при некритическом отзыве закреплённой версии. Критический отзыв блокирует продолжение, маршрут и выдачу.
                   enum:
                   - approve
                   - force_approve

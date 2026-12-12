@@ -637,6 +637,11 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       } else {
         if (order.status !== 'approved' || !order.cardVersionId ||
             await publishedCard(tx, actor.org_id, undefined, order.cardVersionId)) return stale()
+        if (action === 'continue_after_withdrawal') {
+          const allowed = await tx.query(`SELECT 1 FROM tech_card_version_decisions
+            WHERE (org_id,version_id,status,severity)=($1,$2,'withdrawn','noncritical')`, [actor.org_id, order.cardVersionId])
+          if (!allowed.rowCount) return fail(409, 'version_stale', 'Продолжение допустимо только при некритическом отзыве техкарты')
+        }
         const exists = await tx.query(`
           SELECT 1 FROM order_decisions WHERE (org_id,order_id,version_id)=($1,$2,$3)
           AND action IN ('continue_after_withdrawal','pause_after_withdrawal')`, [actor.org_id, id, version])

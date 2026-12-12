@@ -1735,17 +1735,17 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       SELECT org_id,id,'withdrawn','critical','Учебный отзыв под замком',author_id FROM tech_card_versions WHERE id=$1`,
     [criticalCard.versionId]))
     assert.match(sawWithdrawal.message, /отозвана/)
-    const historical = await raceApp.inject({
+    assert.deepEqual(expect(await raceApp.inject({
       method: 'PUT', url: path(routePath), payload: proposed, headers, remoteAddress: remote,
-    })
-    assert.deepEqual(expect(historical, 200), confirmed)
+    }), 200), confirmed)
     assert.deepEqual(await routeEffects(), beforeWaits)
-    expect(await decide(critical, 'continue_after_withdrawal'), 200)
+    expect(await decide(critical, 'continue_after_withdrawal'), 409, 'version_stale')
     expect(await apply(routeFor(critical.currentVersionId), header(session), root + '/' + critical.orderId + '/route'), 409, 'version_stale')
     const beforeCriticalIssue = await issueEffects()
     expect(await issue(critical, criticalRoute.operations[0].operationId), 409, 'version_stale')
     assert.deepEqual(await issueEffects(), beforeCriticalIssue)
     assert.deepEqual(await routeEffects(), beforeWaits)
+    expect(await decide(critical, 'pause_after_withdrawal'), 200)
     const parallelCardId = randomUUID()
     // A card code and stage labels must not impose implicit edges between parallel stages.
     const parallelStages = [...stages, 'Общий учебный контроль']
