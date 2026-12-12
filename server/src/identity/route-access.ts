@@ -2,7 +2,7 @@ import type { FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
 
 export type AuthorizedActor = {
-  org_id: string; employee_id: string; role: string; device_id: string | null;
+  id: string; org_id: string; employee_id: string; role: string; device_id: string | null;
   access_revision: string; approval_epoch: string | null;
 }
 

@@ -28,6 +28,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AndroidJUnit4::class)
 class OperatorQueueSessionTest {
@@ -48,6 +49,7 @@ class OperatorQueueSessionTest {
         val finished = CompletableDeferred<Unit>()
         val workshops = listOf(QueueWorkshop("a", "Участок А"))
         val hold = AtomicBoolean(false)
+        val reads = AtomicInteger()
         val network = MutableStateFlow(0L)
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
@@ -58,6 +60,7 @@ class OperatorQueueSessionTest {
                         val current = first
                         key(current) {
                             WorkshopQueueScreen(Profile(if (current) "А" else "Б", "operator", emptyList()), network) {
+                                reads.incrementAndGet()
                                 if (current && hold.get()) withContext(NonCancellable) {
                                     waiting.complete(Unit)
                                     release.await()
@@ -71,6 +74,7 @@ class OperatorQueueSessionTest {
             }
             try {
                 await("Назначено вам")
+                compose.runOnIdle { org.junit.Assert.assertEquals(1, reads.get()) }
                 hold.set(true)
                 compose.onNodeWithText("Обновить очередь").performClick()
                 compose.waitUntil(8_000) { waiting.isCompleted }
