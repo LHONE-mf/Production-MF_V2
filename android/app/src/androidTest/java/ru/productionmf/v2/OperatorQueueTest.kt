@@ -6,6 +6,7 @@ import android.util.Base64
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -39,7 +40,14 @@ class OperatorQueueTest {
                 while (true) {
                     try {
                         assertEquals("test", api.request(origin, "/environment").getString("environment"))
-                        break
+                        // Android can still change the default route after the first successful probe.
+                        val revision = api.networkChanges.value
+                        val changed = kotlinx.coroutines.withTimeoutOrNull(3_000) {
+                            api.networkChanges.first { it != revision }
+                        }
+                        if (changed != null) continue
+                        assertEquals("test", api.request(origin, "/environment").getString("environment"))
+                        if (api.networkChanges.value == revision) break
                     } catch (_: WifiUnavailable) {
                         kotlinx.coroutines.delay(250)
                     } catch (error: java.io.IOException) {
