@@ -38,6 +38,7 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
 
     fun press(text: String) {
         act(text, AccessibilityNodeInfo.ACTION_CLICK)
+        automation.waitForIdle(100, 5_000)
     }
 
     fun type(label: String, value: String) {
@@ -80,8 +81,7 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
     private fun scroll(nodes: List<AccessibilityNodeInfo>, direction: AccessibilityAction): Boolean {
         val scroller = nodes.lastOrNull { it.isScrollable && direction in it.actionList } ?: return false
         if (!scroller.performAction(direction.id)) return false
-        // Allow the accessibility tree to follow the system scroll animation.
-        SystemClock.sleep(250)
+        automation.waitForIdle(150, 5_000)
         return true
     }
 

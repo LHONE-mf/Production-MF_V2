@@ -5,13 +5,14 @@ import { checkServerIdentity } from 'node:tls'
 const [caFile, port] = process.argv.slice(2)
 const ca = readFileSync(caFile)
 let materialPostsReceived = 0
+let queueReads = 0
 const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [], criticalContext: [], criticalCheck: [], criticalConfirm: [] }
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
   if (incoming.url === '/api/v1/__queue_probe') {
     outgoing.setHeader('Content-Type', 'application/json')
-    outgoing.end(JSON.stringify({ ...attempts, materialPostsReceived }))
+    outgoing.end(JSON.stringify({ ...attempts, materialPostsReceived, queueReads }))
     return
   }
   const queueMove = incoming.method === 'PATCH' && /^\/api\/v1\/operations\/[a-f0-9-]+\/queue$/.test(incoming.url)
@@ -28,6 +29,9 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   const upstream = request({ host: '127.0.0.1', port: Number(process.env.PORT), method: incoming.method,
     path: incoming.url, headers: incoming.headers, ca,
     checkServerIdentity: (_, cert) => checkServerIdentity('10.0.2.2', cert) }, response => {
+    if (incoming.method === 'GET' && incoming.url.startsWith('/api/v1/operations?workshopId=') && response.statusCode === 200) {
+      queueReads += 1
+    }
     if (incoming.method === 'GET' && incoming.url.endsWith('/critical-start')) {
       attempts.criticalContext.push({ status: response.statusCode, path: incoming.url })
       process.stdout.write(`Queue receipt criticalContext: ${response.statusCode}\n`)

@@ -167,11 +167,10 @@ class OperatorQueueTest {
                     press("Подтвердить перестановку")
                     awaitGone("Подтвердить перестановку")
                 }
-                fun receivedMaterialPosts(): Int = runBlocking {
+                suspend fun probeCount(field: String): Int =
                     WifiApi(application).use { api ->
-                        api.request(origin, "/__queue_probe").getInt("materialPostsReceived")
+                        api.request(origin, "/__queue_probe").getInt(field)
                     }
-                }
                 fun awaitReceipt(reason: String, count: Int, status: Int = 200): JSONArray = runBlocking {
                     WifiApi(application).use { api ->
                         checkNotNull(kotlinx.coroutines.withTimeoutOrNull(10_000) {
@@ -190,7 +189,7 @@ class OperatorQueueTest {
                 val materialAction = "Запрос материалов · $stage"
                 press(materialAction)
                 await("Отправить запрос")
-                assertEquals("Material POSTs before explicit submission", 0, receivedMaterialPosts())
+                assertEquals("Material POSTs before explicit submission", 0, runBlocking { probeCount("materialPostsReceived") })
                 press("Отправить запрос")
                 mark("await committed POST")
                 val committed = awaitReceipt("Запрос материалов", 1, 201).getJSONObject(0)
@@ -209,7 +208,7 @@ class OperatorQueueTest {
                 press(materialAction)
                 await("Повторить отправку")
                 awaitReceipt("Запрос материалов", 1, 201)
-                assertEquals("Material POSTs before explicit retry", 1, receivedMaterialPosts())
+                assertEquals("Material POSTs before explicit retry", 1, runBlocking { probeCount("materialPostsReceived") })
                 press("Повторить отправку")
                 val quantity = "${fixture.getString("item")} · 8 kg"
                 mark("await replay")
@@ -280,7 +279,13 @@ class OperatorQueueTest {
                 awaitTestServer(origin)
                 await("Повторить перестановку")
 
+                val readsBeforeSelection = runBlocking { probeCount("queueReads") }
                 press("Выбран участок · А · Выдано")
+                runBlocking {
+                    kotlinx.coroutines.withTimeout(10_000) {
+                        while (probeCount("queueReads") == readsBeforeSelection) kotlinx.coroutines.delay(100)
+                    }
+                }
                 await("Повторить перестановку")
                 runBlocking {
                     val secret = checkNotNull(vault.session())
