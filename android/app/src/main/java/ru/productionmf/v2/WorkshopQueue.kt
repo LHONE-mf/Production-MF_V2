@@ -97,20 +97,26 @@ private val priorityLabels = mapOf("high" to "Высокий", "normal" to "Об
 
 @Composable
 internal fun WorkshopQueueScreen(
-    profile: Profile, networkChanges: StateFlow<Long>, reorder: (suspend (QueueCommand) -> Unit)? = null,
+    profile: Profile?, networkChanges: StateFlow<Long>, reorder: (suspend (QueueCommand) -> Unit)? = null,
     requestMaterials: (suspend (MaterialRequestTarget, String?) -> MaterialRequestReceipt?)? = null,
     start: (suspend (String, StartAction, LiveStart?) -> StartView)? = null,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
-    var visible by remember { mutableStateOf(false) }
-    LifecycleResumeEffect(Unit) {
-        visible = true
-        onPauseOrDispose { visible = false }
+    // Keep only the explicit selection while this session refreshes its access.
+    var selected by remember { mutableStateOf<String?>(null) }
+    if (profile == null) {
+        Text("Подтвердите полномочия по Wi-Fi")
+        return
     }
+    var resumed by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(Unit) {
+        resumed = true
+        onPauseOrDispose { resumed = false }
+    }
+    val visible = resumed
     val observedNetwork by networkChanges.collectAsStateWithLifecycle()
     val network = observedNetwork
     val viewer = profile.name to profile.role
-    var selected by remember(viewer) { mutableStateOf<String?>(null) }
     var attempt by remember { mutableStateOf(0) }
     var workshops by remember(viewer) { mutableStateOf(emptyList<QueueWorkshop>()) }
     var result by remember(viewer, network, visible, selected, attempt) { mutableStateOf<OperatorQueueSnapshot?>(null) }

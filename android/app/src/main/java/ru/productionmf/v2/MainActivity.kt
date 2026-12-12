@@ -682,11 +682,10 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                 }
                 Page.WorkshopQueue -> {
                     val viewer = ui.profile?.takeIf { canReadWorkshopQueue(it.role) }
-                    if (viewer != null) key(model.queueSessionIdentity) {
+                    key(model.queueSessionIdentity) {
                         WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::reorderWorkshopQueue,
                             model::requestWorkshopMaterials, model::workshopCriticalStart, model::readWorkshopQueue)
                     }
-                    else Text("Подтвердите полномочия по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
                 Page.TransferReceipts -> {
