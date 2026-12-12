@@ -5,7 +5,7 @@ import { checkServerIdentity } from 'node:tls'
 const [caFile, port] = process.argv.slice(2)
 const ca = readFileSync(caFile)
 let materialPostsReceived = 0
-const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [], criticalCheck: [], criticalConfirm: [] }
+const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [], criticalContext: [], criticalCheck: [], criticalConfirm: [] }
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
@@ -28,6 +28,10 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   const upstream = request({ host: '127.0.0.1', port: Number(process.env.PORT), method: incoming.method,
     path: incoming.url, headers: incoming.headers, ca,
     checkServerIdentity: (_, cert) => checkServerIdentity('10.0.2.2', cert) }, response => {
+    if (incoming.method === 'GET' && incoming.url.endsWith('/critical-start')) {
+      attempts.criticalContext.push({ status: response.statusCode, path: incoming.url })
+      process.stdout.write(`Queue receipt criticalContext: ${response.statusCode}\n`)
+    }
     if (tracked === null) {
       outgoing.writeHead(response.statusCode, response.headers)
       response.pipe(outgoing)

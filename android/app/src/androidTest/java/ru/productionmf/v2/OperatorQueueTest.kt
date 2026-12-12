@@ -365,10 +365,15 @@ class OperatorQueueTest {
                 val freshCheck = "Проверить допуск онлайн"
                 val confirmStart = "Подтвердить старт онлайн"
                 val recoverReceipt = "Восстановить квитанцию"
+                mark("open assigned critical operation")
                 press(parameters)
+                val context = awaitReceipt("criticalContext", 1).getJSONObject(0)
+                assertEquals("/api/v1/operations/${fixture.getString("criticalOperation")}/critical-start", context.getString("path"))
                 await("Партия: 1 kg")
+                mark("critical parameters displayed")
                 press(freshCheck)
                 criticalAttempts("criticalCheck", 1)
+                mark("first authorization response lost")
                 scenario.recreate()
                 await(parameters)
                 assertMissing(confirmStart)
@@ -399,6 +404,7 @@ class OperatorQueueTest {
                 assertEquals(initialResponse.getJSONArray("reservationIds").toString(), live.getJSONArray("reservationIds").toString())
                 press(confirmStart)
                 criticalAttempts("criticalConfirm", 1)
+                mark("first confirmation response lost")
                 scenario.recreate()
                 press(parameters)
                 assertMissing(confirmStart)

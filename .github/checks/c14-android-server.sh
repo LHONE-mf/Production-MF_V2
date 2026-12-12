@@ -115,7 +115,7 @@ echo "Server-backed OperatorQueueTest exit: $queue_status (124 = timeout)"
 if (( queue_status != 0 )) || ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"; then
   timeout 10s adb logcat -d -v threadtime -s MFQueueTest:I TestRunner:I '*:S' |
     grep -E 'MFQueueTest.*stage=|TestRunner.*(started:|finished:|failed:)' | tail -100 >&2 || true
-  grep -E '^Queue receipt (Проверка порядка|Отзыв участка|Запрос материалов): [0-9]{3}$' \
+  grep -E '^Queue receipt (Проверка порядка|Отзыв участка|Запрос материалов|criticalContext|criticalCheck|criticalConfirm): [0-9]{3}$' \
     "$state/queue-proxy.log" | tail -30 >&2 || true
   exit 1
 fi
