@@ -24,6 +24,33 @@ data class QueueScope(val key: String, val settings: ServerSettings, val author:
 
 private val deliveryLock = Mutex()
 
+internal suspend fun DraftDao.readyForDelivery(original: DraftOriginal, event: JSONObject): Boolean {
+    if (!original.original.fitsSyncEnvelope()) {
+        status(original.eventId, null, "rejected", "envelope_too_large")
+        return false
+    }
+    val dependencies = event.getJSONArray("dependencies")
+    for (index in 0 until dependencies.length()) {
+        when (outbox(dependencies.getString(index))?.processing) {
+            "conflict", "rejected" -> {
+                status(original.eventId, null, "conflict", "dependency_failed")
+                return false
+            }
+            "applied", null -> Unit // A restored predecessor may only exist on the server.
+            else -> return false
+        }
+    }
+    return true
+}
+
+internal fun ApiRejected.permanentReason(type: String): String? = when {
+    status == 413 -> "envelope_too_large"
+    code == "invalid_offline_proof" -> code
+    // A previous server may temporarily reject newer draft versions during rollback.
+    type == "inventory_inbound" && status == 400 && code == "invalid_request" -> code
+    else -> null
+}
+
 internal suspend fun pushDraftOriginals(
     store: ProfileStore, api: WifiApi, settings: ServerSettings, sessionToken: String? = null,
     maySend: () -> Boolean = { true },
@@ -36,6 +63,10 @@ internal suspend fun pushDraftOriginals(
         if (!maySend()) break
         val event = JSONObject(original.original)
         require(event.getString("authorId") == store.employeeId)
+        if (!store.use { it.drafts().readyForDelivery(original, event) }) {
+            changed()
+            continue
+        }
         val ticket = outbox.restoreTicket
         val token = if (ticket != null) "restored-delivery.$ticket"
         else {
@@ -58,8 +89,9 @@ internal suspend fun pushDraftOriginals(
                 if (status in setOf("waiting_dependency", "conflict", "rejected")) require(reason != null)
                 status to reason
             } catch (error: ApiRejected) {
-                if (error.code == "invalid_offline_proof") {
-                    store.use { it.drafts().status(original.eventId, null, "rejected", error.code) }
+                val reason = error.permanentReason(event.getString("type"))
+                if (reason != null) {
+                    store.use { it.drafts().status(original.eventId, null, "rejected", reason) }
                     changed()
                     break
                 }

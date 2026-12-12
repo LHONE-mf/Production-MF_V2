@@ -90,6 +90,60 @@ class DraftStorageTest {
         }
     }
 
+    @Test fun receiptEnvelopeLimitCountsSignedUtf8AndPreservesRejectedOriginals() = runBlocking {
+        val exact = "я".repeat(24 * 1024)
+        assertTrue(exact.fitsSyncEnvelope())
+        assertFalse((exact + "a").fitsSyncEnvelope())
+        val anchor = PermitClock("42", 1_000, 1_700_000_000_000)
+        val permit = OfflinePermit.bind(settings, JSONObject()
+            .put("issuedAt", Instant.ofEpochMilli(anchor.wall).toString())
+            .put("expiresAt", Instant.ofEpochMilli(anchor.wall + permitDay).toString())
+            .put("permitId", id()).put("signedPermit", "synthetic")
+            .put("authorId", author).put("deviceId", settings.deviceId).put("bootMarker", anchor.boot)
+            .put("organizationId", settings.organizationId).put("environment", settings.environment)
+            .put("instanceId", settings.instanceId).put("approvalEpoch", 1).put("scopeRevision", 0)
+            .put("scopes", JSONArray(listOf("inventory.inbound", "inventory.inbound.v2"))), anchor)
+        val receipt = InboundReceipt(id(), id(), id(), "Лот", null, null, "Поставщик", id(), "1", false,
+            Instant.ofEpochMilli(anchor.wall).toString(), null, null, listOf(InboundPackage(id(), "A", "Пакет", "1")))
+        val large = receipt.copy(supplierCharacteristics = List(40) {
+            SupplierCharacteristic("Параметр $it", null, "界".repeat(400))
+        })
+        large.validate()
+        val failure = runCatching { store.saveInbound(id(), large, permit) { anchor } }.exceptionOrNull()
+        assertTrue(failure?.message.orEmpty().contains("48 КиБ"))
+        assertTrue(store.use { it.drafts().outstanding() }.isEmpty())
+        val old = DraftOriginal(id(), JSONObject().put("deviceSignature", "synthetic").put("payload", large.json(2)).toString())
+        val child = DraftOriginal(id(), JSONObject().put("dependencies", JSONArray(listOf(old.eventId))).toString())
+        store.use { db ->
+            for (row in listOf(old, child)) {
+                db.drafts().append(row)
+                db.drafts().queue(DraftOutbox(row.eventId, "queued", "pending"))
+            }
+        }
+        store.saveInbound(id(), receipt, permit) { anchor }
+        store.use { db ->
+            val dao = db.drafts()
+            val ready = dao.pending(25).filter { dao.readyForDelivery(it, JSONObject(it.original)) }
+            assertEquals("Лот", JSONObject(ready.single().original).getJSONObject("payload").getString("lotNumber"))
+        }
+        ProfileStore(context, Vault(context), settings, author).use { db ->
+            val dao = db.drafts()
+            assertEquals(old.original, dao.original(old.eventId)?.original)
+            assertEquals("envelope_too_large", dao.outbox(old.eventId)?.reasonCode)
+            assertEquals("queued", dao.outbox(old.eventId)?.delivery)
+            assertEquals("dependency_failed", dao.outbox(child.eventId)?.reasonCode)
+            assertEquals(1, dao.pendingCount())
+        }
+    }
+
+    @Test fun onlyPermanentRejectionsStopAutomaticDelivery() {
+        val invalid = ApiRejected(400, "invalid_request", "")
+        assertEquals("invalid_request", invalid.permanentReason("inventory_inbound"))
+        assertEquals(null, invalid.permanentReason("draft_saved"))
+        assertEquals("envelope_too_large", ApiRejected(413, "invalid_request", "").permanentReason("inventory_inbound"))
+        assertEquals(null, ApiRejected(429, "invalid_request", "").permanentReason("inventory_inbound"))
+    }
+
     private fun row(id: String, revision: Int) = ConfirmedDraft(id, revision, "{}")
     private fun id() = UUID.randomUUID().toString()
 }

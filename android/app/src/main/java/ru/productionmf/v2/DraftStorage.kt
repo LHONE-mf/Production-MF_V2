@@ -157,10 +157,13 @@ data class DraftSpec(
 }
 
 data class DraftVersion(val id: String, val revision: Int, val updatedAt: String, val spec: DraftSpec)
+// POST /sync/events limits the entire UTF-8 body, including proof and signature.
+internal fun String.fitsSyncEnvelope() = toByteArray(Charsets.UTF_8).size <= 48 * 1024
+
 data class DraftView(val version: DraftVersion, val outbox: DraftOutbox?, val server: DraftVersion? = null) {
     val status: String get() = when (outbox?.processing) {
         "applied", null -> "Подтверждено сервером"
-        "conflict" -> "Конфликт"
+        "conflict" -> if (outbox.reasonCode == "dependency_failed") "Не применена предыдущая правка" else "Конфликт"
         "rejected" -> "Отклонено сервером"
         "waiting_dependency" -> "Получено сервером · ожидает предыдущую правку"
         else -> when (outbox?.delivery) {
@@ -248,7 +251,7 @@ internal suspend fun ProfileStore.saveDraft(edit: DraftEdit, permit: OfflinePerm
             val signed = fields.joinToString("\u0000").toByteArray(Charsets.UTF_8)
             original.put("deviceSignature", DeviceIdentity.signBytes(permit.deviceId, signed))
             val raw = original.toString()
-            if (envelope == orderDraftEnvelope) require(raw.toByteArray().size <= 48 * 1024) { "Сократите план черновика" }
+            require(raw.fitsSyncEnvelope()) { "Сократите план черновика" }
             val dao = db.drafts()
             dao.append(DraftOriginal(eventId, raw))
             dao.saveLocal(LocalDraft(edit.id, eventId, edit.base + 1, occurredAt, spec.toString()))
