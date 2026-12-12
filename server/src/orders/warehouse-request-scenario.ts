@@ -26,7 +26,7 @@ export async function openWarehouseScenarioApp(build: (https?: { key: Buffer; ce
   let scenarioOrigin: Promise<string> | undefined
   const path = (segment: string) => '/api/v1' + segment
   const warehouseScenarioRequest = async (
-    method: 'GET' | 'POST', segment: string, headers?: Record<string, string>, body?: object,
+    method: 'GET' | 'POST' | 'PATCH', segment: string, headers?: Record<string, string>, body?: object,
   ): Promise<Pick<LightMyRequestResponse, 'statusCode' | 'headers' | 'body' | 'json'>> => {
     if (!https) return app.inject({ method, url: path(segment), payload: body, headers, remoteAddress: '192.0.2.24' })
     const origin = await (scenarioOrigin ??= app.listen({ host: '127.0.0.1', port: 0 }))
@@ -56,7 +56,7 @@ export async function verifyWarehouseMaterialRequests({
   owner: Pool; organizationId: string; otherOrg: string; firstOperation: string; secondOperation: string;
   firstSite: string; secondSite: string; materialId: string; chief: Headers; tech: Headers;
   browserOrigin: string;
-  request: (method: 'GET' | 'POST', path: string, access?: Headers, body?: object) => Promise<Response>;
+  request: (method: 'GET' | 'POST' | 'PATCH', path: string, access?: Headers, body?: object) => Promise<Response>;
 }) {
   async function login(organizationId: string, login: string, password: string) {
     const response = await request('POST', '/auth/login', { origin: browserOrigin }, { organizationId, login, password })
@@ -431,8 +431,9 @@ export async function verifyWarehouseMaterialRequests({
     WHERE kind='warehouse_transfer_receipt' AND action_id=$1`, [earlyKey])).rows[0].count, 1)
   assert.equal((await readQueue(operator.access)).transfers.find((row: { transferId: string }) =>
     row.transferId === unreceived.transferId).receivedAt, null)
+  const replacement = await loginRecipient(organizationId, 'operator', secondSite)
   await verifyCriticalStart({ owner, org: organizationId, workshop: secondSite, author: author.author_id,
-    receiver: operator.author, operator: operator.access, otherOperator: otherWorkshop.access, chief, request })
+    receiver: operator.author, replacement: replacement.author, operator: operator.access, otherOperator: otherWorkshop.access, chief, request })
 }
 
 async function seedPackageOptions(owner: Pool, { org, action, lot, expiredLot, shelf, room }: {

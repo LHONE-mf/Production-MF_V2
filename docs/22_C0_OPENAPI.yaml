@@ -1753,6 +1753,36 @@ paths:
         '429': { $ref: '#/components/responses/E429' }
         '503': { $ref: '#/components/responses/E503' }
   /operations/{operationId}/critical-start:
+    get:
+      operationId: readCriticalStartContext
+      tags: [operations]
+      description: Личные параметры текущей утверждённой партии для назначенного оператора. Ответ не является допуском.
+      security:
+      - bearerSession: []
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Параметры партии
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [operationId, versionId, requestedQuantity, unit]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  requestedQuantity: { type: string }
+                  unit: { type: string }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '409': { $ref: '#/components/responses/E409' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
     post:
       operationId: criticalStart
       tags:
@@ -1762,7 +1792,7 @@ paths:
         из сырья от назначенного оператора на одобренном устройстве. Запрошенный объём равен массе этой партии. Повтор ключа возвращает квитанцию replayed=true без разрешения на новый физический старт.
         Если старт ещё не состоялся, новый запрос с новым ключом и existingAuthorizationId заново проверяет текущие права,
         версию, качество и сохранённый резерв того же запуска, без второго резерва. При несовпадении контекста или недостаточном
-        резерве сервер отказывает. Запуск разрешает только живой успешный ответ replayed=false.
+        резерве сервер отказывает. Только живой успешный ответ replayed=false выдаёт токен отдельного онлайн-подтверждения старта.
       security:
       - bearerSession: []
       responses:
@@ -1817,6 +1847,68 @@ paths:
               versionId: 00000000-0000-4000-8000-000000000003
               requestedQuantity: '4'
               unit: kg
+  /operations/{operationId}/critical-start/confirm:
+    post:
+      operationId: confirmCriticalStart
+      tags: [operations]
+      description: >-
+        Явное онлайн-подтверждение назначенного оператора на одобренном устройстве. Токен живой проверки привязан к
+        её ключу и сессии и действует 60 секунд. Сервер повторно проверяет назначение, версию, качество и исходный
+        резерв и однократно отмечает допуск использованным. Складской учёт не меняется. Историческая квитанция
+        сообщает о записи подтверждения и не разрешает новый физический старт.
+      security:
+      - bearerSession: []
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: { type: string, format: uuid }
+      - name: recover
+        in: query
+        description: >-
+          Восстановить исходную квитанцию по неизменным ключу и телу. Пока исходный запрос может поступить,
+          возвращается start_confirmation_pending. Окончательное отсутствие закрывает этот ключ.
+        schema: { type: string, enum: ['true'] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [versionId, startAuthorizationId, startRequestId, confirmationToken]
+              properties:
+                versionId: { type: string, format: uuid }
+                startAuthorizationId: { type: string, format: uuid }
+                startRequestId: { type: string, format: uuid }
+                confirmationToken: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Квитанция подтверждения
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [operationId, versionId, startAuthorizationId, startedAt, replayed]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  startAuthorizationId: { type: string, format: uuid }
+                  startedAt: { type: string, format: date-time }
+                  replayed: { type: boolean }
+        '404': { $ref: '#/components/responses/E404' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '409':
+          $ref: '#/components/responses/E409'
+          description: В режиме восстановления start_confirmation_pending означает, что исходный запрос ещё может быть принят.
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
   /inventory:
     get:
       operationId: listInventory
@@ -4719,6 +4811,7 @@ components:
       - account_blocked
       - password_change_required
       - version_stale
+      - start_confirmation_pending
       - insufficient_quantity
       - quality_restricted
       - dependency_missing
@@ -5794,6 +5887,10 @@ components:
         authorizedAt:
           type: string
           format: date-time
+        confirmationToken:
+          type: string
+          format: uuid
+          description: Одноразовый для подтверждения данного допуска. В исторической квитанции отсутствует.
         replayed:
           type: boolean
       required:

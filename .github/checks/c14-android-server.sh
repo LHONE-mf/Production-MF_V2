@@ -73,6 +73,8 @@ adb shell svc wifi enable
 node .github/checks/c216-android-queue-fixture.mjs > "$state/operator-queue.json"
 queue_org=$(jq -er .organizationId "$state/operator-queue.json")
 queue_operation=$(jq -er .operation "$state/operator-queue.json")
+critical_operation=$(jq -er .criticalOperation "$state/operator-queue.json")
+queue_operator=$(jq -er .first "$state/operator-queue.json")
 queue_database() {
   docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "$1"
 }
@@ -83,9 +85,9 @@ queue_stock_digest() {
       SELECT 1 FROM warehouse_transfer_receipts r WHERE (r.org_id,r.position_id)=(t.org_id,t.id))" || return
   queue_database "SELECT md5(COALESCE(string_agg(to_jsonb(t)::text, ',' ORDER BY to_jsonb(t)::text), ''))
     FROM stock_movements t WHERE org_id='$queue_org' AND kind<>'warehouse_transfer_receipt'" || return
-  queue_database "SELECT md5(COALESCE(string_agg(to_jsonb(t)::text, ',' ORDER BY to_jsonb(t)::text), ''))
-    FROM reservations t WHERE org_id='$queue_org'" || return
 }
+[[ $(queue_database "SELECT count(*) FROM reservations WHERE org_id='$queue_org'") == 0 ]]
+[[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 0 ]]
 [[ $(queue_database "SELECT count(*) FROM transfers WHERE org_id='$queue_org'") == 2 ]]
 [[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts WHERE org_id='$queue_org'") == 0 ]]
 [[ $(queue_database "SELECT count(*) FROM stock_positions placed JOIN locations l ON (l.org_id,l.id)=(placed.org_id,placed.location_id)
@@ -113,7 +115,7 @@ echo "Server-backed OperatorQueueTest exit: $queue_status (124 = timeout)"
 if (( queue_status != 0 )) || ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"; then
   timeout 10s adb logcat -d -v threadtime -s MFQueueTest:I TestRunner:I '*:S' |
     grep -E 'MFQueueTest.*stage=|TestRunner.*(started:|finished:|failed:)' | tail -100 >&2 || true
-  grep -E '^Queue receipt (Проверка порядка|Отзыв участка|Запрос материалов): [0-9]{3}$' \
+  grep -E '^Queue receipt (Проверка порядка|Отзыв участка|Запрос материалов|criticalContext|criticalCheck|criticalConfirm): [0-9]{3}$' \
     "$state/queue-proxy.log" | tail -30 >&2 || true
   exit 1
 fi
@@ -125,6 +127,18 @@ fi
 stock_after=$(queue_stock_digest)
 [[ "$stock_before" == "$stock_after" ]]
 echo "Material request SQL: one new request, one audit entry, unchanged stock outside the tested receipt"
+[[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM reservations WHERE org_id='$queue_org'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='critical_start_confirmed'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM start_authorizations a
+  JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
+  JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
+  JOIN security_audit s ON (s.org_id,s.actor_id,s.device_id)=(a.org_id,a.employee_id,a.device_id)
+  WHERE a.org_id='$queue_org' AND a.operation_id='$critical_operation' AND a.employee_id='$queue_operator'
+    AND a.used_at IS NOT NULL AND a.max_quantity=1 AND a.unit='kg'
+    AND r.quantity=1 AND r.remaining=1 AND p.physical_quantity=2
+    AND s.action='critical_start_confirmed' AND s.detail->>'startAuthorizationId'=a.id::text") == 1 ]]
+echo "Critical start SQL: one confirmation, 1 kg reserved, 2 kg physically present, no consumption"
 [[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts WHERE org_id='$queue_org'") == 1 ]]
 [[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='warehouse_transfer_receipt'") == 1 ]]
 [[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts r
