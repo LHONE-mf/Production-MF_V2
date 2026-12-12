@@ -412,6 +412,7 @@ class OperatorQueueTest {
                 mark("first confirmation response lost")
                 scenario.recreate()
                 press(parameters)
+                await(recoverReceipt)
                 assertMissing(confirmStart)
                 press(recoverReceipt)
                 await("Подтверждение старта уже зарегистрировано")

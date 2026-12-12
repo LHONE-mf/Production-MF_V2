@@ -160,7 +160,8 @@ internal fun WorkshopQueueScreen(
         attempt += 1
     }
 
-    LaunchedEffect(viewer, network, visible, selected, workshopContext, attempt) {
+    // The default workshop comes from this read. Publishing it must not restart the load.
+    LaunchedEffect(viewer, network, visible, selected, attempt) {
         if (!visible) return@LaunchedEffect
         while (true) {
             result = null
