@@ -42,6 +42,14 @@ private data class Material(val itemId: String = "", val quantity: String = "") 
     fun json() = JSONObject().put("itemId", itemId).put("quantityPerBatch", quantity.trim().replace(',', '.'))
 }
 
+internal fun recipeNormLabel(requirements: JSONObject): String {
+    val basis = requirements.optJSONObject("recipeBasis")
+    val mass = basis?.opt("mass") as? String
+    val unit = basis?.opt("unit") as? String
+    return if (mass.isNullOrBlank() || unit.isNullOrBlank()) "Норма · базовая масса не указана"
+    else "Норма на $mass $unit"
+}
+
 @Composable
 internal fun TechCardsScreen(snapshot: TechCardsSnapshot, materials: List<CatalogItem>, busy: Boolean, model: FoundationModel) {
     var edit by remember { mutableStateOf<Edit?>(null) }
@@ -90,7 +98,9 @@ internal fun TechCardsScreen(snapshot: TechCardsSnapshot, materials: List<Catalo
             }
             requirements.optJSONArray("materials")?.objects()?.forEach { material ->
                 val item = materials.firstOrNull { it.itemId == material.getString("itemId") }
-                Text("${item?.sku ?: material.getString("itemId")} · ${material.getString("quantityPerBatch")} ${item?.unit.orEmpty()} на замес")
+                val quantity = material.opt("quantityPerBatch") as? String
+                val value = if (quantity.isNullOrBlank()) "не указана" else listOfNotNull(quantity, item?.unit).joinToString(" ")
+                Text("${item?.sku ?: material.getString("itemId")} · ${recipeNormLabel(requirements)} · $value")
             }
             version.getJSONArray("decisions").objects().forEach {
                 Text("${statuses.getValue(it.getString("status"))} · ${it.getString("reason")} · ${it.getString("at")} · ${it.getString("authorId")}")
@@ -145,7 +155,7 @@ private fun TechCardEditor(edit: Edit, items: List<CatalogItem>, busy: Boolean, 
     }.orEmpty()) }
     var stageDependencies by remember { mutableStateOf(edit.requirements.optJSONArray("stageDependencies")) }
     var materials by remember { mutableStateOf(edit.requirements.optJSONArray("materials")?.objects()?.map {
-        Material(it.getString("itemId"), it.getString("quantityPerBatch"))
+        Material(it.getString("itemId"), (it.opt("quantityPerBatch") as? String).orEmpty())
     }.orEmpty()) }
     var reason by remember { mutableStateOf("") }
     if (edit.baseVersionId == null) {
@@ -174,7 +184,7 @@ private fun TechCardEditor(edit: Edit, items: List<CatalogItem>, busy: Boolean, 
         val item = items.firstOrNull { it.itemId == material.itemId }
         CardChoice("Выберите материал", item, items, busy, { "${it.sku} · ${it.name}" }) { change(material.copy(itemId = it.itemId)) }
         OutlinedTextField(material.quantity, { change(material.copy(quantity = it)) },
-            label = { Text(listOfNotNull("Количество на замес", item?.unit).joinToString(" · ")) }, enabled = !busy, modifier = Modifier.fillMaxWidth())
+            label = { Text(listOfNotNull(recipeNormLabel(edit.requirements), item?.unit).joinToString(" · ")) }, enabled = !busy, modifier = Modifier.fillMaxWidth())
         TextButton(enabled = !busy, onClick = { materials = materials.filterIndexed { i, _ -> i != index } }) { Text("Убрать материал") }
     }
     if (items.isNotEmpty() && materials.size < 30) TextButton(enabled = !busy, onClick = { materials = materials + Material() }) { Text("Добавить материал") }

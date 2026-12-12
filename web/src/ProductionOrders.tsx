@@ -25,7 +25,7 @@ export type Planning = {
   result?: { kind?: string; itemId?: string; format?: string; quantity?: string; unit?: string }
   priority?: string
   dueDate?: string
-  requirements?: { construction?: string; operations?: Fields[]; stageDependencies?: StageDependency[]; materials?: Fields[]; targets?: Fields[]; criteria?: Fields[] }
+  requirements?: { recipeBasis?: { mass: string; unit: string }; construction?: string; operations?: Fields[]; stageDependencies?: StageDependency[]; materials?: Fields[]; targets?: Fields[]; criteria?: Fields[] }
   route?: { mixing?: boolean; mixingStage?: string; batches?: Fields[]; needs?: Fields[]; selections?: Fields[] }
 }
 type OrderSummary = { orderId: string; number: string; title: string; status: string; version: number; priority: string }
@@ -46,7 +46,7 @@ const stageFields: Field[] = [
   { key: 'critical', label: 'Критическая стадия', kind: 'check' },
 ]
 const materialFields: Field[] = [
-  { key: 'itemId', label: 'Материал', kind: 'item' }, { key: 'quantityPerBatch', label: 'Количество на замес', kind: 'decimal' },
+  { key: 'itemId', label: 'Материал', kind: 'item' }, { key: 'quantityPerBatch', label: 'Норма материала', kind: 'decimal' },
 ]
 const targetFields: Field[] = [
   { key: 'field', label: 'Показатель' }, { key: 'value', label: 'Значение', kind: 'decimal' }, { key: 'unit', label: 'Единица' },
@@ -188,6 +188,7 @@ export function OrderPlanFields({ plan, update, references, proposed = [], edita
           <StageDependenciesEditor dependencies={requirements.stageDependencies}
             stages={(requirements.operations ?? []).map(stage => String(stage.stage ?? ''))}
             update={stageDependencies => update({ ...plan, requirements: { ...requirements, stageDependencies } })} />}
+        <p>Норма {recipeBasisLabel(requirements.recipeBasis)}</p>
         <PlanRows label="Рецептура" fields={materialFields} rows={requirements.materials ?? []}
           items={references.items.filter(item => item.kind !== 'finished')} maximum={30}
           update={materials => update({ ...plan, requirements: { ...requirements, materials } })} />
@@ -224,7 +225,7 @@ export function OrderPlanFields({ plan, update, references, proposed = [], edita
   </>
 }
 
-function OrderHistory({ order }: { order: Order }) {
+function OrderHistory({ order, items }: { order: Order; items: CatalogItem[] }) {
   return <details>
     <summary>Версии и решения</summary>
     {order.decisions.map(entry => <p key={entry.versionId + entry.action}>
@@ -236,12 +237,16 @@ function OrderHistory({ order }: { order: Order }) {
       <p>{new Date(version.at).toLocaleString()} · {version.authorId}</p>
       {version.cardVersionId && <p>Версия техкарты {version.cardVersionId}{version.cardWithdrawn ? ' · Отозвана' : ''}</p>}
       {version.cardDraftVersionId && <p>Черновая версия техкарты {version.cardDraftVersionId}</p>}
-      <PlanSummary snapshot={version.snapshot} />
+      <PlanSummary snapshot={version.snapshot} items={items} />
     </details>)}
   </details>
 }
 
-function PlanSummary({ snapshot }: { snapshot: Snapshot }) {
+function recipeBasisLabel(basis?: { mass: string; unit: string }) {
+  return basis?.mass && basis.unit ? `на ${basis.mass} ${basis.unit}` : '· базовая масса не указана'
+}
+
+function PlanSummary({ snapshot, items }: { snapshot: Snapshot; items: CatalogItem[] }) {
   const { result, dueDate, requirements, route } = snapshot.plan
   return <>
     <p>{result?.quantity} {result?.unit} · {result?.format || (result?.kind === 'intermediate' ? 'Полуфабрикат' : 'Готовое изделие')}
@@ -253,7 +258,12 @@ function PlanSummary({ snapshot }: { snapshot: Snapshot }) {
     </li>)}</ol>
     <StageDependenciesSummary dependencies={requirements?.stageDependencies} />
     {route?.mixingStage && <p>Стадия замеса · {route.mixingStage}</p>}
-    {requirements?.materials?.map(material => <p key={String(material.itemId)}>Рецептура · {material.quantityPerBatch} на замес · {material.itemId}</p>)}
+    {requirements?.materials?.map(material => {
+      const item = items.find(row => row.itemId === material.itemId) ?? snapshot.proposedItems.find(row => row.itemId === material.itemId)
+      const norm = material.quantityPerBatch
+      return <p key={String(material.itemId)}>{item?.name ?? material.itemId} · {norm
+        ? <>Норма {norm} {item?.unit} {recipeBasisLabel(requirements.recipeBasis)}</> : 'Норма не указана'}</p>
+    })}
     {requirements?.targets?.map((target, i) => <p key={i}>{target.field} · {target.value} {target.unit}</p>)}
     {requirements?.criteria?.map((criterion, i) => <p key={i}>
       {criterion.field} · {comparisonLabels[String(criterion.comparison)]} {criterion.value} {criterion.unit} · {criterion.method}
@@ -324,11 +334,11 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
       {current.cardWithdrawn && <p role="status">{withdrawalDecision ? actionNames[withdrawalDecision.action] :
         'Техкарта отозвана. Незапущенные стадии требуют решения начальника или технолога.'}</p>}
       <p>{current.snapshot.description}</p>
-      <PlanSummary snapshot={current.snapshot} />
+      <PlanSummary snapshot={current.snapshot} items={references.items} />
       {order.status === 'approved' && order.approvedVersionId === current.versionId &&
         <RawMaterialDemand key={[displayedSelection, order.orderId, current.versionId, order.routeConfirmation?.versionId].join(':')}
           orderPath={ordersPath + '/' + order.orderId} orderId={order.orderId}
-          versionId={current.versionId} items={references.items} />}
+          versionId={current.versionId} items={references.items} batches={current.snapshot.plan.route?.batches} />}
       {!edit && !action && <div className="button-row">
         {(order.status !== 'returned' || chief) && <button disabled={busy} onClick={() => setEdit({ ...current.snapshot, baseVersionId: current.versionId })}>Изменить требования</button>}
         {order.status === 'submitted' && !chief && <>
@@ -395,7 +405,7 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
         order.routeConfirmation.versionId === current.versionId && order.approvedVersionId === current.versionId &&
         <OperationIssue key={queueSession + ':' + order.orderId + ':' + current.versionId} csrf={queueSession}
           orderId={order.orderId} route={order.routeConfirmation} disabled={busy} onIssued={workshopId => setIssued({ csrf: queueSession, workshopId })} />}
-      <OrderHistory order={order} />
+      <OrderHistory order={order} items={references.items} />
     </article>}
     {queueSession && <WorkshopQueue key={queueSession} csrf={queueSession} orders={references?.orders} issued={issued?.csrf === queueSession ? issued : undefined} />}
   </section>
