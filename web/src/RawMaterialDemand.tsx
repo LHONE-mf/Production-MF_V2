@@ -7,8 +7,8 @@ type Shortfall = Material & { creditedQuantity: string; shortfallQuantity: strin
 type Result<T> = { orderId: string; versionId: string; materials: T[] }
 type View<T> = { status: 'loading' } | { status: 'unavailable'; message: string } | { status: 'ready'; materials: T[] }
 
-export function RawMaterialDemand({ orderPath, orderId, versionId, items }: {
-  orderPath: string; orderId: string; versionId: string; items: CatalogItem[]
+export function RawMaterialDemand({ orderPath, orderId, versionId, items, batches }: {
+  orderPath: string; orderId: string; versionId: string; items: CatalogItem[]; batches?: { mass?: unknown; unit?: unknown; count?: unknown }[]
 }) {
   const [view, setView] = useState<View<Material>>({ status: 'loading' })
   const [shortfall, setShortfall] = useState<View<Shortfall>>({ status: 'loading' })
@@ -36,8 +36,11 @@ export function RawMaterialDemand({ orderPath, orderId, versionId, items }: {
     return () => controller.abort()
   }, [orderPath, orderId, versionId])
 
+  const batch = batches?.length === 1 && batches[0].count === 1 ? batches[0] : undefined
   return <section aria-label="Исходная потребность">
     <h3>Исходная потребность</h3>
+    {view.status === 'ready' && <p>{typeof batch?.mass === 'string' && batch.mass && typeof batch.unit === 'string' && batch.unit
+      ? `На партию ${batch.mass} ${batch.unit}` : 'Всего по плану ПЗ'} · Расчёт сервера</p>}
     {view.status === 'loading' && <p role="status">Загрузка исходной потребности…</p>}
     {view.status === 'unavailable' && <p role="status">{view.message}</p>}
     {view.status === 'ready' && <ul className="records">{view.materials.map(material => {

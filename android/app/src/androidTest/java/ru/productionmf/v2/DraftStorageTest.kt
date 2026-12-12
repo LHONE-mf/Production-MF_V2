@@ -47,6 +47,30 @@ class DraftStorageTest {
         assertTrue(replacement.use { it.drafts().pending(10) }.isEmpty())
     }
 
+    @Test fun oversizedDraftKeepsItsOriginalWithoutClaimingAServerResponse() = runBlocking {
+        val event = id()
+        val draft = id()
+        val spec = DraftSpec("Черновик", "Сохранён локально").json()
+        val original = JSONObject().put("eventId", event).put("type", "draft_saved")
+            .put("deviceSignature", "synthetic").put("dependencies", JSONArray())
+            .put("payload", JSONObject().put("draftId", draft).put("baseRevision", 0).put("spec", spec))
+            .toString().padEnd(48 * 1024 + 1)
+        store.use { db ->
+            val dao = db.drafts()
+            dao.append(DraftOriginal(event, original))
+            dao.queue(DraftOutbox(event, "queued", "pending"))
+            dao.saveLocal(LocalDraft(draft, event, 1, Instant.EPOCH.toString(), spec.toString()))
+            assertTrue(dao.deliveryBatch().isEmpty())
+        }
+        val reopened = ProfileStore(context, Vault(context), settings, author)
+        val view = reopened.draftViews().single()
+        assertTrue(view.blocked)
+        assertEquals("Размер подписанного события превышает 48 КиБ. Оригинал сохранён. Требуется разбор.", view.status)
+        assertEquals("queued", view.outbox?.delivery)
+        assertEquals(null, view.server)
+        assertEquals(original, reopened.use { it.drafts().original(event)?.original })
+    }
+
     @Test fun encryptedVersionOneProfileSurvivesMigration() = runBlocking {
         val vault = Vault(context)
         val scope = MessageDigest.getInstance("SHA-256").digest("${settings.scope}:$author".toByteArray())
@@ -88,6 +112,79 @@ class DraftStorageTest {
             assertEquals("previous", db.drafts().cursor("regular"))
             assertEquals(listOf(row(existing, 1)), db.drafts().confirmed())
         }
+    }
+
+    @Test fun receiptEnvelopeLimitCountsSignedUtf8AndPreservesRejectedOriginals() = runBlocking {
+        val exact = "я".repeat(24 * 1024)
+        assertTrue(exact.fitsSyncEnvelope())
+        assertFalse((exact + "a").fitsSyncEnvelope())
+        val anchor = PermitClock("42", 1_000, 1_700_000_000_000)
+        val permit = OfflinePermit.bind(settings, JSONObject()
+            .put("issuedAt", Instant.ofEpochMilli(anchor.wall).toString())
+            .put("expiresAt", Instant.ofEpochMilli(anchor.wall + permitDay).toString())
+            .put("permitId", id()).put("signedPermit", "synthetic")
+            .put("authorId", author).put("deviceId", settings.deviceId).put("bootMarker", anchor.boot)
+            .put("organizationId", settings.organizationId).put("environment", settings.environment)
+            .put("instanceId", settings.instanceId).put("approvalEpoch", 1).put("scopeRevision", 0)
+            .put("scopes", JSONArray(listOf("inventory.inbound", "inventory.inbound.v2"))), anchor)
+        val receipt = InboundReceipt(id(), id(), id(), "Лот", null, null, "Поставщик", id(), "1", false,
+            Instant.ofEpochMilli(anchor.wall).toString(), null, null, listOf(InboundPackage(id(), "A", "Пакет", "1")))
+        val large = receipt.copy(supplierCharacteristics = List(40) {
+            SupplierCharacteristic("Параметр $it", null, "界".repeat(400))
+        })
+        large.validate()
+        val failure = runCatching { store.saveInbound(id(), large, permit) { anchor } }.exceptionOrNull()
+        assertTrue(failure?.message.orEmpty().contains("48 КиБ"))
+        assertTrue(store.use { it.drafts().outstanding() }.isEmpty())
+        val old = DraftOriginal(id(), JSONObject().put("deviceSignature", "synthetic").put("payload", large.json(2)).toString())
+        val child = DraftOriginal(id(), JSONObject().put("dependencies", JSONArray(listOf(old.eventId))).toString())
+        store.use { db ->
+            for (row in listOf(old, child)) {
+                db.drafts().append(row)
+                db.drafts().queue(DraftOutbox(row.eventId, "queued", "pending"))
+            }
+        }
+        store.saveInbound(id(), receipt, permit) { anchor }
+        store.use { db ->
+            val dao = db.drafts()
+            val ready = dao.deliveryBatch().map { it.first }
+            assertEquals("Лот", JSONObject(ready.single().original).getJSONObject("payload").getString("lotNumber"))
+        }
+        ProfileStore(context, Vault(context), settings, author).use { db ->
+            val dao = db.drafts()
+            assertEquals(old.original, dao.original(old.eventId)?.original)
+            assertEquals("envelope_too_large", dao.outbox(old.eventId)?.reasonCode)
+            assertEquals("queued", dao.outbox(old.eventId)?.delivery)
+            assertEquals("dependency_failed", dao.outbox(child.eventId)?.reasonCode)
+            assertEquals(1, dao.pendingCount())
+        }
+    }
+
+    @Test fun aFullPageOfBlockedEditsDoesNotHideIndependentWork() = runBlocking {
+        store.use { db ->
+            val dao = db.drafts()
+            suspend fun add(parent: String?, state: String): String {
+                val event = id()
+                val raw = JSONObject().put("dependencies", JSONArray(listOfNotNull(parent))).toString()
+                dao.append(DraftOriginal(event, raw))
+                dao.queue(DraftOutbox(event, if (state == "pending") "queued" else "received", state))
+                return event
+            }
+            val waiting = add(null, "waiting_dependency")
+            var parent = waiting
+            repeat(25) { parent = add(parent, "pending") }
+            val independent = add(null, "pending")
+            assertEquals(listOf(independent, waiting), dao.deliveryBatch().map { it.first.eventId })
+            assertEquals(27, dao.pendingCount())
+        }
+    }
+
+    @Test fun onlyPermanentRejectionsStopAutomaticDelivery() {
+        val invalid = ApiRejected(400, "invalid_request", "")
+        assertEquals("invalid_request", invalid.permanentReason("inventory_inbound"))
+        assertEquals(null, invalid.permanentReason("draft_saved"))
+        assertEquals("envelope_too_large", ApiRejected(413, "invalid_request", "").permanentReason("inventory_inbound"))
+        assertEquals(null, ApiRejected(429, "invalid_request", "").permanentReason("inventory_inbound"))
     }
 
     private fun row(id: String, revision: Int) = ConfirmedDraft(id, revision, "{}")

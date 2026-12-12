@@ -54,8 +54,7 @@ internal class NetworkRoutes {
     }
 
     @Synchronized fun wifiLost(handle: Long) {
-        wifi.remove(handle)
-        revision.update { it + 1 }
+        if (wifi.remove(handle)) revision.update { it + 1 }
     }
 
     @Synchronized fun defaultChanged(handle: Long, wifi: Boolean, vpn: Boolean) {
@@ -67,6 +66,7 @@ internal class NetworkRoutes {
     }
 
     @Synchronized fun defaultLost() {
+        if (current == null) return
         current = null
         revision.update { it + 1 }
     }

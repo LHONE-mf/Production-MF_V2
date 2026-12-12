@@ -95,8 +95,9 @@ export function TechCards({ busy, read, write, run, submit }: Props) {
             : Boolean(version.requirements.materials?.length) && <p>Базовая масса рецептуры не задана</p>}
           {version.requirements.materials?.map(material => {
             const item = items.find(item => item.itemId === material.itemId)
-            return <p key={material.itemId}>{item?.sku ?? material.itemId} · {material.quantityPerBatch} {item?.unit}
-              {version.requirements.recipeBasis ? ' на базовую массу' : ' на замес'}</p>
+            const basis = version.requirements.recipeBasis
+            return <p key={material.itemId}>{item?.sku ?? material.itemId} · Норма {material.quantityPerBatch} {item?.unit}
+              {basis?.mass && basis.unit ? ` на ${basis.mass} ${basis.unit}` : ' · базовая масса не указана'}</p>
           })}
           {version.decisions.map(result => <p key={result.status}>{result.status === 'published' ? 'Утверждение' : 'Отзыв'}
             {' · '}{result.reason} · {new Date(result.at).toLocaleString('ru-RU')} · {result.authorId}</p>)}

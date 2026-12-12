@@ -217,11 +217,10 @@ class OperatorQueueTest {
                 await("Повторить отправку")
                 awaitReceipt("Запрос материалов", 1, 201)
                 assertEquals("Material POSTs before explicit retry", 1, runBlocking { probeCount("materialPostsReceived") })
+                mark("retry button available, one committed material request")
                 press("Повторить отправку")
-                val quantity = "${fixture.getString("item")} · 8 kg"
-                mark("await replay")
+                mark("retry clicked, awaiting second proxy receipt")
                 val accepted = awaitReceipt("Запрос материалов", 2, 201).getJSONObject(1)
-                await(quantity)
                 for (field in listOf("key", "path", "body")) {
                     assertEquals(committed.getString(field), accepted.getString(field))
                 }
@@ -229,9 +228,15 @@ class OperatorQueueTest {
                     canonicalOrderPlan(JSONObject(committed.getString("receipt"))),
                     canonicalOrderPlan(JSONObject(accepted.getString("receipt"))),
                 )
+                assertEquals("Material POSTs after retry", 2, runBlocking { probeCount("materialPostsReceived") })
+                mark("replay matched original, awaiting quantity in dialog")
+                val quantity = "${fixture.getString("item")} · 8 kg"
+                await(quantity)
                 press("Закрыть")
                 press(materialAction)
                 await(quantity)
+                assertEquals("Reopening must only read the receipt", 2, runBlocking { probeCount("materialPostsReceived") })
+                mark("quantity visible on replay and reopen")
                 press("Закрыть")
 
                 mark("reorder checks")

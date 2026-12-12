@@ -11,6 +11,7 @@ import { verifyCrewAssignment } from './orders/operation-crew-scenario.js'
 import { verifyOperationReassignment } from './operation-reassignment-scenario.js'
 import { signedDraftFields, signedEventFields } from './sync/sync-event.js'
 import type { DraftEvent, Event } from './sync/sync-event.js'
+import { checkInboundLimit } from './sync/inbound-limit-scenario.js'
 import { manifestHash } from './sync/private-backups.js'
 import { bootstrap, canonicalJson, connect, hashPassword, hashSecret, lockOrganization, migrate, required, roles, transaction } from './db.js'
 const browserOrigin = 'https://mf-test.example'
@@ -858,13 +859,13 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       return { ...entry, deviceSignature: sign('sha256', signedEventFields(entry), deviceKey.privateKey).toString('base64') }
     }
     const deliver = async (event: ReturnType<typeof offline>, status = 'applied') => {
-      const original = JSON.stringify(event, null, 2)
-      const submit = () => app.inject({ method: 'POST', url: path('/sync/events'), payload: original,
+      const submit = (payload: string) => app.inject({ method: 'POST', url: path('/sync/events'), payload,
         headers: { ...whMobile, 'content-type': 'application/json' } })
-      assert.equal(expect(await submit(), 202).processingStatus, 'received')
-      const result = expect(await submit(), 200)
+      const original = await checkInboundLimit(JSON.stringify(event, null, 2), submit)
+      assert.equal(expect(await submit(original), 202).processingStatus, 'received')
+      const result = expect(await submit(original), 200)
       assert.equal(result.processingStatus, status)
-      assert.deepEqual(expect(await submit(), 200), result)
+      assert.deepEqual(expect(await submit(original), 200), result)
       assert.equal((await owner.query('SELECT original FROM server_events WHERE event_id=$1', [event.eventId])).rows[0].original, original)
       return result
     }
