@@ -15,6 +15,25 @@ class WifiPolicyTest {
         assertFalse(wifiAllowed(wifi = true, cellular = false, vpn = false, notVpn = false))
     }
 
+    @Test fun repeatedCapabilitiesKeepTheFormButRouteChangesInvalidateIt() {
+        val routes = NetworkRoutes()
+        val revision = routes.changes
+        routes.wifiReady(1)
+        routes.defaultChanged(1, wifi = true, vpn = false)
+        val connected = revision.value
+        routes.wifiReady(1)
+        routes.defaultChanged(1, wifi = true, vpn = false)
+        assertEquals(connected, revision.value)
+        routes.defaultChanged(1, wifi = false, vpn = true)
+        assertEquals(connected + 1, revision.value)
+        routes.defaultChanged(1, wifi = true, vpn = false)
+        routes.defaultChanged(2, wifi = true, vpn = false)
+        routes.defaultLost()
+        routes.wifiLost(1)
+        routes.wifiReady(1)
+        assertEquals(connected + 6, revision.value)
+    }
+
     @Test fun requiresHttpsOrigin() {
         assertEquals("https://mf-test.example:3443", serverOrigin("https://mf-test.example:3443/"))
         for (origin in listOf("http://mf-test.example", "https://mf-test.example/path",
