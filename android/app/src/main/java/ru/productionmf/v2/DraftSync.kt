@@ -153,6 +153,7 @@ internal class DraftSync(
         reconnected: Boolean,
         discardPermit: suspend () -> Unit,
         publishAccess: suspend (Profile, OfflinePermit?) -> Unit,
+        sending: (Boolean) -> Unit = {},
         localChanged: suspend () -> Unit,
     ) {
         if (known?.canQueue == true) {
@@ -179,7 +180,7 @@ internal class DraftSync(
             PrivateBackup(api, settings, sessionToken).upload(store)
         }
         if (current.canQueue || known?.canQueue == true || store.use { it.drafts().pendingCount() > 0 }) {
-            push(store, deliveryOnly = !current.canQueue, changed = localChanged)
+            push(store, deliveryOnly = !current.canQueue, sending = sending, changed = localChanged)
             if (role in inventoryRoles) refreshInventory(store, current)
         }
         regular(store, cursor, current)
@@ -254,8 +255,8 @@ internal class DraftSync(
         api.request(settings.origin, "/sync/ack", "POST", JSONObject().put("stream", stream).put("cursor", cursor), sessionToken)
     }
 
-    suspend fun push(store: ProfileStore, deliveryOnly: Boolean = false, changed: suspend () -> Unit) =
-        pushDraftOriginals(store, api, settings, sessionToken.takeUnless { deliveryOnly }, changed = changed)
+    suspend fun push(store: ProfileStore, deliveryOnly: Boolean = false, sending: (Boolean) -> Unit = {}, changed: suspend () -> Unit) =
+        pushDraftOriginals(store, api, settings, sessionToken.takeUnless { deliveryOnly }, sending = sending, changed = changed)
 
     private suspend fun regular(store: ProfileStore, criticalCursor: String, permit: OfflinePermit) {
         repeat(5) {

@@ -76,11 +76,12 @@ data class UiState(
     val page: Page = Page.Loading, val settings: ServerSettings? = null, val profile: Profile? = null,
     val status: String? = null, val busy: Boolean = false, val error: String? = null,
     val drafts: List<DraftView> = emptyList(), val draftAccess: Boolean = false,
-    val syncError: String? = null, val otherPending: Int = 0, val recoveryNotice: String? = null,
+    val syncError: String? = null, val sending: Boolean = false, val recoveryNotice: String? = null,
     val catalog: CatalogSnapshot? = null,
     val inventory: InventorySnapshot? = null, val pendingInbound: List<PendingInbound> = emptyList(),
     val inboundAccess: Boolean = false,
     val techCards: TechCardsSnapshot? = null,
+    val ownQueue: QueueCounts? = null, val otherQueues: QueueCounts = QueueCounts(),
 )
 
 class FoundationModel(application: Application) : AndroidViewModel(application) {
@@ -198,7 +199,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun hideLocal() {
-        ui.update { it.copy(profile = null, drafts = emptyList(), draftAccess = false, otherPending = 0, recoveryNotice = null,
+        ui.update { it.copy(profile = null, drafts = emptyList(), draftAccess = false, ownQueue = null, otherQueues = QueueCounts(), sending = false, recoveryNotice = null,
             catalog = null, inventory = null, pendingInbound = emptyList(), inboundAccess = false, techCards = null) }
     }
 
@@ -386,9 +387,10 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         val canWrite = current.canWrite && view.role == "chief"
         val drafts = if (canWrite) store.draftViews() else emptyList()
         val settings = ui.value.settings ?: return
-        val otherPending = withContext(Dispatchers.IO) { vault.otherQueueCount(settings, current.author) }
+        val own = if (matching && (canWrite || canInbound)) store.use { it.drafts().counts() } else null
+        val others = withContext(Dispatchers.IO) { vault.otherQueueCounts(settings, current.author) }
         if (session.owns(secret, current) && current.time(permitClock(getApplication())) != null) {
-            ui.update { it.copy(profile = view, drafts = drafts, draftAccess = canWrite, otherPending = otherPending, catalog = catalog,
+            ui.update { it.copy(profile = view, drafts = drafts, draftAccess = canWrite, ownQueue = own, otherQueues = others, catalog = catalog,
                 inventory = inventory, pendingInbound = inbound, inboundAccess = canInbound, techCards = cards) }
         }
     }
@@ -410,6 +412,9 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                         session.publishPermit(secret, current)
                         if (current == null) ui.update { it.copy(profile = profile) }
                         else showLocal(sync, secret)
+                    },
+                    sending = { active ->
+                        if (token == secret) ui.update { it.copy(sending = active && it.ownQueue != null) }
                     },
                     localChanged = { showLocal(sync, secret) },
                 )
@@ -593,7 +598,14 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
             }
             HorizontalDivider()
             ui.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            ui.syncError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            ui.ownQueue?.let {
+                Text("Мои события · Применено ${it.applied} · Ожидают ${it.waiting} · Проблемы ${it.problems}")
+                if (ui.sending) Text("Отправляется…")
+            }
+            if (ui.otherQueues.waiting + ui.otherQueues.problems > 0) {
+                Text("Другие очереди · Ожидают ${ui.otherQueues.waiting} · Проблемы ${ui.otherQueues.problems}")
+            }
+            ui.syncError?.let { Text("Ошибка синхронизации · $it", color = MaterialTheme.colorScheme.error) }
             if (ui.busy) Text("Выполняется действие…")
             when (ui.page) {
                 Page.Loading -> if (!ui.busy) Button(onClick = model::reload) { Text("Повторить") }
@@ -615,7 +627,6 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                 Page.Home -> {
                     Text("Главный экран", style = MaterialTheme.typography.titleLarge)
                     ui.profile?.let { Text(it.name) }
-                    if (ui.otherPending > 0) Text("Ожидают отправки в других очередях: ${ui.otherPending}")
                     Button(enabled = !ui.busy, onClick = model::openProfile) { Text("Профиль") }
                     if (canReadWorkshopQueue(ui.profile?.role)) {
                         Button(enabled = !ui.busy, onClick = model::openWorkshopQueue) { Text("Очередь участка") }

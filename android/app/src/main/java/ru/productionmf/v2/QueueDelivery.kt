@@ -27,6 +27,7 @@ private val deliveryLock = Mutex()
 internal suspend fun pushDraftOriginals(
     store: ProfileStore, api: WifiApi, settings: ServerSettings, sessionToken: String? = null,
     maySend: () -> Boolean = { true },
+    sending: (Boolean) -> Unit = {},
     changed: suspend () -> Unit = {},
 ) = deliveryLock.withLock {
     val pending = store.use { db ->
@@ -47,8 +48,13 @@ internal suspend fun pushDraftOriginals(
         }
         for (attempt in 1..2) {
             val response = try {
-                val receipt = api.request(settings.origin, "/sync/events", "POST", token = token,
-                    rawBody = original.original, restoredProof = proof)
+                sending(true)
+                val receipt = try {
+                    api.request(settings.origin, "/sync/events", "POST", token = token,
+                        rawBody = original.original, restoredProof = proof)
+                } finally {
+                    sending(false)
+                }
                 require(receipt.get("eventId") == original.eventId && receipt.get("deliveryStatus") == "received" &&
                     receipt.whole("revision") > 0)
                 Instant.parse(receipt.get("receivedAt") as String)
@@ -90,10 +96,10 @@ internal suspend fun deliverClosedQueues(
         if (vault.activeQueue(scope.settings, scope.author)) continue
         val store = ProfileStore(context, vault, scope.settings, scope.author)
         try {
-            vault.publishQueueCount(scope.settings, scope.author, store.use { it.drafts().awaitingDelivery() })
+            vault.publishQueueCounts(scope.settings, scope.author, store.use { it.drafts().counts() })
             if (store.use { it.drafts().pendingCount() } == 0) continue
             send(scope, store)
-            vault.publishQueueCount(scope.settings, scope.author, store.use { it.drafts().awaitingDelivery() })
+            vault.publishQueueCounts(scope.settings, scope.author, store.use { it.drafts().counts() })
             if (store.use { it.drafts().pendingCount() } > 0) retry = true
         } catch (cancelled: CancellationException) {
             throw cancelled

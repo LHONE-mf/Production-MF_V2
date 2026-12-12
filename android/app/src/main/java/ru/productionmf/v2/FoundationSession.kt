@@ -74,7 +74,7 @@ internal class FoundationSession(
             if (permit?.canQueue == true) {
                 val store = ProfileStore(context, vault, settings, permit.author)
                 try {
-                    vault.publishQueueCount(settings, permit.author, store.use { it.drafts().awaitingDelivery() })
+                    vault.publishQueueCounts(settings, permit.author, store.use { it.drafts().counts() })
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {

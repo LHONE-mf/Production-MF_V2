@@ -210,7 +210,8 @@ internal fun InventoryScreen(
             Text(when (it.status.processing) {
                 "conflict", "rejected" -> "Требуется разбор · ${it.status.reasonCode.orEmpty()}"
                 "received" -> "Получено сервером. Ожидает подтверждения."
-                else -> "Ожидает синхронизации"
+                "waiting_dependency" -> "Ожидает зависимости"
+                else -> if (it.status.delivery == "local") "Сохранено локально" else "Ожидает отправки"
             })
             Text("ID поступления ${it.actionId}")
         }
