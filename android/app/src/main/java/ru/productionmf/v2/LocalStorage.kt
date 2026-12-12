@@ -198,13 +198,22 @@ class Vault(context: Context) {
         return owner.isNullOrEmpty() || owner == author
     }
 
-    fun publishQueueCount(settings: ServerSettings, author: String, count: Int) {
-        save("stats.${queueKey(settings, author)}", count.toString().toByteArray())
+    fun publishQueueCounts(settings: ServerSettings, author: String, counts: QueueCounts) {
+        save("stats.${queueKey(settings, author)}", "${counts.waiting}:${counts.problems}".toByteArray())
     }
 
-    fun otherQueueCount(settings: ServerSettings, author: String): Int =
-        queueScopes().filter { it.settings.scope == settings.scope && it.author != author }
-            .sumOf { read("stats.${it.key}")?.decodeToString()?.toIntOrNull() ?: 0 }
+    fun otherQueueCounts(settings: ServerSettings, author: String): QueueCounts {
+        var waiting = 0
+        var problems = 0
+        for (scope in queueScopes()) {
+            if (scope.settings.scope != settings.scope || scope.author == author) continue
+            val saved = read("stats.${scope.key}")?.decodeToString() ?: continue
+            // Older profiles only published a single count.
+            waiting += saved.substringBefore(':').toIntOrNull() ?: 0
+            problems += saved.substringAfter(':', "").toIntOrNull() ?: 0
+        }
+        return QueueCounts(waiting = waiting, problems = problems)
+    }
 
     fun roomPassphrase(scope: String): ByteArray = synchronized(keyLock) {
         val name = "room.$scope"

@@ -38,6 +38,8 @@ data class ConfirmedDraft(@PrimaryKey val id: String, val revision: Int, val jso
 @Entity(tableName = "sync_cursors")
 data class LocalCursor(@PrimaryKey val stream: String, val cursor: String)
 
+data class QueueCounts(val applied: Int = 0, val waiting: Int = 0, val problems: Int = 0)
+
 @Dao
 interface DraftDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -63,8 +65,10 @@ interface DraftDao {
         WHERE o.processing <> 'applied' ORDER BY e.ordinal""")
     suspend fun outstanding(): List<DraftOriginal>
 
-    @Query("SELECT COUNT(*) FROM draft_outbox WHERE delivery IN ('local', 'queued')")
-    suspend fun awaitingDelivery(): Int
+    @Query("""SELECT COUNT(CASE WHEN processing = 'applied' THEN 1 END) AS applied,
+        COUNT(CASE WHEN processing IN ('pending','received','waiting_dependency') THEN 1 END) AS waiting,
+        COUNT(CASE WHEN processing IN ('conflict','rejected') THEN 1 END) AS problems FROM draft_outbox""")
+    suspend fun counts(): QueueCounts
 
     @Query("SELECT COUNT(*) FROM draft_outbox WHERE processing IN ('pending', 'received', 'waiting_dependency')")
     suspend fun pendingCount(): Int

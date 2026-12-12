@@ -78,7 +78,7 @@ class PrivateBackupTest {
             throw WifiUnavailable()
         })
         assertEquals(listOf(author), attempted)
-        assertEquals(1, vault.otherQueueCount(settings, employee))
+        assertEquals(1, vault.otherQueueCounts(settings, employee).waiting)
         assertEquals(now, current.use { it.drafts().pending(1).single() }.copy(ordinal = 0))
         assertFalse(deliverClosedQueues(context, vault) { _, store ->
             val original = store.use { it.drafts().pending(1).single() }
@@ -86,7 +86,21 @@ class PrivateBackupTest {
             assertEquals(old.original, original.original)
             store.use { it.drafts().status(original.eventId, "received", "applied") }
         })
-        assertEquals(0, vault.otherQueueCount(settings, employee))
+        assertEquals(QueueCounts(), vault.otherQueueCounts(settings, employee))
+        assertEquals(QueueCounts(applied = 1), owner.use { it.drafts().counts() })
+        val counts = owner.use { db ->
+            val dao = db.drafts()
+            for (state in listOf("received", "waiting_dependency", "rejected", "conflict")) {
+                val event = id()
+                dao.append(DraftOriginal(event, "{}"))
+                dao.queue(DraftOutbox(event, if (state == "rejected") "queued" else "received", state))
+            }
+            dao.counts()
+        }
+        assertEquals(QueueCounts(applied = 1, waiting = 2, problems = 2), counts)
+        vault.publishQueueCounts(settings, author, counts)
+        vault.publishQueueCounts(settings, employee, QueueCounts(waiting = 3))
+        assertEquals(QueueCounts(waiting = 2, problems = 2), Vault(context).otherQueueCounts(settings, employee))
     }
 
     @Test fun workManagerRequestsUseNetworkAndExponentialBackoff() {
