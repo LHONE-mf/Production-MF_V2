@@ -170,8 +170,7 @@ internal fun WorkshopQueueScreen(
     LaunchedEffect(viewer, network, visible, selected, attempt) {
         if (!visible) return@LaunchedEffect
         while (true) {
-            result = null
-            error = null
+            // Polling an unchanged queue must not dispose an open start form.
             try {
                 val snapshot = read(selected)
                 currentCoroutineContext().ensureActive()
@@ -191,6 +190,7 @@ internal fun WorkshopQueueScreen(
                 if (materialTarget?.let { !includes(it) } == true) materialTarget = null
                 if (materialRetry?.first?.let { !includes(it) } == true) materialRetry = null
                 workshops = snapshot.workshops
+                error = null
                 result = snapshot
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -227,6 +227,7 @@ internal fun WorkshopQueueScreen(
             } catch (_: JSONException) {
                 error = "Не удалось прочитать список операций."
             }
+            if (error != null) result = null
             delay(15_000)
         }
     }
