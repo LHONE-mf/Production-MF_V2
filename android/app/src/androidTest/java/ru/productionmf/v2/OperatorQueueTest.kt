@@ -212,9 +212,9 @@ class OperatorQueueTest {
                 assertEquals("Material POSTs before explicit retry", 1, receivedMaterialPosts())
                 press("Повторить отправку")
                 val quantity = "${fixture.getString("item")} · 8 kg"
-                await(quantity)
                 mark("await replay")
                 val accepted = awaitReceipt("Запрос материалов", 2, 201).getJSONObject(1)
+                await(quantity)
                 for (field in listOf("key", "path", "body")) {
                     assertEquals(committed.getString(field), accepted.getString(field))
                 }
