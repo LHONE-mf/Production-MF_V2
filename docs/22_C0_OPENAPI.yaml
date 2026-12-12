@@ -1909,6 +1909,75 @@ paths:
           description: В режиме восстановления start_confirmation_pending означает, что исходный запрос ещё может быть принят.
         '429': { $ref: '#/components/responses/E429' }
         '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/measurements:
+    post:
+      operationId: recordMixingMeasurement
+      tags: [operations]
+      description: >-
+        Онлайн-запись первичного числового измерения одной начатой партии замеса.
+        Назначенный оператор участка на одобренном устройстве вносит собственное наблюдение.
+        Автор и время регистрации определяются сервером. Время факта находится между стартом
+        и регистрацией. Если указан lotId, исходная партия должна входить в резерв замеса.
+        Результат не означает расход, закрытие, приёмку или допуск ОТК.
+        Повтор того же ключа и тела возвращает прежнюю квитанцию. Новый ключ с занятым
+        measurementId либо изменение тела при том же ключе дают 409 idempotency_mismatch.
+      security:
+      - bearerSession: []
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [measurementId, versionId, startAuthorizationId, occurredAt, parameter, value, unit, sampleContext]
+              properties:
+                measurementId: { type: string, format: uuid }
+                versionId: { type: string, format: uuid }
+                startAuthorizationId: { type: string, format: uuid }
+                lotId: { type: string, format: uuid }
+                occurredAt: { type: string, format: date-time }
+                parameter: { type: string, maxLength: 160, pattern: '^(?=[\s\S]*\S)[^\u0000\uD800-\uDFFF]+$' }
+                value: { type: string, maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\.[0-9]+)?$' }
+                unit: { type: string, maxLength: 32, pattern: '^(?=[\s\S]*\S)[^\u0000\uD800-\uDFFF]+$' }
+                sampleContext:
+                  type: object
+                  maxProperties: 32
+                  propertyNames: { type: string, maxLength: 80, pattern: '^(?=[\s\S]*\S)[^\u0000\uD800-\uDFFF]+$' }
+                  additionalProperties: { type: string, maxLength: 400, pattern: '^(?=[\s\S]*\S)[^\u0000\uD800-\uDFFF]+$' }
+      responses:
+        '201':
+          description: Первичное измерение записано, операция не закрыта
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [operationId, measurementId, eventId, versionId, startAuthorizationId, authorId, occurredAt, receivedAt, replayed]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  measurementId: { type: string, format: uuid }
+                  eventId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  startAuthorizationId: { type: string, format: uuid }
+                  authorId: { type: string, format: uuid }
+                  occurredAt: { type: string, format: date-time }
+                  receivedAt: { type: string, format: date-time }
+                  replayed: { type: boolean }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '409': { $ref: '#/components/responses/E409' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
   /inventory:
     get:
       operationId: listInventory

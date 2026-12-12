@@ -169,6 +169,14 @@ export async function verifyCriticalStart({
   assert.deepEqual(expect(await confirm(winner, key, receipt, expiredConfirmationKey), 404, 'not_found'),
     absent)
   assert.equal((await owner.query('SELECT used_at FROM start_authorizations WHERE id=$1', [authorization])).rows[0].used_at, null)
+  const reading = {
+    versionId: winner.version, startAuthorizationId: authorization, measurementId: randomUUID(), lotId: fixture.lot,
+    parameter: 'Учебное измерение', value: '0.0100', unit: 'test', sampleContext: { method: 'synthetic' },
+    occurredAt: new Date().toISOString(),
+  }
+  const record = (input: object, key = randomUUID(), access = operator) =>
+    request('POST', '/operations/' + winner.operation + '/measurements', { ...access, 'idempotency-key': key }, input)
+  expect(await record(reading), 409, 'version_stale')
   const started = expect(await confirm(winner, freshKey, fresh, confirmationKey), 200)
   assert.equal(started.replayed, false)
   assert.equal(started.startAuthorizationId, authorization)
@@ -184,6 +192,39 @@ export async function verifyCriticalStart({
   expect(await send(winner, randomUUID(), authorization), 409, 'version_stale')
   expect(await send(winner), 409, 'version_stale')
   assert.deepEqual(await totals(), unchanged)
+  reading.occurredAt = started.startedAt
+  const measurementKey = randomUUID()
+  expect(await record(reading, measurementKey, chief), 403, 'permission_denied')
+  expect(await record({ ...reading, authorId: replacement }), 400)
+  expect(await record({ ...reading, value: '' }), 400)
+  expect(await record({ ...reading, versionId: randomUUID() }), 409, 'version_stale')
+  expect(await record({ ...reading, startAuthorizationId: randomUUID() }), 409, 'version_stale')
+  expect(await record({ ...reading, lotId: fixture.lotB }), 409, 'version_stale')
+  expect(await record({ ...reading, occurredAt: new Date(0).toISOString() }), 400, 'invalid_request')
+  const saved = await Promise.all([record(reading, measurementKey), record(reading, measurementKey)])
+  const receipts = saved.map(response => expect(response, 201))
+  const original = receipts.find(row => !row.replayed)
+  assert.ok(original)
+  assert.equal(original.authorId, receiver)
+  assert.deepEqual(receipts.find(row => row.replayed), { ...original, replayed: true })
+  expect(await record(reading, measurementKey, otherOperator), 403, 'permission_denied')
+  expect(await record({ ...reading, value: '2' }, measurementKey), 409, 'idempotency_mismatch')
+  expect(await record({ ...reading, value: '2' }), 409, 'idempotency_mismatch')
+  const facts = await owner.query(`SELECT m.*, e.author_id, e.original, e.original_hash, p.status
+    FROM measurements m JOIN server_events e USING (org_id,event_id) JOIN event_processing p USING (event_id)
+    WHERE m.org_id=$1`, [org])
+  assert.equal(facts.rowCount, 1)
+  const measurement = facts.rows[0]
+  assert.deepEqual([measurement.author_id, measurement.authorization_id, measurement.lot_id, measurement.original_value,
+    measurement.sample_context, measurement.occurred_at.toISOString(), measurement.status, measurement.event_id],
+  [receiver, authorization, fixture.lot, reading.value, reading.sampleContext, started.startedAt, 'applied', original.eventId])
+  assert.deepEqual(measurement.original_hash, hashSecret(measurement.original))
+  assert.equal(JSON.parse(measurement.original).payload.measurementId, reading.measurementId)
+  assert.equal((await owner.query("SELECT 1 FROM server_events WHERE org_id=$1 AND kind='measurement_recorded'", [org])).rowCount, 1)
+  assert.equal((await owner.query("SELECT 1 FROM security_audit WHERE org_id=$1 AND actor_id=$2 AND action='measurement_recorded'",
+    [org, receiver])).rowCount, 1)
+  assert.deepEqual(await totals(), unchanged)
+  console.log('C2.1.10: concurrent replay stores one original measurement, one event and one audit entry without stock changes.')
   console.log('T03: one reserve 8/10 kg, available 2 kg; replay historical, revalidation reuses reserve; quality change and used marker block restart.')
 
   async function inboundPosition(lot: string, code: string, quantity: number) {

@@ -4,6 +4,7 @@ import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../db.js'
 import { criticalMaterialReservation } from '../inventory.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
+import { assignedOperator } from './operation-assignments.js'
 import { matchesPlannedMixingQuantity } from './raw-material-demand.js'
 
 type Material = { itemId: string; quantity: string; unit: string }
@@ -31,18 +32,6 @@ export function registerCriticalStart(api: FastifyInstance, { withAccess, comman
   const denied = () => fail(403, 'permission_denied', 'Критический замес запускает назначенный оператор')
   const stale = () => fail(409, 'version_stale', 'Контекст допуска изменился или допуск уже использован')
 
-  async function assignment(tx: PoolClient, actor: AuthorizedActor, operationId: string) {
-    const { rows: [assigned] } = await tx.query<{ revision: number; order_id: string; order_version_id: string }>(`
-      SELECT a.revision,i.order_id,i.order_version_id
-      FROM operation_issues i
-      JOIN operations o ON (o.org_id,o.id)=(i.org_id,i.operation_id)
-      JOIN current_operation_assignments a ON (a.org_id,a.operation_id)=(i.org_id,i.operation_id)
-      JOIN employee_workshops ew ON (ew.org_id,ew.workshop_id)=(o.org_id,o.workshop_id)
-      WHERE (i.org_id,i.operation_id,ew.employee_id)=($1,$2,$3)
-        AND (a.employee_id=$3 OR $3=ANY(a.crew_employee_ids))`, [actor.org_id, operationId, actor.employee_id])
-    return assigned ?? denied()
-  }
-
   function operatorScope(actor: AuthorizedActor) {
     if (actor.role !== 'operator' || !actor.device_id || !actor.approval_epoch) return denied()
     return actor.employee_id + ':' + actor.device_id
@@ -55,7 +44,7 @@ export function registerCriticalStart(api: FastifyInstance, { withAccess, comman
   }
 
   async function checkedContext(tx: PoolClient, actor: AuthorizedActor, operationId: string, versionId?: string) {
-    const assigned = await assignment(tx, actor, operationId)
+    const assigned = await assignedOperator(tx, actor, operationId) ?? denied()
     if (versionId && assigned.order_version_id !== versionId) return stale()
     const context = await resolve(tx, actor.org_id, assigned.order_id, operationId, assigned.order_version_id)
     return { assigned, context }

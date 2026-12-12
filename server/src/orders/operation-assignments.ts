@@ -181,3 +181,15 @@ export function registerOperationAssignments(api: FastifyInstance, { withAccess,
     return reply.code(outcome.status).send(outcome.body)
   })
 }
+
+export async function assignedOperator(tx: PoolClient, actor: AuthorizedActor, operationId: string) {
+  const { rows: [assigned] } = await tx.query<{ revision: number; order_id: string; order_version_id: string }>(`
+    SELECT a.revision,i.order_id,i.order_version_id
+    FROM operation_issues i
+    JOIN operations o ON (o.org_id,o.id)=(i.org_id,i.operation_id)
+    JOIN current_operation_assignments a ON (a.org_id,a.operation_id)=(i.org_id,i.operation_id)
+    JOIN employee_workshops ew ON (ew.org_id,ew.workshop_id)=(o.org_id,o.workshop_id)
+    WHERE (i.org_id,i.operation_id,ew.employee_id)=($1,$2,$3)
+      AND (a.employee_id=$3 OR $3=ANY(a.crew_employee_ids))`, [actor.org_id, operationId, actor.employee_id])
+  return assigned
+}
