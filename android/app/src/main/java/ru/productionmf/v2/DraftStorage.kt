@@ -56,8 +56,10 @@ interface DraftDao {
     suspend fun status(id: String, delivery: String?, processing: String, reason: String? = null)
 
     @Query("""SELECT e.* FROM draft_originals e JOIN draft_outbox o ON o.eventId = e.eventId
-        WHERE o.processing IN ('pending', 'received', 'waiting_dependency') ORDER BY (o.processing = 'waiting_dependency'), e.ordinal LIMIT :limit""")
-    suspend fun pending(limit: Int): List<DraftOriginal>
+        WHERE o.processing IN ('pending', 'received', 'waiting_dependency') AND e.ordinal > :after
+        AND (:waiting IS NULL OR (o.processing = 'waiting_dependency') = :waiting)
+        ORDER BY (o.processing = 'waiting_dependency'), e.ordinal LIMIT :limit""")
+    suspend fun pending(limit: Int, after: Long = 0, waiting: Boolean? = null): List<DraftOriginal>
 
     @Query("""SELECT e.* FROM draft_originals e JOIN draft_outbox o ON o.eventId=e.eventId
         WHERE o.processing <> 'applied' ORDER BY e.ordinal""")

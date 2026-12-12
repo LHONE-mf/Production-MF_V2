@@ -123,7 +123,7 @@ class DraftStorageTest {
         store.saveInbound(id(), receipt, permit) { anchor }
         store.use { db ->
             val dao = db.drafts()
-            val ready = dao.pending(25).filter { dao.readyForDelivery(it, JSONObject(it.original)) }
+            val ready = dao.deliveryBatch().map { it.first }
             assertEquals("Лот", JSONObject(ready.single().original).getJSONObject("payload").getString("lotNumber"))
         }
         ProfileStore(context, Vault(context), settings, author).use { db ->
@@ -133,6 +133,25 @@ class DraftStorageTest {
             assertEquals("queued", dao.outbox(old.eventId)?.delivery)
             assertEquals("dependency_failed", dao.outbox(child.eventId)?.reasonCode)
             assertEquals(1, dao.pendingCount())
+        }
+    }
+
+    @Test fun aFullPageOfBlockedEditsDoesNotHideIndependentWork() = runBlocking {
+        store.use { db ->
+            val dao = db.drafts()
+            suspend fun add(parent: String?, state: String): String {
+                val event = id()
+                val raw = JSONObject().put("dependencies", JSONArray(listOfNotNull(parent))).toString()
+                dao.append(DraftOriginal(event, raw))
+                dao.queue(DraftOutbox(event, if (state == "pending") "queued" else "received", state))
+                return event
+            }
+            val waiting = add(null, "waiting_dependency")
+            var parent = waiting
+            repeat(25) { parent = add(parent, "pending") }
+            val independent = add(null, "pending")
+            assertEquals(listOf(independent, waiting), dao.deliveryBatch().map { it.first.eventId })
+            assertEquals(27, dao.pendingCount())
         }
     }
 
