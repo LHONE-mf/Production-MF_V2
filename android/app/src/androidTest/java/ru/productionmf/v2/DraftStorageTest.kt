@@ -47,6 +47,30 @@ class DraftStorageTest {
         assertTrue(replacement.use { it.drafts().pending(10) }.isEmpty())
     }
 
+    @Test fun oversizedDraftKeepsItsOriginalWithoutClaimingAServerResponse() = runBlocking {
+        val event = id()
+        val draft = id()
+        val spec = DraftSpec("Черновик", "Сохранён локально").json()
+        val original = JSONObject().put("eventId", event).put("type", "draft_saved")
+            .put("deviceSignature", "synthetic").put("dependencies", JSONArray())
+            .put("payload", JSONObject().put("draftId", draft).put("baseRevision", 0).put("spec", spec))
+            .toString().padEnd(48 * 1024 + 1)
+        store.use { db ->
+            val dao = db.drafts()
+            dao.append(DraftOriginal(event, original))
+            dao.queue(DraftOutbox(event, "queued", "pending"))
+            dao.saveLocal(LocalDraft(draft, event, 1, Instant.EPOCH.toString(), spec.toString()))
+            assertTrue(dao.deliveryBatch().isEmpty())
+        }
+        val reopened = ProfileStore(context, Vault(context), settings, author)
+        val view = reopened.draftViews().single()
+        assertTrue(view.blocked)
+        assertEquals("Размер подписанного события превышает 48 КиБ. Оригинал сохранён. Требуется разбор.", view.status)
+        assertEquals("queued", view.outbox?.delivery)
+        assertEquals(null, view.server)
+        assertEquals(original, reopened.use { it.drafts().original(event)?.original })
+    }
+
     @Test fun encryptedVersionOneProfileSurvivesMigration() = runBlocking {
         val vault = Vault(context)
         val scope = MessageDigest.getInstance("SHA-256").digest("${settings.scope}:$author".toByteArray())

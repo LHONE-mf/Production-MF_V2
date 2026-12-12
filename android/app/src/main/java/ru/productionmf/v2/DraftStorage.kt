@@ -166,7 +166,9 @@ data class DraftView(val version: DraftVersion, val outbox: DraftOutbox?, val se
     val status: String get() = when (outbox?.processing) {
         "applied", null -> "Подтверждено сервером"
         "conflict" -> if (outbox.reasonCode == "dependency_failed") "Не применена предыдущая правка" else "Конфликт"
-        "rejected" -> "Отклонено сервером"
+        "rejected" -> if (outbox.reasonCode == "envelope_too_large") {
+            "Размер подписанного события превышает 48 КиБ. Оригинал сохранён. Требуется разбор."
+        } else "Отклонено сервером"
         "waiting_dependency" -> "Получено сервером · ожидает предыдущую правку"
         else -> when (outbox?.delivery) {
             "received" -> "Получено сервером"
