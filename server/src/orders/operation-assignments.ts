@@ -141,6 +141,10 @@ export function registerOperationAssignments(api: FastifyInstance, { withAccess,
       return command(tx, request, org, actor.employee_id, 'operation_reassign',
         [operationId, crew ? employeeIds : employeeId, baseRevision], async () => {
           await routeRequirements(tx, org, orderId, versionId)
+          if ((await tx.query(`SELECT 1 FROM start_authorizations
+            WHERE (org_id,operation_id)=($1,$2) AND used_at IS NOT NULL`, [org, operationId])).rowCount) {
+            return fail(409, 'version_stale', 'Операция уже начата')
+          }
           const current = await currentAssignment(tx, org, operationId)
           if (current?.revision !== baseRevision || crew !== Boolean(current.employeeIds)) {
             return fail(409, 'version_stale', 'Обновите текущее назначение операции')

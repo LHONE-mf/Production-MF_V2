@@ -10,7 +10,6 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -19,12 +18,9 @@ class MaterialRetryTest {
     @get:Rule val compose = createComposeRule()
 
     @Test fun repeatedCapabilitiesBetweenCommitAndDisplayKeepTheReceipt() {
-        val filter = CapabilityFilter()
-        val revision = MutableStateFlow(0L)
-        fun report(wifi: Boolean) {
-            if (filter.changed(1, wifi, false)) revision.value++
-        }
-        report(true)
+        val routes = NetworkRoutes()
+        val revision = routes.changes
+        routes.wifiReady(1)
         val posts = mutableListOf<String>()
         val reply = CompletableDeferred<MaterialRequestReceipt>()
         val target = MaterialRequestTarget("order", "version", "operation", "workshop")
@@ -42,11 +38,11 @@ class MaterialRetryTest {
         }
         compose.onNodeWithText("Повторить отправку").performClick()
         compose.runOnIdle { assertEquals(listOf("original"), posts) }
-        report(true)
+        routes.wifiReady(1)
         compose.waitForIdle()
         reply.complete(MaterialRequestReceipt("test", listOf(RequestedMaterial("item", "8", "kg"))))
         compose.onNodeWithText("item · 8 kg").assertIsDisplayed()
-        report(false)
+        routes.wifiLost(1)
         compose.onNodeWithText("item · 8 kg").assertDoesNotExist()
         compose.runOnIdle { assertEquals(listOf("original"), posts) }
     }

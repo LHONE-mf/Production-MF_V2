@@ -41,27 +41,43 @@ internal fun serverOrigin(input: String): String {
 internal fun wifiAllowed(wifi: Boolean, cellular: Boolean, vpn: Boolean, notVpn: Boolean) =
     wifi && !cellular && !vpn && notVpn
 
-// ConnectivityManager also reports signal and validation changes on the same connection.
-// Only changes that affect our routing policy should invalidate an open command.
-internal class CapabilityFilter {
-    private data class Policy(val allowedWifi: Boolean, val vpn: Boolean)
-    private val last = mutableMapOf<Long, Policy>()
+// Android also reports capability updates for signal strength on the same route.
+internal class NetworkRoutes {
+    private val wifi = mutableSetOf<Long>()
+    private data class Default(val handle: Long, val wifi: Boolean, val vpn: Boolean)
+    private var current: Default? = null
+    private val revision = MutableStateFlow(0L)
+    val changes = revision.asStateFlow()
 
-    fun changed(handle: Long, allowedWifi: Boolean, vpn: Boolean): Boolean {
-        val policy = Policy(allowedWifi, vpn)
-        return last.put(handle, policy) != policy
+    @Synchronized fun wifiReady(handle: Long) {
+        if (wifi.add(handle)) revision.update { it + 1 }
     }
 
-    fun lost(handle: Long) { last.remove(handle) }
-    fun reset() { last.clear() }
+    @Synchronized fun wifiLost(handle: Long) {
+        if (wifi.remove(handle)) revision.update { it + 1 }
+    }
+
+    @Synchronized fun defaultChanged(handle: Long, wifi: Boolean, vpn: Boolean) {
+        val route = Default(handle, wifi, vpn)
+        if (current != route) {
+            current = route
+            revision.update { it + 1 }
+        }
+    }
+
+    @Synchronized fun defaultLost() {
+        if (current == null) return
+        current = null
+        revision.update { it + 1 }
+    }
 }
 
 class WifiApi(context: Context) : Closeable {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val lock = Any()
     private val calls = mutableMapOf<Call, Network>()
-    private val networkRevision = MutableStateFlow(0L)
-    internal val networkChanges = networkRevision.asStateFlow()
+    private val routes = NetworkRoutes()
+    internal val networkChanges = routes.changes
     private val baseClient = OkHttpClient.Builder()
         .proxy(Proxy.NO_PROXY)
         .followRedirects(false)
@@ -69,34 +85,28 @@ class WifiApi(context: Context) : Closeable {
         .retryOnConnectionFailure(false)
         .callTimeout(15, TimeUnit.SECONDS)
         .build()
-    private val wifiCallback = PolicyCallback(defaultRoute = false)
-    private val defaultCallback = PolicyCallback(defaultRoute = true)
+    private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) { routes.wifiReady(network.networkHandle) }
 
-    private inner class PolicyCallback(private val defaultRoute: Boolean) : ConnectivityManager.NetworkCallback() {
-        private val filter = CapabilityFilter()
-
-        override fun onAvailable(network: Network) {
-            // A new default can replace the old one without an onLost callback.
-            // API 26+ follows onAvailable with the initial capabilities.
-            if (defaultRoute) filter.reset()
-        }
-
-        override fun onLost(network: Network) {
-            filter.lost(network.networkHandle)
-            networkRevision.update { it + 1 }
-            if (!defaultRoute) cancelBoundCalls(network)
+        override fun onLost(network: Network) = synchronized(lock) {
+            routes.wifiLost(network.networkHandle)
+            calls.filterValues { it == network }.keys.forEach(Call::cancel)
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-            val allowed = isWifi(capabilities)
-            val vpn = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            if (filter.changed(network.networkHandle, allowed, vpn)) networkRevision.update { it + 1 }
-            if (!defaultRoute && !allowed) cancelBoundCalls(network)
-            if (defaultRoute && vpn) synchronized(lock) { calls.keys.forEach(Call::cancel) }
+            if (!isWifi(capabilities)) onLost(network)
+            else routes.wifiReady(network.networkHandle)
         }
+    }
+    private val defaultCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onLost(network: Network) { routes.defaultLost() }
 
-        private fun cancelBoundCalls(network: Network) = synchronized(lock) {
-            calls.filterValues { it == network }.keys.forEach(Call::cancel)
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            val vpn = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            routes.defaultChanged(network.networkHandle, isWifi(capabilities), vpn)
+            if (vpn) {
+                synchronized(lock) { calls.keys.forEach(Call::cancel) }
+            }
         }
     }
 

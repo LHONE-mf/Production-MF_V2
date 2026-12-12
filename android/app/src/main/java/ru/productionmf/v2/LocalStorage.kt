@@ -206,6 +206,21 @@ class Vault(context: Context) {
         queueScopes().filter { it.settings.scope == settings.scope && it.author != author }
             .sumOf { read("stats.${it.key}")?.decodeToString()?.toIntOrNull() ?: 0 }
 
+    private fun criticalKey(settings: ServerSettings, author: String, address: String): String =
+        "critical." + digest("${settings.scope}:${settings.deviceId}:$author:$address")
+
+    internal fun criticalStart(settings: ServerSettings, author: String, address: String): JSONObject? =
+        criticalKey(settings, author, address).let { name ->
+            read(name, queueKey(settings, author))?.let { JSONObject(it.decodeToString()) }
+        }
+
+    @Synchronized
+    internal fun saveCriticalStart(settings: ServerSettings, token: String, author: String, address: String, value: JSONObject) {
+        check(session() == token)
+        val name = criticalKey(settings, author, address)
+        save(name, value.toString().toByteArray(), queueKey(settings, author))
+    }
+
     fun roomPassphrase(scope: String): ByteArray = synchronized(keyLock) {
         val name = "room.$scope"
         read(name, name) ?: ByteArray(32).also {

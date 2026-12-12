@@ -10,6 +10,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -96,19 +97,26 @@ private val priorityLabels = mapOf("high" to "Высокий", "normal" to "Об
 
 @Composable
 internal fun WorkshopQueueScreen(
-    profile: Profile, networkChanges: StateFlow<Long>, reorder: (suspend (QueueCommand) -> Unit)? = null,
+    profile: Profile?, networkChanges: StateFlow<Long>, reorder: (suspend (QueueCommand) -> Unit)? = null,
     requestMaterials: (suspend (MaterialRequestTarget, String?) -> MaterialRequestReceipt?)? = null,
+    start: (suspend (String, StartAction, LiveStart?) -> StartView)? = null,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
-    var visible by remember { mutableStateOf(false) }
-    LifecycleResumeEffect(Unit) {
-        visible = true
-        onPauseOrDispose { visible = false }
+    // Keep only the explicit selection while this session refreshes its access.
+    var selected by remember { mutableStateOf<String?>(null) }
+    if (profile == null) {
+        Text("Подтвердите полномочия по Wi-Fi")
+        return
     }
+    var resumed by remember { mutableStateOf(false) }
+    LifecycleResumeEffect(Unit) {
+        resumed = true
+        onPauseOrDispose { resumed = false }
+    }
+    val visible = resumed
     val observedNetwork by networkChanges.collectAsStateWithLifecycle()
     val network = observedNetwork
     val viewer = profile.name to profile.role
-    var selected by remember(viewer) { mutableStateOf<String?>(null) }
     var attempt by remember { mutableStateOf(0) }
     var workshops by remember(viewer) { mutableStateOf(emptyList<QueueWorkshop>()) }
     var result by remember(viewer, network, visible, selected, attempt) { mutableStateOf<OperatorQueueSnapshot?>(null) }
@@ -158,11 +166,11 @@ internal fun WorkshopQueueScreen(
         attempt += 1
     }
 
-    LaunchedEffect(viewer, network, visible, selected, workshopContext, attempt) {
+    // The default workshop comes from this read. Publishing it must not restart the load.
+    LaunchedEffect(viewer, network, visible, selected, attempt) {
         if (!visible) return@LaunchedEffect
         while (true) {
-            result = null
-            error = null
+            // Polling an unchanged queue must not dispose an open start form.
             try {
                 val snapshot = read(selected)
                 currentCoroutineContext().ensureActive()
@@ -182,6 +190,7 @@ internal fun WorkshopQueueScreen(
                 if (materialTarget?.let { !includes(it) } == true) materialTarget = null
                 if (materialRetry?.first?.let { !includes(it) } == true) materialRetry = null
                 workshops = snapshot.workshops
+                error = null
                 result = snapshot
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -218,6 +227,7 @@ internal fun WorkshopQueueScreen(
             } catch (_: JSONException) {
                 error = "Не удалось прочитать список операций."
             }
+            if (error != null) result = null
             delay(15_000)
         }
     }
@@ -314,7 +324,12 @@ internal fun WorkshopQueueScreen(
                         if (networkChanges.value == network) materialTarget = target
                     }) { Text("Запрос материалов · ${operation.stage}") }
                 }
-                if (operation.assignedToMe) Text("Назначено вам")
+                if (operation.assignedToMe) {
+                    Text("Назначено вам")
+                    if (start != null) key(operation.operationId, network) {
+                        CriticalStartControls(operation.operationId, operation.stage, start)
+                    }
+                }
             }
         }
     }
