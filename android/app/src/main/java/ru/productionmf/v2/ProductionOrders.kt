@@ -67,7 +67,6 @@ private fun PlanText(value: String, label: String, enabled: Boolean, change: (St
 private data class PlanField(val name: String, val label: String, val kind: String = "text")
 private val stageFields = listOf(PlanField("stage", "Стадия"), PlanField("requirements", "Требования к стадии"),
     PlanField("critical", "Критическая стадия", "boolean"))
-private val materialsFields = listOf(PlanField("itemId", "Материал", "item"), PlanField("quantityPerBatch", "Количество на замес", "decimal"))
 private val targetsFields = listOf(PlanField("field", "Показатель"), PlanField("value", "Значение", "decimal"), PlanField("unit", "Единица"))
 private val criteriaFields = targetsFields + listOf(PlanField("comparison", "Правило сравнения", "comparison"), PlanField("method", "Метод проверки"))
 private val batchesFields = listOf(PlanField("count", "Число замесов", "count"), PlanField("mass", "Масса одного замеса", "decimal"),
@@ -200,7 +199,11 @@ internal fun OrderPlanEditor(
             else StageDependenciesEditor(dependencies, requirements.rows("operations").map { it.optString("stage") }, enabled) {
                 edit("requirements", "stageDependencies", it)
             }
-            PlanRows("Рецептура", requirements.rows("materials"), materialsFields,
+            val materialFields = listOf(
+                PlanField("itemId", "Материал", "item"),
+                PlanField("quantityPerBatch", recipeNormLabel(requirements), "decimal"),
+            )
+            PlanRows("Рецептура", requirements.rows("materials"), materialFields,
                 items.filter { it.kind != "finished" }.associate { it.itemId to "${it.name} · ${it.unit}" }, enabled, 30) {
                 edit("requirements", "materials", it)
             }
