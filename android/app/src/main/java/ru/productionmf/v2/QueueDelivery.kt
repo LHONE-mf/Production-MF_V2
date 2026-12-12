@@ -1,6 +1,7 @@
 package ru.productionmf.v2
 
 import android.content.Context
+import androidx.room.withTransaction
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -24,14 +25,67 @@ data class QueueScope(val key: String, val settings: ServerSettings, val author:
 
 private val deliveryLock = Mutex()
 
+private suspend fun DraftDao.readyForDelivery(original: DraftOriginal): Boolean {
+    if (!original.original.fitsSyncEnvelope()) {
+        status(original.eventId, null, "rejected", "envelope_too_large")
+        return false
+    }
+    val dependencies = JSONObject(original.original).getJSONArray("dependencies")
+    for (index in 0 until dependencies.length()) {
+        when (outbox(dependencies.getString(index))?.processing) {
+            "conflict", "rejected" -> {
+                status(original.eventId, null, "conflict", "dependency_failed")
+                return false
+            }
+            "applied", null -> Unit // A restored predecessor may only exist on the server.
+            else -> return false
+        }
+    }
+    return true
+}
+
+// Blocked edits must not consume the delivery window. Ordinals stay stable when a row is rejected.
+internal suspend fun DraftDao.deliveryBatch(): List<Pair<DraftOriginal, DraftOutbox>> {
+    val ready = mutableListOf<Pair<DraftOriginal, DraftOutbox>>()
+    val limit = 25
+    for (waiting in listOf(false, true)) {
+        var after = 0L
+        while (ready.size < limit) {
+            val page = pending(limit, after, waiting)
+            for (row in page) {
+                if (readyForDelivery(row)) ready += row to checkNotNull(outbox(row.eventId))
+                if (ready.size == limit) return ready
+            }
+            if (page.size < limit) break
+            after = page.last().ordinal
+        }
+    }
+    return ready
+}
+
+internal fun ApiRejected.permanentReason(type: String): String? = when {
+    status == 413 -> "envelope_too_large"
+    code == "invalid_offline_proof" -> code
+    // A previous server may temporarily reject newer draft versions during rollback.
+    type == "inventory_inbound" && status == 400 && code == "invalid_request" -> code
+    else -> null
+}
+
 internal suspend fun pushDraftOriginals(
     store: ProfileStore, api: WifiApi, settings: ServerSettings, sessionToken: String? = null,
     maySend: () -> Boolean = { true },
     changed: suspend () -> Unit = {},
 ) = deliveryLock.withLock {
-    val pending = store.use { db ->
-        db.drafts().pending(25).map { it to checkNotNull(db.drafts().outbox(it.eventId)) }
+    if (!maySend()) return@withLock
+    val (pending, reclassified) = store.use { db ->
+        db.withTransaction {
+            val dao = db.drafts()
+            val before = dao.pendingCount()
+            val batch = dao.deliveryBatch()
+            batch to (dao.pendingCount() != before)
+        }
     }
+    if (reclassified) changed()
     for ((original, outbox) in pending) {
         if (!maySend()) break
         val event = JSONObject(original.original)
@@ -58,8 +112,9 @@ internal suspend fun pushDraftOriginals(
                 if (status in setOf("waiting_dependency", "conflict", "rejected")) require(reason != null)
                 status to reason
             } catch (error: ApiRejected) {
-                if (error.code == "invalid_offline_proof") {
-                    store.use { it.drafts().status(original.eventId, null, "rejected", error.code) }
+                val reason = error.permanentReason(event.getString("type"))
+                if (reason != null) {
+                    store.use { it.drafts().status(original.eventId, null, "rejected", reason) }
                     changed()
                     break
                 }
@@ -69,7 +124,9 @@ internal suspend fun pushDraftOriginals(
                     break
                 }
                 if (error.code != "idempotency_mismatch") throw error
-                "conflict" to error.code
+                store.use { it.drafts().status(original.eventId, null, "conflict", error.code) }
+                changed()
+                break
             }
             val (status, reason) = response
             store.use { it.drafts().status(original.eventId, "received", status, reason) }

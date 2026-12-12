@@ -56,8 +56,10 @@ interface DraftDao {
     suspend fun status(id: String, delivery: String?, processing: String, reason: String? = null)
 
     @Query("""SELECT e.* FROM draft_originals e JOIN draft_outbox o ON o.eventId = e.eventId
-        WHERE o.processing IN ('pending', 'received', 'waiting_dependency') ORDER BY (o.processing = 'waiting_dependency'), e.ordinal LIMIT :limit""")
-    suspend fun pending(limit: Int): List<DraftOriginal>
+        WHERE o.processing IN ('pending', 'received', 'waiting_dependency') AND e.ordinal > :after
+        AND (:waiting IS NULL OR (o.processing = 'waiting_dependency') = :waiting)
+        ORDER BY (o.processing = 'waiting_dependency'), e.ordinal LIMIT :limit""")
+    suspend fun pending(limit: Int, after: Long = 0, waiting: Boolean? = null): List<DraftOriginal>
 
     @Query("""SELECT e.* FROM draft_originals e JOIN draft_outbox o ON o.eventId=e.eventId
         WHERE o.processing <> 'applied' ORDER BY e.ordinal""")
@@ -157,11 +159,16 @@ data class DraftSpec(
 }
 
 data class DraftVersion(val id: String, val revision: Int, val updatedAt: String, val spec: DraftSpec)
+// POST /sync/events limits the entire UTF-8 body, including proof and signature.
+internal fun String.fitsSyncEnvelope() = toByteArray(Charsets.UTF_8).size <= 48 * 1024
+
 data class DraftView(val version: DraftVersion, val outbox: DraftOutbox?, val server: DraftVersion? = null) {
     val status: String get() = when (outbox?.processing) {
         "applied", null -> "Подтверждено сервером"
-        "conflict" -> "Конфликт"
-        "rejected" -> "Отклонено сервером"
+        "conflict" -> if (outbox.reasonCode == "dependency_failed") "Не применена предыдущая правка" else "Конфликт"
+        "rejected" -> if (outbox.reasonCode == "envelope_too_large") {
+            "Размер подписанного события превышает 48 КиБ. Оригинал сохранён. Требуется разбор."
+        } else "Отклонено сервером"
         "waiting_dependency" -> "Получено сервером · ожидает предыдущую правку"
         else -> when (outbox?.delivery) {
             "received" -> "Получено сервером"
@@ -248,7 +255,7 @@ internal suspend fun ProfileStore.saveDraft(edit: DraftEdit, permit: OfflinePerm
             val signed = fields.joinToString("\u0000").toByteArray(Charsets.UTF_8)
             original.put("deviceSignature", DeviceIdentity.signBytes(permit.deviceId, signed))
             val raw = original.toString()
-            if (envelope == orderDraftEnvelope) require(raw.toByteArray().size <= 48 * 1024) { "Сократите план черновика" }
+            require(raw.fitsSyncEnvelope()) { "Сократите план черновика" }
             val dao = db.drafts()
             dao.append(DraftOriginal(eventId, raw))
             dao.saveLocal(LocalDraft(edit.id, eventId, edit.base + 1, occurredAt, spec.toString()))

@@ -164,8 +164,12 @@ internal suspend fun ProfileStore.saveInbound(actionId: String, input: InboundRe
             .put("physicalActionId", actionId).put("offlineProof", proof).put("dependencies", JSONArray())
             .put("files", JSONArray()).put("payload", recorded.json(version))
             .put("deviceSignature", DeviceIdentity.signBytes(permit.deviceId, fields.joinToString("\u0000").toByteArray()))
+        val raw = original.toString()
+        require(raw.fitsSyncEnvelope()) {
+            "Поступление не сохранено. Размер превышает 48 КиБ. Сократите текст характеристик или описания упаковок."
+        }
         val dao = db.drafts()
-        dao.append(DraftOriginal(eventId, original.toString()))
+        dao.append(DraftOriginal(eventId, raw))
         dao.queue(DraftOutbox(eventId, "local", "pending"))
     } }
 }
@@ -208,7 +212,11 @@ internal fun InventoryScreen(
         inbound.forEach {
             Text("${it.receipt.lotNumber} · ${it.receipt.quantity} · ${it.receipt.packaging.size} уп.")
             Text(when (it.status.processing) {
-                "conflict", "rejected" -> "Требуется разбор · ${it.status.reasonCode.orEmpty()}"
+                "conflict", "rejected" -> when (it.status.reasonCode) {
+                    "envelope_too_large" -> "Превышен размер 48 КиБ. Оригинал сохранён. Требуется разбор."
+                    "invalid_request" -> "Сервер отклонил формат поступления. Оригинал сохранён. Требуется разбор."
+                    else -> "Требуется разбор · ${it.status.reasonCode.orEmpty()}"
+                }
                 "received" -> "Получено сервером. Ожидает подтверждения."
                 else -> "Ожидает синхронизации"
             })
