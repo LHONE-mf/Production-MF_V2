@@ -1,6 +1,7 @@
 package ru.productionmf.v2
 
 import android.app.UiAutomation
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
@@ -63,10 +64,17 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
 
     private fun waitFor(text: String, condition: (AccessibilityNodeInfo) -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + 40_000
+        val observed = mutableSetOf<String>()
+        val markers = listOf("Вход сотрудника", "Очередь участка", "На главный экран", "Загрузка очереди…",
+            "Выдано", "Назначено вам", "Обновить очередь", "На этот участок пока ничего не выдано.",
+            "Проверить допуск онлайн", "Восстановить квитанцию", "Подтвердить старт онлайн",
+            "Очередь участка недоступна. Проверьте права или войдите заново.",
+            "Очередь участка доступна при подключении к серверу по Wi-Fi.")
         var forward = true
         do {
             val nodes = activeNodes()
             if (nodes.any(condition)) return
+            markers.filterTo(observed) { label -> nodes.any { it.matches(label) } }
             if (nodes.none { it.matches(text) }) {
                 val direction = if (forward) AccessibilityAction.ACTION_SCROLL_FORWARD
                     else AccessibilityAction.ACTION_SCROLL_BACKWARD
@@ -75,17 +83,19 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
             }
             SystemClock.sleep(100)
         } while (SystemClock.uptimeMillis() < deadline)
-        throw AssertionError("Элемент недоступен: $text")
+        throw AssertionError("Элемент недоступен: $text. Видны при поиске: $observed")
     }
 
     private fun scroll(nodes: List<AccessibilityNodeInfo>, direction: AccessibilityAction): Boolean {
         val scroller = nodes.lastOrNull { it.isScrollable && direction in it.actionList } ?: return false
         if (!scroller.performAction(direction.id)) return false
-        automation.waitForIdle(150, 5_000)
+        // Allow the accessibility tree to follow the system scroll animation.
+        SystemClock.sleep(250)
         return true
     }
 
     private fun activeNodes(): List<AccessibilityNodeInfo> {
+        if (Build.VERSION.SDK_INT >= 33) automation.clearCache()
         val root = automation.rootInActiveWindow?.takeIf { it.packageName?.toString() == packageName }
             ?: return emptyList()
         return buildList { addVisible(root) }
