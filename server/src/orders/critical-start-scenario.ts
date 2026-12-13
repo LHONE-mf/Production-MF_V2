@@ -5,7 +5,7 @@ import type { Pool } from 'pg'
 import { hashSecret, transaction } from '../db.js'
 
 type Headers = Record<string, string>
-type Response = Pick<LightMyRequestResponse, 'statusCode' | 'body' | 'json'>
+type Response = Pick<LightMyRequestResponse, 'statusCode' | 'body' | 'json' | 'headers'>
 type Request = (method: 'GET' | 'POST' | 'PATCH', path: string, headers?: Headers, body?: object) => Promise<Response>
 
 function expect(response: Response, status: number, code?: string) {
@@ -16,9 +16,10 @@ function expect(response: Response, status: number, code?: string) {
 }
 
 export async function verifyCriticalStart({
-  owner, org, workshop, author, receiver, replacement, operator, otherOperator, chief, request,
+  owner, org, workshop, author, receiver, replacement, operator, otherOperator, chief, request, readers,
 }: {
   owner: Pool; org: string; workshop: string; author: string; receiver: string; replacement: string;
+  readers: Record<'master' | 'outsideMaster' | 'foreignChief' | 'teammate' | 'tech' | 'qa' | 'warehouse', Headers>;
   operator: Headers; otherOperator: Headers; chief: Headers; request: Request;
 }) {
   const fixture = await transaction(owner, async tx => {
@@ -176,6 +177,10 @@ export async function verifyCriticalStart({
   }
   const record = (input: object, key = randomUUID(), access = operator) =>
     request('POST', '/operations/' + winner.operation + '/measurements', { ...access, 'idempotency-key': key }, input)
+  const read = (access?: Headers, operation = winner.operation) =>
+    request('GET', '/operations/' + operation + '/measurements', access)
+  const missing = expect(await read(chief, randomUUID()), 404, 'not_found')
+  assert.deepEqual(expect(await read(operator), 404, 'not_found'), missing)
   expect(await record(reading), 409, 'version_stale')
   const started = expect(await confirm(winner, freshKey, fresh, confirmationKey), 200)
   assert.equal(started.replayed, false)
@@ -192,6 +197,8 @@ export async function verifyCriticalStart({
   expect(await send(winner, randomUUID(), authorization), 409, 'version_stale')
   expect(await send(winner), 409, 'version_stale')
   assert.deepEqual(await totals(), unchanged)
+  const open = { operationId: winner.operation, versionId: winner.version, operationStatus: 'Операция не закрыта' }
+  assert.deepEqual(expect(await read(operator), 200), { ...open, measurements: [] })
   reading.occurredAt = started.startedAt
   const measurementKey = randomUUID()
   expect(await record(reading, measurementKey, chief), 403, 'permission_denied')
@@ -275,6 +282,48 @@ export async function verifyCriticalStart({
   expect(await reassign(losingOperation), 200)
   expect(await confirm(losingOperation, preReplacementKey, preReplacementGrant), 403, 'permission_denied')
   assert.deepEqual(await effects(), beforeReplacement)
+  const { measurementId, parameter, value, unit, sampleContext, lotId } = reading
+  const expected = { ...open, measurements: [{ measurementId, parameter, value, unit, sampleContext, lotId,
+    authorId: receiver, occurredAt: measurement.occurred_at.toISOString() }] }
+  async function checkRead(access: Headers) {
+    const response = await read(access)
+    const result = expect(response, 200)
+    assert.equal(response.headers['cache-control'], 'no-store')
+    assert.equal(result.measurements.length, 1)
+    result.measurements[0].occurredAt = new Date(result.measurements[0].occurredAt).toISOString()
+    assert.deepEqual(result, expected)
+  }
+  expect(await read(), 401)
+  for (const access of [operator, chief, readers.master]) await checkRead(access)
+  for (const access of [readers.foreignChief, readers.outsideMaster, otherOperator, readers.teammate]) {
+    assert.deepEqual(expect(await read(access), 404, 'not_found'), missing)
+  }
+  for (const access of [readers.tech, readers.qa, readers.warehouse]) expect(await read(access), 403)
+
+  // Simulate an observation whose processing has not been confirmed. Keep the original intact.
+  await owner.query("UPDATE event_processing SET status='waiting_dependency',reason_code='dependency_missing' WHERE event_id=$1",
+    [original.eventId])
+  assert.deepEqual(expect(await read(chief), 200), { ...open, measurements: [] })
+  await owner.query("UPDATE event_processing SET status='applied',reason_code=NULL WHERE event_id=$1", [original.eventId])
+
+  // Synthetic history only. The production command above still refuses replacement after start.
+  await owner.query(`INSERT INTO operation_assignments
+    (org_id,order_id,order_version_id,operation_id,crew_employee_ids,author_id,revision)
+    SELECT org_id,order_id,order_version_id,id,$3,$4,2 FROM operations WHERE (org_id,id)=($1,$2)`,
+  [org, winner.operation, [receiver, replacement], author])
+  await checkRead(readers.teammate)
+  await owner.query(`INSERT INTO operation_assignments
+    (org_id,order_id,order_version_id,operation_id,employee_id,author_id,revision)
+    SELECT org_id,order_id,order_version_id,id,$3,$4,3 FROM operations WHERE (org_id,id)=($1,$2)`,
+  [org, winner.operation, replacement, author])
+  assert.deepEqual(expect(await read(operator), 404, 'not_found'), missing)
+  await checkRead(readers.teammate)
+  await owner.query('DELETE FROM employee_workshops WHERE (org_id,employee_id,workshop_id)=($1,$2,$3)',
+    [org, replacement, workshop])
+  assert.deepEqual(expect(await read(readers.teammate), 404, 'not_found'), missing)
+  await checkRead(chief)
+  assert.deepEqual(await effects(), beforeReplacement)
+  console.log('A4.5: open batch measurements follow current assignment, crew, workshop and organization.')
   console.log('T03 actual start: early recovery waits, final absence closes the key, one confirmation is applied, quality blocks it, and reassignment preserves the reserve.')
   console.log('T03 multi-material: missing B leaves authorizations, reserves and movements intact; after replenishment, A reserves 4 kg across two positions and B reserves 3 kg in full.')
 }

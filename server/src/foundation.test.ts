@@ -1973,7 +1973,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       })
       await priorityTest.test('warehouse requests are scoped to the organization and read-only', () => verifyWarehouseMaterialRequests({
         owner, organizationId, otherOrg, firstOperation: first.operationId, secondOperation: planned[0].operationId,
-        firstSite: workshopId, secondSite: site, materialId: requirements.materials[0].itemId, chief: session, tech,
+        firstSite: workshopId, secondSite: site, materialId: requirements.materials[0].itemId, chief: session, foreignChief: foreign, tech,
         browserOrigin, request: warehouseScenarioRequest,
       }))
     })
