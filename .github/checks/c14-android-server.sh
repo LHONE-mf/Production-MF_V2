@@ -181,10 +181,10 @@ echo "Critical start SQL: one confirmation, 1 kg reserved, 2 kg physically prese
 echo "Transfer receipt SQL: one accepted package and one credit of 2 kg, with the other package still waiting"
 # Keep the no-consumption checks above independent of this explicit posting phase.
 check_consumption() {
-  local partial=$1 count=$2 package=$3 initial=$4 draw=$5 reserved=$6 physical=$7
-  local log="$state/consumption-$count.txt"
+  local mode=$1 count=$2 package=$3 initial=$4 draw=$5 reserved=$6 physical=$7
+  local log="$state/consumption-$mode.txt"
   timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
-    -e mfPartial "$partial" -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
+    -e mfPartial "$mode" -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
     ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$log"
   grep -Fxq 'OK (1 test)' "$log"
   [[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='consumption'") == "$count" ]]
@@ -213,6 +213,27 @@ echo "Consumption SQL: one -0.4 kg movement, first position and reserve 0, adjac
 
 check_consumption true 2 'Android mix B' 0.6 0.125000000000000001 0.474999999999999999 1.474999999999999999
 echo "Partial SQL: one additional movement -0.125000000000000001 kg, 0.474999999999999999 reserved, 1 kg available"
+# Separate organization and fresh emulator profile for the 20/18 kg preparation case.
+node .github/checks/c216-android-queue-fixture.mjs --preparation |
+  jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' > "$state/proxy-queue.json"
+queue_org=$(jq -er .organizationId "$state/proxy-queue.json")
+critical_operation=$(jq -er .criticalOperation "$state/proxy-queue.json")
+queue_operator=$(jq -er .first "$state/proxy-queue.json")
+[[ $(adb get-serialno) == emulator-* ]]
+adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
+check_consumption preparation 1 'Android mix' 18 18 0 2
+[[ $(queue_database "SELECT count(*) FROM server_events e
+  JOIN command_idempotency c ON c.org_id=e.org_id AND c.request_id::text=e.original::jsonb->>'requestId'
+  JOIN security_audit s ON s.org_id=e.org_id AND s.detail->>'eventId'=e.event_id::text
+  WHERE e.org_id='$queue_org' AND e.kind='material_consumed' AND s.action=e.kind
+    AND c.operation=e.kind AND c.status_code=201 AND c.response->>'eventId'=e.event_id::text
+    AND c.response->>'reservedRemaining'='0' AND s.actor_id=e.author_id AND s.reason='Просеивание'
+    AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+    AND e.original::jsonb#>>'{payload,quantity}'='16.000' AND e.original::jsonb#>>'{payload,unit}'='kg'
+    AND e.original::jsonb#>>'{payload,lossObserved}'='2.0' AND e.original::jsonb#>>'{payload,lossReason}'=s.reason
+    AND e.original::jsonb#>>'{payload,remainingObserved}'='2.00'
+    AND e.original::jsonb#>>'{payload,expectedReservedRemaining}'='18'") == 1 ]]
+echo "Preparation SQL: 16 kg in mix + 2 kg loss, one -18 kg movement after replay, physical 2 kg, reserved 0"
 kill "$proxy_pid"
 wait "$proxy_pid" || true
 proxy_pid=

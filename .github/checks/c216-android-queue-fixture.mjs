@@ -4,6 +4,7 @@ import { connect, hashPassword, hashSecret, required, transaction } from '../../
 if (required('APP_ENV') !== 'test' || !/^https:\/\/10\.0\.2\.2:\d+$/.test(required('WEB_ORIGIN'))) {
   throw new Error('The queue fixture requires the isolated Android emulator server')
 }
+const preparation = process.argv[2] === '--preparation'
 const db = connect(required('MIGRATION_DATABASE_URL'))
 try {
   const password = randomUUID()
@@ -59,10 +60,12 @@ try {
         await tx.query("INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,'Android mix','package'),($1,$4,$3,'Android mix B','package')",
           [org, unit, lot, adjacentUnit])
         await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
-          VALUES ($1,$2,$3,$4,$5,0.4),($1,$6,$3,$7,$5,1.6)`, [org, position, lot, unit, location, adjacent, adjacentUnit])
+          VALUES ($1,$2,$3,$4,$5,$6)`, [org, position, lot, unit, location, preparation ? '20' : '0.4'])
+        if (!preparation) await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
+          VALUES ($1,$2,$3,$4,$5,1.6)`, [org, adjacent, lot, adjacentUnit, location])
       }
       if (critical) {
-        plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: '1', unit: 'kg', count: 1 }] }
+        plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: preparation ? '18' : '1', unit: 'kg', count: 1 }] }
         plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
         plan.requirements.materials = [{ itemId: item, quantityPerBatch: '1' }]
       }
@@ -80,6 +83,7 @@ try {
         [org, order, version, operation, chief])
     }
 
+    if (preparation) return
     const warehouse = randomUUID()
     const shelf = randomUUID()
     const target = cases[1]

@@ -59,7 +59,8 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
       tracked.push({ key: incoming.headers['idempotency-key'], revision: incoming.headers['x-queue-revision'],
         path: incoming.url, body: body.toString(), status: response.statusCode, waiting: !outgoing.destroyed, ...((materialRequest || critical || measurement || consumption) && { receipt: receipt.toString() }) })
       // Drop the first committed reply for each mode, never the manual replay.
-      const mode = consumption && (Object.hasOwn(JSON.parse(body), 'expectedReservedRemaining') ? 'partial' : 'full')
+      const draw = consumption && JSON.parse(body)
+      const mode = consumption && (draw.lossReason ? 'preparation' : Object.hasOwn(draw, 'expectedReservedRemaining') ? 'partial' : 'full')
       if (((measurement && tracked.length === 2) || (consumption && !lostConsumption.has(mode))) && response.statusCode === 201) {
         if (consumption) lostConsumption.add(mode)
         outgoing.destroy()

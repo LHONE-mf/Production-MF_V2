@@ -36,27 +36,46 @@ private val massUnits = setOf("mg", "g", "kg", "t", "мг", "г", "кг", "т")
 private val decimal = Regex("(0|[1-9][0-9]*)([.][0-9]+)?")
 private fun String.validObservation() = length <= 36 && matches(decimal)
 
-private fun ReservedPackage.accepts(amount: String): Boolean {
-    if (!amount.validObservation()) return false
-    val value = amount.toBigDecimal()
-    val limit = quantity.toBigDecimal()
-    return value.signum() > 0 && (value.compareTo(limit) == 0 || (unit in massUnits && value < limit))
-}
+private fun reserveAfter(reserved: String, quantity: String, loss: String) =
+    (reserved.toBigDecimal() - quantity.toBigDecimal() - loss.toBigDecimal()).stripTrailingZeros().toPlainString()
 
-private fun reserveAfter(reserved: String, quantity: String) =
-    reserved.toBigDecimal().subtract(quantity.toBigDecimal()).stripTrailingZeros().toPlainString()
+private fun String.validReason() = codePointCount(0, length) <= 500 && '\u0000' !in this &&
+    any { !it.isWhitespace() && it != '\uFEFF' }
 
-internal data class ConsumptionInput(
-    val version: String, val source: ReservedPackage, val remaining: String, val quantity: String = source.quantity,
+internal class ConsumptionInput private constructor(
+    val version: String, val source: ReservedPackage, val remaining: String, val quantity: String,
+    val loss: String, val lossReason: String?,
 ) {
-    init {
-        require(source.accepts(quantity) && remaining.validObservation())
+    val reservedAfter = reserveAfter(source.quantity, quantity, loss)
+
+    companion object {
+        fun read(version: String, source: ReservedPackage, remaining: String, amount: String? = null,
+                 loss: String? = null, reason: String = ""): ConsumptionInput? {
+            val quantity = amount?.replace(',', '.') ?: source.quantity
+            val observed = remaining.replace(',', '.')
+            if (!observed.validObservation() || !quantity.validObservation()) return null
+            val used = quantity.toBigDecimal()
+            val limit = source.quantity.toBigDecimal()
+            if (used.signum() <= 0 || (amount != null && (source.unit !in massUnits || used >= limit))) return null
+            if (loss == null) return ConsumptionInput(version, source, observed, quantity, "0", null)
+            val lost = loss.replace(',', '.')
+            if (source.unit !in massUnits || !lost.validObservation() || !reason.validReason()) return null
+            val mass = lost.toBigDecimal()
+            if (mass.signum() <= 0 || used + mass > limit) return null
+            return ConsumptionInput(version, source, observed, quantity, lost, reason)
+        }
     }
-    val reservedAfter = reserveAfter(source.quantity, quantity)
 
     fun observation() = JSONObject().put("versionId", version).put("reservationId", source.reservation)
         .put("unit", source.unit).put("quantity", quantity).put("remainingObserved", remaining)
-        .put("lossObserved", "0")
+        .put("lossObserved", loss)
+
+    fun confirmation(time: String) = observation().put("physicalActionId", UUID.randomUUID().toString())
+        .put("positionId", source.position).put("lotId", source.lot).put("handlingUnitId", source.handlingUnit)
+        .put("occurredAt", time).apply {
+            if (reservedAfter != "0" || lossReason != null) put("expectedReservedRemaining", source.quantity)
+            if (lossReason != null) put("lossReason", lossReason)
+        }
 }
 
 internal sealed interface ConsumptionAction {
@@ -131,7 +150,7 @@ internal suspend fun mixingConsumption(
             check(result.getBoolean("previewOnly") && result.getString("operationId") == operation &&
                 result.getString("authorId") == author && result.getString("versionId") == input.version &&
                 result.getString("quantity") == input.quantity && result.getString("remainingObserved") == input.remaining &&
-                result.getString("lossObserved") == "0")
+                result.getString("lossObserved") == input.loss)
             if (ReservedPackage.read(result.getJSONObject("source")) != input.source) {
                 throw ApiRejected(409, "version_stale", "Резерв изменился. Откройте расход заново.")
             }
@@ -141,12 +160,10 @@ internal suspend fun mixingConsumption(
             val input = action.input
             val source = input.source
             val time = Instant.now().toString()
-            val body = input.observation().put("physicalActionId", UUID.randomUUID().toString())
-                .put("positionId", source.position).put("lotId", source.lot).put("handlingUnitId", source.handlingUnit)
-                .put("occurredAt", time)
-            if (input.reservedAfter != "0") body.put("expectedReservedRemaining", source.quantity)
+            val body = input.confirmation(time)
             val summary = "${source.code} · партия ${source.lotNumber}\nРасход ${input.quantity} ${source.unit}" +
-                "\nОстаток ${input.remaining} ${source.unit} · потери 0\n$time"
+                "\nОстаток ${input.remaining} ${source.unit} · потери ${input.loss}" +
+                (input.lossReason?.let { " ${source.unit}\nПричина: $it" } ?: "") + "\n$time"
             val record = JSONObject().put("key", UUID.randomUUID().toString()).put("body", body.toString())
                 .put("versionId", input.version).put("authorId", author).put("summary", summary)
             saved.put("pending", record)
@@ -177,7 +194,8 @@ internal suspend fun mixingConsumption(
     val original = JSONObject(raw)
     val reserved = receipt.getString("reservedRemaining")
     val expected = if (original.has("expectedReservedRemaining"))
-        reserveAfter(original.getString("expectedReservedRemaining"), original.getString("quantity")) else "0"
+        reserveAfter(original.getString("expectedReservedRemaining"), original.getString("quantity"),
+            original.getString("lossObserved")) else "0"
     check(receipt.getString("operationId") == operation && receipt.getString("authorId") == author &&
         original.keys().asSequence().all { receipt.getString(it) == original.getString(it) } &&
         reserved == expected && receipt.getString("receivedAt").isNotBlank())
@@ -225,6 +243,8 @@ internal fun ConsumptionControls(operation: String, stage: String, run: suspend 
     var amount by remember(selected) { mutableStateOf<String?>(null) }
     var remaining by remember(selected) { mutableStateOf("") }
     var noLoss by remember(selected) { mutableStateOf(false) }
+    var loss by remember(selected) { mutableStateOf<String?>(null) }
+    var reason by remember(selected) { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = { if (!busy) view = null },
         title = { Text(if (current is ConsumptionView.History) "Отклонённые расходы · $stage" else "Расход · $stage") },
@@ -257,7 +277,7 @@ internal fun ConsumptionControls(operation: String, stage: String, run: suspend 
                         }
                         selected?.let { row ->
                             Text("Партия ${row.lotNumber} · ${row.code}")
-                            if (row.unit in massUnits) {
+                            if (row.unit in massUnits && loss == null) {
                                 OutlinedButton(enabled = !busy, onClick = {
                                     amount = if (amount == null) "" else null
                                     remaining = ""
@@ -270,19 +290,41 @@ internal fun ConsumptionControls(operation: String, stage: String, run: suspend 
                                 supportingText = { Text("Больше нуля и меньше ${row.quantity} ${row.unit}") })
                             OutlinedTextField(remaining, { remaining = it; noLoss = false }, enabled = !busy,
                                 label = { Text("Остаток в упаковке, ${row.unit}") })
-                            OutlinedButton(enabled = !busy, onClick = { noLoss = !noLoss }) {
-                                Text(if (noLoss) "Без потерь · подтверждено" else "Подтвердить отсутствие потерь")
+                            if (loss == null) {
+                                OutlinedButton(enabled = !busy, onClick = { noLoss = !noLoss }) {
+                                    Text(if (noLoss) "Без потерь · подтверждено" else "Подтвердить отсутствие потерь")
+                                }
+                            } else {
+                                OutlinedTextField(loss.orEmpty(), { loss = it }, enabled = !busy,
+                                    label = { Text("Потери подготовки, ${row.unit}") },
+                                    supportingText = { Text("В замес и на потери вместе — не более ${row.quantity} ${row.unit}") })
+                                OutlinedTextField(reason, { reason = it }, enabled = !busy,
+                                    label = { Text("Причина потерь") },
+                                    supportingText = { Text("Обязательно, до 500 символов") })
                             }
+                            if (row.unit in massUnits) OutlinedButton(enabled = !busy, onClick = {
+                                if (amount == null) amount = ""
+                                loss = if (loss == null) "" else null
+                                reason = ""
+                                noLoss = false
+                            }) { Text(if (loss == null) "Указать потери подготовки" else "Вернуться к расходу без потерь") }
                         }
                     }
                     is ConsumptionView.Preview -> {
                         val row = current.input.source
                         Text("Предварительный расчёт. Расход не проведён.")
                         Text("${row.code} · партия ${row.lotNumber}")
-                        Text("К списанию ${current.input.quantity} ${row.unit} · потери 0")
+                        val reasonText = current.input.lossReason
+                        if (reasonText == null) Text("К списанию ${current.input.quantity} ${row.unit} · потери 0")
+                        else {
+                            Text("В замес ${current.input.quantity} ${row.unit}")
+                            Text("Потери подготовки ${current.input.loss} ${row.unit}")
+                            Text("Причина: $reasonText")
+                        }
                         Text("Останется в резерве ${current.input.reservedAfter} ${row.unit}")
                         Text("Указанный остаток ${current.input.remaining} ${row.unit}")
-                        Text("Расчётный остаток ${current.calculated} ${row.unit}")
+                        if (reasonText == null) Text("Расчётный остаток ${current.calculated} ${row.unit}")
+                        else Text("До учёта потерь ${current.calculated} ${row.unit}")
                         if (current.difference != "0") Text("Расхождение ${current.difference} ${row.unit}. Проведение недоступно.")
                     }
                     is ConsumptionView.Pending -> {
@@ -301,16 +343,15 @@ internal fun ConsumptionControls(operation: String, stage: String, run: suspend 
         confirmButton = {
             when (current) {
                 is ConsumptionView.Choose -> selected?.let { row ->
-                    val value = remaining.replace(',', '.')
-                    val quantity = amount?.replace(',', '.') ?: row.quantity
-                    val valid = row.accepts(quantity) && (amount == null || quantity.toBigDecimal() < row.quantity.toBigDecimal())
-                    OutlinedButton(enabled = !busy && noLoss && value.validObservation() && valid, onClick = {
-                        submit(ConsumptionAction.Preview(ConsumptionInput(current.version, row, value, quantity)))
+                    val input = if (noLoss || loss != null)
+                        ConsumptionInput.read(current.version, row, remaining, amount, loss, reason) else null
+                    OutlinedButton(enabled = !busy && input != null, onClick = {
+                        if (input != null) submit(ConsumptionAction.Preview(input))
                     }) { Text("Рассчитать без списания") }
                 }
                 is ConsumptionView.Preview -> if (current.difference == "0") {
                     OutlinedButton(enabled = !busy, onClick = { submit(ConsumptionAction.Confirm(current.input)) }) {
-                        Text("Подтвердить расход онлайн")
+                        Text(if (current.input.lossReason == null) "Подтвердить расход онлайн" else "Подтвердить расход и потери онлайн")
                     }
                 }
                 is ConsumptionView.Pending -> OutlinedButton(enabled = !busy,
