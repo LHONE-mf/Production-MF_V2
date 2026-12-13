@@ -44,6 +44,11 @@ export async function verifyCriticalStart({
       VALUES ($1,$2,'T03-RAW-B','Учебное сырьё B','raw','kg',$3)`, [itemB, org, author])
     await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
       VALUES ($1,$2,$3,'T03-B','Test',false,$4)`, [org, lotB, itemB, inbound])
+    const [lossItem, lossLot] = Array.from({ length: 2 }, randomUUID)
+    await tx.query(`INSERT INTO items (id,org_id,sku,name,kind,unit,created_by)
+      VALUES ($1,$2,'T02-LOSS','Учебное сырьё для подготовки','raw','kg',$3)`, [lossItem, org, author])
+    await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
+      VALUES ($1,$2,$3,'T02-LOSS','Test',false,$4)`, [org, lossLot, lossItem, inbound])
     const operations = []
     const stage = 'Учебный критический замес'
     const single = [{ itemId: item, quantityPerBatch: '1' }]
@@ -51,11 +56,13 @@ export async function verifyCriticalStart({
       single, single,
       [{ itemId: item, quantityPerBatch: '0.5' }, { itemId: itemB, quantityPerBatch: '0.375' }],
       [{ itemId: itemB, quantityPerBatch: '0.5' }],
+      [{ itemId: lossItem, quantityPerBatch: '1' }],
     ]) {
+      const mass = materials[0].itemId === lossItem ? '18' : '8'
       const plan = { requirements: {
         operations: [{ stage, critical: true, requirements: 'Учебная рецептура' }],
         materials, stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
-      }, route: { mixing: true, mixingStage: stage, batches: [{ count: 1, mass: '8', unit: 'kg' }] } }
+      }, route: { mixing: true, mixingStage: stage, batches: [{ count: 1, mass, unit: 'kg' }] } }
       const [draft, event, order, version, operation] = Array.from({ length: 5 }, randomUUID)
       const spec = { title: 'Учебный T03', description: '' }
       const draftOriginal = JSON.stringify({ eventId: event, type: 'draft_saved', payload: { draftId: draft, spec } })
@@ -84,9 +91,9 @@ export async function verifyCriticalStart({
         VALUES ($1,$2,$3,$4,$5,$6,'Назначение T03',1)`, [org, order, version, operation, receiver, author])
       operations.push({ operation, version, order })
     }
-    return { location, position, operations, lot, lotB, action }
+    return { location, position, operations, lot, lotB, lossLot, action }
   })
-  const [first, second, multiMaterial, partial] = fixture.operations
+  const [first, second, multiMaterial, partial, preparation] = fixture.operations
   const send = (target: typeof first, key = randomUUID(), existingAuthorizationId?: string, access = operator,
     versionId = target.version, requestedQuantity = '8',
   ) => request('POST', '/operations/' + target.operation + '/critical-start',
@@ -564,4 +571,60 @@ export async function verifyCriticalStart({
   [line.reservationId, position, receiver])
   assert.deepEqual(parts, { facts: 3, movements: 3, delta: '-4' })
   console.log('T02: 10/4/6 -> 7/1/6 kg, exact partial race, whole remainder, historical receipt, three movements totalling -4 kg.')
+
+  await verifyPreparationLoss()
+
+  async function verifyPreparationLoss() {
+    // §30.7: the same reserved line covers both the input to the mix and preparation loss.
+    const lossPosition = await inboundPosition(fixture.lossLot, 'T02-loss', 20)
+    const lossStartKey = randomUUID()
+    const lossGrant = expect(await send(preparation, lossStartKey, undefined, operator, preparation.version, '18'), 200)
+    const lossStart = expect(await confirm(preparation, lossStartKey, lossGrant), 200)
+    const lossPath = '/operations/' + preparation.operation + '/mixing-inputs'
+    const [source] = expect(await request('GET', lossPath, operator), 200).sources
+    assert.deepEqual([source.positionId, source.physicalQuantity, source.reservedRemaining], [lossPosition, '20', '18'])
+    // The start receipt has millisecond precision. Exercise the exact inclusive PostgreSQL boundary.
+    const { rows: [startFact] } = await owner.query(
+      'SELECT to_jsonb(used_at) AS instant FROM start_authorizations WHERE id=$1', [lossStart.startAuthorizationId])
+    const lossKey = randomUUID()
+    const draw = { versionId: preparation.version, reservationId: source.reservationId, positionId: lossPosition,
+      handlingUnitId: source.handlingUnitId, lotId: fixture.lossLot, physicalActionId: randomUUID(), unit: 'kg',
+      expectedReservedRemaining: '18.00', quantity: '16.000', remainingObserved: '2.00', lossObserved: '2.0',
+      lossReason: 'Просеивание', occurredAt: startFact.instant }
+    const submit = (change: object = {}, access = operator) =>
+      request('POST', lossPath + '/consume', { ...access, 'idempotency-key': lossKey }, { ...draw, ...change })
+    const balance = async () => (await owner.query(`
+      SELECT p.physical_quantity::text AS physical,r.remaining::text AS reserved,
+        count(m.id)::int AS movements,trim_scale(sum(m.quantity))::text AS delta
+      FROM reservations r JOIN stock_positions p ON p.id=r.position_id
+      LEFT JOIN stock_movements m ON m.reservation_id=r.id
+      WHERE r.id=$1 AND p.id=$2 GROUP BY p.id,r.id`, [source.reservationId, lossPosition])).rows[0]
+    expect(await submit({}, otherOperator), 403, 'permission_denied')
+    expect(await submit({ lossReason: '  ' }), 409)
+    expect(await submit({ expectedReservedRemaining: undefined }), 409)
+    expect(await submit({ expectedReservedRemaining: '19' }), 409, 'version_stale')
+    expect(await submit({ remainingObserved: '2.000000000000000001' }), 409)
+    expect(await submit({ lossObserved: '2.000000000000000001', remainingObserved: '1.999999999999999999' }), 409)
+    assert.deepEqual(await balance(), { physical: '20', reserved: '18', movements: 0, delta: null })
+    const applied = expect(await submit(), 201)
+    assert.deepEqual(expect(await submit(), 201), applied)
+    expect(await submit({ lossReason: 'Сушка' }), 409, 'idempotency_mismatch')
+    assert.deepEqual(expect(await submit(), 201), applied)
+    assert.deepEqual(await balance(), { physical: '2', reserved: '0', movements: 1, delta: '-18' })
+    const { rows: facts } = await owner.query(`
+      SELECT e.original::jsonb AS original,e.original_hash=sha256(convert_to(e.original,'UTF8')) AS intact,
+        s.reason,s.actor_id,m.id FROM stock_movements m JOIN physical_actions a USING (org_id,action_id)
+      JOIN server_events e USING (org_id,event_id) JOIN security_audit s ON s.org_id=e.org_id
+        AND s.action='material_consumed' AND s.detail->>'eventId'=e.event_id::text
+      WHERE m.reservation_id=$1 AND m.action_id=$2`, [source.reservationId, draw.physicalActionId])
+    assert.equal(facts.length, 1)
+    const { original: saved, intact, reason, actor_id, id } = facts[0]
+    assert.deepEqual([intact, saved.requestId, saved.authorId, reason, actor_id, id, applied.reservedRemaining],
+      [true, lossKey, receiver, draw.lossReason, receiver, applied.movementId, '0'])
+    for (const [field, value] of Object.entries(draw)) {
+      assert.equal(saved.payload[field], value)
+      assert.equal(applied[field], value)
+    }
+    console.log('T02 preparation: 20/18 kg, 16 consumed + 2 lost, 2/0 left, one movement after replay.')
+  }
 }
