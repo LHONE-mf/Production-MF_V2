@@ -1910,6 +1910,59 @@ paths:
         '429': { $ref: '#/components/responses/E429' }
         '503': { $ref: '#/components/responses/E503' }
   /operations/{operationId}/measurements:
+    get:
+      operationId: listOpenMixingMeasurements
+      tags: [operations]
+      description: >-
+        A4.4–A4.5. Промежуточные измерения начатого замеса по текущей утверждённой версии ПЗ.
+        Доступны начальнику своей организации, мастеру закреплённого участка и действующему
+        исполнителю на этом участке лично или в составе бригады. Авторство и видимость общей
+        очереди сами по себе доступа не дают. Возвращаются только применённые сервером факты
+        в порядке времени измерения, затем по measurementId. Пустой список допустим после старта.
+        Статус не подтверждает закрытие, приёмку или решение ОТК.
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Подтверждённые промежуточные измерения одной операции
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [operationId, versionId, operationStatus, measurements]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  operationStatus: { type: string, const: Операция не закрыта }
+                  measurements:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [measurementId, parameter, value, unit, sampleContext, lotId, authorId, occurredAt]
+                      properties:
+                        measurementId: { type: string, format: uuid }
+                        parameter: { type: string }
+                        value: { type: string, description: Исходная десятичная строка без округления }
+                        unit: { type: string }
+                        sampleContext: { type: object, additionalProperties: { type: string } }
+                        lotId: { type: [string, 'null'], format: uuid }
+                        authorId: { type: string, format: uuid }
+                        occurredAt: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404':
+          $ref: '#/components/responses/E404'
+          description: Замес не начат, отсутствует или находится вне действующей области доступа.
+        '503': { $ref: '#/components/responses/E503' }
     post:
       operationId: recordMixingMeasurement
       tags: [operations]

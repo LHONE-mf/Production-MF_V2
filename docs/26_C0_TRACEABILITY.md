@@ -35,7 +35,7 @@
 | 25 | Нет общего ограничения числа повторных проверок, всё документируется | A4.8, A6.3 | C0.5–C0.6 | lot_genealogy, quality_holds, quality_program_versions, quality_checks | T07 |
 | 26 | Повторные измерения проводят ОТК либо назначенные операторы | A4.8, A6.3 | C0.5–C0.6 | lot_genealogy, quality_holds, quality_program_versions, quality_checks | T07 |
 | 27 | Ошибки измерений до утверждения правит автор, после — с разрешением ОТК/начальника | A4.5, A6.3 | C0.4, C0.6 | measurements, measurement_corrections, quality_holds | T07, T12 |
-| 28 | Результаты фиксируются при закрытии операции мастером/начальником | A4.5, A6.3 | C0.4, C0.6 | measurements, measurement_corrections, quality_holds | T07, T12 |
+| 28 | Результаты фиксируются при закрытии операции мастером/начальником | A4.5, A6.3 | C0.4, C0.6 | GET /operations/{operationId}/measurements, measurements, measurement_corrections, quality_holds | T07, T12 |
 | 29 | Исправление закрытой операции — отдельная запись, без повторного открытия | A4.5, A6.3 | C0.4, C0.6 | measurements, measurement_corrections, quality_holds | T07, T12 |
 | 30 | Если исправление выявляет риск качества, затронутая продукция изолируется | A4.5, A6.3 | C0.4, C0.6 | measurements, measurement_corrections, quality_holds | T07, T12 |
 | 31 | Обычные операции офлайн, критические после актуальной проверки | A3.4, A3.12, A5.20, A6.5 | C0.4, C0.7–C0.9 | /operations/{operationId}/critical-start, start_authorizations | T03, T04 |

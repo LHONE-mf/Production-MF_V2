@@ -15,9 +15,47 @@ const text = (maxLength: number) => ({
 })
 
 export function registerMixingMeasurements(api: FastifyInstance, { withAccess, fail, command }: RouteAccess) {
-  api.post<{ Params: { operationId: string }; Body: Reading }>('/operations/:operationId/measurements', {
+  const path = '/operations/:operationId/measurements'
+  const params = { type: 'object', properties: { operationId: uuid }, required: ['operationId'] }
+
+  api.get<{ Params: { operationId: string } }>(path, { schema: { params } },
+    request => withAccess(request, 'read', 'active', async (tx, actor) => {
+      const org = actor.org_id
+      const operationId = request.params.operationId.toLowerCase()
+      const missing = () => fail(404, 'not_found', 'Начатый замес не найден')
+      if (actor.role === 'operator') {
+        if (!await assignedOperator(tx, actor, operationId)) return missing()
+      } else if (actor.role !== 'chief' && actor.role !== 'supervisor') {
+        return fail(403, 'permission_denied', 'Недостаточно полномочий для просмотра измерений')
+      }
+
+      const { rows: [batch] } = await tx.query<{ id: string; version: string }>(`
+        SELECT a.id, a.order_version_id AS version
+        FROM start_authorizations a
+        JOIN operations o ON (o.org_id,o.id)=(a.org_id,a.operation_id)
+        JOIN production_orders p ON (p.org_id,p.id,p.current_version_id,p.approved_version_id)=
+          (a.org_id,a.order_id,a.order_version_id,a.order_version_id)
+        WHERE (a.org_id,a.operation_id)=($1,$2) AND a.used_at IS NOT NULL AND p.status='approved'
+          AND ($3 OR EXISTS (SELECT 1 FROM employee_workshops ew
+            WHERE (ew.org_id,ew.workshop_id,ew.employee_id)=(o.org_id,o.workshop_id,$4)))`,
+      [org, operationId, actor.role === 'chief', actor.employee_id])
+      if (!batch) return missing()
+
+      const { rows: measurements } = await tx.query(`
+        SELECT m.id AS "measurementId", m.parameter, m.original_value AS value, m.unit,
+          m.sample_context AS "sampleContext", m.lot_id AS "lotId", e.author_id AS "authorId",
+          to_jsonb(m.occurred_at) AS "occurredAt"
+        FROM measurements m
+        JOIN server_events e ON (e.org_id,e.event_id)=(m.org_id,m.event_id)
+        JOIN event_processing p ON p.event_id=e.event_id
+        WHERE (m.org_id,m.authorization_id)=($1,$2) AND e.kind='measurement_recorded' AND p.status='applied'
+        ORDER BY m.occurred_at,m.id`, [org, batch.id])
+      return { operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements }
+    }))
+
+  api.post<{ Params: { operationId: string }; Body: Reading }>(path, {
     schema: {
-      params: { type: 'object', properties: { operationId: uuid }, required: ['operationId'] },
+      params,
       body: {
         type: 'object', additionalProperties: false,
         required: ['measurementId', 'versionId', 'startAuthorizationId', 'occurredAt', 'parameter', 'value', 'unit', 'sampleContext'],

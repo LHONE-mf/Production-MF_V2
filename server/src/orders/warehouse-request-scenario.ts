@@ -51,10 +51,10 @@ export async function openWarehouseScenarioApp(build: (https?: { key: Buffer; ce
 }
 
 export async function verifyWarehouseMaterialRequests({
-  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, tech, browserOrigin, request,
+  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, foreignChief, tech, browserOrigin, request,
 }: {
   owner: Pool; organizationId: string; otherOrg: string; firstOperation: string; secondOperation: string;
-  firstSite: string; secondSite: string; materialId: string; chief: Headers; tech: Headers;
+  firstSite: string; secondSite: string; materialId: string; chief: Headers; foreignChief: Headers; tech: Headers;
   browserOrigin: string;
   request: (method: 'GET' | 'POST' | 'PATCH', path: string, access?: Headers, body?: object) => Promise<Response>;
 }) {
@@ -432,7 +432,10 @@ export async function verifyWarehouseMaterialRequests({
   assert.equal((await readQueue(operator.access)).transfers.find((row: { transferId: string }) =>
     row.transferId === unreceived.transferId).receivedAt, null)
   const replacement = await loginRecipient(organizationId, 'operator', secondSite)
-  await verifyCriticalStart({ owner, org: organizationId, workshop: secondSite, author: author.author_id,
+  const outsideMaster = await loginRecipient(organizationId, 'supervisor', firstSite)
+  await verifyCriticalStart({ readers: { master: supervisor.access, outsideMaster: outsideMaster.access,
+    foreignChief, teammate: replacement.access, tech, qa, warehouse },
+    owner, org: organizationId, workshop: secondSite, author: author.author_id,
     receiver: operator.author, replacement: replacement.author, operator: operator.access, otherOperator: otherWorkshop.access, chief, request })
 }
 
