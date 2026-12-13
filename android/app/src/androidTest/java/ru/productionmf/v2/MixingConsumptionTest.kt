@@ -2,10 +2,13 @@ package ru.productionmf.v2
 
 import android.app.Application
 import android.util.Base64
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -43,16 +46,31 @@ class MixingConsumptionTest {
         }
         fun pending() = checkNotNull(Vault(app).criticalStart(settings, author, address)).getJSONObject("pending")
         with(QueueDeviceUi(instrumentation.uiAutomation, app.packageName)) {
-            fun switchTo(login: String) {
-                press("Выйти")
-                await("Вход сотрудника")
-                type("Логин", login)
-                type("Пароль", fixture.getString("password"))
-                press("Войти")
-                press("Очередь участка")
-                await(stage)
-            }
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var model: FoundationModel
+                scenario.onActivity { model = ViewModelProvider(it)[FoundationModel::class.java] }
+                fun ready(page: Page) {
+                    val state = runBlocking {
+                        withTimeout(40_000) {
+                            model.state.first { !it.busy && (it.page == page || it.error != null) }
+                        }
+                    }
+                    assertNull("Переход к $page с экрана ${state.page}", state.error)
+                }
+                fun switchTo(login: String) {
+                    press("Выйти")
+                    // The form appears before session.logout finishes revoking the old token.
+                    ready(Page.Login)
+                    await("Вход сотрудника")
+                    type("Логин", login)
+                    instrumentation.uiAutomation.waitForIdle(100, 5_000)
+                    type("Пароль", fixture.getString("password"))
+                    instrumentation.uiAutomation.waitForIdle(100, 5_000)
+                    press("Войти")
+                    ready(Page.Home)
+                    press("Очередь участка")
+                    await(stage)
+                }
                 // The preceding queue phase left the approved device signed in as the master.
                 if (partial) press("Очередь участка") else switchTo("queue-a")
                 press(open)
