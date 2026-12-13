@@ -10,7 +10,9 @@ try {
   const passwordHash = await hashPassword(password)
   const [org, chief, first, second, source, empty, order, version, operation, event, draft, supervisor] =
     Array.from({ length: 12 }, randomUUID)
-  const [item, location, lot, unit, position] = Array.from({ length: 5 }, randomUUID)
+  const [item, location, lot, unit, adjacentUnit] = Array.from({ length: 5 }, randomUUID)
+  // Allocation orders by position UUID. Keep the same 2 kg available for the shortfall test.
+  const [position, adjacent] = [randomUUID(), randomUUID()].sort()
   const stage = 'Учебная выданная операция'
   const cases = [
     { order, version, operation, event, draft, stage, priority: 'normal', critical: false },
@@ -54,10 +56,10 @@ try {
           [org, location, source])
         await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
           VALUES ($1,$2,$3,'Android mix','Test',false,$4)`, [org, lot, item, event])
-        await tx.query("INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,'Android mix','package')",
-          [org, unit, lot])
+        await tx.query("INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,'Android mix','package'),($1,$4,$3,'Android mix B','package')",
+          [org, unit, lot, adjacentUnit])
         await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
-          VALUES ($1,$2,$3,$4,$5,2)`, [org, position, lot, unit, location])
+          VALUES ($1,$2,$3,$4,$5,0.4),($1,$6,$3,$7,$5,1.6)`, [org, position, lot, unit, location, adjacent, adjacentUnit])
       }
       if (critical) {
         plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: '1', unit: 'kg', count: 1 }] }
@@ -104,7 +106,7 @@ try {
         VALUES ($1,$2,$3,$4,$5,$6,statement_timestamp())`, [org, transferId, target.operation, sourcePosition, source, quantity])
     }
   })
-  process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, operation, password, stage, supervisor, item,
+  process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, second, operation, password, stage, supervisor, item,
     criticalOperation: cases[2].operation, criticalStage: cases[2].stage }))
 } finally {
   await db.end()

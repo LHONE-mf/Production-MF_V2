@@ -227,6 +227,11 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
             mixingMeasurement(wifi, vault, settings, secret, author, operationId, input)
         }
 
+    internal suspend fun workshopConsumption(operationId: String, action: ConsumptionAction): ConsumptionView =
+        operatorCommand { settings, secret, author ->
+            mixingConsumption(wifi, vault, settings, secret, author, operationId, action)
+        }
+
     private suspend fun <T> operatorCommand(action: suspend (ServerSettings, String, String) -> T): T {
         val identity = session.identity
         return criticalStartLock.withLock {
@@ -697,7 +702,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     key(model.queueSessionIdentity) {
                         WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::reorderWorkshopQueue,
                             model::requestWorkshopMaterials, model::workshopCriticalStart, model::workshopMeasurement,
-                            model::readWorkshopQueue)
+                            model::workshopConsumption, model::readWorkshopQueue)
                     }
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
