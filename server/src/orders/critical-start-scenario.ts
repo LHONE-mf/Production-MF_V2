@@ -262,11 +262,15 @@ export async function verifyCriticalStart({
   expect(await record({ ...reading, startAuthorizationId: randomUUID() }), 409, 'version_stale')
   expect(await record({ ...reading, lotId: fixture.lotB }), 409, 'version_stale')
   expect(await record({ ...reading, occurredAt: new Date(0).toISOString() }), 400, 'invalid_request')
+  expect(await record({ ...reading, occurredAt: oneMicrosecondBefore(started.startedAt) }, measurementKey), 400, 'invalid_request')
+  const future = new Date(Date.parse(started.startedAt) + 86_400_000).toISOString()
+  expect(await record({ ...reading, occurredAt: future }, measurementKey), 400, 'invalid_request')
   const saved = await Promise.all([record(reading, measurementKey), record(reading, measurementKey)])
   const receipts = saved.map(response => expect(response, 201))
   const original = receipts.find(row => !row.replayed)
   assert.ok(original)
   assert.equal(original.authorId, receiver)
+  assert.equal(original.occurredAt, started.startedAt)
   assert.deepEqual(receipts.find(row => row.replayed), { ...original, replayed: true })
   expect(await record(reading, measurementKey, otherOperator), 403, 'permission_denied')
   expect(await record({ ...reading, value: '2' }, measurementKey), 409, 'idempotency_mismatch')
@@ -280,6 +284,7 @@ export async function verifyCriticalStart({
     measurement.sample_context, measurement.exact_time, measurement.status, measurement.event_id],
   [receiver, authorization, fixture.lot, reading.value, reading.sampleContext, true, 'applied', original.eventId])
   assert.deepEqual(measurement.original_hash, hashSecret(measurement.original))
+  assert.equal(JSON.parse(measurement.original).occurredAt, started.startedAt)
   assert.equal(JSON.parse(measurement.original).payload.measurementId, reading.measurementId)
   assert.equal((await owner.query("SELECT 1 FROM server_events WHERE org_id=$1 AND kind='measurement_recorded'", [org])).rowCount, 1)
   assert.equal((await owner.query("SELECT 1 FROM security_audit WHERE org_id=$1 AND actor_id=$2 AND action='measurement_recorded'",

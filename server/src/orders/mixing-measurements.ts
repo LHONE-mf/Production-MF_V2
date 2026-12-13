@@ -81,13 +81,13 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       return command(tx, request, org, authorId + ':' + deviceId, 'measurement_recorded',
         [operationId, canonicalJson(input)], async () => {
           const { startAuthorizationId, versionId, measurementId, occurredAt, parameter, unit, value, sampleContext } = input
-          const { rows: [start] } = await tx.query<{ used_at: Date; now: Date }>(`
-            SELECT used_at, clock_timestamp() AS now FROM start_authorizations
+          const { rows: [start] } = await tx.query<{ in_range: boolean }>(`
+            SELECT $5::timestamptz BETWEEN used_at AND clock_timestamp() AS in_range
+            FROM start_authorizations
             WHERE (org_id,operation_id,id,order_version_id)=($1,$2,$3,$4) AND used_at IS NOT NULL`,
-          [org, operationId, startAuthorizationId, versionId])
+          [org, operationId, startAuthorizationId, versionId, occurredAt])
           if (!start) return fail(409, 'version_stale', 'Нет подтверждённого старта этого замеса по указанной версии')
-          const at = Date.parse(occurredAt)
-          if (!Number.isFinite(at) || at < start.used_at.getTime() || at > start.now.getTime()) {
+          if (!start.in_range) {
             return fail(400, 'invalid_request', 'Проверьте время измерения относительно старта и времени сервера')
           }
           if (input.lotId && !(await tx.query(`
