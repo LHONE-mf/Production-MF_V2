@@ -119,6 +119,17 @@ if (( queue_status != 0 )) || ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.
     "$state/queue-proxy.log" | tail -30 >&2 || true
   exit 1
 fi
+# Read the same Android operation before checking the stock digest. Trust only this run's CA in a disposable browser home.
+if ! command -v certutil >/dev/null; then
+  sudo apt-get -qq update
+  sudo apt-get -y install --no-install-recommends libnss3-tools
+fi
+for nss in "$state/browser/.pki/nssdb" "$state/browser/.local/share/pki/nssdb"; do
+  mkdir -p "$nss"
+  certutil -N --empty-password -d "sql:$nss"
+  certutil -A -d "sql:$nss" -n mf-test -t 'C,,' -i "$debug_ca"
+done
+HOME="$state/browser" node .github/checks/c210-measurement-web.mjs "$state/operator-queue.json" "$(command -v google-chrome)"
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM workshop_queue_reorders') == 3 ]]
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM security_audit WHERE action = 'workshop_queue_reordered' AND reason = 'Проверка порядка'") == 1 ]]
 [[ $(queue_database "SELECT count(*) FROM material_requests WHERE org_id='$queue_org'") == 2 ]]
