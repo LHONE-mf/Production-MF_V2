@@ -443,9 +443,10 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       quantity, remainingObserved, lossObserved, ...result }
   }))
 
+  const consumptionFields = { ...fields, physicalActionId: uuid, positionId: uuid, lotId: uuid, handlingUnitId: uuid,
+    occurredAt: { type: 'string', format: 'date-time', maxLength: 35 } }
   api.post<{ Params: Operation; Body: Consumption }>(inputsPath + '/consume', { schema: {
-    params, body: object({ ...fields, physicalActionId: uuid, positionId: uuid, lotId: uuid, handlingUnitId: uuid,
-      occurredAt: { type: 'string', format: 'date-time', maxLength: 35 } }),
+    params, body: object({ ...consumptionFields, expectedReservedRemaining: fields.quantity }, Object.keys(consumptionFields)),
   } }, async (request, reply) => {
     const operationId = request.params.operationId.toLowerCase()
     const result = await withAccess(request, 'write', 'active', async (tx, actor) => {

@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto'
 import type { FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret } from '../db.js'
+import { massInMilligrams } from '../documents/order-planning.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 import { reservedMixingInputs } from '../inventory.js'
 
 export type Consumption = {
-  versionId: string; physicalActionId: string; reservationId: string; positionId: string; lotId: string;
+  expectedReservedRemaining?: string; versionId: string; physicalActionId: string; reservationId: string; positionId: string; lotId: string;
   handlingUnitId: string; occurredAt: string; quantity: string; remainingObserved: string; lossObserved: string; unit: string;
 }
 
@@ -63,15 +64,20 @@ export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor,
         AND $5::timestamptz BETWEEN a.used_at AND clock_timestamp()`, [org, reservationId, operationId, versionId, occurredAt])
     if (!start) return fail(400, 'invalid_request', 'Проверьте время расхода относительно старта и времени сервера')
 
+    // Legacy callers confirm the whole line. A partial draw must name the balance it was based on.
+    if (input.expectedReservedRemaining !== undefined && !Object.hasOwn(massInMilligrams, source.unit)) {
+      return fail(409, 'invalid_request', 'Частичный расход доступен только в единице массы исходного материала')
+    }
     const stock = await tx.query(`
-      UPDATE stock_positions SET physical_quantity=physical_quantity-$3::numeric
+      UPDATE stock_positions SET physical_quantity=trim_scale(physical_quantity-$3::numeric)
       WHERE (org_id,id)=($1,$2) AND physical_quantity=$3::numeric+$4::numeric AND $5::numeric=0
-        AND $3::numeric=$6::numeric`, [org, positionId, quantity, remainingObserved, lossObserved, source.reservedRemaining])
-    if (!stock.rowCount) return fail(409, 'invalid_request', 'Требуется весь остаток строки резерва без потерь и расхождений')
-    const reserve = await tx.query(`
-      UPDATE reservations SET remaining=remaining-$4::numeric
-      WHERE (org_id,id,position_id)=($1,$2,$3) AND remaining=$4::numeric`, [org, reservationId, positionId, quantity])
-    if (!reserve.rowCount) return fail(409, 'version_stale', 'Резерв изменился')
+        AND $3::numeric<=$6::numeric`, [org, positionId, quantity, remainingObserved, lossObserved, source.reservedRemaining])
+    if (!stock.rowCount) return fail(409, 'invalid_request', 'Проверьте объём резерва, отсутствие потерь и фактический остаток')
+    const { rows: [reserve] } = await tx.query<{ remaining: string }>(`
+      UPDATE reservations SET remaining=trim_scale(remaining-$4::numeric)
+      WHERE (org_id,id,position_id)=($1,$2,$3) AND remaining>=$4::numeric AND remaining=$5::numeric
+      RETURNING remaining::text`, [org, reservationId, positionId, quantity, input.expectedReservedRemaining ?? quantity])
+    if (!reserve) return fail(409, 'version_stale', 'Проверьте текущий остаток строки резерва')
 
     const eventId = randomUUID()
     const movementId = randomUUID()
@@ -91,7 +97,7 @@ export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor,
     await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [eventId])
     await audit(tx, org, kind, { actor: authorId, device: deviceId,
       detail: { ...batch, physicalActionId, reservationId, eventId, movementId } })
-    return { status: 201, body: { ...payload, eventId, authorId, receivedAt: event.received_at.toISOString(), reservedRemaining: '0' } }
+    return { status: 201, body: { ...payload, eventId, authorId, receivedAt: event.received_at.toISOString(), reservedRemaining: reserve.remaining } }
   }, async previous => {
     if (previous && typeof previous === 'object' && 'eventId' in previous && typeof previous.eventId === 'string') {
       return conflict(previous.eventId)

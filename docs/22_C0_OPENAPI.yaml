@@ -2013,8 +2013,13 @@ paths:
       operationId: consumeReservedMixingInput
       tags: [operations]
       description: >-
-        №49, A6.1, A6.6, E2. Назначенный оператор онлайн проводит весь остаток одной строки
-        резерва начатого замеса. Упаковка может остаться непустой. Потери равны нулю,
+        №36–39, №49, A6.1, A6.6, E2. Назначенный оператор онлайн проводит расход по одной строке
+        резерва начатого замеса. Без expectedReservedRemaining требуется весь остаток строки.
+        Для частичного расхода в единице массы материала передают expectedReservedRemaining
+        из reservedRemaining текущей строки. При несовпадении проведение отклоняется.
+        Каждая самостоятельная часть имеет собственные ключ команды и physicalActionId.
+        Физическое количество и резерв уменьшаются на расход. Неиспользованная часть остаётся
+        в том же резерве. Квитанция показывает остаток строки на момент проведения. Потери равны нулю,
         наблюдаемый остаток точно совпадает с физическим за вычетом расхода. Предварительная
         сверка не даёт разрешения. Факт, движение, изменение резерва, аудит и квитанция атомарны.
         При сохранении доступа тот же автор с того же устройства получает исходную квитанцию
@@ -2051,7 +2056,7 @@ paths:
                     itemId: { type: string, format: uuid }
                     authorId: { type: string, format: uuid }
                     receivedAt: { type: string, format: date-time }
-                    reservedRemaining: { type: string, const: '0' }
+                    reservedRemaining: { type: string, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
         '400': { $ref: '#/components/responses/E400' }
         '401': { $ref: '#/components/responses/E401' }
         '403': { $ref: '#/components/responses/E403' }
@@ -6449,6 +6454,7 @@ components:
         versionId: { type: string, format: uuid }
         reservationId: { type: string, format: uuid }
         unit: { type: string, minLength: 1, maxLength: 32 }
+        expectedReservedRemaining: { type: string, maxLength: 36, pattern: '^([1-9][0-9]*([.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)$' }
         quantity: { type: string, maxLength: 36, pattern: '^([1-9][0-9]*([.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)$' }
         remainingObserved: { type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
         lossObserved: { type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
