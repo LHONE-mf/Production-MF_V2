@@ -46,10 +46,12 @@ export async function verifyCriticalStart({
       VALUES ($1,$2,$3,'T03-B','Test',false,$4)`, [org, lotB, itemB, inbound])
     const operations = []
     const stage = 'Учебный критический замес'
-    for (let index = 0; index < 3; index++) {
-      const materials = index < 2
-        ? [{ itemId: item, quantityPerBatch: '1' }]
-        : [{ itemId: item, quantityPerBatch: '0.5' }, { itemId: itemB, quantityPerBatch: '0.375' }]
+    const single = [{ itemId: item, quantityPerBatch: '1' }]
+    for (const materials of [
+      single, single,
+      [{ itemId: item, quantityPerBatch: '0.5' }, { itemId: itemB, quantityPerBatch: '0.375' }],
+      [{ itemId: itemB, quantityPerBatch: '0.5' }],
+    ]) {
       const plan = { requirements: {
         operations: [{ stage, critical: true, requirements: 'Учебная рецептура' }],
         materials, stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
@@ -84,7 +86,7 @@ export async function verifyCriticalStart({
     }
     return { location, position, operations, lot, lotB, action }
   })
-  const [first, second, multiMaterial] = fixture.operations
+  const [first, second, multiMaterial, partial] = fixture.operations
   const send = (target: typeof first, key = randomUUID(), existingAuthorizationId?: string, access = operator,
     versionId = target.version, requestedQuantity = '8',
   ) => request('POST', '/operations/' + target.operation + '/critical-start',
@@ -467,4 +469,62 @@ export async function verifyCriticalStart({
   assert.deepEqual(applied, { ...JSON.parse(posted.original).payload, eventId: applied.eventId,
     authorId: receiver, receivedAt: applied.receivedAt, reservedRemaining: '0' })
   console.log('T02: receipt rollback, concurrent consumption 8/10 kg, other reserve 2 kg, replay and three distinct conflicts with verified authorship.')
+
+  // C0 event protocol § success: 10 physical, 4 reserved, 3 used, 6 still available.
+  const position = await inboundPosition(fixture.lotB, 'T02-partial', 10)
+  const startKey = randomUUID()
+  const grant = expect(await send(partial, startKey), 200)
+  expect(await confirm(partial, startKey, grant), 200)
+  const path = '/operations/' + partial.operation + '/mixing-inputs'
+  const [line] = expect(await request('GET', path, operator), 200).sources
+  assert.deepEqual([line.positionId, line.reservedRemaining, line.unit], [position, '4', 'kg'])
+  const post = (input: object, key = randomUUID()) =>
+    request('POST', path + '/consume', { ...operator, 'idempotency-key': key }, input)
+  async function checkBalance(physical: string, reserved: string) {
+    const rows = expect(await request('GET', '/inventory?locationId=' + fixture.location, chief), 200)
+    const row = rows.find((entry: { positionId: string }) => entry.positionId === position)
+    assert.deepEqual([row.lotId, row.handlingUnitId, row.physicalQuantity, row.reservedQuantity,
+      row.availableQuantity.replace(/[.]0+$/, '')], [line.lotId, line.handlingUnitId, physical, reserved, '6'])
+  }
+  await checkBalance('10', '4')
+  const part = { versionId: partial.version, reservationId: line.reservationId, positionId: position,
+    handlingUnitId: line.handlingUnitId, lotId: line.lotId, unit: line.unit, expectedReservedRemaining: '4.000',
+    physicalActionId: randomUUID(), quantity: '3.000', remainingObserved: '7.00', lossObserved: '0',
+    occurredAt: new Date().toISOString() }
+  const partKey = randomUUID()
+  expect(await post({ ...part, expectedReservedRemaining: '3.99' }, partKey), 409, 'version_stale')
+  expect(await post({ ...part, unit: 'g' }), 409, 'version_stale')
+  expect(await post({ ...part, lossObserved: '0.01', remainingObserved: '6.99' }), 409)
+  await checkBalance('10', '4')
+  const [one, duplicate] = await Promise.all([post(part, partKey), post(part, partKey)])
+  const firstPart = expect(one, 201)
+  assert.deepEqual(expect(duplicate, 201), firstPart)
+  assert.deepEqual([firstPart.quantity, firstPart.reservedRemaining, firstPart.authorId], ['3.000', '1', receiver])
+  await checkBalance('7', '1')
+  const next = { ...part, expectedReservedRemaining: '1', quantity: '0.125000000000000001',
+    remainingObserved: '6.874999999999999999', occurredAt: new Date().toISOString(), physicalActionId: randomUUID() }
+  expect(await post({ ...next, quantity: '1.000000000000000001', remainingObserved: '5.999999999999999999' }), 409)
+  expect(await post({ ...next, expectedReservedRemaining: '4' }), 409, 'version_stale')
+  await checkBalance('7', '1')
+  const race = await Promise.all([post(next), post({ ...next, physicalActionId: randomUUID() })])
+  assert.deepEqual(race.map(r => r.statusCode).sort(), [201, 409])
+  const remainder = '0.874999999999999999'
+  assert.equal(expect(race.find(r => r.statusCode === 201)!, 201).reservedRemaining, remainder)
+  await checkBalance(next.remainingObserved, remainder)
+  const last = { ...next, expectedReservedRemaining: undefined, physicalActionId: randomUUID(),
+    occurredAt: new Date().toISOString(), quantity: remainder, remainingObserved: '6' }
+  assert.equal(expect(await post(last), 201).reservedRemaining, '0')
+  assert.deepEqual(expect(await post(part, partKey), 201), firstPart)
+  assert.deepEqual(expect(await post(part), 201), firstPart)
+  expect(await post({ ...part, expectedReservedRemaining: '1' }, partKey), 409, 'idempotency_mismatch')
+  await checkBalance('6', '0')
+  const { rows: [parts] } = await owner.query(`
+    SELECT count(DISTINCT e.event_id)::int AS facts,count(m.id)::int AS movements,
+      trim_scale(sum(m.quantity))::text AS delta FROM stock_movements m
+    JOIN physical_actions a USING (org_id,action_id)
+    JOIN server_events e USING (org_id,event_id)
+    WHERE m.reservation_id=$1 AND m.position_id=$2 AND m.kind='consumption' AND e.author_id=$3`,
+  [line.reservationId, position, receiver])
+  assert.deepEqual(parts, { facts: 3, movements: 3, delta: '-4' })
+  console.log('T02: 10/4/6 -> 7/1/6 kg, exact partial race, whole remainder, historical receipt, three movements totalling -4 kg.')
 }
