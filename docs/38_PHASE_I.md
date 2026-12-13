@@ -18,7 +18,7 @@
 
 **До исправления теста.** Сборка выявила повторные имена переменных, сценарий вынесен в отдельную функцию. Затем при использовании `startedAt` квитанции старта как времени расхода сервер вернул 400 до проверки потерь. В синтетической БД `used_at` был на 856 мкс позже сериализованного значения. Регрессия проверяет точную включительную границу PostgreSQL. Расхождение точности на границе старта остаётся отдельным вопросом, серверную проверку времени не меняли.
 
-**Открыто.** Нужно независимое точечное ревью №65, интеграции нет. Android-ввод потерь и физические испытания не выполнялись. Полный T15 и A8.4 открыты. №64 остаётся отдельно до исправления P2 порядка наблюдений и повторного решения ревью.
+**Открыто.** Нужно независимое точечное ревью №65, интеграции нет. Android-ввод потерь и физические испытания не выполнялись. Полный T15 и A8.4 открыты.
 
 ## 13 декабря 2026 · C2.1.11 · Сохранность расхода при восстановлении Test
 
@@ -45,7 +45,26 @@
 
 ## 13 декабря 2026 · ServerFlowTest · [черновик №64](https://github.com/LHONE-mf/Production-MF_V2/pull/64)
 
-[Дельта](https://github.com/LHONE-mf/Production-MF_V2/compare/5ff6e1fa04bccf973e2c742d41b51f336f45a8f7...433e2daa003fbfcb4efa84c4c79a3336cb9190e1) от кандидата №63 `5ff6e1fa04bccf973e2c742d41b51f336f45a8f7` до `433e2daa003fbfcb4efa84c4c79a3336cb9190e1` ждёт независимого точечного ревью. Дерево head и checkout `1f2a895270f3cb7662aa63e1c60142376c3365c7` совпало, `7d9261e558f7568d695bfe245639b401d9bc9be2`. Изменены только instrumentation и тестовая оснастка. Дополнительных отправок, ожиданий, повторов или изменений TLS нет.
+**P2 · требуется повторное независимое ревью.** [Правка](https://github.com/LHONE-mf/Production-MF_V2/compare/433e2daa003fbfcb4efa84c4c79a3336cb9190e1...384ed2a2156059126e5ae962878873ebd83a4908) меняет только [ServerFlowTest.kt](https://github.com/LHONE-mf/Production-MF_V2/blob/384ed2a2156059126e5ae962878873ebd83a4908/android/app/src/androidTest/java/ru/productionmf/v2/ServerFlowTest.kt#L254-L340). База №63 `5ff6e1fa04bccf973e2c742d41b51f336f45a8f7`, head `384ed2a2156059126e5ae962878873ebd83a4908`. Дерево head и всех четырёх заданий checkout `06f7b4081f42dd94bac1cb09f3f42a229be33d01` совпало, `e39be338d935e121bbbef12b863e4fccc8898fd9`.
+
+№31, A5.4 и A5.17–19. После доставки тест сравнивает оригинал без вывода содержимого и сразу получает физический снимок. После ОТК сразу получает снимок доступности. Тестовый callback changed удалён. Дополнительные чтения Room и GET выполняются только после каждого снимка. Ожиданий, опросов и повторов не добавлено. [SQL и передача статуса Gradle](https://github.com/LHONE-mf/Production-MF_V2/blob/384ed2a2156059126e5ae962878873ebd83a4908/.github/checks/c14-android-server.sh#L71-L85) без изменений.
+
+**Целевой метод прошёл один раз.** [Android API 35, журнал](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/49128373780/job/151125383483), строки 1154–1161 полного лога, HTTPS, изолированная синтетическая PostgreSQL 15, приложение mf_android_app. Очередь посещена, retryAnyQueue=false. Для §26.2 и A6.1–2 SQL подтвердил одно событие, два движения и по одной записи аудита received и applied.
+
+| Снимок, UTC | Строгая проверка сохранённого ответа | Позднее наблюдение postSnapshot |
+| --- | --- | --- |
+| 15:39:11.755 до ОТК | Физически [1.5, 2], доступно [0, 0], incoming_pending, два движения исходного события и действия | Room received/applied, без причины отказа, GET applied |
+| 15:39:13.943 после ОТК | Доступно [1.5, 2], два движения исходного события и действия | Room received/applied, без причины отказа, GET applied |
+
+Состояние квитанции на момент каждого снимка неизвестно. Причина старых пустых списков не установлена.
+
+**[C1](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/49128373780) упал, попытка 1.** В [Android](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/49128373780/job/151125383483) после успешных OperatorQueue/Session и полного расхода SQL подтвердил у соседней упаковки 1,6 кг и резерв 0,6 кг. При отдельном запуске частичного расхода [MixingConsumptionTest.kt:77](https://github.com/LHONE-mf/Production-MF_V2/blob/384ed2a2156059126e5ae962878873ebd83a4908/android/app/src/androidTest/java/ru/productionmf/v2/MixingConsumptionTest.kt#L75-L81) не нашёл «Android mix B · 0.6 kg» до ввода количества. В списке видимых элементов были параметры запуска и очередь участка. Код выхода 1. [Последующая SQL-сверка частичного расхода и rollback Room](https://github.com/LHONE-mf/Production-MF_V2/blob/384ed2a2156059126e5ae962878873ebd83a4908/.github/checks/c14-android-server.sh#L228-L237) не выполнены. Связь с P2 не установлена. Повтор CI не запускали.
+
+[Сервер и веб](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/49128373780/job/151125383432) 27/27, [установка Test и восстановление](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/49128373780/job/151125383188) и проверка артефактов прошли. GitHub C0 отфильтрован по путям. Локально прошли compileDebugAndroidTestKotlin, проверка порядка, bash -n и git diff --check. Для Kotlin выполнена ручная сверка по deslop-please. KVM локально недоступен. Физическая приёмка и A8.4 открыты. Интеграции нет.
+
+### До правки P2 · исторический прогон с дополнительными чтениями перед снимками
+
+[Дельта](https://github.com/LHONE-mf/Production-MF_V2/compare/5ff6e1fa04bccf973e2c742d41b51f336f45a8f7...433e2daa003fbfcb4efa84c4c79a3336cb9190e1) от кандидата №63 `5ff6e1fa04bccf973e2c742d41b51f336f45a8f7` до `433e2daa003fbfcb4efa84c4c79a3336cb9190e1` получила замечание P2 о сдвиге точек наблюдения. Дерево head и checkout `1f2a895270f3cb7662aa63e1c60142376c3365c7` совпало, `7d9261e558f7568d695bfe245639b401d9bc9be2`. Изменены только instrumentation и тестовая оснастка. Дополнительных отправок, ожиданий, повторов или изменений TLS нет.
 
 **Один целевой прогон** метода `enrollSignInAndRecoverOfflineDraftOnTestServer` в [Android API 35](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/49116101701/job/151086605598) штатного автоматического [C1](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/49116101701), попытка 1, success. HTTPS, синтетическая PostgreSQL 15, роль приложения mf_android_app. Локально KVM отсутствует, прошли компиляция instrumentation и bash -n. GitHub C0 отфильтрован по путям. [Сервер](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/49116101701/job/151086605424) 27/27 без пропусков, deslop-please TypeScript прошёл. Для Kotlin и shell выполнена ручная проверка по deslop-please.
 
