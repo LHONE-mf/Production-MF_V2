@@ -29,6 +29,12 @@ type DraftSpec = {
 type Draft = { draftId: string; revision: number; spec: DraftSpec }
 type Environment = { environment: 'test' | 'production' }
 
+function notifySessionChange() {
+  const channel = new BroadcastChannel('mf-session-changed')
+  channel.postMessage(null)
+  channel.close()
+}
+
 function App() {
   const [env, setEnv] = useState<Environment>()
   const [session, setSession] = useState<Session | null | undefined>(undefined)
@@ -145,6 +151,7 @@ function App() {
         </span>}
         {session && <button className="secondary logout" disabled={busy} onClick={() => void run(async () => {
           await request('/auth/logout', { method: 'POST', csrf: session.csrfToken })
+          notifySessionChange()
           closeSession()
         })}>Выйти</button>}
       </div>
@@ -158,6 +165,7 @@ function App() {
       {session === null && <Card title="Вход в Production MF V2">
         <form onSubmit={submit(async (data, form) => {
           setSession(await request<Session>('/auth/login', { method: 'POST', body: Object.fromEntries(data) }))
+          notifySessionChange()
           form.reset()
         })}>
           <label>Идентификатор организации<input name="organizationId" required autoCapitalize="none" spellCheck={false} /></label>
@@ -172,6 +180,7 @@ function App() {
           setSession(await request<Session>('/auth/password', {
             method: 'POST', csrf: session.csrfToken, body: { newPassword: data.get('newPassword') },
           }))
+          notifySessionChange()
           form.reset()
         })}>
           <label>Новый пароль<input name="newPassword" type="password" autoComplete="new-password" minLength={12} maxLength={128} required /><small>{passwordHelp}</small></label>

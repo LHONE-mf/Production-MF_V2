@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
+import { MixingMeasurements } from './MixingMeasurements'
 import { request } from './api'
 import { requireChiefSession } from './OperationAssignment'
 
 export type ConfirmedRoute = {
   versionId: string
+  mixingOperation?: { operationId: string; workshopId: string }
   operations: { operationId: string; workshopId: string; stage: string; predecessorIds: string[] }[]
 }
 
@@ -79,6 +81,9 @@ export function OperationIssue({ csrf, orderId, route, disabled, onIssued }: {
         {scope.issued.has(operation.operationId) ? <p>Выдано участку</p> : workshop
           ? <button type="button" disabled={busy || disabled} onClick={() => void issue(operation.operationId)}>Выдать участку</button>
           : <p>Участок недоступен</p>}
+        {!disabled && workshop && scope.issued.has(operation.operationId) &&
+          route.mixingOperation?.operationId === operation.operationId && route.mixingOperation.workshopId === operation.workshopId &&
+          <MixingMeasurements csrf={csrf} operationId={operation.operationId} versionId={route.versionId} />}
       </li>
     })}</ul>}
   </section>
