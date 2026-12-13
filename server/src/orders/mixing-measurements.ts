@@ -50,7 +50,8 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         JOIN event_processing p ON p.event_id=e.event_id
         WHERE (m.org_id,m.authorization_id)=($1,$2) AND e.kind='measurement_recorded' AND p.status='applied'
         ORDER BY m.occurred_at,m.id`, [org, batch.id])
-      return { operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements }
+      return { operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements,
+        ...(actor.role === 'operator' && { startAuthorizationId: batch.id }) }
     }))
 
   api.post<{ Params: { operationId: string }; Body: Reading }>(path, {

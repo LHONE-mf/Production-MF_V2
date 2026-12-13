@@ -198,7 +198,7 @@ export async function verifyCriticalStart({
   expect(await send(winner), 409, 'version_stale')
   assert.deepEqual(await totals(), unchanged)
   const open = { operationId: winner.operation, versionId: winner.version, operationStatus: 'Операция не закрыта' }
-  assert.deepEqual(expect(await read(operator), 200), { ...open, measurements: [] })
+  assert.deepEqual(expect(await read(operator), 200), { ...open, startAuthorizationId: authorization, measurements: [] })
   reading.occurredAt = started.startedAt
   const measurementKey = randomUUID()
   expect(await record(reading, measurementKey, chief), 403, 'permission_denied')
@@ -291,7 +291,8 @@ export async function verifyCriticalStart({
     assert.equal(response.headers['cache-control'], 'no-store')
     assert.equal(result.measurements.length, 1)
     result.measurements[0].occurredAt = new Date(result.measurements[0].occurredAt).toISOString()
-    assert.deepEqual(result, expected)
+    assert.deepEqual(result, access === operator || access === readers.teammate
+      ? { ...expected, startAuthorizationId: authorization } : expected)
   }
   expect(await read(), 401)
   for (const access of [operator, chief, readers.master]) await checkRead(access)
