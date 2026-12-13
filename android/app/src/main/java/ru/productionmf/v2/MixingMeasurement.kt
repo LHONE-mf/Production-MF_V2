@@ -123,6 +123,13 @@ internal fun MeasurementControls(
     }
     OutlinedButton(enabled = !busy, onClick = { submit(null) }) { Text("Измерение · $stage") }
     error?.let { Text(it) }
+    // Several fields can change before Compose redraws the dialog.
+    fun edit(change: MeasurementInput.() -> MeasurementInput) {
+        val latest = view ?: return
+        if (!busy && latest.input.pendingId == null && latest.confirmedAt == null) {
+            view = latest.copy(input = latest.input.change())
+        }
+    }
     val current = view ?: return
     val input = current.input
     val editable = !busy && input.pendingId == null && current.confirmedAt == null
@@ -139,18 +146,20 @@ internal fun MeasurementControls(
                     Text("Нет квитанции. Повтор сохранит исходные данные и время.")
                     input.originalTime?.let { Text(it) }
                 } else Text("Укажите параметр, число и единицу. Время фиксируется при отправке.")
-                OutlinedTextField(input.parameter, { view = current.copy(input = input.copy(parameter = it)) },
+                OutlinedTextField(input.parameter, { text -> edit { copy(parameter = text) } },
                     enabled = editable, label = { Text("Параметр") })
-                OutlinedTextField(input.value, { view = current.copy(input = input.copy(value = it)) },
+                OutlinedTextField(input.value, { text -> edit { copy(value = text) } },
                     enabled = editable, label = { Text("Числовое значение") })
-                OutlinedTextField(input.unit, { view = current.copy(input = input.copy(unit = it)) },
+                OutlinedTextField(input.unit, { text -> edit { copy(unit = text) } },
                     enabled = editable, label = { Text("Единица") })
-                OutlinedTextField(input.context, { view = current.copy(input = input.copy(context = it)) },
+                OutlinedTextField(input.context, { text -> edit { copy(context = text) } },
                     enabled = editable, label = { Text("Контекст пробы") })
             }
         },
         confirmButton = {
-            if (current.confirmedAt == null) OutlinedButton(enabled = !busy && input.valid(), onClick = { submit(input) }) {
+            if (current.confirmedAt == null) OutlinedButton(enabled = !busy && input.valid(), onClick = {
+                view?.input?.takeIf { it.valid() }?.let { submit(it) }
+            }) {
                 Text(if (input.pendingId == null) "Отправить измерение" else "Повторить измерение")
             }
         },
