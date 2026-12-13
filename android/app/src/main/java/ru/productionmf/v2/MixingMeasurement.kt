@@ -16,7 +16,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.time.Instant
 import java.util.UUID
 
@@ -40,56 +42,96 @@ internal data class MeasurementInput(
     }
 }
 
-internal data class MeasurementView(val input: MeasurementInput, val confirmedAt: String? = null)
+internal data class MeasurementView(
+    val input: MeasurementInput, val confirmedAt: String? = null,
+    val checking: Boolean = false, val rejections: List<String> = emptyList(),
+)
+
+private fun JSONObject.observation(): MeasurementInput {
+    val body = JSONObject(getString("body"))
+    return MeasurementInput(body.getString("versionId"), body.getString("startAuthorizationId"), getString("id"),
+        body.getString("parameter"), body.getString("value"), body.getString("unit"),
+        body.getJSONObject("sampleContext").optString("context"), body.getString("occurredAt"))
+}
+
+private fun rejectedHistory(saved: JSONObject, author: String, batch: MeasurementInput): List<String> {
+    val history = saved.optJSONArray("rejected") ?: return emptyList()
+    return buildList {
+        for (i in history.length() - 1 downTo 0) {
+            val record = history.getJSONObject(i)
+            val item = record.observation()
+            if (record.getString("authorId") != author || item.version != batch.version ||
+                item.authorization != batch.authorization) continue
+            add(listOf(item.originalTime, "${item.parameter} · ${item.value} ${item.unit}",
+                item.context.takeIf { it.isNotBlank() }, record.getString("reason")).filterNotNull().joinToString("\n"))
+        }
+    }
+}
 
 internal suspend fun mixingMeasurement(
     wifi: WifiApi, vault: Vault, settings: ServerSettings, session: String, author: String,
     operationId: String, input: MeasurementInput?,
 ): MeasurementView {
-    wifi.confirm(settings)
+    val address = "measurement:$operationId"
+    val saved = vault.criticalStart(settings, author, address) ?: JSONObject()
+    fun store() = vault.saveCriticalStart(settings, session, author, address, saved)
+    val existing = saved.optJSONObject("pending")
+    if (input != null) {
+        check(input.pendingId == existing?.getString("id"))
+        if (existing == null) {
+            val key = UUID.randomUUID().toString()
+            saved.put("pending", JSONObject().put("id", key).put("body", input.body(key)).put("checking", true))
+            store()
+        }
+    }
+    val pending = saved.optJSONObject("pending")
     val path = "/operations/$operationId/measurements"
-    val batch = wifi.request(settings.origin, path, token = session)
+    val batch = try {
+        wifi.confirm(settings)
+        wifi.request(settings.origin, path, token = session)
+    } catch (failure: IOException) {
+        if (input == null || pending == null || failure is javax.net.ssl.SSLException ||
+            failure is ApiRejected && failure.status !in 500..599 && failure.status !in listOf(408, 429)) throw failure
+        check(vault.session() == session)
+        return MeasurementView(input.copy(pendingId = pending.getString("id"),
+            originalTime = pending.observation().originalTime), checking = true)
+    }
+    check(vault.session() == session)
     check(batch.getString("operationId") == operationId && batch.getString("operationStatus") == "Операция не закрыта")
     val version = batch.getString("versionId")
     val authorization = batch.getString("startAuthorizationId")
-    val address = "measurement:$operationId"
-    val saved = vault.criticalStart(settings, author, address) ?: JSONObject()
-    val pending = saved.optJSONObject("pending")
-    val id = pending?.getString("id")
-    val original = pending?.let { JSONObject(it.getString("body")) }
-    check(original == null || original.getString("versionId") == version &&
-        original.getString("startAuthorizationId") == authorization)
-    if (input == null) {
-        return MeasurementView(if (original == null) MeasurementInput(version, authorization)
-            else MeasurementInput(version, authorization, id, original.getString("parameter"),
-                original.getString("value"), original.getString("unit"), original.getJSONObject("sampleContext").optString("context"),
-                original.getString("occurredAt")))
-    }
-    check(input.version == version && input.authorization == authorization && input.pendingId == id)
-    fun store() = vault.saveCriticalStart(settings, session, author, address, saved)
-    val key = id ?: UUID.randomUUID().toString()
-    val body = pending?.getString("body") ?: input.body(key).also {
-        saved.put("pending", JSONObject().put("id", key).put("body", it))
-        store()
-    }
+    val blank = MeasurementInput(version, authorization)
+    if (pending == null) return MeasurementView(blank, rejections = rejectedHistory(saved, author, blank))
+    val original = pending.observation()
+    check(original.version == version && original.authorization == authorization)
+    if (input == null) return MeasurementView(original, checking = pending.optBoolean("checking"))
+    check(input.version == version && input.authorization == authorization)
+    if (pending.remove("checking") != null) store()
+    val key = pending.getString("id")
+    val body = pending.getString("body")
     check(vault.session() == session)
     val receipt = try {
         wifi.request(settings.origin, path, "POST", token = session, idempotencyKey = key, rawBody = body)
     } catch (failure: ApiRejected) {
         if (failure.status == 400 && failure.code == "invalid_request") {
+            val history = saved.optJSONArray("rejected") ?: JSONArray()
+            history.put(pending.put("authorId", author).put("status", "rejected").put("code", failure.code)
+                .put("reason", failure.message.orEmpty().ifBlank { "Сервер отклонил измерение" }))
+            saved.put("rejected", history)
             saved.remove("pending")
             store()
+            return MeasurementView(blank, rejections = rejectedHistory(saved, author, blank))
         }
         throw failure
     }
-    val occurredAt = JSONObject(body).getString("occurredAt")
+    val occurredAt = checkNotNull(original.originalTime)
     check(receipt.getString("operationId") == operationId && receipt.getString("versionId") == version &&
         receipt.getString("startAuthorizationId") == authorization && receipt.getString("measurementId") == key &&
         receipt.getString("authorId") == author && receipt.getString("occurredAt") == occurredAt &&
         receipt.getString("eventId").isNotBlank() && receipt.getString("receivedAt").isNotBlank())
     saved.remove("pending")
     store()
-    return MeasurementView(input, occurredAt)
+    return MeasurementView(original, occurredAt)
 }
 
 @Composable
@@ -138,12 +180,19 @@ internal fun MeasurementControls(
         title = { Text("Измерение · $stage") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text("Операция не закрыта")
+                if (current.rejections.isNotEmpty()) {
+                    Text("Отклонено сервером. Оригиналы сохранены.")
+                    current.rejections.forEach { Text(it) }
+                    return@Column
+                }
+                if (current.checking) {
+                    Text("Данные сохранены. Нужна повторная проверка онлайн.")
+                } else Text("Операция не закрыта")
                 if (current.confirmedAt != null) {
                     Text("Измерение подтверждено сервером")
                     Text(current.confirmedAt)
                 } else if (input.pendingId != null) {
-                    Text("Нет квитанции. Повтор сохранит исходные данные и время.")
+                    if (!current.checking) Text("Нет квитанции. Повтор сохранит исходные данные и время.")
                     input.originalTime?.let { Text(it) }
                 } else Text("Укажите параметр, число и единицу. Время фиксируется при отправке.")
                 OutlinedTextField(input.parameter, { text -> edit { copy(parameter = text) } },
@@ -157,10 +206,16 @@ internal fun MeasurementControls(
             }
         },
         confirmButton = {
-            if (current.confirmedAt == null) OutlinedButton(enabled = !busy && input.valid(), onClick = {
+            if (current.rejections.isNotEmpty()) {
+                OutlinedButton(onClick = { view = current.copy(rejections = emptyList()) }) { Text("Новое измерение") }
+            } else if (current.confirmedAt == null) OutlinedButton(enabled = !busy && input.valid(), onClick = {
                 view?.input?.takeIf { it.valid() }?.let { submit(it) }
             }) {
-                Text(if (input.pendingId == null) "Отправить измерение" else "Повторить измерение")
+                Text(when {
+                    current.checking -> "Проверить и отправить"
+                    input.pendingId == null -> "Отправить измерение"
+                    else -> "Повторить измерение"
+                })
             }
         },
         dismissButton = { OutlinedButton(enabled = !busy, onClick = { view = null }) { Text("Закрыть") } },

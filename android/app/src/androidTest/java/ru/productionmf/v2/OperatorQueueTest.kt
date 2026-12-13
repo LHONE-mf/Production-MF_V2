@@ -454,8 +454,24 @@ class OperatorQueueTest {
                     type("Контекст пробы", "synthetic")
                     press("Отправить измерение")
                 }
+                val operationId = fixture.getString("criticalOperation")
+                val address = "measurement:$operationId"
+                fun reopen() = checkNotNull(Vault(application).criticalStart(settings, employee, address))
                 enter("0,0100")
+                await("Данные сохранены. Нужна повторная проверка онлайн.")
+                assertEquals(2, runBlocking { probeCount("measurementReads") })
+                val prepared = reopen().getJSONObject("pending")
+                assertTrue(prepared.getBoolean("checking"))
+                runBlocking {
+                    WifiApi(application).use { api ->
+                        assertEquals(0, api.request(origin, "/__queue_probe").getJSONArray("measurement").length())
+                    }
+                }
+                press("Проверить и отправить")
                 await(success)
+                assertEquals(3, runBlocking { probeCount("measurementReads") })
+                assertTrue(!reopen().has("pending"))
+                mark("preflight failure retained form until fresh check")
                 fun checkBody(attempt: JSONObject, value: String) {
                     val body = JSONObject(attempt.getString("body"))
                     assertEquals("Проба", body.getString("parameter"))
@@ -467,6 +483,8 @@ class OperatorQueueTest {
                 }
                 val ordinary = awaitReceipt("measurement", 1, 201).getJSONObject(0)
                 checkBody(ordinary, "0.0100")
+                assertEquals(prepared.getString("id"), ordinary.getString("key"))
+                assertEquals(prepared.getString("body"), ordinary.getString("body"))
                 val firstReading = unpack(ordinary)
                 assertEquals(false, firstReading.getBoolean("replayed"))
                 assertEquals(employee, firstReading.getString("authorId"))
@@ -503,6 +521,49 @@ class OperatorQueueTest {
                 assertTrue(firstReading.getString("measurementId") != unpack(retry).getString("measurementId"))
                 press("Закрыть")
                 mark("measurement recovered with unchanged body and key after employee switch")
+
+                // Recover a previous-format request with a synthetic observation before start.
+                val oldKey = java.util.UUID.randomUUID().toString()
+                val oldTime = "2000-01-01T00:00:00Z"
+                val oldBody = JSONObject(ordinary.getString("body")).put("measurementId", oldKey)
+                    .put("occurredAt", oldTime).put("value", "3.1400").toString()
+                vault.saveCriticalStart(settings, checkNotNull(vault.session()), employee, address,
+                    reopen().put("pending", JSONObject().put("id", oldKey).put("body", oldBody)))
+                press(measure)
+                press("Повторить измерение")
+                val rejected = "Отклонено сервером. Оригиналы сохранены."
+                await(rejected)
+                val response = awaitReceipt("measurement", 4, 400).getJSONObject(3)
+                assertEquals(oldKey, response.getString("key"))
+                assertEquals(oldBody, response.getString("body"))
+                val reason = unpack(response).getString("message")
+                val detail = "$oldTime\nПроба · 3.1400 test\nsynthetic\n$reason"
+                await(detail)
+                assertMissing("Повторить измерение")
+                assertMissing(success)
+                press("Закрыть")
+                scenario.recreate()
+                press(measure)
+                await(rejected)
+                await(detail)
+                press("Новое измерение")
+                type("Параметр", "Другое наблюдение")
+                press("Закрыть")
+                val reopened = reopen()
+                assertTrue(!reopened.has("pending"))
+                val history = reopened.getJSONArray("rejected")
+                assertEquals(1, history.length())
+                val record = history.getJSONObject(0)
+                assertEquals(oldKey, record.getString("id"))
+                assertEquals(oldBody, record.getString("body"))
+                assertEquals(employee, record.getString("authorId"))
+                assertEquals("rejected", record.getString("status"))
+                assertEquals("invalid_request", record.getString("code"))
+                assertEquals(reason, record.getString("reason"))
+                assertTrue(Vault(application).criticalStart(settings, fixture.getString("supervisor"), address) == null)
+                assertTrue(Vault(application).criticalStart(settings, employee, "measurement:${fixture.getString("operation")}") == null)
+                awaitReceipt("measurement", 4, 400)
+                mark("rejected original preserved across vault reopen without retry")
                 press("На главный экран")
                 press("Приёмка упаковок")
                 await("Ожидает приёмки")

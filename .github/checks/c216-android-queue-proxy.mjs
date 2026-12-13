@@ -6,13 +6,20 @@ const [caFile, port] = process.argv.slice(2)
 const ca = readFileSync(caFile)
 let materialPostsReceived = 0
 let queueReads = 0
+let measurementReads = 0
 const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [], criticalContext: [], criticalCheck: [], criticalConfirm: [], measurement: [] }
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
   if (incoming.url === '/api/v1/__queue_probe') {
     outgoing.setHeader('Content-Type', 'application/json')
-    outgoing.end(JSON.stringify({ ...attempts, materialPostsReceived, queueReads }))
+    outgoing.end(JSON.stringify({ ...attempts, materialPostsReceived, queueReads, measurementReads }))
+    return
+  }
+  // Opening the form succeeds. Only the first pre-submit check is unavailable.
+  if (incoming.method === 'GET' && incoming.url.endsWith('/measurements') && ++measurementReads === 2) {
+    outgoing.writeHead(503, { 'Content-Type': 'application/json' })
+    outgoing.end(JSON.stringify({ code: 'storage_unavailable', message: 'Сервис временно недоступен' }))
     return
   }
   const queueMove = incoming.method === 'PATCH' && /^\/api\/v1\/operations\/[a-f0-9-]+\/queue$/.test(incoming.url)
