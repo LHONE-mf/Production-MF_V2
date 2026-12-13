@@ -22,10 +22,11 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class MixingConsumptionTest {
     @Test fun explicitPostingRecoversOnlyForItsAuthor() {
-        val partial = InstrumentationRegistry.getArguments().getString("mfPartial") == "true"
-        val offset = if (partial) 4 else 0
-        val quantity = if (partial) "0.125000000000000001" else "0.4"
-        val remaining = if (partial) "1.474999999999999999" else "0.00"
+        val mode = InstrumentationRegistry.getArguments().getString("mfPartial")
+        val partial = mode == "true"
+        val preparation = mode == "preparation"
+        val quantity = when { preparation -> "16.000"; partial -> "0.125000000000000001"; else -> "0.4" }
+        val remaining = when { preparation -> "2.00"; partial -> "1.474999999999999999"; else -> "0.00" }
         val reserved = if (partial) "0.474999999999999999" else "0"
         val value = InstrumentationRegistry.getArguments().getString("mfConsumptionFixture")
         assumeNotNull(value)
@@ -33,7 +34,7 @@ class MixingConsumptionTest {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val app = instrumentation.targetContext.applicationContext as Application
         val origin = fixture.getString("origin")
-        val settings = checkNotNull(Vault(app).settings())
+        val settings by lazy { checkNotNull(Vault(app).settings()) }
         val author = fixture.getString("first")
         val operation = fixture.getString("criticalOperation")
         val stage = fixture.getString("criticalStage")
@@ -57,10 +58,7 @@ class MixingConsumptionTest {
                     }
                     assertNull("Переход к $page с экрана ${state.page}", state.error)
                 }
-                fun switchTo(login: String) {
-                    press("Выйти")
-                    // The form appears before session.logout finishes revoking the old token.
-                    ready(Page.Login)
+                fun signIn(login: String) {
                     await("Вход сотрудника")
                     type("Логин", login)
                     instrumentation.uiAutomation.waitForIdle(100, 5_000)
@@ -71,26 +69,63 @@ class MixingConsumptionTest {
                     press("Очередь участка")
                     await(stage)
                 }
-                // The preceding queue phase left the approved device signed in as the master.
-                if (partial) press("Очередь участка") else switchTo("queue-a")
+                fun switchTo(login: String) {
+                    press("Выйти")
+                    // The form appears before session.logout finishes revoking the old token.
+                    ready(Page.Login)
+                    signIn(login)
+                }
+                val offset = when {
+                    preparation -> {
+                        enrollForPreparation(app, fixture)
+                        signIn("queue-a")
+                        press("Параметры запуска · $stage")
+                        await("Партия: 18 kg")
+                        press("Проверить допуск онлайн")
+                        press("Подтвердить старт онлайн")
+                        await("Старт подтверждён")
+                        val before = posts().length()
+                        checkRefusals(app, origin, operation)
+                        before + 4
+                    }
+                    partial -> { press("Очередь участка"); 4 }
+                    else -> { switchTo("queue-a"); 0 }
+                }
                 press(open)
-                await("Android mix B · 0.6 kg")
-                if (partial) {
-                    press("Android mix B · 0.6 kg")
-                    press("Указать часть")
-                    type("Фактический расход, kg", quantity.replace('.', ','))
-                } else press("Android mix · 0.4 kg")
-                type("Остаток в упаковке, kg", remaining.replace('.', ','))
-                press("Подтвердить отсутствие потерь")
+                if (preparation) {
+                    press("Android mix · 18 kg")
+                    press("Указать потери подготовки")
+                    type("Фактический расход, kg", "16,000")
+                    type("Остаток в упаковке, kg", "2,00")
+                    type("Потери подготовки, kg", "2,0")
+                    type("Причина потерь", "Просеивание")
+                } else {
+                    await("Android mix B · 0.6 kg")
+                    if (partial) {
+                        press("Android mix B · 0.6 kg")
+                        press("Указать часть")
+                        type("Фактический расход, kg", quantity.replace('.', ','))
+                    } else press("Android mix · 0.4 kg")
+                    type("Остаток в упаковке, kg", remaining.replace('.', ','))
+                    press("Подтвердить отсутствие потерь")
+                }
                 press("Рассчитать без списания")
                 await("Предварительный расчёт. Расход не проведён.")
-                await("К списанию $quantity kg · потери 0")
+                if (preparation) {
+                    await("В замес 16.000 kg")
+                    await("Потери подготовки 2.0 kg")
+                    await("Причина: Просеивание")
+                    await("Указанный остаток 2.00 kg")
+                    await("До учёта потерь 4 kg")
+                } else {
+                    await("К списанию $quantity kg · потери 0")
+                    await("Расчётный остаток ${if (partial) remaining else "0"} kg")
+                }
                 await("Останется в резерве $reserved kg")
-                await("Расчётный остаток ${if (partial) remaining else "0"} kg")
                 assertEquals(offset, posts().length())
                 val previous = Vault(app).criticalStart(settings, author, address)
                 if (partial) assertFalse(checkNotNull(previous).has("pending")) else assertNull(previous)
-                press("Подтвердить расход онлайн")
+                press(if (preparation) "Подтвердить расход и потери онлайн" else "Подтвердить расход онлайн")
                 await("Нет подтверждения. Откройте расход снова по Wi-Fi.")
                 assertMissing(success)
                 val first = posts().also { assertEquals(offset + 1, it.length()) }.getJSONObject(offset)
@@ -100,10 +135,14 @@ class MixingConsumptionTest {
                 assertEquals(first.getString("body"), original.getString("body"))
                 val body = JSONObject(original.getString("body"))
                 assertEquals(quantity, body.getString("quantity"))
-                if (partial) assertEquals("0.6", body.getString("expectedReservedRemaining"))
+                if (preparation) {
+                    assertEquals("18", body.getString("expectedReservedRemaining"))
+                    assertEquals("Просеивание", body.getString("lossReason"))
+                    assertEquals(author, original.getString("authorId"))
+                } else if (partial) assertEquals("0.6", body.getString("expectedReservedRemaining"))
                 else assertFalse(body.has("expectedReservedRemaining"))
                 assertEquals(remaining, body.getString("remainingObserved"))
-                assertEquals("0", body.getString("lossObserved"))
+                assertEquals(if (preparation) "2.0" else "0", body.getString("lossObserved"))
                 val receipt = JSONObject(first.getString("receipt"))
                 assertEquals(author, receipt.getString("authorId"))
                 assertEquals(operation, receipt.getString("operationId"))
@@ -115,6 +154,7 @@ class MixingConsumptionTest {
                 assertMissing(open)
                 assertMissing(retry)
                 assertMissing(body.getString("occurredAt"), substring = true)
+                if (preparation) assertMissing("Просеивание", substring = true)
                 assertNull(Vault(app).criticalStart(settings, fixture.getString("second"), address))
                 press("На главный экран")
                 switchTo("queue-a")
@@ -136,6 +176,12 @@ class MixingConsumptionTest {
                 receipt.keys().forEach { assertEquals(receipt.getString(it), recovered.getString(it)) }
                 assertFalse(checkNotNull(Vault(app).criticalStart(settings, author, address)).has("pending"))
                 press("Закрыть")
+                if (preparation) {
+                    press(open)
+                    await("Нет доступного резерва начатого замеса.")
+                    assertEquals(offset + 2, posts().length())
+                    return@use
+                }
                 press(open)
                 await("Android mix B · ${if (partial) reserved else "0.6"} kg")
                 assertMissing("Android mix · 0.4 kg")
@@ -201,7 +247,7 @@ class MixingConsumptionTest {
                 }
                 val source = ReservedPackage.read(adjacent)
                 val time = "2000-01-01T00:00:00Z"
-                val early = ConsumptionInput(body.getString("versionId"), source, "1.00").observation()
+                val early = checkNotNull(ConsumptionInput.read(body.getString("versionId"), source, "1.00")).observation()
                     .put("positionId", source.position).put("lotId", source.lot).put("handlingUnitId", source.handlingUnit)
                     .put("occurredAt", time)
                 val earlySummary = "Android mix B · партия Android mix\nРасход 0.6 kg\nОстаток 1.00 kg · потери 0\n$time"
@@ -242,6 +288,53 @@ class MixingConsumptionTest {
                 assertMissing(invalid)
                 assertEquals(4, posts().length())
             }
+        }
+    }
+
+    private fun QueueDeviceUi.enrollForPreparation(app: Application, fixture: JSONObject) {
+        val org = fixture.getString("organizationId")
+        type("HTTPS-адрес", fixture.getString("origin"))
+        type("UUID организации", org)
+        press("Подключиться")
+        press("Зарегистрировать устройство")
+        await("Проверить одобрение")
+        val device = checkNotNull(Vault(app).settings()).deviceId
+        val office = ServerFlowTest.Office(fixture.getString("officeOrigin"))
+        runBlocking {
+            office.request("/auth/login", JSONObject().put("organizationId", org)
+                .put("login", "queue-chief").put("password", fixture.getString("password")))
+            office.request("/devices/$device/decision", JSONObject()
+                .put("status", "approved").put("reason", "Synthetic preparation"))
+            office.request("/operations/${fixture.getString("criticalOperation")}/assignment", JSONObject()
+                .put("employeeId", fixture.getString("first")).put("reason", "Учебная подготовка"))
+        }
+        press("Проверить одобрение")
+    }
+
+    private fun checkRefusals(app: Application, origin: String, operation: String) = runBlocking {
+        val token = checkNotNull(Vault(app).session())
+        val path = "/operations/$operation/mixing-inputs"
+        WifiApi(app).use { api ->
+            val batch = api.request(origin, path, token = token)
+            val line = batch.getJSONArray("sources").getJSONObject(0)
+            assertEquals("20", line.getString("physicalQuantity"))
+            assertEquals("18", line.getString("reservedRemaining"))
+            val input = checkNotNull(ConsumptionInput.read(batch.getString("versionId"),
+                ReservedPackage.read(line), "2", "16", "2", "Просеивание"))
+            suspend fun reject(field: String, value: String?, code: String) {
+                val body = input.confirmation(java.time.Instant.now().toString()).put(field, value)
+                try {
+                    api.request(origin, "$path/consume", "POST", body, token, UUID.randomUUID().toString())
+                    error("Unexpected acceptance of $field")
+                } catch (failure: ApiRejected) {
+                    assertEquals(409, failure.status)
+                    assertEquals(code, failure.code)
+                }
+            }
+            reject("lossReason", null, "invalid_request")
+            reject("lossReason", "   ", "invalid_request")
+            reject("remainingObserved", "2.000000000000000001", "invalid_request")
+            reject("expectedReservedRemaining", "19", "version_stale")
         }
     }
 }
