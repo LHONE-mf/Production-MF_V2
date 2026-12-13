@@ -115,7 +115,7 @@ echo "Server-backed OperatorQueueTest exit: $queue_status (124 = timeout)"
 if (( queue_status != 0 )) || ! grep -Fxq 'OK (2 tests)' "$state/operator-queue.txt"; then
   timeout 10s adb logcat -d -v threadtime -s MFQueueTest:I TestRunner:I '*:S' |
     grep -E 'MFQueueTest.*stage=|TestRunner.*(started:|finished:|failed:)' | tail -100 >&2 || true
-  grep -E '^Queue receipt (Проверка порядка|Отзыв участка|Запрос материалов|criticalContext|criticalCheck|criticalConfirm): [0-9]{3}$' \
+  grep -E '^Queue receipt (Проверка порядка|Отзыв участка|Запрос материалов|criticalContext|criticalCheck|criticalConfirm|measurement): [0-9]{3}$' \
     "$state/queue-proxy.log" | tail -30 >&2 || true
   exit 1
 fi
@@ -138,6 +138,17 @@ echo "Material request SQL: one new request, one audit entry, unchanged stock ou
     AND a.used_at IS NOT NULL AND a.max_quantity=1 AND a.unit='kg'
     AND r.quantity=1 AND r.remaining=1 AND p.physical_quantity=2
     AND s.action='critical_start_confirmed' AND s.detail->>'startAuthorizationId'=a.id::text") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM measurements WHERE org_id='$queue_org'") == 2 ]]
+[[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='measurement_recorded'") == 2 ]]
+[[ $(queue_database "SELECT count(DISTINCT m.original_value) FROM measurements m
+  JOIN server_events e USING (org_id,event_id)
+  JOIN event_processing ep USING (event_id)
+  JOIN start_authorizations a ON (a.org_id,a.id)=(m.org_id,m.authorization_id)
+  WHERE m.org_id='$queue_org' AND a.operation_id='$critical_operation' AND e.author_id='$queue_operator'
+    AND e.kind='measurement_recorded' AND ep.status='applied' AND m.occurred_at>=a.used_at
+    AND m.parameter='Проба' AND m.unit='test' AND m.sample_context->>'context'='synthetic'
+    AND m.original_value IN ('0.0100','-2.500')") == 2 ]]
+echo "Measurement SQL: two originals, two applied events, two audit entries after replay"
 echo "Critical start SQL: one confirmation, 1 kg reserved, 2 kg physically present, no consumption"
 [[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts WHERE org_id='$queue_org'") == 1 ]]
 [[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='warehouse_transfer_receipt'") == 1 ]]
