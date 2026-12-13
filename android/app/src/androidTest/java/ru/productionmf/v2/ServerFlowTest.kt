@@ -253,19 +253,8 @@ class ServerFlowTest {
 
             // WorkManager may already have delivered this event. Trace only this author's row.
             fun trace(message: String) = Log.i("MFInboundTrace", "inbound $message")
-            suspend fun room(stage: String): DraftOutbox {
-                val row = checkNotNull(warehouseStore.use { it.drafts().outbox(received.eventId) })
-                val reason = when (row.reasonCode) {
-                    null -> "none"
-                    "invalid_offline_proof", "invalid_request", "permission_denied", "inventory_conflict",
-                    "envelope_too_large", "idempotency_mismatch" -> row.reasonCode
-                    else -> "other"
-                }
-                trace("$stage room=${row.delivery}/${row.processing} reason=$reason")
-                return row
-            }
-            room("before")
             var visited = false
+            var deliveryError: Exception? = null
             val retry = WifiApi(application).use { api ->
                 deliverClosedQueues(application, vault) { scope, profile ->
                     val target = scope.author == warehouseAuthor && scope.settings.scope == activeSettings.scope
@@ -273,50 +262,61 @@ class ServerFlowTest {
                     try {
                         api.confirm(scope.settings)
                         pushDraftOriginals(profile, api, scope.settings,
-                            maySend = { !vault.activeQueue(scope.settings, scope.author) },
-                            changed = { if (target) room("change") })
+                            maySend = { !vault.activeQueue(scope.settings, scope.author) })
                     } catch (failure: Exception) {
-                        if (target) trace("deliveryError=${failure.javaClass.simpleName}")
+                        if (target) deliveryError = failure
                         throw failure
                     }
                 }
             }
-            trace("visited=$visited retryAnyQueue=$retry")
-            val delivered = room("after")
             assertTrue("Warehouse original changed", signedOriginal == warehouseStore.use { it.drafts().original(received.eventId)?.original })
-            val permit = JSONObject(signedOriginal).getJSONObject("offlineProof").getString("signedPermit")
-            suspend fun snapshot(stage: String): List<JSONObject> {
+            val physical = office.request("/inventory/snapshot")
+            trace("visited=$visited retryAnyQueue=$retry")
+            deliveryError?.let { trace("deliveryError=${it.javaClass.simpleName}") }
+
+            suspend fun verifySnapshot(snapshot: JSONObject, field: String) {
+                val positions = snapshot.getJSONArray("positions").objects()
+                val movements = snapshot.getJSONArray("movements").objects()
+                val asOf = Instant.parse(snapshot.getString("asOf"))
+                trace("$field snapshot asOf=$asOf positions=${positions.size} movements=${movements.size}")
+
+                // These later reads cannot establish the receipt state at the snapshot's asOf.
+                val row = checkNotNull(warehouseStore.use { it.drafts().outbox(received.eventId) })
+                val reason = when (row.reasonCode) {
+                    null -> "none"
+                    "invalid_offline_proof", "invalid_request", "permission_denied", "inventory_conflict",
+                    "envelope_too_large", "idempotency_mismatch" -> row.reasonCode
+                    else -> "other"
+                }
+                trace("$field postSnapshot room=${row.delivery}/${row.processing} reason=$reason")
+                val permit = JSONObject(signedOriginal).getJSONObject("offlineProof").getString("signedPermit")
                 val status = try {
                     val receipt = WifiApi(application).use { api ->
                         api.request(origin, "/sync/events/${received.eventId}", token = "draft-delivery.$permit")
                     }
-                    assertTrue("$stage receipt identity", receipt.getString("eventId") == received.eventId)
-                    when (val state = receipt.getString("processingStatus")) {
+                    val state = receipt.getString("processingStatus")
+                    if (receipt.getString("eventId") != received.eventId) "identity_mismatch" else when (state) {
                         "received", "waiting_dependency", "applied", "conflict", "rejected" -> state
                         else -> "unknown"
                     }
                 } catch (failure: IOException) {
                     if (failure is ApiRejected) "HTTP-${failure.status}" else failure.javaClass.simpleName
                 }
-                trace("$stage receipt=$status")
-                val snapshot = office.request("/inventory/snapshot")
-                val positions = snapshot.getJSONArray("positions").objects()
-                val movements = snapshot.getJSONArray("movements").objects()
-                val asOf = Instant.parse(snapshot.getString("asOf"))
-                trace("$stage asOf=$asOf positions=${positions.size} movements=${movements.size}")
-                assertEquals("$stage receipt", "applied", status)
-                assertEquals("$stage movement count", 2, movements.size)
-                assertTrue("$stage event and action", movements.all {
+                trace("$field postSnapshot receipt=$status")
+                assertEquals("$field snapshot", listOf("1.5", "2"), positions.map { it.getString(field) })
+                assertEquals("$field movement count", 2, movements.size)
+                assertTrue("$field event and action", movements.all {
                     it.getString("eventId") == received.eventId && it.getString("physicalActionId") == receiptId
                 })
-                return positions
+                if (field == "physicalQuantity") {
+                    assertTrue(positions.all { it.getString("availableQuantity") == "0" })
+                    assertTrue(positions.all { it.getString("qualityReason") == "incoming_pending" })
+                    assertEquals("postSnapshot Room delivery", "received", row.delivery)
+                    assertEquals("postSnapshot Room processing", "applied", row.processing)
+                }
+                assertEquals("$field postSnapshot receipt", "applied", status)
             }
-            val positions = snapshot("physical")
-            assertEquals("Room delivery", "received", delivered.delivery)
-            assertEquals("Room processing", "applied", delivered.processing)
-            assertEquals("physical before QA", listOf("1.5", "2"), positions.map { it.getString("physicalQuantity") })
-            assertTrue(positions.all { it.getString("availableQuantity") == "0" })
-            assertTrue(positions.all { it.getString("qualityReason") == "incoming_pending" })
+            verifySnapshot(physical, "physicalQuantity")
 
             act("открытие входного контроля") { openIncomingQuality() }
             awaitState { it.page == Page.IncomingQuality }
@@ -335,9 +335,8 @@ class ServerFlowTest {
                 assertEquals(qaVersion.getString("versionId"), report.getString("versionId"))
             } }
             awaitState { it.page == Page.IncomingQuality }
-            room("available")
-            val after = snapshot("available")
-            assertEquals("available after QA", listOf("1.5", "2"), after.map { it.getString("availableQuantity") })
+            val after = office.request("/inventory/snapshot")
+            verifySnapshot(after, "availableQuantity")
             assertEquals(1, qaOffice.request(qaPath).getJSONArray("reports").length())
 
             office.request("/devices/$deviceId/decision", JSONObject().put("status", "revoked").put("reason", "Android CI"))
