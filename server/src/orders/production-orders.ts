@@ -10,6 +10,7 @@ import type { OrderPlan } from '../documents/order-planning.js'
 import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
 import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema } from './route-confirmation.js'
 import type { RouteConfirmationInput } from './route-confirmation.js'
+import { registerMixingMeasurements } from './mixing-measurements.js'
 import { registerCriticalStart } from './critical-start.js'
 import { registerOperationAssignments } from './operation-assignments.js'
 import { workshopMaterialShortfall } from '../inventory.js'
@@ -393,6 +394,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     }))
 
   registerMaterialRequests(api, { withAccess, command, fail }, mixingMaterialDemand)
+  registerMixingMeasurements(api, { withAccess, command, fail })
   registerCriticalStart(api, { withAccess, command, fail }, async (tx, org, orderId, operationId, versionId) => {
     const order = await currentOrder(tx, org, orderId)
     await routeRequirements(tx, org, orderId, versionId, true)

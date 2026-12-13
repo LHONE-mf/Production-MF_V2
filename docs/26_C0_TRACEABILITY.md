@@ -55,7 +55,7 @@
 | 45 | Система рассчитывает корректировку, применяет после подтверждения начальником | A6.2, A6.8–A6.10 | C0.2, C0.5, C0.7 | sync_conflicts, conflict_reviews, stock_slice_blocks | T14 |
 | 46 | Подтверждённое доступное количество автоматически разблокируется при отсутствии других блокировок | A6.2, A6.8–A6.10 | C0.2, C0.5, C0.7 | sync_conflicts, conflict_reviews, stock_slice_blocks | T14 |
 | 47 | Новые существенные данные после закрытого конфликта порождают связанный новый конфликт | A6.2, A6.8–A6.10 | C0.2, C0.5, C0.7 | sync_conflicts, conflict_reviews, stock_slice_blocks | T14 |
-| 48 | **Новая редакция:** предварительное планирование замесов, мастер/начальник могут добавлять замесы без изменения требований | A4.3–A4.5, A6.1 | C0.3–C0.5 | operations, operation_result, material_consumed, stock_movements | T15, T18 |
+| 48 | **Новая редакция:** предварительное планирование замесов, мастер/начальник могут добавлять замесы без изменения требований | A4.3–A4.5, A6.1 | C0.3–C0.6 | /operations/{operationId}/measurements, measurements, operations, operation_result, material_consumed, stock_movements | T15, T18 |
 | 49 | Авторасчёт потребности с остатками комнаты; оператор обязательно указывает фактические остатки после операции и потери | A4.3–A4.5, A6.1 | C0.3–C0.5 | operations, operation_result, material_consumed, stock_movements | T15, T18 |
 | 50 | Просеивание/сушка и подготовка материала регистрируются внутри замеса | A4.3–A4.5, A6.1 | C0.3–C0.5 | operations, operation_result, material_consumed, stock_movements | T15, T18 |
 | 51 | **Вариант В:** отдельная полная подтверждённая запись настроек для каждого участка нанесения | A4.3, A4.5, A6.3 | C0.4–C0.6 | operations, measurements, quality_checks, stock_movements | T18 |
