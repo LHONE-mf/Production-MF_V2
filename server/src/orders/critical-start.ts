@@ -118,11 +118,12 @@ export function registerCriticalStart(api: FastifyInstance, { withAccess, comman
           if (!await criticalMaterialReservation(tx, org, context.workshopId, context.materials, authorizationId)) {
             return fail(409, 'quality_restricted', 'Не удалось подтвердить действующий резерв и качество')
           }
-          const { rows: [fact] } = await tx.query<{ used_at: Date }>(`
+          // Keep the exact lower bound for consumption. JS Date would discard microseconds.
+          const { rows: [fact] } = await tx.query<{ startedAt: string }>(`
             UPDATE start_authorizations SET used_at=clock_timestamp() WHERE (org_id,id)=($1,$2) AND used_at IS NULL
-            RETURNING used_at`, [org, authorizationId])
+            RETURNING to_char(used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "startedAt"`, [org, authorizationId])
           if (!fact) return stale()
-          const startedAt = fact.used_at.toISOString()
+          const { startedAt } = fact
           await audit(tx, org, 'critical_start_confirmed', { actor: actor.employee_id, device: actor.device_id,
             detail: { operationId, versionId, startAuthorizationId: authorizationId, startedAt } })
           return { status: 200, body: { operationId, versionId, startAuthorizationId: authorizationId, startedAt } }

@@ -15,6 +15,13 @@ function expect(response: Response, status: number, code?: string) {
   return result
 }
 
+function oneMicrosecondBefore(startedAt: string) {
+  assert.match(startedAt, /\.\d{6}Z$/)
+  const micros = Number(startedAt.slice(-4, -1))
+  const millis = Date.parse(startedAt) - (micros === 0 ? 1 : 0)
+  return new Date(millis).toISOString().replace('Z', String((micros + 999) % 1000).padStart(3, '0') + 'Z')
+}
+
 export async function verifyCriticalStart({
   owner, org, workshop, author, receiver, replacement, operator, otherOperator, chief, request, readers,
 }: {
@@ -204,11 +211,13 @@ export async function verifyCriticalStart({
   expect(await confirm(winner, freshKey, fresh), 409, 'version_stale')
   expect(await confirm(winner, freshKey, fresh, confirmationKey, true, otherOperator), 404, 'not_found')
   expect(await reassign(winner), 409, 'version_stale')
-  const { rows: [fact] } = await owner.query(`SELECT a.employee_id, a.used_at,
+  const { rows: [fact] } = await owner.query(`SELECT a.employee_id, a.used_at=$4::timestamptz AS exact_start,
     (SELECT count(*)::int FROM security_audit WHERE org_id=$1 AND actor_id=$3
-      AND action='critical_start_confirmed' AND detail->>'startAuthorizationId'=$2::uuid::text) AS confirmations
-    FROM start_authorizations a WHERE (a.org_id,a.id)=($1,$2)`, [org, authorization, receiver])
-  assert.deepEqual([fact.employee_id, fact.used_at.toISOString(), fact.confirmations], [receiver, started.startedAt, 1])
+      AND action='critical_start_confirmed' AND detail->>'startAuthorizationId'=$2::uuid::text) AS confirmations,
+    (SELECT detail->>'startedAt' FROM security_audit WHERE org_id=$1 AND action='critical_start_confirmed'
+      AND detail->>'startAuthorizationId'=$2::uuid::text) AS audited
+    FROM start_authorizations a WHERE (a.org_id,a.id)=($1,$2)`, [org, authorization, receiver, started.startedAt])
+  assert.deepEqual([fact.employee_id, fact.exact_start, fact.audited, fact.confirmations], [receiver, true, started.startedAt, 1])
   expect(await send(winner, randomUUID(), authorization), 409, 'version_stale')
   expect(await send(winner), 409, 'version_stale')
   assert.deepEqual(await totals(), unchanged)
@@ -262,14 +271,14 @@ export async function verifyCriticalStart({
   expect(await record(reading, measurementKey, otherOperator), 403, 'permission_denied')
   expect(await record({ ...reading, value: '2' }, measurementKey), 409, 'idempotency_mismatch')
   expect(await record({ ...reading, value: '2' }), 409, 'idempotency_mismatch')
-  const facts = await owner.query(`SELECT m.*, e.author_id, e.original, e.original_hash, p.status
+  const facts = await owner.query(`SELECT m.*, m.occurred_at=$2::timestamptz AS exact_time, e.author_id, e.original, e.original_hash, p.status
     FROM measurements m JOIN server_events e USING (org_id,event_id) JOIN event_processing p USING (event_id)
-    WHERE m.org_id=$1`, [org])
+    WHERE m.org_id=$1`, [org, started.startedAt])
   assert.equal(facts.rowCount, 1)
   const measurement = facts.rows[0]
   assert.deepEqual([measurement.author_id, measurement.authorization_id, measurement.lot_id, measurement.original_value,
-    measurement.sample_context, measurement.occurred_at.toISOString(), measurement.status, measurement.event_id],
-  [receiver, authorization, fixture.lot, reading.value, reading.sampleContext, started.startedAt, 'applied', original.eventId])
+    measurement.sample_context, measurement.exact_time, measurement.status, measurement.event_id],
+  [receiver, authorization, fixture.lot, reading.value, reading.sampleContext, true, 'applied', original.eventId])
   assert.deepEqual(measurement.original_hash, hashSecret(measurement.original))
   assert.equal(JSON.parse(measurement.original).payload.measurementId, reading.measurementId)
   assert.equal((await owner.query("SELECT 1 FROM server_events WHERE org_id=$1 AND kind='measurement_recorded'", [org])).rowCount, 1)
@@ -403,9 +412,7 @@ export async function verifyCriticalStart({
   assert.deepEqual(unspent, { physical: '10', remaining: '8', initial: '8', other: '2', facts: 0, movements: 0, audits: 0, receipts: 0 })
   expect(await consume(consumption, randomUUID(), chief), 403)
   expect(await consume({ ...consumption, authorId: author }), 400)
-  const { rows: [boundary] } = await owner.query(`
-    SELECT to_jsonb(used_at - interval '1 microsecond') AS earlier FROM start_authorizations WHERE id=$1`, [authorization])
-  expect(await consume({ ...consumption, occurredAt: boundary.earlier }), 400, 'invalid_request')
+  expect(await consume({ ...consumption, occurredAt: oneMicrosecondBefore(started.startedAt) }), 400, 'invalid_request')
   for (const change of [{ unit: 'g' }, { lotId: fixture.lotB }, { positionId: secondA }, { handlingUnitId: randomUUID() },
     { versionId: randomUUID() }, { reservationId: complete.reservationIds[0] }, { quantity: '7', remainingObserved: '3' },
     { lossObserved: '1', remainingObserved: '1' }, { remainingObserved: '2.000000000000000001' }]) {
@@ -583,14 +590,11 @@ export async function verifyCriticalStart({
     const lossPath = '/operations/' + preparation.operation + '/mixing-inputs'
     const [source] = expect(await request('GET', lossPath, operator), 200).sources
     assert.deepEqual([source.positionId, source.physicalQuantity, source.reservedRemaining], [lossPosition, '20', '18'])
-    // The start receipt has millisecond precision. Exercise the exact inclusive PostgreSQL boundary.
-    const { rows: [startFact] } = await owner.query(
-      'SELECT to_jsonb(used_at) AS instant FROM start_authorizations WHERE id=$1', [lossStart.startAuthorizationId])
     const lossKey = randomUUID()
     const draw = { versionId: preparation.version, reservationId: source.reservationId, positionId: lossPosition,
       handlingUnitId: source.handlingUnitId, lotId: fixture.lossLot, physicalActionId: randomUUID(), unit: 'kg',
       expectedReservedRemaining: '18.00', quantity: '16.000', remainingObserved: '2.00', lossObserved: '2.0',
-      lossReason: 'Просеивание', occurredAt: startFact.instant }
+      lossReason: 'Просеивание', occurredAt: lossStart.startedAt }
     const submit = (change: object = {}, access = operator) =>
       request('POST', lossPath + '/consume', { ...access, 'idempotency-key': lossKey }, { ...draw, ...change })
     const balance = async () => (await owner.query(`
@@ -599,6 +603,7 @@ export async function verifyCriticalStart({
       FROM reservations r JOIN stock_positions p ON p.id=r.position_id
       LEFT JOIN stock_movements m ON m.reservation_id=r.id
       WHERE r.id=$1 AND p.id=$2 GROUP BY p.id,r.id`, [source.reservationId, lossPosition])).rows[0]
+    expect(await submit({ occurredAt: oneMicrosecondBefore(lossStart.startedAt) }), 400, 'invalid_request')
     expect(await submit({}, otherOperator), 403, 'permission_denied')
     expect(await submit({ lossReason: '  ' }), 409)
     expect(await submit({ expectedReservedRemaining: undefined }), 409)
