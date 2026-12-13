@@ -1941,6 +1941,10 @@ paths:
                   operationId: { type: string, format: uuid }
                   versionId: { type: string, format: uuid }
                   operationStatus: { type: string, const: Операция не закрыта }
+                  startAuthorizationId:
+                    type: string
+                    format: uuid
+                    description: Только назначенному оператору для записи измерения по уже подтверждённому старту. Не даёт права запуска.
                   measurements:
                     type: array
                     items:

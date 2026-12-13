@@ -100,6 +100,7 @@ internal fun WorkshopQueueScreen(
     profile: Profile?, networkChanges: StateFlow<Long>, reorder: (suspend (QueueCommand) -> Unit)? = null,
     requestMaterials: (suspend (MaterialRequestTarget, String?) -> MaterialRequestReceipt?)? = null,
     start: (suspend (String, StartAction, LiveStart?) -> StartView)? = null,
+    measure: (suspend (String, MeasurementInput?) -> MeasurementView)? = null,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
     // Keep only the explicit selection while this session refreshes its access.
@@ -328,6 +329,7 @@ internal fun WorkshopQueueScreen(
                     Text("Назначено вам")
                     if (start != null) key(operation.operationId, network) {
                         CriticalStartControls(operation.operationId, operation.stage, start)
+                        if (measure != null) MeasurementControls(operation.operationId, operation.stage, measure)
                     }
                 }
             }

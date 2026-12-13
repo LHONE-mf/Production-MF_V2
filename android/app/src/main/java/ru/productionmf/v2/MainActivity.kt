@@ -218,21 +218,33 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     private val criticalStartLock = Mutex()
 
     internal suspend fun workshopCriticalStart(operationId: String, action: StartAction, live: LiveStart?): StartView =
-        criticalStartLock.withLock {
+        operatorCommand { settings, secret, author ->
+            criticalStart(wifi, vault, settings, secret, author, operationId, action, live)
+        }
+
+    internal suspend fun workshopMeasurement(operationId: String, input: MeasurementInput?): MeasurementView =
+        operatorCommand { settings, secret, author ->
+            mixingMeasurement(wifi, vault, settings, secret, author, operationId, input)
+        }
+
+    private suspend fun <T> operatorCommand(action: suspend (ServerSettings, String, String) -> T): T {
+        val identity = session.identity
+        return criticalStartLock.withLock {
+            if (session.identity !== identity) throw CancellationException()
             val secret = checkNotNull(token)
-            val identity = session.identity
             val network = wifi.networkChanges.value
             val settings = checkNotNull(ui.value.settings)
             val author = checkNotNull(permit).author
             check(ui.value.page == Page.WorkshopQueue && ui.value.profile?.role == "operator")
             try {
-                withContext(Dispatchers.IO) { criticalStart(wifi, vault, settings, secret, author, operationId, action, live) }
+                withContext(Dispatchers.IO) { action(settings, secret, author) }
             } finally {
                 if (session.identity !== identity || ui.value.page != Page.WorkshopQueue || wifi.networkChanges.value != network) {
                     throw CancellationException()
                 }
             }
         }
+    }
 
     internal val queueSessionIdentity get() = session.identity
 
@@ -684,7 +696,8 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     val viewer = ui.profile?.takeIf { canReadWorkshopQueue(it.role) }
                     key(model.queueSessionIdentity) {
                         WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::reorderWorkshopQueue,
-                            model::requestWorkshopMaterials, model::workshopCriticalStart, model::readWorkshopQueue)
+                            model::requestWorkshopMaterials, model::workshopCriticalStart, model::workshopMeasurement,
+                            model::readWorkshopQueue)
                     }
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
