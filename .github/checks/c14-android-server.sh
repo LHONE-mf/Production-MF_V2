@@ -180,23 +180,29 @@ echo "Critical start SQL: one confirmation, 1 kg reserved, 2 kg physically prese
     AND m.quantity=2 AND m.arrived_at IS NOT NULL AND receiver.login='queue-a' AND u.code='Учебная упаковка A'") == 1 ]]
 echo "Transfer receipt SQL: one accepted package and one credit of 2 kg, with the other package still waiting"
 # Keep the no-consumption checks above independent of this explicit posting phase.
-timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
-  -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
-  ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/consumption.txt"
-grep -Fxq 'OK (1 test)' "$state/consumption.txt"
-[[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='consumption'") == 1 ]]
-[[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='material_consumed'") == 1 ]]
-[[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='material_consumed'") == 1 ]]
-[[ $(queue_database "SELECT count(*) FROM reservations r
-  JOIN start_authorizations a ON (a.org_id,a.id)=(r.org_id,r.authorization_id)
-  JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
-  JOIN handling_units u ON (u.org_id,u.id)=(p.org_id,p.handling_unit_id)
-  JOIN stock_movements m ON (m.org_id,m.position_id,m.reservation_id)=(r.org_id,p.id,r.id)
-  JOIN physical_actions pa ON (pa.org_id,pa.action_id)=(m.org_id,m.action_id)
-  JOIN server_events e ON (e.org_id,e.event_id)=(pa.org_id,pa.event_id)
-  WHERE a.org_id='$queue_org' AND a.operation_id='$critical_operation' AND e.author_id='$queue_operator'
-    AND e.kind='material_consumed' AND m.kind='consumption' AND m.quantity=-0.4 AND m.consumed_at>=a.used_at
-    AND u.code='Android mix' AND r.quantity=0.4 AND r.remaining=0 AND p.physical_quantity=0") == 1 ]]
+check_consumption() {
+  local partial=$1 count=$2 package=$3 initial=$4 draw=$5 reserved=$6 physical=$7
+  local log="$state/consumption-$count.txt"
+  timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
+    -e mfPartial "$partial" -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
+    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$log"
+  grep -Fxq 'OK (1 test)' "$log"
+  [[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='consumption'") == "$count" ]]
+  [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='material_consumed'") == "$count" ]]
+  [[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='material_consumed'") == "$count" ]]
+  [[ $(queue_database "SELECT count(*) FROM reservations r
+    JOIN start_authorizations a ON (a.org_id,a.id)=(r.org_id,r.authorization_id)
+    JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
+    JOIN handling_units u ON (u.org_id,u.id)=(p.org_id,p.handling_unit_id)
+    JOIN stock_movements m ON (m.org_id,m.position_id,m.reservation_id)=(r.org_id,p.id,r.id)
+    JOIN physical_actions pa ON (pa.org_id,pa.action_id)=(m.org_id,m.action_id)
+    JOIN server_events e ON (e.org_id,e.event_id)=(pa.org_id,pa.event_id)
+    WHERE a.org_id='$queue_org' AND a.operation_id='$critical_operation' AND e.author_id='$queue_operator'
+      AND e.kind='material_consumed' AND m.kind='consumption' AND m.quantity=-$draw AND m.consumed_at>=a.used_at
+      AND u.code='$package' AND r.quantity=$initial AND r.remaining=$reserved AND p.physical_quantity=$physical") == 1 ]]
+}
+
+check_consumption false 1 'Android mix' 0.4 0.4 0 0
 [[ $(queue_database "SELECT count(*) FROM reservations r
   JOIN start_authorizations a ON (a.org_id,a.id)=(r.org_id,r.authorization_id)
   JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
@@ -204,6 +210,9 @@ grep -Fxq 'OK (1 test)' "$state/consumption.txt"
   WHERE a.org_id='$queue_org' AND a.operation_id='$critical_operation' AND u.code='Android mix B'
     AND r.quantity=0.6 AND r.remaining=0.6 AND p.physical_quantity=1.6") == 1 ]]
 echo "Consumption SQL: one -0.4 kg movement, first position and reserve 0, adjacent 1.6 kg with 0.6 kg reserved"
+
+check_consumption true 2 'Android mix B' 0.6 0.125000000000000001 0.474999999999999999 1.474999999999999999
+echo "Partial SQL: one additional movement -0.125000000000000001 kg, 0.474999999999999999 reserved, 1 kg available"
 kill "$proxy_pid"
 wait "$proxy_pid" || true
 proxy_pid=
