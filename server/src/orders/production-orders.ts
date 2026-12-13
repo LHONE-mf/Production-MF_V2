@@ -10,6 +10,7 @@ import type { OrderPlan } from '../documents/order-planning.js'
 import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
 import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema } from './route-confirmation.js'
 import type { RouteConfirmationInput } from './route-confirmation.js'
+import { consumeMixingInput, type Consumption } from './mixing-consumption.js'
 import { registerMixingMeasurements } from './mixing-measurements.js'
 import { registerCriticalStart } from './critical-start.js'
 import { assignedOperator, registerOperationAssignments } from './operation-assignments.js'
@@ -397,11 +398,16 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   const inputsPath = '/operations/:operationId/mixing-inputs'
   type Operation = { operationId: string }
   const params = object({ operationId: uuid })
-  async function inputs(tx: PoolClient, actor: AuthorizedActor, operationId: string) {
+  async function assignedBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string) {
     const assignment = actor.role === 'operator' && actor.device_id && await assignedOperator(tx, actor, operationId)
     if (!assignment) return fail(403, 'permission_denied', 'Требуется назначение оператора на участке')
     const { order_id: orderId, order_version_id: versionId } = assignment
     await routeRequirements(tx, actor.org_id, orderId, versionId)
+    return { orderId, versionId }
+  }
+
+  async function inputs(tx: PoolClient, actor: AuthorizedActor, operationId: string) {
+    const { orderId, versionId } = await assignedBatch(tx, actor, operationId)
     const sources = await reservedMixingInputs(tx, actor.org_id, operationId, versionId)
     if (!sources.length) return fail(404, 'not_found', 'Нет действующего резерва начатого замеса')
     return { operationId, orderId, versionId, sources }
@@ -415,10 +421,11 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     versionId: string; reservationId: string; unit: string; quantity: string; remainingObserved: string; lossObserved: string
   }
   const observed = { type: 'string', maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
-  api.post<{ Params: Operation; Body: Observation }>(inputsPath + '/preview', { schema: {
-    params, body: object({ versionId: uuid, reservationId: uuid, unit: text(32),
+  const fields = { versionId: uuid, reservationId: uuid, unit: text(32),
       quantity: { ...observed, pattern: '^([1-9][0-9]*([.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)$' },
-      remainingObserved: observed, lossObserved: observed }),
+      remainingObserved: observed, lossObserved: observed }
+  api.post<{ Params: Operation; Body: Observation }>(inputsPath + '/preview', { schema: {
+    params, body: object(fields),
   } }, request => withAccess(request, 'read', 'active', async (tx, actor) => {
     const { operationId, orderId, versionId, sources } = await inputs(tx, actor, request.params.operationId.toLowerCase())
     const { reservationId, unit, quantity, remainingObserved, lossObserved } = request.body
@@ -435,6 +442,18 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     return { previewOnly: true, operationId, orderId, versionId, authorId: actor.employee_id, source,
       quantity, remainingObserved, lossObserved, ...result }
   }))
+
+  api.post<{ Params: Operation; Body: Consumption }>(inputsPath + '/consume', { schema: {
+    params, body: object({ ...fields, physicalActionId: uuid, positionId: uuid, lotId: uuid, handlingUnitId: uuid,
+      occurredAt: { type: 'string', format: 'date-time', maxLength: 35 } }),
+  } }, async (request, reply) => {
+    const operationId = request.params.operationId.toLowerCase()
+    const result = await withAccess(request, 'write', 'active', async (tx, actor) => {
+      const batch = await assignedBatch(tx, actor, operationId)
+      return consumeMixingInput(tx, actor, { ...batch, operationId }, request, command, fail)
+    })
+    return reply.code(result.status).send(result.body)
+  })
 
   registerMixingMeasurements(api, { withAccess, command, fail })
   registerCriticalStart(api, { withAccess, command, fail }, async (tx, org, orderId, operationId, versionId) => {
