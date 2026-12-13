@@ -92,8 +92,9 @@ queue_org=$(jq -er .organizationId "$state/operator-queue.json")
 queue_operation=$(jq -er .operation "$state/operator-queue.json")
 critical_operation=$(jq -er .criticalOperation "$state/operator-queue.json")
 queue_operator=$(jq -er .first "$state/operator-queue.json")
+queue_db=mf_android
 queue_database() {
-  docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "$1"
+  docker exec "$database" psql -XAt -U postgres -d "$queue_db" -v ON_ERROR_STOP=1 -c "$1"
 }
 queue_stock_digest() {
   # The receipt assertions below account for the expected new position and movement.
@@ -240,11 +241,41 @@ queue_operator=$(jq -er .first "$state/proxy-queue.json")
 adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
 check_consumption preparation 1 'Android mix' 18 18 0 2
 
-# T09: the proxy retains the first receipt. Only TEST's cursor epoch changes.
+# The proxy dropped the committed 201. Keep its probe and the emulator's pending Vault intact.
+preparation_digest() {
+  queue_database "SELECT encode(sha256(convert_to(jsonb_build_array(
+    e.event_id,e.author_id,e.device_id,e.original,c.request_id,c.response,m.id,m.quantity,
+    m.position_id,m.reservation_id,r.remaining,p.physical_quantity,s.id)::text,'UTF8')),'hex')
+    FROM server_events e JOIN event_processing ep USING (event_id)
+    JOIN physical_actions f USING (org_id,event_id)
+    JOIN stock_movements m USING (org_id,action_id)
+    JOIN reservations r ON (r.org_id,r.id,r.position_id)=(m.org_id,m.reservation_id,m.position_id)
+    JOIN stock_positions p ON (p.org_id,p.id)=(m.org_id,m.position_id)
+    JOIN command_idempotency c ON c.org_id=e.org_id AND c.request_id::text=e.original::jsonb->>'requestId'
+    JOIN security_audit s ON s.org_id=e.org_id AND s.detail->>'eventId'=e.event_id::text
+    WHERE e.org_id='$queue_org' AND e.author_id='$queue_operator' AND e.kind='material_consumed'
+      AND ep.status='applied' AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+      AND c.operation=e.kind AND c.status_code=201 AND c.response->>'movementId'=m.id::text
+      AND s.action=e.kind AND s.actor_id=e.author_id AND m.kind='consumption'"
+}
 kill "$server_pid"
 wait "$server_pid"
 server_pid=
 old_epoch=$(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'")
+before_restore=$(preparation_digest)
+[[ $before_restore =~ ^[0-9a-f]{64}$ ]]
+snapshot=$(docker exec -i -e PGUSER=postgres -e PGDATABASE="$queue_db" "$database" \
+  bash -s -- create /tmp < scripts/c13-server-backup.sh)
+docker exec -i "$database" bash -s -- verify "$snapshot" < scripts/c13-server-backup.sh
+queue_db=mf_android_restored
+docker exec "$database" createdb -U postgres "$queue_db"
+docker exec "$database" pg_restore --exit-on-error --single-transaction -U postgres -d "$queue_db" "$snapshot/database.dump"
+export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
+export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
+node server/dist/admin.js migrate
+[[ $(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'") == "$old_epoch" ]]
+[[ $(preparation_digest) == "$before_restore" ]]
+echo "T09 restore: verified backup, same committed consumption and receipt in fresh database before epoch change"
 new_epoch=$(queue_database "WITH changed AS (UPDATE app_installation SET sync_epoch=gen_random_uuid()
   WHERE environment='test' RETURNING sync_epoch) SELECT sync_epoch FROM changed")
 [[ -n "$old_epoch" && -n "$new_epoch" && "$old_epoch" != "$new_epoch" ]]
@@ -253,6 +284,7 @@ check_consumption afterEpoch 1 'Android mix' 18 18 0 2
 [[ $(grep '^T09 ' "$state/queue-proxy.log") == $'T09 regular 409\nT09 snapshot 200' ]]
 [[ $(queue_database "SELECT count(DISTINCT stream) FROM device_sync_state WHERE org_id='$queue_org'
   AND owner_id='$queue_operator' AND split_part(scope,':',1)='$new_epoch'") == 2 ]]
+[[ $(preparation_digest) == "$before_restore" ]]
 echo "T09: epoch changed, regular 409, snapshot 200, both streams acknowledged, Vault original unchanged through snapshot and session switch"
 
 [[ $(queue_database "SELECT count(*) FROM server_events e
