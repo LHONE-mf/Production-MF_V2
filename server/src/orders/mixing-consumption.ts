@@ -123,3 +123,35 @@ export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor,
     await conflict(rows[0].event_id)
   })
 }
+
+// Presence of an applied draw is necessary, but never proves the final mass or closes the operation.
+export async function missingComponentFacts(tx: PoolClient, actor: AuthorizedActor, operationId: string,
+  fail: RouteAccess['fail']) {
+  if (actor.role !== 'chief' && actor.role !== 'supervisor') {
+    return fail(403, 'permission_denied', 'Расход проверяет мастер участка или начальник производства')
+  }
+  const { rows } = await tx.query<{ version: string; item: string; recorded: boolean }>(`
+    SELECT DISTINCT a.order_version_id AS version, c."itemId" AS item, EXISTS (
+      SELECT 1 FROM reservations r
+      JOIN stock_movements m ON (m.org_id,m.reservation_id,m.position_id)=(r.org_id,r.id,r.position_id)
+      JOIN stock_positions s ON (s.org_id,s.id)=(m.org_id,m.position_id)
+      JOIN lots l ON (l.org_id,l.id)=(s.org_id,s.lot_id)
+      JOIN physical_actions f ON (f.org_id,f.action_id)=(m.org_id,m.action_id)
+      JOIN server_events e ON (e.org_id,e.event_id)=(f.org_id,f.event_id)
+      JOIN event_processing p ON p.event_id=e.event_id
+      WHERE (r.org_id,r.authorization_id,l.item_id)=(a.org_id,a.id,c."itemId")
+        AND m.kind='consumption' AND e.kind='material_consumed' AND p.status='applied'
+    ) AS recorded
+    FROM start_authorizations a
+    JOIN operations o ON (o.org_id,o.id)=(a.org_id,a.operation_id)
+    JOIN production_orders po ON (po.org_id,po.id,po.current_version_id,po.approved_version_id)=
+      (a.org_id,a.order_id,a.order_version_id,a.order_version_id)
+    JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(a.org_id,a.order_id,a.order_version_id)
+    CROSS JOIN LATERAL jsonb_to_recordset(v.snapshot #> '{plan,requirements,materials}') AS c("itemId" uuid)
+    WHERE (a.org_id,a.operation_id)=($1,$2) AND a.used_at IS NOT NULL AND po.status='approved'
+      AND ($3 OR EXISTS (SELECT 1 FROM employee_workshops ew
+        WHERE (ew.org_id,ew.workshop_id,ew.employee_id)=(o.org_id,o.workshop_id,$4)))
+    ORDER BY item`, [actor.org_id, operationId, actor.role === 'chief', actor.employee_id])
+  if (!rows.length) return fail(404, 'not_found', 'Начатый замес с рецептурой не найден')
+  return { operationId, versionId: rows[0].version, missingConsumptionItemIds: rows.filter(r => !r.recorded).map(r => r.item) }
+}

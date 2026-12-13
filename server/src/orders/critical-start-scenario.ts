@@ -98,7 +98,7 @@ export async function verifyCriticalStart({
         VALUES ($1,$2,$3,$4,$5,$6,'Назначение T03',1)`, [org, order, version, operation, receiver, author])
       operations.push({ operation, version, order })
     }
-    return { location, position, operations, lot, lotB, lossLot, action }
+    return { item, itemB, lossItem, location, position, operations, lot, lotB, lossLot, action }
   })
   const [first, second, multiMaterial, partial, preparation] = fixture.operations
   const send = (target: typeof first, key = randomUUID(), existingAuthorizationId?: string, access = operator,
@@ -330,7 +330,24 @@ export async function verifyCriticalStart({
   assert.equal(finished.authorizations.length, replenished.authorizations.length + 1)
   assert.equal(finished.reserves.length, replenished.reserves.length + 4)
   assert.deepEqual(finished.movements, replenished.movements)
+  const missingPath = (operation: string) => '/operations/' + operation + '/mixing-inputs/missing-consumption'
+  const checkComponents = async (batch: typeof multiMaterial, ids: string[]) => {
+    for (const access of [chief, readers.master]) {
+      const response = await request('GET', missingPath(batch.operation), access)
+      assert.equal(response.headers['cache-control'], 'no-store')
+      assert.deepEqual(expect(response, 200), {
+        operationId: batch.operation, versionId: batch.version, missingConsumptionItemIds: [...ids].sort(),
+      })
+    }
+  }
+  expect(await request('GET', missingPath(multiMaterial.operation), chief), 404)
   expect(await confirm(multiMaterial, multiKey, complete), 200)
+  for (const access of [readers.outsideMaster, readers.foreignChief]) {
+    expect(await request('GET', missingPath(multiMaterial.operation), access), 404)
+  }
+  for (const access of [operator, readers.tech, readers.qa, readers.warehouse]) {
+    expect(await request('GET', missingPath(multiMaterial.operation), access), 403)
+  }
   const losingOperation = fixture.operations[1-winningIndex]
   await inboundPosition(fixture.lot, 'T03-after-multi', 8)
   const preReplacementKey = randomUUID()
@@ -508,6 +525,8 @@ export async function verifyCriticalStart({
   const updated = { ...draw, remainingObserved: '0.750' }
   const checked = expect(await calculate(updated), 200)
   assert.deepEqual([checked.source.physicalQuantity, checked.source.reservedRemaining, checked.unexplained], ['2', '2', '0'])
+  // The earlier debit of the same package belongs to another operation.
+  await checkComponents(multiMaterial, [fixture.item, fixture.itemB])
   const sharedKey = randomUUID(), sharedAction = randomUUID(), occurredAt = new Date().toISOString()
   const submit = () => sharedPost(updated, sharedKey, sharedAction, occurredAt)
   const secondReceipt = expect(await submit(), 201)
@@ -515,6 +534,7 @@ export async function verifyCriticalStart({
     secondReceipt.reservedRemaining, secondReceipt.authorId], [multiMaterial.operation, shared.id, '1.250', '0.75', receiver])
   assert.deepEqual(expect(await submit(), 201), secondReceipt)
   assert.deepEqual(expect(await consume(body, appliedKey), 201), applied)
+  await checkComponents(multiMaterial, [fixture.itemB])
   assert.deepEqual(await ledger(), { ...beforeStale, physical: '0.75', other: '0.75', facts: 2, movements: 2,
     audits: 2, receipts: 4 })
   const { rows: [preserved] } = await owner.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [applied.eventId])
@@ -610,11 +630,14 @@ export async function verifyCriticalStart({
     expect(await submit({ expectedReservedRemaining: '19' }), 409, 'version_stale')
     expect(await submit({ remainingObserved: '2.000000000000000001' }), 409)
     expect(await submit({ lossObserved: '2.000000000000000001', remainingObserved: '1.999999999999999999' }), 409)
+    await checkComponents(preparation, [fixture.lossItem])
     assert.deepEqual(await balance(), { physical: '20', reserved: '18', movements: 0, delta: null })
     const applied = expect(await submit(), 201)
     assert.deepEqual(expect(await submit(), 201), applied)
     expect(await submit({ lossReason: 'Сушка' }), 409, 'idempotency_mismatch')
     assert.deepEqual(expect(await submit(), 201), applied)
+    await checkComponents(preparation, [])
+    await checkComponents(preparation, [])
     assert.deepEqual(await balance(), { physical: '2', reserved: '0', movements: 1, delta: '-18' })
     const { rows: facts } = await owner.query(`
       SELECT e.original::jsonb AS original,e.original_hash=sha256(convert_to(e.original,'UTF8')) AS intact,
