@@ -1,0 +1,109 @@
+import { randomUUID } from 'node:crypto'
+import type { FastifyRequest } from 'fastify'
+import type { PoolClient } from 'pg'
+import { audit, canonicalJson, hashSecret } from '../db.js'
+import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
+import { reservedMixingInputs } from '../inventory.js'
+
+export type Consumption = {
+  versionId: string; physicalActionId: string; reservationId: string; positionId: string; lotId: string;
+  handlingUnitId: string; occurredAt: string; quantity: string; remainingObserved: string; lossObserved: string; unit: string;
+}
+
+type Batch = { operationId: string; orderId: string; versionId: string }
+
+// withAccess(write) holds the same organization lock as reservation, assignment and quality changes.
+export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor, batch: Batch,
+  request: FastifyRequest<{ Body: Consumption }>, command: RouteAccess['command'], fail: RouteAccess['fail']) {
+  const { org_id: org, employee_id: authorId, device_id: deviceId } = actor
+  const { operationId, versionId } = batch
+  const input = request.body
+  const { physicalActionId, reservationId, positionId, occurredAt, quantity, remainingObserved, lossObserved } = input
+  const scope = authorId + ':' + deviceId
+  const kind = 'material_consumed'
+  const requestId = String(request.headers['idempotency-key']).toLowerCase()
+  const action = { type: kind, authorId, deviceId, operationId, input }
+  const fingerprint = hashSecret(canonicalJson(action))
+
+  async function conflict(eventId: string) {
+    const original = canonicalJson({ ...action, requestId })
+    const saved = await tx.query(`
+      INSERT INTO event_variants (id,event_id,original,original_hash) VALUES ($1,$2,$3,$4)
+      ON CONFLICT (event_id,original_hash) DO NOTHING`, [randomUUID(), eventId, original, hashSecret(original)])
+    if (saved.rowCount) await audit(tx, org, 'material_consumption_conflict', {
+      actor: authorId, device: deviceId, detail: { eventId, physicalActionId, operationId },
+    })
+  }
+
+  return command(tx, request, org, scope, kind, [operationId, canonicalJson(input)], async () => {
+    // A replacement request key can refer to an already applied physical action.
+    const { rows: [prior] } = await tx.query<{ event_id: string; input_hash: Buffer; response: unknown }>(`
+      SELECT a.event_id,a.input_hash,c.response FROM physical_actions a
+      JOIN server_events e ON (e.org_id,e.event_id)=(a.org_id,a.event_id)
+      LEFT JOIN command_idempotency c ON (c.org_id,c.actor_scope,c.operation)=(a.org_id,$3,'material_consumed')
+        AND c.request_id::text=e.original::jsonb->>'requestId'
+      WHERE (a.org_id,a.action_id)=($1,$2)`, [org, physicalActionId, scope])
+    if (prior) {
+      if (prior.input_hash.equals(fingerprint) && prior.response) return { status: 201, body: prior.response }
+      await conflict(prior.event_id)
+      return { status: 409, body: { code: 'idempotency_mismatch', message: 'Физическое действие уже зарегистрировано' } }
+    }
+
+    const sources = await reservedMixingInputs(tx, org, operationId, versionId)
+    const source = sources.find(row => row.reservationId === reservationId.toLowerCase())
+    if (!source || input.versionId.toLowerCase() !== versionId || source.positionId !== positionId.toLowerCase() ||
+        source.lotId !== input.lotId.toLowerCase() || source.handlingUnitId !== input.handlingUnitId.toLowerCase() ||
+        source.unit !== input.unit) {
+      return fail(409, 'version_stale', 'Проверьте версию ПЗ, резерв, упаковку и единицу материала')
+    }
+    if (!source.eligible) return fail(409, 'quality_restricted', 'Проверьте состояние сырья и обеспечение резервов')
+    const { rows: [start] } = await tx.query<{ id: string }>(`
+      SELECT a.id FROM reservations r JOIN start_authorizations a ON (a.org_id,a.id)=(r.org_id,r.authorization_id)
+      WHERE (r.org_id,r.id,a.operation_id,a.order_version_id)=($1,$2,$3,$4)
+        AND $5::timestamptz BETWEEN a.used_at AND clock_timestamp()`, [org, reservationId, operationId, versionId, occurredAt])
+    if (!start) return fail(400, 'invalid_request', 'Проверьте время расхода относительно старта и времени сервера')
+
+    const stock = await tx.query(`
+      UPDATE stock_positions SET physical_quantity=physical_quantity-$3::numeric
+      WHERE (org_id,id)=($1,$2) AND physical_quantity=$3::numeric+$4::numeric AND $5::numeric=0
+        AND $3::numeric=$6::numeric`, [org, positionId, quantity, remainingObserved, lossObserved, source.reservedRemaining])
+    if (!stock.rowCount) return fail(409, 'invalid_request', 'Требуется весь остаток строки резерва без потерь и расхождений')
+    const reserve = await tx.query(`
+      UPDATE reservations SET remaining=remaining-$4::numeric
+      WHERE (org_id,id,position_id)=($1,$2,$3) AND remaining=$4::numeric`, [org, reservationId, positionId, quantity])
+    if (!reserve.rowCount) return fail(409, 'version_stale', 'Резерв изменился')
+
+    const eventId = randomUUID()
+    const movementId = randomUUID()
+    const payload = { ...input, ...batch, itemId: source.itemId, startAuthorizationId: start.id, movementId }
+    const original = canonicalJson({ type: kind, eventId, requestId,
+      physicalActionId, versionId, authorId, deviceId, occurredAt, payload })
+    const { rows: [event] } = await tx.query<{ received_at: Date }>(`
+      INSERT INTO server_events (org_id,event_id,author_id,device_id,kind,original,original_hash,scope_revision)
+      VALUES ($1,$2,$3,$4,'material_consumed',$5,$6,$7) RETURNING received_at`,
+    [org, eventId, authorId, deviceId, original, hashSecret(original), actor.access_revision])
+    await tx.query('INSERT INTO physical_actions (org_id,action_id,event_id,input_hash) VALUES ($1,$2,$3,$4)',
+      [org, physicalActionId, eventId, fingerprint])
+    await tx.query(`
+      INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity,reservation_id,consumed_at)
+      VALUES ($1,$2,$3,$4,'consumption',-$5::numeric,$6,$7)`,
+    [org, movementId, positionId, physicalActionId, quantity, reservationId, occurredAt])
+    await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [eventId])
+    await audit(tx, org, kind, { actor: authorId, device: deviceId,
+      detail: { ...batch, physicalActionId, reservationId, eventId, movementId } })
+    return { status: 201, body: { ...payload, eventId, authorId, receivedAt: event.received_at.toISOString(), reservedRemaining: '0' } }
+  }, async previous => {
+    if (previous && typeof previous === 'object' && 'eventId' in previous && typeof previous.eventId === 'string') {
+      return conflict(previous.eventId)
+    }
+    // A cached 409 has no public eventId. The first rejected variant binds the
+    // scoped command key to the original event, even if the action ID changes.
+    const { rows } = await tx.query<{ event_id: string }>(`
+      SELECT DISTINCT v.event_id FROM event_variants v JOIN server_events e ON e.event_id=v.event_id
+      WHERE e.org_id=$1 AND lower(v.original::jsonb->>'requestId')=$2
+        AND v.original::jsonb @> $3::jsonb`,
+    [org, requestId, JSON.stringify({ type: kind, authorId, deviceId })])
+    if (rows.length !== 1) throw new Error('Missing or ambiguous consumption conflict history')
+    await conflict(rows[0].event_id)
+  })
+}

@@ -157,7 +157,7 @@ export async function buildApp(options: {
 
   async function command(
     tx: PoolClient, request: FastifyRequest, org: string, actor: string, operation: string,
-    input: unknown[], run: () => Promise<Outcome>,
+    input: unknown[], run: () => Promise<Outcome>, onMismatch?: (previous: unknown) => Promise<void>,
   ) {
     const header = request.headers['idempotency-key']
     if (typeof header !== 'string' || !new RegExp(uuidPattern).test(header)) return invalid('Требуется Idempotency-Key (UUID)')
@@ -169,7 +169,11 @@ export async function buildApp(options: {
     const row = previous.rows[0]
     if (row) {
       if (!timingSafeEqual(row.request_fingerprint, fingerprint)) {
-        fail(409, 'idempotency_mismatch', 'Этот ключ уже использован для другой команды')
+        const message = 'Этот ключ уже использован для другой команды'
+        if (!onMismatch) return fail(409, 'idempotency_mismatch', message)
+        // Commit evidence of conflicting originals without executing the command.
+        await onMismatch(row.response)
+        return { status: 409, body: { code: 'idempotency_mismatch', message } }
       }
       return { status: row.status_code, body: row.response, replayed: true as const }
     }

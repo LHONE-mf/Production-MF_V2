@@ -367,4 +367,104 @@ export async function verifyCriticalStart({
   console.log('A4.5: open batch measurements follow current assignment, crew, workshop and organization.')
   console.log('T03 actual start: early recovery waits, final absence closes the key, one confirmation is applied, quality blocks it, and reassignment preserves the reserve.')
   console.log('T03 multi-material: missing B leaves authorizations, reserves and movements intact; after replenishment, A reserves 4 kg across two positions and B reserves 3 kg in full.')
+
+  // T02 shares T03's 10 kg package. The other batch owns the remaining 2 kg.
+  const consumption = { ...observation, quantity: '8.0000', lossObserved: '0', remainingObserved: '2.00',
+    physicalActionId: randomUUID(), lotId: fixture.lot, positionId: fixture.position,
+    handlingUnitId: source.handlingUnitId, occurredAt: new Date().toISOString() }
+  const consume = (body: object, key = randomUUID(), access = operator) =>
+    request('POST', inputsPath + '/consume', { ...access, 'idempotency-key': key }, body)
+  expect(await consume(consumption), 403)
+  await owner.query(`INSERT INTO operation_assignments
+    (org_id,order_id,order_version_id,operation_id,employee_id,author_id,revision)
+    SELECT org_id,order_id,order_version_id,id,$3,$4,4 FROM operations WHERE (org_id,id)=($1,$2)`,
+  [org, winner.operation, receiver, author])
+  const ledger = async () => (await owner.query(`
+    SELECT trim_scale(p.physical_quantity)::text AS physical,trim_scale(r.remaining)::text AS remaining,trim_scale(r.quantity)::text AS initial,
+      (SELECT trim_scale(sum(remaining))::text FROM reservations WHERE position_id=p.id AND id<>r.id) AS other,
+      (SELECT count(*)::int FROM server_events WHERE org_id=$1 AND kind='material_consumed') AS facts,
+      (SELECT count(*)::int FROM stock_movements WHERE position_id=p.id AND kind='consumption') AS movements,
+      (SELECT count(*)::int FROM security_audit WHERE org_id=$1 AND action='material_consumed') AS audits,
+      (SELECT count(*)::int FROM command_idempotency WHERE org_id=$1 AND operation='material_consumed') AS receipts
+    FROM stock_positions p JOIN reservations r ON r.position_id=p.id WHERE r.org_id=$1 AND r.id=$2`,
+  [org, observation.reservationId])).rows[0]
+  const unspent = await ledger()
+  assert.deepEqual(unspent, { physical: '10', remaining: '8', initial: '8', other: '2', facts: 0, movements: 0, audits: 0, receipts: 0 })
+  expect(await consume(consumption, randomUUID(), chief), 403)
+  expect(await consume({ ...consumption, authorId: author }), 400)
+  const { rows: [boundary] } = await owner.query(`
+    SELECT to_jsonb(used_at - interval '1 microsecond') AS earlier FROM start_authorizations WHERE id=$1`, [authorization])
+  expect(await consume({ ...consumption, occurredAt: boundary.earlier }), 400, 'invalid_request')
+  for (const change of [{ unit: 'g' }, { lotId: fixture.lotB }, { positionId: secondA }, { handlingUnitId: randomUUID() },
+    { versionId: randomUUID() }, { reservationId: complete.reservationIds[0] }, { quantity: '7', remainingObserved: '3' },
+    { lossObserved: '1', remainingObserved: '1' }, { remainingObserved: '2.000000000000000001' }]) {
+    expect(await consume({ ...consumption, ...change }), 409)
+  }
+  expect(await preview({ ...observation, quantity: '8', remainingObserved: '2', lossObserved: '0' }), 200)
+  await owner.query("INSERT INTO quality_holds (org_id,id,position_id,reason) VALUES ($1,$2,$3,'isolation')", [org, hold, fixture.position])
+  expect(await consume(consumption), 409, 'quality_restricted')
+  await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold])
+  assert.deepEqual(await ledger(), unspent)
+
+  // Fail the last write, after the audit, in the isolated test database.
+  const firstKey = randomUUID()
+  await owner.query(`ALTER TABLE command_idempotency ADD CONSTRAINT test_receipt_failure
+    CHECK (operation <> 'material_consumed')`)
+  try {
+    expect(await consume(consumption, firstKey), 503, 'storage_unavailable')
+    assert.deepEqual(await ledger(), unspent)
+  } finally {
+    await owner.query('ALTER TABLE command_idempotency DROP CONSTRAINT test_receipt_failure')
+  }
+
+  const attempts = [{ body: consumption, key: firstKey },
+    { body: { ...consumption, physicalActionId: randomUUID() }, key: randomUUID() }]
+  const responses = await Promise.all(attempts.map(({ body, key }) => consume(body, key)))
+  const index = responses.findIndex(response => response.statusCode === 201)
+  assert.ok(index >= 0, responses.map(response => response.body).join())
+  expect(responses[1-index], 409, 'version_stale')
+  const applied = expect(responses[index], 201)
+  const { body, key: appliedKey } = attempts[index]
+  assert.deepEqual(await ledger(), { ...unspent, physical: '2', remaining: '0', facts: 1, movements: 1, audits: 1, receipts: 1 })
+  assert.deepEqual(expect(await consume(body, appliedKey), 201), applied)
+  assert.deepEqual(expect(await consume(body), 201), applied)
+  expect(await consume(body, appliedKey, otherOperator), 403)
+  expect(await consume({ ...body, quantity: '7' }, appliedKey), 409, 'idempotency_mismatch')
+  const rejectedKeyForAction = randomUUID()
+  const rejected = { ...body, remainingObserved: '3' }
+  const changed = { ...rejected, physicalActionId: randomUUID(), quantity: '6' }
+  for (const variant of [rejected, changed]) {
+    const refusal = expect(await consume(variant, rejectedKeyForAction), 409, 'idempotency_mismatch')
+    assert.deepEqual(Object.keys(refusal).sort(), ['code', 'message'])
+    assert.deepEqual(expect(await consume(variant, rejectedKeyForAction), 409), refusal)
+  }
+  expect(await consume({ ...changed, authorId: author }, rejectedKeyForAction), 400)
+  expect(await consume(changed, rejectedKeyForAction, otherOperator), 403)
+  assert.deepEqual(await ledger(), { ...unspent, physical: '2', remaining: '0', facts: 1, movements: 1, audits: 1, receipts: 3 })
+  const { rows: [posted] } = await owner.query(`
+    SELECT e.original,e.original_hash,e.author_id,m.quantity::text,m.reservation_id,m.consumed_at,
+      (SELECT count(*)::int FROM event_variants v WHERE v.event_id=e.event_id) AS variants
+    FROM server_events e JOIN event_processing s ON s.event_id=e.event_id AND s.status='applied'
+    JOIN physical_actions a ON a.event_id=e.event_id JOIN stock_movements m ON m.action_id=a.action_id AND m.org_id=a.org_id
+    WHERE e.event_id=$1 AND m.id=$2 AND a.action_id=$3`, [applied.eventId, applied.movementId, body.physicalActionId])
+  const { rows: history } = await owner.query(`
+    SELECT original::jsonb AS variant FROM event_variants WHERE event_id=$1
+      AND original::jsonb->>'requestId'=$2 ORDER BY original::jsonb#>>'{input,quantity}'`,
+  [applied.eventId, rejectedKeyForAction])
+  assert.deepEqual(history.map(row => row.variant), [changed, rejected].map(input => ({
+    type: 'material_consumed', operationId: winner.operation, requestId: rejectedKeyForAction,
+    authorId: receiver, deviceId: JSON.parse(posted.original).deviceId, input,
+  })))
+  assert.equal((await owner.query(`
+    SELECT count(*)::int AS count FROM security_audit WHERE org_id=$1 AND actor_id=$2
+      AND action='material_consumption_conflict' AND detail->>'eventId'=$3`,
+  [org, receiver, applied.eventId])).rows[0].count, 3)
+  assert.deepEqual(posted.original_hash, hashSecret(posted.original))
+  assert.deepEqual([posted.author_id, posted.quantity, posted.reservation_id, posted.consumed_at.toISOString(), posted.variants],
+    [receiver, '-8.0000', body.reservationId, body.occurredAt, 3])
+  assert.deepEqual(JSON.parse(posted.original).payload, { ...body, operationId: winner.operation, orderId: winner.order,
+    itemId: source.itemId, startAuthorizationId: authorization, movementId: applied.movementId })
+  assert.deepEqual(applied, { ...JSON.parse(posted.original).payload, eventId: applied.eventId,
+    authorId: receiver, receivedAt: applied.receivedAt, reservedRemaining: '0' })
+  console.log('T02: receipt rollback, concurrent consumption 8/10 kg, other reserve 2 kg, replay and three distinct conflicts with verified authorship.')
 }

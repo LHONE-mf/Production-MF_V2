@@ -2008,6 +2008,56 @@ paths:
         '404': { $ref: '#/components/responses/E404' }
         '409': { $ref: '#/components/responses/E409' }
         '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/mixing-inputs/consume:
+    post:
+      operationId: consumeReservedMixingInput
+      tags: [operations]
+      description: >-
+        №49, A6.1, A6.6, E2. Назначенный оператор онлайн проводит весь остаток одной строки
+        резерва начатого замеса. Упаковка может остаться непустой. Потери равны нулю,
+        наблюдаемый остаток точно совпадает с физическим за вычетом расхода. Предварительная
+        сверка не даёт разрешения. Факт, движение, изменение резерва, аудит и квитанция атомарны.
+        При сохранении доступа тот же автор с того же устройства получает исходную квитанцию
+        при повторе команды, включая новый ключ с тем же physicalActionId и содержимым.
+        Изменение данных при повторном использовании ключа или действия даёт 409.
+      security:
+      - bearerSession: []
+      parameters:
+      - {name: operationId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MixingConsumption'
+              unevaluatedProperties: false
+      responses:
+        '201':
+          description: Квитанция проведённого расхода с исходными десятичными строками
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/MixingConsumption'
+                - type: object
+                  required: [eventId, movementId, operationId, orderId, startAuthorizationId, itemId, authorId, receivedAt, reservedRemaining]
+                  properties:
+                    eventId: { type: string, format: uuid }
+                    movementId: { type: string, format: uuid }
+                    operationId: { type: string, format: uuid }
+                    orderId: { type: string, format: uuid }
+                    startAuthorizationId: { type: string, format: uuid }
+                    itemId: { type: string, format: uuid }
+                    authorId: { type: string, format: uuid }
+                    receivedAt: { type: string, format: date-time }
+                    reservedRemaining: { type: string, const: '0' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '503': { $ref: '#/components/responses/E503' }
   /operations/{operationId}/measurements:
     get:
       operationId: listOpenMixingMeasurements
@@ -6387,6 +6437,21 @@ components:
         physicalQuantity: { type: string }
         reservedRemaining: { type: string }
         eligible: { type: boolean, description: Качество и физический остаток допускают предварительную сверку. }
+    MixingConsumption:
+      type: object
+      required: [versionId, reservationId, unit, quantity, remainingObserved, lossObserved, physicalActionId, positionId, lotId, handlingUnitId, occurredAt]
+      properties:
+        physicalActionId: { type: string, format: uuid }
+        positionId: { type: string, format: uuid }
+        lotId: { type: string, format: uuid }
+        handlingUnitId: { type: string, format: uuid }
+        occurredAt: { type: string, format: date-time, maxLength: 35 }
+        versionId: { type: string, format: uuid }
+        reservationId: { type: string, format: uuid }
+        unit: { type: string, minLength: 1, maxLength: 32 }
+        quantity: { type: string, maxLength: 36, pattern: '^([1-9][0-9]*([.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)$' }
+        remainingObserved: { type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
+        lossObserved: { type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
     Consumption:
       type: object
       properties:
