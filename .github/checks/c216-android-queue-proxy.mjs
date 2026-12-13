@@ -7,7 +7,7 @@ const ca = readFileSync(caFile)
 let materialPostsReceived = 0
 let queueReads = 0
 let measurementReads = 0
-const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [], criticalContext: [], criticalCheck: [], criticalConfirm: [], measurement: [] }
+const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [], criticalContext: [], criticalCheck: [], criticalConfirm: [], measurement: [], consumption: [] }
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
@@ -27,11 +27,12 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     /^\/api\/v1\/production-orders\/[a-f0-9-]+\/material-request$/.test(incoming.url)
   const critical = incoming.method === 'POST' && incoming.url.match(/^\/api\/v1\/operations\/[a-f0-9-]+\/critical-start(\/confirm)?(\?recover=true)?$/)
   const measurement = incoming.method === 'POST' && incoming.url.endsWith('/measurements')
+  const consumption = incoming.method === 'POST' && incoming.url.endsWith('/mixing-inputs/consume')
   if (materialRequest) materialPostsReceived += 1
   const chunks = []
-  if (queueMove || materialRequest || critical || measurement) for await (const chunk of incoming) chunks.push(chunk)
-  const body = queueMove || materialRequest || critical || measurement ? Buffer.concat(chunks) : null
-  const reason = measurement ? 'measurement' : critical ? (critical[1] ? "criticalConfirm" : "criticalCheck") : materialRequest ? "Запрос материалов" : queueMove ? JSON.parse(body).reason : null
+  if (queueMove || materialRequest || critical || measurement || consumption) for await (const chunk of incoming) chunks.push(chunk)
+  const body = queueMove || materialRequest || critical || measurement || consumption ? Buffer.concat(chunks) : null
+  const reason = consumption ? 'consumption' : measurement ? 'measurement' : critical ? (critical[1] ? "criticalConfirm" : "criticalCheck") : materialRequest ? "Запрос материалов" : queueMove ? JSON.parse(body).reason : null
   const tracked = Object.hasOwn(attempts, reason) ? attempts[reason] : null
   if (queueMove) process.stdout.write(`Queue request: ${JSON.stringify(reason)}\n`)
   const upstream = request({ host: '127.0.0.1', port: Number(process.env.PORT), method: incoming.method,
@@ -55,8 +56,8 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
       process.stdout.write(`Queue receipt ${reason}: ${response.statusCode}\n`)
       const receipt = Buffer.concat(reply)
       tracked.push({ key: incoming.headers['idempotency-key'], revision: incoming.headers['x-queue-revision'],
-        path: incoming.url, body: body.toString(), status: response.statusCode, waiting: !outgoing.destroyed, ...((materialRequest || critical || measurement) && { receipt: receipt.toString() }) })
-      if (measurement && tracked.length === 2 && response.statusCode === 201) {
+        path: incoming.url, body: body.toString(), status: response.statusCode, waiting: !outgoing.destroyed, ...((materialRequest || critical || measurement || consumption) && { receipt: receipt.toString() }) })
+      if (((measurement && tracked.length === 2) || (consumption && tracked.length === 1)) && response.statusCode === 201) {
         outgoing.destroy()
         return
       }
