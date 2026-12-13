@@ -430,7 +430,16 @@ export async function verifyCriticalStart({
   assert.deepEqual(expect(await consume(body), 201), applied)
   expect(await consume(body, appliedKey, otherOperator), 403)
   expect(await consume({ ...body, quantity: '7' }, appliedKey), 409, 'idempotency_mismatch')
-  expect(await consume({ ...body, remainingObserved: '3' }), 409, 'idempotency_mismatch')
+  const rejectedKeyForAction = randomUUID()
+  const rejected = { ...body, remainingObserved: '3' }
+  const changed = { ...rejected, physicalActionId: randomUUID(), quantity: '6' }
+  for (const variant of [rejected, changed]) {
+    const refusal = expect(await consume(variant, rejectedKeyForAction), 409, 'idempotency_mismatch')
+    assert.deepEqual(Object.keys(refusal).sort(), ['code', 'message'])
+    assert.deepEqual(expect(await consume(variant, rejectedKeyForAction), 409), refusal)
+  }
+  expect(await consume({ ...changed, authorId: author }, rejectedKeyForAction), 400)
+  expect(await consume(changed, rejectedKeyForAction, otherOperator), 403)
   assert.deepEqual(await ledger(), { ...unspent, physical: '2', remaining: '0', facts: 1, movements: 1, audits: 1, receipts: 3 })
   const { rows: [posted] } = await owner.query(`
     SELECT e.original,e.original_hash,e.author_id,m.quantity::text,m.reservation_id,m.consumed_at,
@@ -438,12 +447,24 @@ export async function verifyCriticalStart({
     FROM server_events e JOIN event_processing s ON s.event_id=e.event_id AND s.status='applied'
     JOIN physical_actions a ON a.event_id=e.event_id JOIN stock_movements m ON m.action_id=a.action_id AND m.org_id=a.org_id
     WHERE e.event_id=$1 AND m.id=$2 AND a.action_id=$3`, [applied.eventId, applied.movementId, body.physicalActionId])
+  const { rows: history } = await owner.query(`
+    SELECT original::jsonb AS variant FROM event_variants WHERE event_id=$1
+      AND original::jsonb->>'requestId'=$2 ORDER BY original::jsonb#>>'{input,quantity}'`,
+  [applied.eventId, rejectedKeyForAction])
+  assert.deepEqual(history.map(row => row.variant), [changed, rejected].map(input => ({
+    type: 'material_consumed', operationId: winner.operation, requestId: rejectedKeyForAction,
+    authorId: receiver, deviceId: JSON.parse(posted.original).deviceId, input,
+  })))
+  assert.equal((await owner.query(`
+    SELECT count(*)::int AS count FROM security_audit WHERE org_id=$1 AND actor_id=$2
+      AND action='material_consumption_conflict' AND detail->>'eventId'=$3`,
+  [org, receiver, applied.eventId])).rows[0].count, 3)
   assert.deepEqual(posted.original_hash, hashSecret(posted.original))
   assert.deepEqual([posted.author_id, posted.quantity, posted.reservation_id, posted.consumed_at.toISOString(), posted.variants],
-    [receiver, '-8.0000', body.reservationId, body.occurredAt, 2])
+    [receiver, '-8.0000', body.reservationId, body.occurredAt, 3])
   assert.deepEqual(JSON.parse(posted.original).payload, { ...body, operationId: winner.operation, orderId: winner.order,
     itemId: source.itemId, startAuthorizationId: authorization, movementId: applied.movementId })
   assert.deepEqual(applied, { ...JSON.parse(posted.original).payload, eventId: applied.eventId,
     authorId: receiver, receivedAt: applied.receivedAt, reservedRemaining: '0' })
-  console.log('T02: receipt rollback, concurrent consumption 8/10 kg, other reserve 2 kg, replay and two conflicting variants.')
+  console.log('T02: receipt rollback, concurrent consumption 8/10 kg, other reserve 2 kg, replay and three distinct conflicts with verified authorship.')
 }

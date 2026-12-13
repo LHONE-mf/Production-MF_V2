@@ -21,7 +21,7 @@ export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor,
   const { physicalActionId, reservationId, positionId, occurredAt, quantity, remainingObserved, lossObserved } = input
   const scope = authorId + ':' + deviceId
   const kind = 'material_consumed'
-  const requestId = request.headers['idempotency-key']
+  const requestId = String(request.headers['idempotency-key']).toLowerCase()
   const action = { type: kind, authorId, deviceId, operationId, input }
   const fingerprint = hashSecret(canonicalJson(action))
 
@@ -76,7 +76,7 @@ export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor,
     const eventId = randomUUID()
     const movementId = randomUUID()
     const payload = { ...input, ...batch, itemId: source.itemId, startAuthorizationId: start.id, movementId }
-    const original = canonicalJson({ type: kind, eventId, requestId: String(requestId).toLowerCase(),
+    const original = canonicalJson({ type: kind, eventId, requestId,
       physicalActionId, versionId, authorId, deviceId, occurredAt, payload })
     const { rows: [event] } = await tx.query<{ received_at: Date }>(`
       INSERT INTO server_events (org_id,event_id,author_id,device_id,kind,original,original_hash,scope_revision)
@@ -94,7 +94,16 @@ export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor,
     return { status: 201, body: { ...payload, eventId, authorId, receivedAt: event.received_at.toISOString(), reservedRemaining: '0' } }
   }, async previous => {
     if (previous && typeof previous === 'object' && 'eventId' in previous && typeof previous.eventId === 'string') {
-      await conflict(previous.eventId)
+      return conflict(previous.eventId)
     }
+    // A cached 409 has no public eventId. The first rejected variant binds the
+    // scoped command key to the original event, even if the action ID changes.
+    const { rows } = await tx.query<{ event_id: string }>(`
+      SELECT DISTINCT v.event_id FROM event_variants v JOIN server_events e ON e.event_id=v.event_id
+      WHERE e.org_id=$1 AND lower(v.original::jsonb->>'requestId')=$2
+        AND v.original::jsonb @> $3::jsonb`,
+    [org, requestId, JSON.stringify({ type: kind, authorId, deviceId })])
+    if (rows.length !== 1) throw new Error('Missing or ambiguous consumption conflict history')
+    await conflict(rows[0].event_id)
   })
 }
