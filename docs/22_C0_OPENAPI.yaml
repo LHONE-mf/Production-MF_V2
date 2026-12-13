@@ -2066,6 +2066,45 @@ paths:
         '404': { $ref: '#/components/responses/E404' }
         '409': { $ref: '#/components/responses/E409' }
         '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/mixing-inputs/missing-consumption:
+    get:
+      operationId: listMissingMixingConsumption
+      tags: [operations]
+      description: >-
+        Только начальник своей организации и мастер участка операции. Для начатого замеса
+        текущей утверждённой версии ПЗ возвращает компоненты рецептуры без единого
+        применённого факта расхода с движением по резерву данного запуска.
+        Частичный расход подтверждает наличие факта. Пустой список не подтверждает
+        итоговые массы, остатки, полноту измерений или возможность закрытия.
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Отсутствующие факты расхода по номенклатуре, в порядке UUID
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [operationId, versionId, missingConsumptionItemIds]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  missingConsumptionItemIds:
+                    type: array
+                    uniqueItems: true
+                    items: { type: string, format: uuid }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '503': { $ref: '#/components/responses/E503' }
   /operations/{operationId}/measurements:
     get:
       operationId: listOpenMixingMeasurements

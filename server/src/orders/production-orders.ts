@@ -10,7 +10,7 @@ import type { OrderPlan } from '../documents/order-planning.js'
 import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
 import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema } from './route-confirmation.js'
 import type { RouteConfirmationInput } from './route-confirmation.js'
-import { consumeMixingInput, type Consumption } from './mixing-consumption.js'
+import { consumeMixingInput, missingComponentFacts, type Consumption } from './mixing-consumption.js'
 import { registerMixingMeasurements } from './mixing-measurements.js'
 import { registerCriticalStart } from './critical-start.js'
 import { assignedOperator, registerOperationAssignments } from './operation-assignments.js'
@@ -412,6 +412,10 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     if (!sources.length) return fail(404, 'not_found', 'Нет действующего резерва начатого замеса')
     return { operationId, orderId, versionId, sources }
   }
+
+  api.get<{ Params: Operation }>(inputsPath + '/missing-consumption', { schema: { params } },
+    request => withAccess(request, 'read', 'active', (tx, actor) =>
+      missingComponentFacts(tx, actor, request.params.operationId.toLowerCase(), fail)))
 
   api.get<{ Params: Operation }>(inputsPath, { schema: { params } },
     request => withAccess(request, 'read', 'active', (tx, actor) =>
