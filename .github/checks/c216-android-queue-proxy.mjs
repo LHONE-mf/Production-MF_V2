@@ -46,6 +46,12 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
       attempts.criticalContext.push({ status: response.statusCode, path: incoming.url })
       process.stdout.write(`Queue receipt criticalContext: ${response.statusCode}\n`)
     }
+    if (lostConsumption.has('preparation') && incoming.method === 'GET') {
+      if (incoming.url.startsWith('/api/v1/sync/regular?cursor=') && response.statusCode === 409) {
+        process.stdout.write('T09 regular 409\n')
+      }
+      if (incoming.url === '/api/v1/sync/snapshot') process.stdout.write(`T09 snapshot ${response.statusCode}\n`)
+    }
     if (tracked === null) {
       outgoing.writeHead(response.statusCode, response.headers)
       response.pipe(outgoing)

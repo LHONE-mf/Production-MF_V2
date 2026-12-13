@@ -62,11 +62,14 @@ try {
   await db.end()
 }
 JS
-node server/dist/main.js > "$state/server.log" 2>&1 &
-server_pid=$!
-curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
-  --cacert "$debug_ca" --connect-to "10.0.2.2:$PORT:127.0.0.1:$PORT" "$WEB_ORIGIN/api/v1/environment" |
-  jq -e '.environment == "test"' >/dev/null
+start_server() {
+  node server/dist/main.js >> "$state/server.log" 2>&1 &
+  server_pid=$!
+  curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
+    --cacert "$debug_ca" --connect-to "10.0.2.2:$PORT:127.0.0.1:$PORT" "$WEB_ORIGIN/api/v1/environment" |
+    jq -e '.environment == "test"' >/dev/null
+}
+start_server
 adb shell svc wifi enable
 (cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest)
 # Exercise the operator UI through the installed test APK and the same restricted HTTPS server.
@@ -222,6 +225,22 @@ queue_operator=$(jq -er .first "$state/proxy-queue.json")
 [[ $(adb get-serialno) == emulator-* ]]
 adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
 check_consumption preparation 1 'Android mix' 18 18 0 2
+
+# T09: the proxy retains the first receipt. Only TEST's cursor epoch changes.
+kill "$server_pid"
+wait "$server_pid"
+server_pid=
+old_epoch=$(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'")
+new_epoch=$(queue_database "WITH changed AS (UPDATE app_installation SET sync_epoch=gen_random_uuid()
+  WHERE environment='test' RETURNING sync_epoch) SELECT sync_epoch FROM changed")
+[[ -n "$old_epoch" && -n "$new_epoch" && "$old_epoch" != "$new_epoch" ]]
+start_server
+check_consumption afterEpoch 1 'Android mix' 18 18 0 2
+[[ $(grep '^T09 ' "$state/queue-proxy.log") == $'T09 regular 409\nT09 snapshot 200' ]]
+[[ $(queue_database "SELECT count(DISTINCT stream) FROM device_sync_state WHERE org_id='$queue_org'
+  AND owner_id='$queue_operator' AND split_part(scope,':',1)='$new_epoch'") == 2 ]]
+echo "T09: epoch changed, regular 409, snapshot 200, both streams acknowledged, Vault original unchanged through snapshot and session switch"
+
 [[ $(queue_database "SELECT count(*) FROM server_events e
   JOIN command_idempotency c ON c.org_id=e.org_id AND c.request_id::text=e.original::jsonb->>'requestId'
   JOIN security_audit s ON s.org_id=e.org_id AND s.detail->>'eventId'=e.event_id::text

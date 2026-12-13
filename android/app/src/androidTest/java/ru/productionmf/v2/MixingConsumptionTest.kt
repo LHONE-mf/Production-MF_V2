@@ -17,6 +17,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.security.MessageDigest
 import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
@@ -24,7 +25,8 @@ class MixingConsumptionTest {
     @Test fun explicitPostingRecoversOnlyForItsAuthor() {
         val mode = InstrumentationRegistry.getArguments().getString("mfPartial")
         val partial = mode == "true"
-        val preparation = mode == "preparation"
+        val resume = mode == "afterEpoch"
+        val preparation = mode == "preparation" || resume
         val quantity = when { preparation -> "16.000"; partial -> "0.125000000000000001"; else -> "0.4" }
         val remaining = when { preparation -> "2.00"; partial -> "1.474999999999999999"; else -> "0.00" }
         val reserved = if (partial) "0.474999999999999999" else "0"
@@ -46,6 +48,16 @@ class MixingConsumptionTest {
             WifiApi(app).use { it.request(origin, "/__queue_probe").getJSONArray("consumption") }
         }
         fun pending() = checkNotNull(Vault(app).criticalStart(settings, author, address)).getJSONObject("pending")
+        val checkpoint = app.filesDir.resolve("t09-preparation.json")
+        val saved = if (resume) JSONObject(checkpoint.readText()) else null
+        if (saved != null) {
+            // Before launching the Activity, so no UI refresh can race the first sync.
+            verifyOriginal(pending(), saved)
+            val previous = saved.getString("cursor")
+            val updated = syncCursor(app, settings, author, previous)
+            check(updated != previous)
+            verifyOriginal(pending(), saved)
+        }
         with(QueueDeviceUi(instrumentation.uiAutomation, app.packageName)) {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 lateinit var model: FoundationModel
@@ -76,6 +88,11 @@ class MixingConsumptionTest {
                     signIn(login)
                 }
                 val offset = when {
+                    saved != null -> {
+                        press("Очередь участка")
+                        await(open)
+                        saved.getInt("offset")
+                    }
                     preparation -> {
                         enrollForPreparation(app, fixture)
                         signIn("queue-a")
@@ -91,48 +108,51 @@ class MixingConsumptionTest {
                     partial -> { press("Очередь участка"); 4 }
                     else -> { switchTo("queue-a"); 0 }
                 }
-                press(open)
-                if (preparation) {
-                    press("Android mix · 18 kg")
-                    press("Указать потери подготовки")
-                    type("Фактический расход, kg", "16,000")
-                    type("Остаток в упаковке, kg", "2,00")
-                    type("Потери подготовки, kg", "2,0")
-                    type("Причина потерь", "Просеивание")
-                } else {
-                    await("Android mix B · 0.6 kg")
-                    if (partial) {
-                        press("Android mix B · 0.6 kg")
-                        press("Указать часть")
-                        type("Фактический расход, kg", quantity.replace('.', ','))
-                    } else press("Android mix · 0.4 kg")
-                    type("Остаток в упаковке, kg", remaining.replace('.', ','))
-                    press("Подтвердить отсутствие потерь")
+                if (!resume) {
+                    press(open)
+                    if (preparation) {
+                        press("Android mix · 18 kg")
+                        press("Указать потери подготовки")
+                        type("Фактический расход, kg", "16,000")
+                        type("Остаток в упаковке, kg", "2,00")
+                        type("Потери подготовки, kg", "2,0")
+                        type("Причина потерь", "Просеивание")
+                    } else {
+                        await("Android mix B · 0.6 kg")
+                        if (partial) {
+                            press("Android mix B · 0.6 kg")
+                            press("Указать часть")
+                            type("Фактический расход, kg", quantity.replace('.', ','))
+                        } else press("Android mix · 0.4 kg")
+                        type("Остаток в упаковке, kg", remaining.replace('.', ','))
+                        press("Подтвердить отсутствие потерь")
+                    }
+                    press("Рассчитать без списания")
+                    await("Предварительный расчёт. Расход не проведён.")
+                    if (preparation) {
+                        await("В замес 16.000 kg")
+                        await("Потери подготовки 2.0 kg")
+                        await("Причина: Просеивание")
+                        await("Указанный остаток 2.00 kg")
+                        await("До учёта потерь 4 kg")
+                    } else {
+                        await("К списанию $quantity kg · потери 0")
+                        await("Расчётный остаток ${if (partial) remaining else "0"} kg")
+                    }
+                    await("Останется в резерве $reserved kg")
+                    assertEquals(offset, posts().length())
+                    val previous = Vault(app).criticalStart(settings, author, address)
+                    if (partial) assertFalse(checkNotNull(previous).has("pending")) else assertNull(previous)
+                    press(if (preparation) "Подтвердить расход и потери онлайн" else "Подтвердить расход онлайн")
+                    await("Нет подтверждения. Откройте расход снова по Wi-Fi.")
+                    assertMissing(success)
                 }
-                press("Рассчитать без списания")
-                await("Предварительный расчёт. Расход не проведён.")
-                if (preparation) {
-                    await("В замес 16.000 kg")
-                    await("Потери подготовки 2.0 kg")
-                    await("Причина: Просеивание")
-                    await("Указанный остаток 2.00 kg")
-                    await("До учёта потерь 4 kg")
-                } else {
-                    await("К списанию $quantity kg · потери 0")
-                    await("Расчётный остаток ${if (partial) remaining else "0"} kg")
-                }
-                await("Останется в резерве $reserved kg")
-                assertEquals(offset, posts().length())
-                val previous = Vault(app).criticalStart(settings, author, address)
-                if (partial) assertFalse(checkNotNull(previous).has("pending")) else assertNull(previous)
-                press(if (preparation) "Подтвердить расход и потери онлайн" else "Подтвердить расход онлайн")
-                await("Нет подтверждения. Откройте расход снова по Wi-Fi.")
-                assertMissing(success)
                 val first = posts().also { assertEquals(offset + 1, it.length()) }.getJSONObject(offset)
                 assertEquals(201, first.getInt("status"))
                 val original = pending()
-                assertEquals(first.getString("key"), original.getString("key"))
-                assertEquals(first.getString("body"), original.getString("body"))
+                for (field in listOf("key", "body")) {
+                    assertTrue("Vault mismatch: $field", first.getString(field) == original.getString(field))
+                }
                 val body = JSONObject(original.getString("body"))
                 assertEquals(quantity, body.getString("quantity"))
                 if (preparation) {
@@ -147,6 +167,14 @@ class MixingConsumptionTest {
                 assertEquals(author, receipt.getString("authorId"))
                 assertEquals(operation, receipt.getString("operationId"))
                 assertEquals(body.getString("occurredAt"), receipt.getString("occurredAt"))
+                if (mode == "preparation") {
+                    // Keep only digests and the test probe index outside the encrypted Vault.
+                    val cursor = syncCursor(app, settings, author)
+                    checkpoint.writeText(JSONObject().put("cursor", cursor).put("offset", offset)
+                        .put("body", fingerprint(original.getString("body")))
+                        .put("original", fingerprint(original.toString())).toString())
+                    return@use
+                }
                 scenario.recreate()
                 await(open)
                 press("На главный экран")
@@ -162,14 +190,17 @@ class MixingConsumptionTest {
                 await(retry)
                 assertMissing(success)
                 assertEquals(offset + 1, posts().length())
-                assertEquals(original.toString(), pending().toString())
+                assertTrue(original.toString() == pending().toString())
+                if (saved != null) verifyOriginal(pending(), saved)
                 press(retry)
                 await(success)
                 await("Остаток резерва по квитанции $reserved kg")
                 await("Движение ${receipt.getString("movementId")}")
                 val second = posts().also { assertEquals(offset + 2, it.length()) }.getJSONObject(offset + 1)
                 assertEquals(201, second.getInt("status"))
-                for (field in listOf("key", "body", "path")) assertEquals(first.getString(field), second.getString(field))
+                for (field in listOf("key", "body", "path")) {
+                    assertTrue("Replay mismatch: $field", first.getString(field) == second.getString(field))
+                }
                 // PostgreSQL jsonb may reorder receipt fields on replay.
                 val recovered = JSONObject(second.getString("receipt"))
                 assertEquals(receipt.length(), recovered.length())
@@ -288,6 +319,36 @@ class MixingConsumptionTest {
                 assertMissing(invalid)
                 assertEquals(4, posts().length())
             }
+        }
+    }
+
+    private fun verifyOriginal(record: JSONObject, checkpoint: JSONObject) {
+        check(fingerprint(record.getString("body")) == checkpoint.getString("body"))
+        check(fingerprint(record.toString()) == checkpoint.getString("original"))
+    }
+
+    private fun fingerprint(value: String): String = Base64.encodeToString(
+        MessageDigest.getInstance("SHA-256").digest(value.toByteArray()), Base64.NO_WRAP)
+
+    private fun syncCursor(app: Application, settings: ServerSettings, author: String,
+                           previous: String? = null) = runBlocking {
+        val vault = Vault(app)
+        val token = checkNotNull(vault.session())
+        WifiApi(app).use { api ->
+            val sync = DraftSync(app, api, vault, settings, token)
+            val permit = checkNotNull(sync.savedPermit())
+            check(permit.author == author)
+            val store = sync.store(author)
+            suspend fun regular() = store.use { checkNotNull(it.drafts().cursor("regular")) }
+            if (previous != null) {
+                check(fingerprint(regular()) == previous)
+                sync.refresh(permit, reconnected = true, discardPermit = { error("Unexpected permit change") },
+                    publishAccess = { _, current -> check(current?.author == author) }, localChanged = {})
+            }
+            val cursor = regular()
+            val page = api.request(settings.origin, "/sync/regular?cursor=$cursor", token = token)
+            check(page.getString("cursor") == cursor && page.getJSONArray("changes").length() == 0)
+            fingerprint(cursor)
         }
     }
 
