@@ -14,6 +14,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class MixingConsumptionTest {
@@ -106,6 +107,89 @@ class MixingConsumptionTest {
                 await("Android mix B · 0.6 kg")
                 assertMissing("Android mix · 0.4 kg")
                 assertTrue(posts().length() == 2)
+                press("Закрыть")
+
+                // Recover synthetic saved attempts against the real server. One line is spent,
+                // the other still has a reserve but its observation predates the start.
+                val history = "История отказов · $stage"
+                fun saved() = checkNotNull(Vault(app).criticalStart(settings, author, address))
+                fun reject(input: JSONObject, summary: String, status: Int, count: Int): String {
+                    val vault = Vault(app)
+                    val key = UUID.randomUUID().toString()
+                    val raw = input.put("physicalActionId", UUID.randomUUID().toString()).toString()
+                    val attempt = JSONObject().put("key", key).put("body", raw).put("authorId", author)
+                        .put("versionId", input.getString("versionId")).put("summary", summary)
+                    vault.saveCriticalStart(settings, checkNotNull(vault.session()), author, address,
+                        saved().put("pending", attempt))
+                    press(open)
+                    press(retry)
+                    val reason = if (status == 409) "Проверьте версию ПЗ, резерв, упаковку и единицу материала"
+                        else "Проверьте время расхода относительно старта и времени сервера"
+                    await(reason)
+                    val sent = posts().also { assertEquals(count, it.length()) }.getJSONObject(count - 1)
+                    assertEquals(status, sent.getInt("status"))
+                    assertEquals(raw, sent.getString("body"))
+                    assertEquals(key, sent.getString("key"))
+                    assertEquals(reason, JSONObject(sent.getString("receipt")).getString("message"))
+                    val state = saved()
+                    assertFalse(state.has("pending"))
+                    val record = state.getJSONArray("rejected").getJSONObject(count - 3)
+                    assertEquals(raw, record.getString("body"))
+                    assertEquals(key, record.getString("key"))
+                    assertEquals(author, record.getString("authorId"))
+                    assertEquals(reason, record.getString("reason"))
+                    return reason
+                }
+                val spentSummary = original.getString("summary")
+                val stale = reject(JSONObject(original.getString("body")), spentSummary, 409, 3)
+                val adjacent = runBlocking {
+                    WifiApi(app).use { api ->
+                        api.request(origin, "/operations/$operation/mixing-inputs", token = Vault(app).session())
+                            .getJSONArray("sources").getJSONObject(0)
+                    }
+                }
+                val source = ReservedPackage.read(adjacent)
+                val time = "2000-01-01T00:00:00Z"
+                val early = ConsumptionInput(body.getString("versionId"), source, "1.00").observation()
+                    .put("positionId", source.position).put("lotId", source.lot).put("handlingUnitId", source.handlingUnit)
+                    .put("occurredAt", time)
+                val earlySummary = "Android mix B · партия Android mix\nРасход 0.6 kg\nОстаток 1.00 kg · потери 0\n$time"
+                val invalid = reject(early, earlySummary, 400, 4)
+                val before = saved().toString()
+                fun readHistory() {
+                    press(history)
+                    await(earlySummary)
+                    await(invalid)
+                    press("Показать оригинал")
+                    await("Ключ команды ${posts().getJSONObject(3).getString("key")}")
+                    await(early.toString())
+                    press("Скрыть оригинал")
+                    await(spentSummary)
+                    await(stale)
+                    assertMissing(retry)
+                    assertMissing(success)
+                    press("Закрыть")
+                    assertEquals(before, saved().toString())
+                    assertEquals(4, posts().length())
+                }
+                scenario.recreate()
+                await(open)
+                readHistory()
+                press("На главный экран")
+                switchTo("queue-b")
+                assertMissing(history)
+                assertMissing(time, substring = true)
+                assertMissing(stale)
+                assertMissing(invalid)
+                assertNull(Vault(app).criticalStart(settings, fixture.getString("second"), address))
+                press("На главный экран")
+                switchTo("queue-a")
+                readHistory()
+                press(open)
+                await("Android mix B · 0.6 kg")
+                assertMissing(retry)
+                assertMissing(invalid)
+                assertEquals(4, posts().length())
             }
         }
     }

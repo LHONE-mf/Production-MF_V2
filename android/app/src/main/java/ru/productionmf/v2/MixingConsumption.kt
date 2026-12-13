@@ -40,16 +40,34 @@ internal data class ConsumptionInput(val version: String, val source: ReservedPa
 
 internal sealed interface ConsumptionAction {
     data object Open : ConsumptionAction
+    data object History : ConsumptionAction
     data class Preview(val input: ConsumptionInput) : ConsumptionAction
     data class Confirm(val input: ConsumptionInput) : ConsumptionAction
     data class Retry(val key: String) : ConsumptionAction
 }
 
+internal data class RejectedConsumption(val summary: String, val reason: String, val key: String, val body: String)
+
 internal sealed interface ConsumptionView {
+    data class History(val entries: List<RejectedConsumption>) : ConsumptionView
     data class Choose(val version: String, val sources: List<ReservedPackage>) : ConsumptionView
     data class Preview(val input: ConsumptionInput, val calculated: String, val difference: String) : ConsumptionView
     data class Pending(val key: String, val summary: String) : ConsumptionView
     data class Posted(val summary: String, val movement: String) : ConsumptionView
+}
+
+private fun rejectedConsumptions(saved: JSONObject, author: String, version: String): ConsumptionView.History {
+    val records = saved.optJSONArray("rejected") ?: JSONArray()
+    return ConsumptionView.History(buildList {
+        for (index in records.length() - 1 downTo 0) {
+            val record = records.getJSONObject(index)
+            if (record.getString("authorId") != author || record.getString("versionId") != version) continue
+            val body = record.getString("body")
+            if (JSONObject(body).getString("versionId") != version) continue
+            add(RejectedConsumption(record.getString("summary"), record.getString("reason"),
+                record.getString("key"), body))
+        }
+    })
 }
 
 internal suspend fun mixingConsumption(
@@ -63,12 +81,16 @@ internal suspend fun mixingConsumption(
     wifi.confirm(settings)
     check(vault.session() == session)
     val pending = saved.optJSONObject("pending")
-    val command = if (pending != null) {
-        // The spent line disappears from mixing-inputs. Recheck access to the started batch instead.
+    // Spent lines disappear from mixing-inputs. Verify the current assignment and batch independently.
+    suspend fun currentVersion(): String {
         val batch = wifi.request(settings.origin, "/operations/$operation/measurements", token = session)
-        check(batch.getString("operationId") == operation && batch.getString("versionId") == pending.getString("versionId") &&
-            batch.getString("operationStatus") == "Операция не закрыта" && pending.getString("authorId") == author)
-        check(vault.session() == session)
+        check(batch.getString("operationId") == operation && batch.getString("operationStatus") == "Операция не закрыта" &&
+            batch.getString("startAuthorizationId").isNotBlank())
+        check(vault.session() == session && vault.settings() == settings)
+        return batch.getString("versionId")
+    }
+    val command = if (pending != null && action != ConsumptionAction.History) {
+        check(currentVersion() == pending.getString("versionId") && pending.getString("authorId") == author)
         if (action !is ConsumptionAction.Retry) {
             return ConsumptionView.Pending(pending.getString("key"), pending.getString("summary"))
         }
@@ -106,6 +128,11 @@ internal suspend fun mixingConsumption(
             saved.put("pending", record)
             store()
             record
+        }
+        ConsumptionAction.History -> {
+            val version = currentVersion()
+            check(OfflinePermit.restore(settings, checkNotNull(vault.activePermit(session))).author == author)
+            return rejectedConsumptions(saved, author, version)
         }
         is ConsumptionAction.Retry -> error("Нет сохранённого расхода")
     }
@@ -162,6 +189,9 @@ internal fun ConsumptionControls(operation: String, stage: String, run: suspend 
         }
     }
     OutlinedButton(enabled = !busy, onClick = { submit(ConsumptionAction.Open) }) { Text("Расход · $stage") }
+    OutlinedButton(enabled = !busy, onClick = { submit(ConsumptionAction.History) }) {
+        Text("История отказов · $stage")
+    }
     error?.let { Text(it) }
     val current = view ?: return
     var selected by remember(current) { mutableStateOf<ReservedPackage?>(null) }
@@ -169,10 +199,26 @@ internal fun ConsumptionControls(operation: String, stage: String, run: suspend 
     var noLoss by remember(selected) { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = { if (!busy) view = null },
-        title = { Text("Расход · $stage") },
+        title = { Text(if (current is ConsumptionView.History) "Отклонённые расходы · $stage" else "Расход · $stage") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 when (current) {
+                    is ConsumptionView.History -> {
+                        if (current.entries.isEmpty()) Text("У вас нет отказов по этой версии ПЗ.")
+                        for (entry in current.entries) {
+                            var expanded by remember(entry) { mutableStateOf(false) }
+                            Text(entry.summary)
+                            Text("Причина отказа")
+                            Text(entry.reason)
+                            OutlinedButton(onClick = { expanded = !expanded }) {
+                                Text(if (expanded) "Скрыть оригинал" else "Показать оригинал")
+                            }
+                            if (expanded) {
+                                Text("Ключ команды ${entry.key}")
+                                Text(entry.body)
+                            }
+                        }
+                    }
                     is ConsumptionView.Choose -> {
                         Text("Выберите упаковку. Расходуется весь остаток строки резерва.")
                         for (row in current.sources) {
@@ -227,7 +273,7 @@ internal fun ConsumptionControls(operation: String, stage: String, run: suspend 
                 }
                 is ConsumptionView.Pending -> OutlinedButton(enabled = !busy,
                     onClick = { submit(ConsumptionAction.Retry(current.key)) }) { Text("Повторить расход") }
-                is ConsumptionView.Posted -> Unit
+                is ConsumptionView.History, is ConsumptionView.Posted -> Unit
             }
         },
         dismissButton = { OutlinedButton(enabled = !busy, onClick = { view = null }) { Text("Закрыть") } },
