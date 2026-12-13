@@ -19,6 +19,11 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class MixingConsumptionTest {
     @Test fun explicitPostingRecoversOnlyForItsAuthor() {
+        val partial = InstrumentationRegistry.getArguments().getString("mfPartial") == "true"
+        val offset = if (partial) 4 else 0
+        val quantity = if (partial) "0.125000000000000001" else "0.4"
+        val remaining = if (partial) "1.474999999999999999" else "0.00"
+        val reserved = if (partial) "0.474999999999999999" else "0"
         val value = InstrumentationRegistry.getArguments().getString("mfConsumptionFixture")
         assumeNotNull(value)
         val fixture = JSONObject(String(Base64.decode(checkNotNull(value), Base64.DEFAULT), Charsets.UTF_8))
@@ -49,28 +54,37 @@ class MixingConsumptionTest {
             }
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 // The preceding queue phase left the approved device signed in as the master.
-                switchTo("queue-a")
+                if (partial) press("Очередь участка") else switchTo("queue-a")
                 press(open)
                 await("Android mix B · 0.6 kg")
-                press("Android mix · 0.4 kg")
-                type("Остаток в упаковке, kg", "0,00")
+                if (partial) {
+                    press("Android mix B · 0.6 kg")
+                    press("Указать часть")
+                    type("Фактический расход, kg", quantity.replace('.', ','))
+                } else press("Android mix · 0.4 kg")
+                type("Остаток в упаковке, kg", remaining.replace('.', ','))
                 press("Подтвердить отсутствие потерь")
                 press("Рассчитать без списания")
                 await("Предварительный расчёт. Расход не проведён.")
-                await("Расчётный остаток 0 kg")
-                assertEquals(0, posts().length())
-                assertNull(Vault(app).criticalStart(settings, author, address))
+                await("К списанию $quantity kg · потери 0")
+                await("Останется в резерве $reserved kg")
+                await("Расчётный остаток ${if (partial) remaining else "0"} kg")
+                assertEquals(offset, posts().length())
+                val previous = Vault(app).criticalStart(settings, author, address)
+                if (partial) assertFalse(checkNotNull(previous).has("pending")) else assertNull(previous)
                 press("Подтвердить расход онлайн")
                 await("Нет подтверждения. Откройте расход снова по Wi-Fi.")
                 assertMissing(success)
-                val first = posts().also { assertEquals(1, it.length()) }.getJSONObject(0)
+                val first = posts().also { assertEquals(offset + 1, it.length()) }.getJSONObject(offset)
                 assertEquals(201, first.getInt("status"))
                 val original = pending()
                 assertEquals(first.getString("key"), original.getString("key"))
                 assertEquals(first.getString("body"), original.getString("body"))
                 val body = JSONObject(original.getString("body"))
-                assertEquals("0.4", body.getString("quantity"))
-                assertEquals("0.00", body.getString("remainingObserved"))
+                assertEquals(quantity, body.getString("quantity"))
+                if (partial) assertEquals("0.6", body.getString("expectedReservedRemaining"))
+                else assertFalse(body.has("expectedReservedRemaining"))
+                assertEquals(remaining, body.getString("remainingObserved"))
                 assertEquals("0", body.getString("lossObserved"))
                 val receipt = JSONObject(first.getString("receipt"))
                 assertEquals(author, receipt.getString("authorId"))
@@ -89,12 +103,13 @@ class MixingConsumptionTest {
                 press(open)
                 await(retry)
                 assertMissing(success)
-                assertEquals(1, posts().length())
+                assertEquals(offset + 1, posts().length())
                 assertEquals(original.toString(), pending().toString())
                 press(retry)
                 await(success)
+                await("Остаток резерва по квитанции $reserved kg")
                 await("Движение ${receipt.getString("movementId")}")
-                val second = posts().also { assertEquals(2, it.length()) }.getJSONObject(1)
+                val second = posts().also { assertEquals(offset + 2, it.length()) }.getJSONObject(offset + 1)
                 assertEquals(201, second.getInt("status"))
                 for (field in listOf("key", "body", "path")) assertEquals(first.getString(field), second.getString(field))
                 // PostgreSQL jsonb may reorder receipt fields on replay.
@@ -104,9 +119,9 @@ class MixingConsumptionTest {
                 assertFalse(checkNotNull(Vault(app).criticalStart(settings, author, address)).has("pending"))
                 press("Закрыть")
                 press(open)
-                await("Android mix B · 0.6 kg")
+                await("Android mix B · ${if (partial) reserved else "0.6"} kg")
                 assertMissing("Android mix · 0.4 kg")
-                assertTrue(posts().length() == 2)
+                assertTrue(posts().length() == offset + 2)
                 press("Закрыть")
 
                 // Recover synthetic saved attempts against the real server. One line is spent,
@@ -123,7 +138,8 @@ class MixingConsumptionTest {
                         saved().put("pending", attempt))
                     press(open)
                     press(retry)
-                    val reason = if (status == 409) "Проверьте версию ПЗ, резерв, упаковку и единицу материала"
+                    val reason = if (partial) "Проверьте текущий остаток строки резерва"
+                        else if (status == 409) "Проверьте версию ПЗ, резерв, упаковку и единицу материала"
                         else "Проверьте время расхода относительно старта и времени сервера"
                     await(reason)
                     val sent = posts().also { assertEquals(count, it.length()) }.getJSONObject(count - 1)
@@ -133,12 +149,29 @@ class MixingConsumptionTest {
                     assertEquals(reason, JSONObject(sent.getString("receipt")).getString("message"))
                     val state = saved()
                     assertFalse(state.has("pending"))
-                    val record = state.getJSONArray("rejected").getJSONObject(count - 3)
+                    val records = state.getJSONArray("rejected")
+                    assertEquals(if (partial) 3 else count - 2, records.length())
+                    val record = records.getJSONObject(records.length() - 1)
                     assertEquals(raw, record.getString("body"))
                     assertEquals(key, record.getString("key"))
                     assertEquals(author, record.getString("authorId"))
                     assertEquals(reason, record.getString("reason"))
                     return reason
+                }
+                if (partial) {
+                    // A distinct action with correct physical observations but the pre-draw reserve.
+                    val staleBody = JSONObject(original.getString("body")).put("remainingObserved", "1.349999999999999998")
+                    val reason = reject(staleBody, "Прежний резерв 0.6 kg", 409, offset + 3)
+                    scenario.recreate()
+                    press(history)
+                    await(reason)
+                    assertMissing(retry)
+                    press("Закрыть")
+                    press(open)
+                    await("Android mix B · $reserved kg")
+                    assertMissing(retry)
+                    assertEquals(offset + 3, posts().length())
+                    return@use
                 }
                 val spentSummary = original.getString("summary")
                 val stale = reject(JSONObject(original.getString("body")), spentSummary, 409, 3)
