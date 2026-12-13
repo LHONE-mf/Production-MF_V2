@@ -12,8 +12,8 @@ import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSch
 import type { RouteConfirmationInput } from './route-confirmation.js'
 import { registerMixingMeasurements } from './mixing-measurements.js'
 import { registerCriticalStart } from './critical-start.js'
-import { registerOperationAssignments } from './operation-assignments.js'
-import { workshopMaterialShortfall } from '../inventory.js'
+import { assignedOperator, registerOperationAssignments } from './operation-assignments.js'
+import { reservedMixingInputs, workshopMaterialShortfall } from '../inventory.js'
 import { issuedMixingOperations, registerMaterialRequests } from './material-requests.js'
 import { rawMaterialDemand } from './raw-material-demand.js'
 import { queueEntry, queueRevision, swapQueuePositions, workshopQueue } from './workshop-queue.js'
@@ -394,6 +394,48 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     }))
 
   registerMaterialRequests(api, { withAccess, command, fail }, mixingMaterialDemand)
+  const inputsPath = '/operations/:operationId/mixing-inputs'
+  type Operation = { operationId: string }
+  const params = object({ operationId: uuid })
+  async function inputs(tx: PoolClient, actor: AuthorizedActor, operationId: string) {
+    const assignment = actor.role === 'operator' && actor.device_id && await assignedOperator(tx, actor, operationId)
+    if (!assignment) return fail(403, 'permission_denied', 'Требуется назначение оператора на участке')
+    const { order_id: orderId, order_version_id: versionId } = assignment
+    await routeRequirements(tx, actor.org_id, orderId, versionId)
+    const sources = await reservedMixingInputs(tx, actor.org_id, operationId, versionId)
+    if (!sources.length) return fail(404, 'not_found', 'Нет действующего резерва начатого замеса')
+    return { operationId, orderId, versionId, sources }
+  }
+
+  api.get<{ Params: Operation }>(inputsPath, { schema: { params } },
+    request => withAccess(request, 'read', 'active', (tx, actor) =>
+      inputs(tx, actor, request.params.operationId.toLowerCase())))
+
+  type Observation = {
+    versionId: string; reservationId: string; unit: string; quantity: string; remainingObserved: string; lossObserved: string
+  }
+  const observed = { type: 'string', maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
+  api.post<{ Params: Operation; Body: Observation }>(inputsPath + '/preview', { schema: {
+    params, body: object({ versionId: uuid, reservationId: uuid, unit: text(32),
+      quantity: { ...observed, pattern: '^([1-9][0-9]*([.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)$' },
+      remainingObserved: observed, lossObserved: observed }),
+  } }, request => withAccess(request, 'read', 'active', async (tx, actor) => {
+    const { operationId, orderId, versionId, sources } = await inputs(tx, actor, request.params.operationId.toLowerCase())
+    const { reservationId, unit, quantity, remainingObserved, lossObserved } = request.body
+    const source = sources.find(row => row.reservationId === reservationId.toLowerCase())
+    if (!source || versionId !== request.body.versionId.toLowerCase() || source.unit !== unit) {
+      return fail(409, 'version_stale', 'Проверьте версию ПЗ, резерв и единицу материала')
+    }
+    if (!source.eligible) return fail(409, 'quality_restricted', 'Проверьте состояние сырья и обеспечение резервов')
+    const { rows: [result] } = await tx.query<{ calculatedRemaining: string; unexplained: string }>(`
+      SELECT trim_scale($1::numeric-$2::numeric)::text AS "calculatedRemaining",
+        trim_scale($1::numeric-$2::numeric-$3::numeric-$4::numeric)::text AS unexplained
+      WHERE $2::numeric <= $5::numeric`, [source.physicalQuantity, quantity, remainingObserved, lossObserved, source.reservedRemaining])
+    if (!result) return fail(409, 'quantity_exceeds_authorization', 'Количество превышает остаток резерва')
+    return { previewOnly: true, operationId, orderId, versionId, authorId: actor.employee_id, source,
+      quantity, remainingObserved, lossObserved, ...result }
+  }))
+
   registerMixingMeasurements(api, { withAccess, command, fail })
   registerCriticalStart(api, { withAccess, command, fail }, async (tx, org, orderId, operationId, versionId) => {
     const order = await currentOrder(tx, org, orderId)
