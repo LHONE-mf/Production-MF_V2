@@ -71,7 +71,21 @@ start_server() {
 }
 start_server
 adb shell svc wifi enable
-(cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest)
+connected_status=0
+(cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest) || connected_status=$?
+# Only the fixed-format diagnostics from the synthetic inbound test, including on failure.
+adb logcat -d -v raw -s MFInboundTrace:I | sed -n '/^inbound /p'
+# This isolated database has only one inbound before the queue fixture is installed.
+inbound_counts=$(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "
+  SELECT (SELECT count(*) FROM server_events WHERE kind='inventory_inbound'),
+         (SELECT count(*) FROM stock_movements WHERE kind='inventory_inbound'),
+         count(*) FILTER (WHERE a.action='inventory_inbound_received'),
+         count(*) FILTER (WHERE a.action='inventory_inbound_applied')
+  FROM security_audit a JOIN server_events e ON a.org_id=e.org_id AND a.detail->>'eventId'=e.event_id::text
+  WHERE e.kind='inventory_inbound'")
+echo "Inbound SQL events|movements|received|applied $inbound_counts"
+if (( connected_status != 0 )); then exit "$connected_status"; fi
+[[ "$inbound_counts" == '1|2|1|1' ]]
 # Exercise the operator UI through the installed test APK and the same restricted HTTPS server.
 node .github/checks/c216-android-queue-fixture.mjs > "$state/operator-queue.json"
 queue_org=$(jq -er .organizationId "$state/operator-queue.json")
