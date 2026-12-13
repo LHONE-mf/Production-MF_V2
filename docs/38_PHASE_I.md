@@ -1,8 +1,8 @@
 # Phase I — состояние кандидата
 
-## 13 декабря 2026 · C2.1.10 · Частичный расход без потерь · [черновик №61](https://github.com/LHONE-mf/Production-MF_V2/pull/61)
+## 13 декабря 2026 · C2.1.10 · Частичный расход без потерь · [№61 принят](https://github.com/LHONE-mf/Production-MF_V2/pull/61)
 
-Кандидат остаётся на `c19c4bcdc9605515a78d5c52a0d680f1585c49b2`. [Дельта](https://github.com/LHONE-mf/Production-MF_V2/compare/c19c4bcdc9605515a78d5c52a0d680f1585c49b2...7d72165ce809b16ccb9bef91e97de9985e8d42d7) до `7d72165ce809b16ccb9bef91e97de9985e8d42d7` ждёт независимого точечного ревью. Дерево head и checkout CI `4c4266947c62dc81fdb889e458cce4eed651098d` совпало, `cafd46c177f722ea667941c91c0ae59b557668bf`.
+База до приёмки `c19c4bcdc9605515a78d5c52a0d680f1585c49b2`. [Дельта](https://github.com/LHONE-mf/Production-MF_V2/compare/c19c4bcdc9605515a78d5c52a0d680f1585c49b2...7d72165ce809b16ccb9bef91e97de9985e8d42d7) до `7d72165ce809b16ccb9bef91e97de9985e8d42d7` одобрена независимым ревью в границах серверного расхода по массе без потерь. После сверки C0, C1 и дерева выполнен обычный fast-forward только в `candidate/phase-i`. GitHub подтвердил merged и SHA кандидата `7d72165ce809b16ccb9bef91e97de9985e8d42d7`. Дерево head и checkout CI `4c4266947c62dc81fdb889e458cce4eed651098d` совпало, `cafd46c177f722ea667941c91c0ae59b557668bf`.
 
 **Основание.** [Пример протокола C0](https://github.com/LHONE-mf/Production-MF_V2/blob/c19c4bcdc9605515a78d5c52a0d680f1585c49b2/docs/23_C0_EVENT_SYNC_PROTOCOL.md#L51), №36–39 и 49, §§9.3 и 26.2, A6.1, A6.2, A6.6 и E2. Из 10 кг при резерве 4 кг расходуем 3 кг. В той же упаковке остаётся 7 кг, из них 1 кг в резерве, доступно по-прежнему 6 кг. Автоматического освобождения резерва нет.
 
