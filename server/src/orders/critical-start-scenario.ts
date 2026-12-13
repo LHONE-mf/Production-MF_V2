@@ -299,7 +299,8 @@ export async function verifyCriticalStart({
 
   const secondB = await inboundPosition(fixture.lotB, 'T03-B-2', 2)
   const replenished = await effects()
-  const complete = expect(await send(multiMaterial, randomUUID()), 200)
+  const multiKey = randomUUID()
+  const complete = expect(await send(multiMaterial, multiKey), 200)
   assert.equal(complete.replayed, false)
   const { rows: lines } = await owner.query(`
     SELECT id,position_id,remaining::text AS quantity FROM reservations
@@ -313,6 +314,7 @@ export async function verifyCriticalStart({
   assert.equal(finished.authorizations.length, replenished.authorizations.length + 1)
   assert.equal(finished.reserves.length, replenished.reserves.length + 4)
   assert.deepEqual(finished.movements, replenished.movements)
+  expect(await confirm(multiMaterial, multiKey, complete), 200)
   const losingOperation = fixture.operations[1-winningIndex]
   await inboundPosition(fixture.lot, 'T03-after-multi', 8)
   const preReplacementKey = randomUUID()
@@ -419,6 +421,16 @@ export async function verifyCriticalStart({
     await owner.query('ALTER TABLE command_idempotency DROP CONSTRAINT test_receipt_failure')
   }
 
+  // Two started mixes share one package. Both previews see 10 kg, but each owns its own reserve.
+  const sharedPath = '/operations/' + multiMaterial.operation + '/mixing-inputs'
+  const shared = lines.find(line => line.position_id === fixture.position)!
+  const draw = { versionId: multiMaterial.version, reservationId: shared.id, unit: 'kg',
+    quantity: '1.250', remainingObserved: '8.750', lossObserved: '0' }
+  const calculate = (input: typeof draw) => request('POST', sharedPath + '/preview', operator, input)
+  const initial = expect(await calculate(draw), 200)
+  assert.deepEqual([initial.previewOnly, initial.unexplained, initial.source.physicalQuantity,
+    initial.source.reservedRemaining, initial.source.handlingUnitId], [true, '0', '10', '2', source.handlingUnitId])
+
   const attempts = [{ body: consumption, key: firstKey },
     { body: { ...consumption, physicalActionId: randomUUID() }, key: randomUUID() }]
   const responses = await Promise.all(attempts.map(({ body, key }) => consume(body, key)))
@@ -469,6 +481,31 @@ export async function verifyCriticalStart({
   assert.deepEqual(applied, { ...JSON.parse(posted.original).payload, eventId: applied.eventId,
     authorId: receiver, receivedAt: applied.receivedAt, reservedRemaining: '0' })
   console.log('T02: receipt rollback, concurrent consumption 8/10 kg, other reserve 2 kg, replay and three distinct conflicts with verified authorship.')
+
+  // The other reserve is unchanged, so checking only its version would accept a stale observation.
+  const sharedPost = (input: typeof draw, key: string, physicalActionId: string, occurredAt: string) =>
+    request('POST', sharedPath + '/consume', { ...operator, 'idempotency-key': key }, {
+      ...input, expectedReservedRemaining: initial.source.reservedRemaining, physicalActionId, occurredAt,
+      lotId: fixture.lot, positionId: fixture.position, handlingUnitId: source.handlingUnitId,
+    })
+  const beforeStale = await ledger()
+  expect(await sharedPost(draw, randomUUID(), randomUUID(), new Date().toISOString()), 409, 'invalid_request')
+  assert.deepEqual(await ledger(), beforeStale)
+  const updated = { ...draw, remainingObserved: '0.750' }
+  const checked = expect(await calculate(updated), 200)
+  assert.deepEqual([checked.source.physicalQuantity, checked.source.reservedRemaining, checked.unexplained], ['2', '2', '0'])
+  const sharedKey = randomUUID(), sharedAction = randomUUID(), occurredAt = new Date().toISOString()
+  const submit = () => sharedPost(updated, sharedKey, sharedAction, occurredAt)
+  const secondReceipt = expect(await submit(), 201)
+  assert.deepEqual([secondReceipt.operationId, secondReceipt.reservationId, secondReceipt.quantity,
+    secondReceipt.reservedRemaining, secondReceipt.authorId], [multiMaterial.operation, shared.id, '1.250', '0.75', receiver])
+  assert.deepEqual(expect(await submit(), 201), secondReceipt)
+  assert.deepEqual(expect(await consume(body, appliedKey), 201), applied)
+  assert.deepEqual(await ledger(), { ...beforeStale, physical: '0.75', other: '0.75', facts: 2, movements: 2,
+    audits: 2, receipts: 4 })
+  const { rows: [preserved] } = await owner.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [applied.eventId])
+  assert.deepEqual(preserved, { original: posted.original, original_hash: posted.original_hash })
+  console.log('T02 shared package: stale preview refused, 8 + 1.250 kg consumed once, 0.75 kg still reserved.')
 
   // C0 event protocol § success: 10 physical, 4 reserved, 3 used, 6 still available.
   const position = await inboundPosition(fixture.lotB, 'T02-partial', 10)
