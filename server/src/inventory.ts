@@ -193,6 +193,25 @@ export async function criticalMaterialReservation(
   return result.complete && result.lines.length ? result.lines : null
 }
 
+// A used authorization pins each input to a particular position, even for two packages of one lot.
+export async function reservedMixingInputs(tx: PoolClient, org: string, operation: string, version: string) {
+  const { rows } = await tx.query<{
+    reservationId: string; positionId: string; itemId: string; lotId: string; lotNumber: string;
+    handlingUnitId: string; packageCode: string; unit: string; physicalQuantity: string; reservedRemaining: string;
+    eligible: boolean;
+  }>(`
+    SELECT r.id AS "reservationId",p.id AS "positionId",i.id AS "itemId",lot.id AS "lotId",lot.number AS "lotNumber",
+      hu.id AS "handlingUnitId",hu.code AS "packageCode",i.unit,p.physical_quantity::text AS "physicalQuantity",
+      r.remaining::text AS "reservedRemaining",q.state='eligible' AND p.physical_quantity>=reserved.quantity AS eligible
+    ${stockProjection}
+    JOIN reservations r ON (r.org_id,r.position_id)=(p.org_id,p.id)
+    JOIN start_authorizations a ON (a.org_id,a.id)=(r.org_id,r.authorization_id)
+    JOIN operations o ON (o.org_id,o.id,o.workshop_id)=(a.org_id,a.operation_id,l.workshop_id)
+    WHERE (a.org_id,a.operation_id,a.order_version_id)=($1,$2,$3) AND a.used_at IS NOT NULL AND r.remaining>0
+    ORDER BY r.id`, [org, operation, version])
+  return rows
+}
+
 export async function workshopMaterialShortfall(tx: PoolClient, org: string, workshop: string,
   materials: { itemId: string; quantity: string; unit: string }[],
 ) {

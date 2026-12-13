@@ -1909,6 +1909,105 @@ paths:
           description: В режиме восстановления start_confirmation_pending означает, что исходный запрос ещё может быть принят.
         '429': { $ref: '#/components/responses/E429' }
         '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/mixing-inputs:
+    get:
+      operationId: listReservedMixingInputs
+      tags: [operations]
+      description: >-
+        Для назначенного оператора участка на одобренном устройстве. Возвращает позиции
+        действующего резерва одного запущенного замеса текущей утверждённой версии ПЗ.
+        Каждый источник относится к конкретной упаковке, даже внутри одной партии.
+      security:
+      - bearerSession: []
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Источники для сверки. Физический остаток включает резерв.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [operationId, orderId, versionId, sources]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  orderId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  sources:
+                    type: array
+                    minItems: 1
+                    items: { $ref: '#/components/schemas/ReservedMixingInput' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/mixing-inputs/preview:
+    post:
+      operationId: previewMixingInputBalance
+      tags: [operations]
+      description: >-
+        №49, A6.1. Назначенный оператор сверяет одну упаковку в единице исходного материала.
+        Сервер заново проверяет доступ, версию, старт, резерв и качество. Количество компонента
+        ограничено остатком его резерва. Расчётный остаток равен физическому за вычетом количества
+        компонента. Необъяснённая разница равна расчётному остатку за вычетом наблюдаемого остатка
+        и указанных потерь. Отрицательная разница означает избыток. Значения не округляются.
+        Расчёт и автор возвращаются вызывающему без сохранения. Это не квитанция расхода,
+        разрешение на движение или подтверждение результата.
+      security:
+      - bearerSession: []
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [versionId, reservationId, unit, quantity, remainingObserved, lossObserved]
+              properties:
+                versionId: { type: string, format: uuid }
+                reservationId: { type: string, format: uuid }
+                unit: { type: string, minLength: 1, maxLength: 32 }
+                quantity: { type: string, maxLength: 36, pattern: '^([1-9][0-9]*([.][0-9]+)?|0[.][0-9]*[1-9][0-9]*)$' }
+                remainingObserved: { type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
+                lossObserved: { type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
+      responses:
+        '200':
+          description: Предварительная сверка для указанной упаковки без изменения учёта
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [previewOnly, operationId, orderId, versionId, authorId, source, quantity, remainingObserved, lossObserved, calculatedRemaining, unexplained]
+                properties:
+                  previewOnly: { type: boolean, const: true }
+                  operationId: { type: string, format: uuid }
+                  orderId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  authorId: { type: string, format: uuid }
+                  source: { $ref: '#/components/schemas/ReservedMixingInput' }
+                  quantity: { type: string }
+                  remainingObserved: { type: string }
+                  lossObserved: { type: string }
+                  calculatedRemaining: { type: string }
+                  unexplained: { type: string }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '503': { $ref: '#/components/responses/E503' }
   /operations/{operationId}/measurements:
     get:
       operationId: listOpenMixingMeasurements
@@ -6272,6 +6371,22 @@ components:
       - destinationId
       - quantity
       - damagedQuantity
+    ReservedMixingInput:
+      type: object
+      additionalProperties: false
+      required: [reservationId, positionId, itemId, lotId, lotNumber, handlingUnitId, packageCode, unit, physicalQuantity, reservedRemaining, eligible]
+      properties:
+        reservationId: { type: string, format: uuid }
+        positionId: { type: string, format: uuid }
+        itemId: { type: string, format: uuid }
+        lotId: { type: string, format: uuid }
+        lotNumber: { type: string }
+        handlingUnitId: { type: string, format: uuid }
+        packageCode: { type: string }
+        unit: { type: string }
+        physicalQuantity: { type: string }
+        reservedRemaining: { type: string }
+        eligible: { type: boolean, description: Качество и физический остаток допускают предварительную сверку. }
     Consumption:
       type: object
       properties:

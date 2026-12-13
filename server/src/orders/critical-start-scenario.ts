@@ -80,7 +80,7 @@ export async function verifyCriticalStart({
         [org, order, version, operation, author])
       await tx.query(`INSERT INTO operation_assignments (org_id,order_id,order_version_id,operation_id,employee_id,author_id,reason,revision)
         VALUES ($1,$2,$3,$4,$5,$6,'Назначение T03',1)`, [org, order, version, operation, receiver, author])
-      operations.push({ operation, version })
+      operations.push({ operation, version, order })
     }
     return { location, position, operations, lot, lotB, action }
   })
@@ -182,6 +182,12 @@ export async function verifyCriticalStart({
   const missing = expect(await read(chief, randomUUID()), 404, 'not_found')
   assert.deepEqual(expect(await read(operator), 404, 'not_found'), missing)
   expect(await record(reading), 409, 'version_stale')
+  const inputsPath = '/operations/' + winner.operation + '/mixing-inputs'
+  const observation = { versionId: winner.version, reservationId: receipt.reservationIds[0], unit: 'kg',
+    quantity: '7.1250', remainingObserved: '2.7', lossObserved: '0.125' }
+  const preview = (body: object, actor = operator) => request('POST', inputsPath + '/preview', actor, body)
+  expect(await request('GET', inputsPath, operator), 404, 'not_found')
+  expect(await preview(observation), 404, 'not_found')
   const started = expect(await confirm(winner, freshKey, fresh, confirmationKey), 200)
   assert.equal(started.replayed, false)
   assert.equal(started.startAuthorizationId, authorization)
@@ -197,6 +203,36 @@ export async function verifyCriticalStart({
   expect(await send(winner, randomUUID(), authorization), 409, 'version_stale')
   expect(await send(winner), 409, 'version_stale')
   assert.deepEqual(await totals(), unchanged)
+  const list = expect(await request('GET', inputsPath, operator), 200)
+  assert.equal(list.sources.length, 1)
+  const [source] = list.sources
+  assert.deepEqual([source.lotId, source.packageCode, source.positionId, source.reservationId, source.unit,
+    source.physicalQuantity, source.reservedRemaining, source.eligible],
+  [fixture.lot, 'T03-10', fixture.position, observation.reservationId, 'kg', '10', '8', true])
+  const calculated = expect(await preview(observation), 200)
+  assert.deepEqual(calculated, { previewOnly: true, operationId: winner.operation, orderId: winner.order,
+    versionId: winner.version, authorId: receiver, source, quantity: '7.1250', remainingObserved: '2.7',
+    lossObserved: '0.125', calculatedRemaining: '2.875', unexplained: '0.05' })
+  assert.deepEqual(expect(await preview(observation), 200), calculated)
+  assert.equal(expect(await preview({ ...observation, quantity: '8', remainingObserved: '0', lossObserved: '2' }), 200).unexplained, '0')
+  assert.equal(expect(await preview({ ...observation, remainingObserved: '2.750000000000000001' }), 200).unexplained,
+    '-0.000000000000000001')
+  for (const change of [{ unit: 'g' }, { reservationId: randomUUID() }, { versionId: randomUUID() }]) {
+    expect(await preview({ ...observation, ...change }), 409, 'version_stale')
+  }
+  for (const change of [{ authorId: author }, { quantity: '0' }, { lossObserved: '-1' }, { remainingObserved: null }]) {
+    expect(await preview({ ...observation, ...change }), 400)
+  }
+  expect(await preview({ ...observation, quantity: '8.000000000000000001' }), 409, 'quantity_exceeds_authorization')
+  for (const access of [chief, otherOperator, readers.master, readers.foreignChief, readers.teammate]) {
+    expect(await request('GET', inputsPath, access), 403)
+    expect(await preview(observation, access), 403)
+  }
+  await owner.query("INSERT INTO quality_holds (org_id,id,position_id,reason) VALUES ($1,$2,$3,'isolation')", [org, hold, fixture.position])
+  expect(await preview(observation), 409, 'quality_restricted')
+  await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold])
+  assert.deepEqual(await totals(), unchanged)
+  console.log('Mixing balance preview: exact package discrepancy, no consumption or reserve change.')
   const open = { operationId: winner.operation, versionId: winner.version, operationStatus: 'Операция не закрыта' }
   assert.deepEqual(expect(await read(operator), 200), { ...open, startAuthorizationId: authorization, measurements: [] })
   reading.occurredAt = started.startedAt
@@ -270,6 +306,7 @@ export async function verifyCriticalStart({
   assert.deepEqual(new Map(lines.map(line => [line.position_id, line.quantity])), new Map([
     [fixture.position, '2'], [secondA, '2'], [firstB, '1'], [secondB, '2'],
   ]))
+  expect(await preview({ ...observation, reservationId: complete.reservationIds[0] }), 409, 'version_stale')
   const finished = await effects()
   assert.equal(finished.authorizations.length, replenished.authorizations.length + 1)
   assert.equal(finished.reserves.length, replenished.reserves.length + 4)
@@ -312,16 +349,19 @@ export async function verifyCriticalStart({
     (org_id,order_id,order_version_id,operation_id,crew_employee_ids,author_id,revision)
     SELECT org_id,order_id,order_version_id,id,$3,$4,2 FROM operations WHERE (org_id,id)=($1,$2)`,
   [org, winner.operation, [receiver, replacement], author])
+  assert.equal(expect(await preview(observation, readers.teammate), 200).authorId, replacement)
   await checkRead(readers.teammate)
   await owner.query(`INSERT INTO operation_assignments
     (org_id,order_id,order_version_id,operation_id,employee_id,author_id,revision)
     SELECT org_id,order_id,order_version_id,id,$3,$4,3 FROM operations WHERE (org_id,id)=($1,$2)`,
   [org, winner.operation, replacement, author])
   assert.deepEqual(expect(await read(operator), 404, 'not_found'), missing)
+  expect(await preview(observation), 403)
   await checkRead(readers.teammate)
   await owner.query('DELETE FROM employee_workshops WHERE (org_id,employee_id,workshop_id)=($1,$2,$3)',
     [org, replacement, workshop])
   assert.deepEqual(expect(await read(readers.teammate), 404, 'not_found'), missing)
+  expect(await preview(observation, readers.teammate), 403)
   await checkRead(chief)
   assert.deepEqual(await effects(), beforeReplacement)
   console.log('A4.5: open batch measurements follow current assignment, crew, workshop and organization.')

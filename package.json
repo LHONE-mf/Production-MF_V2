@@ -3,6 +3,7 @@
   "private": true,
   "engines": { "node": ">=22.13" },
   "workspaces": ["server", "web"],
+  "devDependencies": { "playwright-core": "1.56.1" },
   "scripts": {
     "typecheck": "npm run typecheck --workspaces",
     "build": "npm run build --workspaces",
