@@ -693,6 +693,49 @@ export async function verifyCriticalStart({
   await checkComponents(multiMaterial, [fixture.itemB])
   assert.deepEqual(await ledger(), { ...beforeStale, physical: '0.75', other: '0.75', facts: 2, movements: 2,
     audits: 2, receipts: 4 })
+  function confirmation(receipt: typeof applied, actualRemaining: string, remeasured = false) {
+    return { consumptionEventId: receipt.eventId, versionId: receipt.versionId, handlingUnitId: receipt.handlingUnitId,
+      unit: receipt.unit, actualRemaining, remeasured, occurredAt: new Date().toISOString() }
+  }
+  const recordRemaining = (path: string, input: object, key = randomUUID(), access = operator) =>
+    request('POST', path + '/confirm-remaining', { ...access, 'idempotency-key': key }, input)
+  const beforeConfirmation = await ledger()
+  const matching = confirmation(applied, '2.000')
+  const matchKey = randomUUID()
+  expect(await recordRemaining(inputsPath, matching, matchKey, chief), 403)
+  expect(await recordRemaining(inputsPath, matching, matchKey, otherOperator), 403)
+  expect(await recordRemaining(inputsPath, { ...matching, consumptionEventId: secondReceipt.eventId }), 409, 'version_stale')
+  expect(await recordRemaining(inputsPath, { ...matching, unit: 'g' }), 409, 'version_stale')
+  // 0.75 is now on the shelf, but cannot confirm the first batch's 2 kg without a remeasurement.
+  expect(await recordRemaining(inputsPath, confirmation(applied, '0.75')), 409, 'invalid_request')
+  expect(await recordRemaining(inputsPath, { ...matching, remeasured: 'false' }), 400)
+  expect(await recordRemaining(inputsPath, { ...matching, occurredAt: oneMicrosecondBefore(started.startedAt) }), 400)
+  const matched = expect(await recordRemaining(inputsPath, matching, matchKey), 201)
+  assert.deepEqual(matched, { ...matching, eventId: matched.eventId, operationId: winner.operation, authorId: receiver,
+    startAuthorizationId: applied.startAuthorizationId, remainingObserved: '2.00', lossObserved: '0', receivedAt: matched.receivedAt })
+  assert.deepEqual(expect(await recordRemaining(inputsPath, matching, matchKey), 201), matched)
+  expect(await recordRemaining(inputsPath, { ...matching, actualRemaining: '3' }, matchKey), 409, 'idempotency_mismatch')
+  expect(await recordRemaining(sharedPath, confirmation(secondReceipt, '0.750000000000000001')), 409, 'invalid_request')
+  const zero = confirmation(secondReceipt, '0.00', true)
+  const zeroKey = randomUUID()
+  const measured = expect(await recordRemaining(sharedPath, zero, zeroKey), 201)
+  assert.deepEqual([measured.actualRemaining, measured.remainingObserved, measured.remeasured], ['0.00', '0.750', true])
+  assert.deepEqual(expect(await recordRemaining(sharedPath, zero, zeroKey), 201), measured)
+  assert.deepEqual(await ledger(), beforeConfirmation)
+  const confirmations = await owner.query(`
+    SELECT e.original::jsonb AS original,e.original_hash=sha256(convert_to(e.original,'UTF8')) AS intact
+    FROM server_events e JOIN event_processing p USING(event_id)
+    JOIN security_audit s ON s.org_id=e.org_id AND s.action=e.kind AND s.actor_id=e.author_id
+      AND s.detail->>'eventId'=e.event_id::text
+    WHERE e.org_id=$1 AND e.kind='remaining_confirmed' AND p.status='applied'`, [org])
+  assert.equal(confirmations.rowCount, 2)
+  for (const [receipt, input] of [[matched, matching], [measured, zero]]) {
+    const { original, intact } = confirmations.rows.find(row => row.original.eventId === receipt.eventId)
+    assert.deepEqual([intact, original.authorId, original.operationId, original.payload], [true, receiver, receipt.operationId, input])
+  }
+  const conflicts = await owner.query('SELECT original FROM event_variants WHERE event_id=$1', [matched.eventId])
+  assert.equal(conflicts.rowCount, 1)
+  assert.deepEqual(JSON.parse(conflicts.rows[0].original).payload, { ...matching, actualRemaining: '3' })
   const { rows: [preserved] } = await owner.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [applied.eventId])
   assert.deepEqual(preserved, { original: posted.original, original_hash: posted.original_hash })
   console.log('T02 shared package: stale preview refused, 8 + 1.250 kg consumed once, 0.75 kg still reserved.')
@@ -744,6 +787,7 @@ export async function verifyCriticalStart({
   assert.deepEqual(expect(await post(part, partKey), 201), firstPart)
   assert.deepEqual(expect(await post(part), 201), firstPart)
   expect(await post({ ...part, expectedReservedRemaining: '1' }, partKey), 409, 'idempotency_mismatch')
+  expect(await recordRemaining(path, confirmation(firstPart, '7')), 409, 'version_stale')
   await checkBalance('6', '0')
   const { rows: [parts] } = await owner.query(`
     SELECT count(DISTINCT e.event_id)::int AS facts,count(m.id)::int AS movements,
@@ -794,6 +838,12 @@ export async function verifyCriticalStart({
     assert.deepEqual(expect(await submit(), 201), applied)
     await checkComponents(preparation, [])
     await checkComponents(preparation, [])
+    const check = confirmation(applied, '2')
+    const key = randomUUID()
+    const result = expect(await recordRemaining(lossPath, check, key), 201)
+    assert.deepEqual([result.remainingObserved, result.lossObserved, result.remeasured], ['2.00', '2.0', false])
+    assert.deepEqual(expect(await recordRemaining(lossPath, check, key), 201), result)
+    console.log('§9.3 remaining: two mixes, exact match, remeasured zero, stale source, losses and replay.')
     assert.deepEqual(await balance(), { physical: '2', reserved: '0', movements: 1, delta: '-18' })
     const { rows: facts } = await owner.query(`
       SELECT e.original::jsonb AS original,e.original_hash=sha256(convert_to(e.original,'UTF8')) AS intact,

@@ -155,3 +155,66 @@ export async function missingComponentFacts(tx: PoolClient, actor: AuthorizedAct
   if (!rows.length) return fail(404, 'not_found', 'Начатый замес с рецептурой не найден')
   return { operationId, versionId: rows[0].version, missingConsumptionItemIds: rows.filter(r => !r.recorded).map(r => r.item) }
 }
+
+export type RemainingConfirmation = {
+  versionId: string; consumptionEventId: string; handlingUnitId: string; unit: string
+  actualRemaining: string; remeasured: boolean; occurredAt: string
+}
+
+export function confirmRemaining(tx: PoolClient, actor: AuthorizedActor, operationId: string, versionId: string,
+  request: FastifyRequest<{ Body: RemainingConfirmation }>, command: RouteAccess['command'], fail: RouteAccess['fail']) {
+  const { org_id: org, employee_id: authorId, device_id: deviceId } = actor
+  const input = request.body
+  const { consumptionEventId, handlingUnitId, actualRemaining, occurredAt } = input
+  const kind = 'remaining_confirmed'
+  const requestId = String(request.headers['idempotency-key']).toLowerCase()
+  const action = { type: kind, operationId, authorId, deviceId, requestId, occurredAt, payload: input }
+
+  return command(tx, request, org, authorId + ':' + deviceId, kind, [operationId, canonicalJson(input)], async () => {
+    // The organization write lock serializes draws and confirmations. Never read the current balance.
+    const { rows } = await tx.query(`
+      SELECT a.id, e.event_id, e.original::jsonb->'payload' AS observation,
+        (e.original::jsonb#>>'{payload,remainingObserved}')::numeric = $5::numeric AS matches,
+        $6::timestamptz BETWEEN m.consumed_at AND clock_timestamp() AS in_range
+      FROM start_authorizations a
+      JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
+      JOIN stock_movements m ON (m.org_id,m.reservation_id)=(r.org_id,r.id)
+      JOIN stock_positions s ON (s.org_id,s.id)=(m.org_id,m.position_id)
+      JOIN physical_actions f ON (f.org_id,f.action_id)=(m.org_id,m.action_id)
+      JOIN server_events e ON (e.org_id,e.event_id)=(f.org_id,f.event_id)
+      JOIN event_processing p ON p.event_id=e.event_id
+      WHERE (a.org_id,a.operation_id,a.order_version_id,s.handling_unit_id)=($1,$2,$3,$4)
+        AND a.used_at IS NOT NULL AND m.kind='consumption' AND e.kind='material_consumed' AND p.status='applied'
+      ORDER BY e.received_at DESC FETCH FIRST 1 ROW WITH TIES`,
+    [org, operationId, versionId, handlingUnitId, actualRemaining, occurredAt])
+    const [source] = rows
+    if (rows.length !== 1 || source.event_id !== consumptionEventId.toLowerCase() ||
+        input.versionId.toLowerCase() !== versionId || source.observation.unit !== input.unit) {
+      return fail(409, 'version_stale', 'Проверьте версию ПЗ и последнюю запись расхода упаковки в этом замесе')
+    }
+    if (!source.in_range) return fail(400, 'invalid_request', 'Проверьте время подтверждения относительно расхода и сервера')
+    if (!source.matches && !input.remeasured) return fail(409, 'invalid_request', 'Перемерьте остаток и запишите фактическое значение')
+
+    const eventId = randomUUID()
+    const startAuthorizationId = source.id
+    const original = canonicalJson({ ...action, eventId, startAuthorizationId })
+    const { rows: [event] } = await tx.query(`
+      INSERT INTO server_events (org_id,event_id,author_id,device_id,kind,original,original_hash,scope_revision)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING received_at`,
+    [org, eventId, authorId, deviceId, kind, original, hashSecret(original), actor.access_revision])
+    await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [eventId])
+    await audit(tx, org, kind, { actor: authorId, device: deviceId, detail: { eventId, operationId, consumptionEventId, handlingUnitId } })
+    const { remainingObserved, lossObserved } = source.observation
+    return { status: 201, body: { ...input, operationId, startAuthorizationId, authorId, eventId,
+      remainingObserved, lossObserved, receivedAt: event.received_at.toISOString() } }
+  }, async previous => {
+    const original = canonicalJson(action)
+    const saved = await tx.query(`
+      INSERT INTO event_variants (id,event_id,original,original_hash) VALUES ($1,$2,$3,$4)
+      ON CONFLICT (event_id,original_hash) DO NOTHING`,
+    [randomUUID(), (previous as { eventId: string }).eventId, original, hashSecret(original)])
+    if (saved.rowCount) await audit(tx, org, 'remaining_confirmation_conflict', {
+      actor: authorId, device: deviceId, detail: { operationId, consumptionEventId, requestId },
+    })
+  })
+}

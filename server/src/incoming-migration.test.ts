@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { bootstrap, connect, hashSecret, migrate, required, transaction } from './db.js'
 
-test('upgrades through 023 preserve assignments, orders, stock and originals without binding existing locations', async t => {
+test('upgrades through 024 preserve assignments, orders, stock and originals without binding existing locations', async t => {
   const owner = connect(required('C213_TEST_UPGRADE_OWNER_URL'))
   const runtime = connect(required('C213_TEST_UPGRADE_APP_URL'))
   t.after(async () => { await owner.end(); await runtime.end() })
@@ -140,7 +140,7 @@ test('upgrades through 023 preserve assignments, orders, stock and originals wit
   await migrate(owner, 'test', role)
   const after = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
   await migrate(owner, 'test', role)
-  assert.equal(after.rows.length, 23)
+  assert.equal(after.rows.length, 24)
   assert.deepEqual(after.rows.slice(0, 14), before.rows)
   assert.deepEqual((await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')).rows, after.rows)
   assert.deepEqual((await runtime.query('SELECT * FROM incoming_quality_cases ORDER BY id')).rows, beforeQuality.rows)

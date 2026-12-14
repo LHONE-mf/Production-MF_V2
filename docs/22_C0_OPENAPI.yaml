@@ -2066,6 +2066,56 @@ paths:
         '404': { $ref: '#/components/responses/E404' }
         '409': { $ref: '#/components/responses/E409' }
         '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/mixing-inputs/confirm-remaining:
+    post:
+      operationId: confirmMixingRemaining
+      tags: [operations]
+      description: >-
+        §9.3, §10, №28. Назначенный оператор онлайн подтверждает фактический остаток
+        одной упаковки, включая ноль. consumptionEventId указывает на последнюю запись
+        проведённого расхода этой упаковки в этом запуске. Устаревший или неоднозначный
+        источник даёт 409. При отличии от remainingObserved требуется перемер
+        (remeasured=true), иначе 409. lossObserved уже учтён исходным расходом.
+        Время подтверждения от времени расхода до текущего времени сервера включительно.
+        Повтор исходной команды тем же автором и устройством при действующем доступе
+        возвращает ту же квитанцию. Изменение тела под тем же ключом даёт 409.
+        Подтверждение не проводит движения, не изменяет резерв и не закрывает операцию.
+      security:
+      - bearerSession: []
+      parameters:
+      - {name: operationId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RemainingConfirmation'
+              unevaluatedProperties: false
+      responses:
+        '201':
+          description: Наблюдение оператора и исходные остаток и потери из квитанции расхода
+          content:
+            application/json:
+              schema:
+                allOf:
+                - $ref: '#/components/schemas/RemainingConfirmation'
+                - type: object
+                  required: [eventId, operationId, startAuthorizationId, authorId, receivedAt, remainingObserved, lossObserved]
+                  properties:
+                    eventId: { type: string, format: uuid }
+                    operationId: { type: string, format: uuid }
+                    startAuthorizationId: { type: string, format: uuid }
+                    authorId: { type: string, format: uuid }
+                    receivedAt: { type: string, format: date-time }
+                    remainingObserved: { type: string, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
+                    lossObserved: { type: string, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '503': { $ref: '#/components/responses/E503' }
   /operations/{operationId}/mixing-inputs/missing-consumption:
     get:
       operationId: listMissingMixingConsumption
@@ -6594,6 +6644,17 @@ components:
         physicalQuantity: { type: string }
         reservedRemaining: { type: string }
         eligible: { type: boolean, description: Качество и физический остаток допускают предварительную сверку. }
+    RemainingConfirmation:
+      type: object
+      required: [versionId, consumptionEventId, handlingUnitId, unit, actualRemaining, remeasured, occurredAt]
+      properties:
+        versionId: { type: string, format: uuid }
+        consumptionEventId: { type: string, format: uuid }
+        handlingUnitId: { type: string, format: uuid }
+        unit: { type: string, minLength: 1, maxLength: 32 }
+        actualRemaining: { type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
+        remeasured: { type: boolean }
+        occurredAt: { type: string, format: date-time, maxLength: 35 }
     MixingConsumption:
       type: object
       required: [versionId, reservationId, unit, quantity, remainingObserved, lossObserved, physicalActionId, positionId, lotId, handlingUnitId, occurredAt]

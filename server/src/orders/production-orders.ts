@@ -10,7 +10,9 @@ import type { OrderPlan } from '../documents/order-planning.js'
 import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
 import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema } from './route-confirmation.js'
 import type { RouteConfirmationInput } from './route-confirmation.js'
-import { consumeMixingInput, missingComponentFacts, type Consumption } from './mixing-consumption.js'
+import {
+  confirmRemaining, consumeMixingInput, missingComponentFacts, type Consumption, type RemainingConfirmation,
+} from './mixing-consumption.js'
 import { registerMeasurementCorrections } from './measurement-corrections.js'
 import { registerMixingMeasurements } from './mixing-measurements.js'
 import { registerCriticalStart } from './critical-start.js'
@@ -450,6 +452,18 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
 
   const consumptionFields = { ...fields, physicalActionId: uuid, positionId: uuid, lotId: uuid, handlingUnitId: uuid,
     occurredAt: { type: 'string', format: 'date-time', maxLength: 35 } }
+  api.post<{ Params: Operation; Body: RemainingConfirmation }>(inputsPath + '/confirm-remaining', { schema: {
+    params, body: object({ versionId: uuid, consumptionEventId: uuid, handlingUnitId: uuid, unit: fields.unit,
+      actualRemaining: observed, remeasured: { type: 'boolean' }, occurredAt: consumptionFields.occurredAt }),
+  } }, async (request, reply) => {
+    const operationId = request.params.operationId.toLowerCase()
+    const result = await withAccess(request, 'write', 'active', async (tx, actor) => {
+      const { versionId } = await assignedBatch(tx, actor, operationId)
+      return confirmRemaining(tx, actor, operationId, versionId, request, command, fail)
+    })
+    return reply.code(result.status).send(result.body)
+  })
+
   api.post<{ Params: Operation; Body: Consumption }>(inputsPath + '/consume', { schema: {
     params, body: object({ ...consumptionFields, expectedReservedRemaining: fields.quantity, lossReason: text(500) },
       Object.keys(consumptionFields)),
