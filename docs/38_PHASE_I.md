@@ -1,5 +1,28 @@
 # Phase I — состояние кандидата
 
+## 14 декабря 2026 · C2.1.11 · Приёмка №71, актуализация №72 и запись измерений бригадой
+
+**[№71 принят](https://github.com/LHONE-mf/Production-MF_V2/pull/71).** После независимого одобрения exact SHA и сверки прямого родителя `716d52c591de2b68e8ad36ec2b10090761a6ad67` выполнен обычный fast-forward только candidate/phase-i до [76f2bcebe5f743d833a6ccbf0de0896dab93a3e7](https://github.com/LHONE-mf/Production-MF_V2/commit/76f2bcebe5f743d833a6ccbf0de0896dab93a3e7). GitHub подтвердил merged и удалённый SHA. Дерево `fbdb37e71e566400c6c196ae5a3c73119f78ae2a` совпало с checkout `2debf59c7ec49fadf2012f88c3dbdef449060f0d` в [C1 4/4](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/49179292995), включая [Android](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/49179292995/job/151288077836). Повтора CI не было. Принята проверка восстановления при pending, полный T09 остаётся открыт.
+
+**[№72 остался draft](https://github.com/LHONE-mf/Production-MF_V2/pull/72).** В ветку теста поверх `5f5b3585a55676a6e02524341c0b7ea77ff3cd2d` обычным merge без конфликтов добавлен №71. Удалённая база `76f2bcebe5f743d833a6ccbf0de0896dab93a3e7`, [head 93b3a4bda338ea053df3cda92d278951c8eed95f](https://github.com/LHONE-mf/Production-MF_V2/commit/93b3a4bda338ea053df3cda92d278951c8eed95f), tree `12d09c8af280bb6c687d86e7cf5b03c09f1c7f71`. Оба diff к своим базам побайтно одинаковы, stable patch-id до и после `e9d22dee6d81add800c8169684fc24e747ba31f7`. Только scripts/c211-thirty.mjs и .sh (+291). Файл Android CI принят без изменений. По [C0](https://github.com/LHONE-mf/Production-MF_V2/blob/93b3a4bda338ea053df3cda92d278951c8eed95f/.github/workflows/c0-contracts.yml) и [C1](https://github.com/LHONE-mf/Production-MF_V2/blob/93b3a4bda338ea053df3cda92d278951c8eed95f/.github/workflows/c1-1-foundation.yml) оба пути вне фильтров. Запусков GitHub на head нет.
+
+Один адресный прогон №72 прошёл с неизменным лимитом входа. За 927,4 мс прошли 120 запросов пяти маршрутов, p95 75,6 мс. Все 30 одновременных чтений успешны за 246,8 мс, p95 212,1 мс. SQL подтвердил 5 стартов, 5 резервов по 18 из 20 кг, 15 движений и 0 списаний. bash -n, node --check и git diff --check прошли. Полный вывод в описании PR. Нужна независимая проверка конечного head.
+
+### Отдельная локальная проверка записей на принятом №71
+
+[Индивидуальное авторство бригады](https://github.com/LHONE-mf/Production-MF_V2/blob/76f2bcebe5f743d833a6ccbf0de0896dab93a3e7/docs/01_BUSINESS_LOGIC_APPROVED_1-83.md#L77-L78), [частичный ввод](https://github.com/LHONE-mf/Production-MF_V2/blob/76f2bcebe5f743d833a6ccbf0de0896dab93a3e7/docs/01_BUSINESS_LOGIC_APPROVED_1-83.md#L133-L137), [A4.5](https://github.com/LHONE-mf/Production-MF_V2/blob/76f2bcebe5f743d833a6ccbf0de0896dab93a3e7/docs/05_DECISION_LOG.md#L77), [GET и POST](https://github.com/LHONE-mf/Production-MF_V2/blob/76f2bcebe5f743d833a6ccbf0de0896dab93a3e7/server/src/orders/mixing-measurements.ts#L21-L122). Сервер собран из архива №71. Локальный вариант оснастки №72 вне обеих веток, HTTPS с проверкой сертификата, одноразовая PostgreSQL 15.20, приложение mf_crew с ограниченными правами. Одна организация, один участок замеса, одно ПЗ, одна упаковка, один подтверждённый запуск. Всего 13 входов, включая 8 персональных сессий операторов с разными устройствами. Штатный лимит сохранён.
+
+После назначения бригады начальником, запроса мастера, выдачи, приёмки и запуска первым оператором каждый участник одновременно отправил по одному POST /operations/{operationId}/measurements. Карта содержит «Масса суспензии» в kg. Общие versionId, startAuthorizationId и lotId, отдельные measurementId, ключ, время клиента и sampleContext.sample от 1 до 8. Синтетические значения от `15.987654321098765400` до `15.987654321098765407` проверяли точность строк, без выбора итогового результата.
+
+| Этап | Ответы | Пик запросов клиента | Весь этап, мс | p50 / p95 / max, мс |
+|---|---|---:|---:|---:|
+| Персональные записи | 8 × 201 | 8 | 190,1 | 102,6 / 185,6 / 185,6 |
+| Один повтор первого автора с исходным ключом и телом | 1 × 201 | 1 | 12,9 | 12,9 / 12,9 / 12,9 |
+
+Конфликтов, отказов и неожиданных ошибок 0. Повтор вернул те же поля квитанции с replayed=true. Мастер и начальник получили по 8 точных записей с верными авторами и контекстом, статус «Операция не закрыта». SQL и сверка SHA-256 подтвердили 8 исходников и 8 применённых измерений. Строки движений, позиций и резервов до и после совпали. Остались 3 движения, 0 списаний, физически 20 кг, резерв 18 кг. Сборка, синтаксис JS и deslop прошли.
+
+Замер одной синтетической волны. Восемь участников выбраны для проверки, норматив численности не устанавливается. Нет доказательства одновременности транзакций в БД, длительной нагрузки, 30 записей, мощности реального стенда или полного T15/A8.4. Физические устройства, сеть предприятия, M1–M8 и L1–L4 отдельно. Закрытие, сверка остатка и выпуск не затронуты.
+
 ## 14 декабря 2026 · C2.1.11 · 30 сотрудников до открытого замеса
 
 На [№70](https://github.com/LHONE-mf/Production-MF_V2/commit/716d52c591de2b68e8ad36ec2b10090761a6ad67) (tree `77d9533140546e670d9c2c3a517e85c3c388645a`) не найден готовый профиль 30 сотрудников или утверждённые пороги. [Ручная оснастка №72](https://github.com/LHONE-mf/Production-MF_V2/pull/72) [5f5b3585a55676a6e02524341c0b7ea77ff3cd2d](https://github.com/LHONE-mf/Production-MF_V2/commit/5f5b3585a55676a6e02524341c0b7ea77ff3cd2d), tree `d86269f1610f0356c38cd1ee39fa816557034950`. Изменены только два файла scripts/c211-thirty.*. После установки зависимостей по lock выполнить `npm run build --workspace server && bash scripts/c211-thirty.sh` (Linux без root, PostgreSQL 15 в PATH, OpenSSL 3, свободный localhost:38473).
