@@ -522,12 +522,47 @@ export async function verifyCriticalStart({
   expect(await record({ ...coded, measurementId: randomUUID(), occurredAt: oneMicrosecondBefore(coded.occurredAt) }), 201)
   const fix = { ...correction, oldValue: coded.value, occurredAt: new Date().toISOString() }
   expect(await correct({ ...fix, measurementId: coded.measurementId }), 201)
-  expect(await correct({ ...fix, measurementId: renamed.measurementId }), 201)
+  // The new reading has the same value as the one previously seen by the chief.
+  const reviewed = expect(await read(readers.master), 200)
+  assert.deepEqual(expect(await read(chief), 200), reviewed)
+  assert.notEqual(reviewed.latestMeasurementIds.viscosity, latestMeasurementIds.viscosity)
+  assert.equal(reviewed.latestMeasurementIds.viscosity, renamed.measurementId)
+  const reviewedRow = reviewed.measurements.find((m: { measurementId: string }) => m.measurementId === renamed.measurementId)
+  assert.equal(reviewedRow.value, coded.value)
+  assert.deepEqual(reviewedRow.corrections, [])
+  const edit = { ...fix, measurementId: renamed.measurementId }
+  const editKey = randomUUID()
+  const firstEdit = expect(await correct(edit, editKey), 201)
   const view = expect(await read(readers.master), 200)
   assert.deepEqual(view.latestMeasurementIds, { viscosity: renamed.measurementId, density: byCriterion.measurementId })
   assert.deepEqual(view.missingMixingIndicators, missingMixingIndicators)
   const latest = view.measurements.find((m: { measurementId: string }) => m.measurementId === view.latestMeasurementIds.viscosity)
   assert.deepEqual([latest.value, latest.authorId, latest.corrections[0].authorId], [fix.newValue, receiver, receiver])
+  assert.deepEqual(expect(await read(chief), 200), view)
+  assert.equal(latest.corrections[0].correctionId, firstEdit.correctionId)
+
+  // Returning to the reviewed value does not return to the reviewed revision.
+  const restore = { ...edit, previousCorrectionId: firstEdit.correctionId, oldValue: edit.newValue,
+    newValue: renamed.value, reason: 'Сверено с исходной записью', occurredAt: new Date().toISOString() }
+  for (const access of [chief, readers.master]) expect(await correct(restore, randomUUID(), access), 403, 'permission_denied')
+  const restored = expect(await correct(restore), 201)
+  assert.deepEqual(expect(await correct(edit, editKey), 201), { ...firstEdit, replayed: true })
+  const current = expect(await read(chief), 200)
+  assert.deepEqual(expect(await read(readers.master), 200), current)
+  assert.deepEqual(current.latestMeasurementIds, reviewed.latestMeasurementIds)
+  assert.deepEqual(current.missingMixingIndicators, reviewed.missingMixingIndicators)
+  assert.equal(current.operationStatus, 'Операция не закрыта')
+  const currentRow = current.measurements.find((m: { measurementId: string }) => m.measurementId === renamed.measurementId)
+  assert.deepEqual(currentRow, { ...reviewedRow, corrections: currentRow.corrections })
+  assert.deepEqual(currentRow.corrections.map((c: Record<string, unknown>) =>
+    [c.correctionId, c.previousCorrectionId, c.newValue, c.authorId]), [
+    [firstEdit.correctionId, null, edit.newValue, receiver],
+    [restored.correctionId, firstEdit.correctionId, reviewedRow.value, receiver],
+  ])
+  assert.deepEqual(expect(await read(readers.outsideMaster), 404, 'not_found'), missing)
+  assert.deepEqual(await effects(), beforeReplacement)
+  console.log('§10 freshness: same value, new measurement ID, two correction revisions, authorized readers agree.')
+
   const legacySnapshot = async () => (await owner.query('SELECT snapshot FROM production_order_versions WHERE id=$1',
     [multiMaterial.version])).rows[0].snapshot
   const prior = await legacySnapshot()
