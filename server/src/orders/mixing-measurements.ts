@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../db.js'
-import { mixingIndicator, type MixingIndicator, type Requirements } from '../documents/order-planning.js'
+import { massInMilligrams, mixingIndicator, type MixingIndicator, type Requirements } from '../documents/order-planning.js'
 import type { RouteAccess } from '../identity/route-access.js'
 import { assignedOperator } from './operation-assignments.js'
 
 type Reading = {
   measurementId: string; versionId: string; startAuthorizationId: string; lotId?: string;
+  measurementPurpose?: 'suspension_mass'
   mixingIndicator?: MixingIndicator; occurredAt: string; parameter: string; value: string; unit: string; sampleContext: Record<string, string>;
 }
 
@@ -53,6 +54,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         SELECT m.id AS "measurementId", m.parameter, COALESCE(history.entries->-1->>'newValue',m.original_value) AS value, m.unit,
           COALESCE(history.entries,'[]'::jsonb) AS corrections,
           e.original::jsonb #>> '{payload,mixingIndicator}' AS "mixingIndicator",
+          e.original::jsonb #>> '{payload,measurementPurpose}' AS "measurementPurpose",
           m.sample_context AS "sampleContext", m.lot_id AS "lotId", e.author_id AS "authorId",
           to_jsonb(m.occurred_at) AS "occurredAt",
           lead(m.id) OVER (PARTITION BY m.parameter ORDER BY m.occurred_at,m.id) IS NULL AS "isLatestForParameter"
@@ -73,13 +75,16 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         ORDER BY m.occurred_at,m.id`, [org, batch.id])
       // The journal is already ordered by observation time and ID. Corrections never reorder it.
       const latestMeasurementIds: Partial<Record<MixingIndicator, string>> = {}
+      let suspensionMassMeasurementId: string | undefined
       for (const row of measurements) {
+        if (row.measurementPurpose === 'suspension_mass') suspensionMassMeasurementId = row.measurementId
+        else delete row.measurementPurpose
         const code: MixingIndicator | null = row.mixingIndicator
         if (code && matchesIndicator(batch.requirements, code, row.unit)) latestMeasurementIds[code] = row.measurementId
         if (row.mixingIndicator === null) delete row.mixingIndicator
       }
       const missingMixingIndicators = mixingIndicator.enum.filter(code => !latestMeasurementIds[code])
-      return { latestMeasurementIds, missingMixingIndicators, operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements,
+      return { suspensionMassMeasurementId, latestMeasurementIds, missingMixingIndicators, operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements,
         ...(actor.role === 'operator' && { startAuthorizationId: batch.id }) }
     }))
 
@@ -90,6 +95,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         type: 'object', additionalProperties: false,
         required: ['measurementId', 'versionId', 'startAuthorizationId', 'occurredAt', 'parameter', 'value', 'unit', 'sampleContext'],
         properties: {
+          measurementPurpose: { const: 'suspension_mass' },
           measurementId: uuid, mixingIndicator, versionId: uuid, startAuthorizationId: uuid, lotId: uuid,
           occurredAt: { type: 'string', format: 'date-time' }, parameter: text(160), unit: text(32),
           value: { type: 'string', maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$' },
@@ -110,11 +116,18 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       return command(tx, request, org, authorId + ':' + deviceId, 'measurement_recorded',
         [operationId, canonicalJson(input)], async () => {
           const { startAuthorizationId, versionId, measurementId, occurredAt, parameter, unit, value, sampleContext } = input
+          if (input.measurementPurpose && (input.mixingIndicator || input.lotId || !Object.hasOwn(massInMilligrams, unit))) {
+            return fail(400, 'invalid_request', 'Укажите массу суспензии в единице массы без показателя контроля и партии сырья')
+          }
           const { rows: [start] } = await tx.query<{ in_range: boolean }>(`
             SELECT $5::timestamptz BETWEEN used_at AND clock_timestamp() AS in_range
-            FROM start_authorizations
-            WHERE (org_id,operation_id,id,order_version_id)=($1,$2,$3,$4) AND used_at IS NOT NULL`,
-          [org, operationId, startAuthorizationId, versionId, occurredAt])
+            FROM start_authorizations a
+            WHERE (a.org_id,a.operation_id,a.id,a.order_version_id)=($1,$2,$3,$4) AND a.used_at IS NOT NULL
+              AND (NOT $6::boolean OR EXISTS (
+                SELECT 1 FROM production_orders p WHERE p.status='approved'
+                  AND (p.org_id,p.id,p.current_version_id,p.approved_version_id)=(a.org_id,a.order_id,$4,$4)
+              ))`,
+          [org, operationId, startAuthorizationId, versionId, occurredAt, !!input.measurementPurpose])
           if (!start) return fail(409, 'version_stale', 'Нет подтверждённого старта этого замеса по указанной версии')
           if (!start.in_range) {
             return fail(400, 'invalid_request', 'Проверьте время измерения относительно старта и времени сервера')
@@ -135,6 +148,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
           const eventId = randomUUID()
           const original = canonicalJson({ type: 'measurement_recorded', eventId, authorId, deviceId, occurredAt,
             payload: { operationId, measurementId, parameter, value, unit, sampleContext, versionId, startAuthorizationId,
+              ...(input.measurementPurpose && { measurementPurpose: input.measurementPurpose }),
               ...(input.mixingIndicator && { mixingIndicator: input.mixingIndicator }),
               ...(input.lotId && { lotId: input.lotId }) } })
           const { rows: [event] } = await tx.query<{ received_at: Date }>(`

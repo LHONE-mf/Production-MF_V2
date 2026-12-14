@@ -2187,6 +2187,13 @@ paths:
                   operationId: { type: string, format: uuid }
                   versionId: { type: string, format: uuid }
                   operationStatus: { type: string, const: Операция не закрыта }
+                  suspensionMassMeasurementId:
+                    type: string
+                    format: uuid
+                    description: >-
+                      Последний по времени наблюдения и measurementId явный замер массы суспензии
+                      этого запуска. Значение с правками, единица и автор доступны в measurements
+                      по этому ID. Без такого замера поле отсутствует. Не входит в четыре показателя.
                   latestMeasurementIds:
                     type: object
                     propertyNames: { $ref: '#/components/schemas/MixingIndicator' }
@@ -2214,6 +2221,7 @@ paths:
                       required: [measurementId, parameter, value, unit, sampleContext, lotId, authorId, occurredAt, isLatestForParameter, corrections]
                       properties:
                         measurementId: { type: string, format: uuid }
+                        measurementPurpose: { const: suspension_mass }
                         mixingIndicator: { $ref: '#/components/schemas/MixingIndicator' }
                         parameter: { type: string }
                         isLatestForParameter:
@@ -2259,7 +2267,9 @@ paths:
         Назначенный оператор участка на одобренном устройстве вносит собственное наблюдение.
         Автор и время регистрации определяются сервером. Время факта находится между стартом
         и регистрацией. Если указан lotId, исходная партия должна входить в резерв замеса.
-        Результат не означает расход, закрытие, приёмку или допуск ОТК.
+        Для фактической массы полученной суспензии указывают measurementPurpose=suspension_mass
+        и единицу массы без lotId сырья и mixingIndicator. Название и единица сами по себе
+        не задают назначение. Результат не означает расход, закрытие, приёмку или допуск ОТК.
         Повтор того же ключа и тела возвращает прежнюю квитанцию. Новый ключ с занятым
         measurementId либо изменение тела при том же ключе дают 409 idempotency_mismatch.
       security:
@@ -2281,7 +2291,13 @@ paths:
               type: object
               additionalProperties: false
               required: [measurementId, versionId, startAuthorizationId, occurredAt, parameter, value, unit, sampleContext]
+              if: { required: [measurementPurpose] }
+              then:
+                not: { anyOf: [{ required: [lotId] }, { required: [mixingIndicator] }] }
+                properties:
+                  unit: { enum: [mg, g, kg, t, мг, г, кг, т] }
               properties:
+                measurementPurpose: { const: suspension_mass }
                 measurementId: { type: string, format: uuid }
                 versionId: { type: string, format: uuid }
                 startAuthorizationId: { type: string, format: uuid }

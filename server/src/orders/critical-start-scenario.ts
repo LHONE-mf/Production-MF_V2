@@ -563,6 +563,50 @@ export async function verifyCriticalStart({
   assert.deepEqual(await effects(), beforeReplacement)
   console.log('§10 freshness: same value, new measurement ID, two correction revisions, authorized readers agree.')
 
+  // §10: a mass observation is not a fifth control indicator. Identical labels can have different purposes.
+  const unmarked = { measurementId: randomUUID(), versionId: winner.version, startAuthorizationId: authorization,
+    occurredAt: started.startedAt, parameter: 'Масса суспензии', value: '7.000', unit: 'kg', sampleContext: {} }
+  expect(await record(unmarked), 201)
+  assert.equal(expect(await read(chief), 200).suspensionMassMeasurementId, undefined)
+  const mass = { ...unmarked, measurementId: randomUUID(), measurementPurpose: 'suspension_mass', value: '7.120000000000000001' }
+  for (const change of [{ unit: 'л' }, { lotId: fixture.lot }, { mixingIndicator: 'density' }, { measurementPurpose: 'other' }]) {
+    expect(await record({ ...mass, ...change }), 400)
+  }
+  expect(await record(mass, randomUUID(), readers.master), 403)
+  expect(await record({ ...mass, versionId: multiMaterial.version }), 409, 'version_stale')
+  expect(await record({ ...mass, startAuthorizationId: complete.startAuthorizationId }), 409, 'version_stale')
+  const massKey = randomUUID()
+  const massReceipt = expect(await record(mass, massKey), 201)
+  expect(await record({ ...mass, measurementPurpose: undefined }, massKey), 409, 'idempotency_mismatch')
+  assert.equal(expect(await read(readers.master), 200).suspensionMassMeasurementId, mass.measurementId)
+  const newer = { ...mass, measurementId: randomUUID(), parameter: 'После смешения', occurredAt: new Date().toISOString() }
+  const newerReceipt = expect(await record(newer), 201)
+  const massEdit = { ...correction, measurementId: newer.measurementId, oldValue: newer.value, newValue: '7.1250',
+    occurredAt: new Date().toISOString() }
+  const editMassKey = randomUUID()
+  const massCorrection = expect(await correct(massEdit, editMassKey), 201)
+  assert.deepEqual(expect(await correct(massEdit, editMassKey), 201), { ...massCorrection, replayed: true })
+  expect(await record({ ...unmarked, measurementId: randomUUID(), parameter: newer.parameter, occurredAt: new Date().toISOString() }), 201)
+  assert.deepEqual(expect(await record(mass, massKey), 201), { ...massReceipt, replayed: true })
+  const result = expect(await read(chief), 200)
+  assert.deepEqual(expect(await read(readers.master), 200), result)
+  assert.equal(result.suspensionMassMeasurementId, newer.measurementId)
+  assert.deepEqual(result.latestMeasurementIds, view.latestMeasurementIds)
+  assert.deepEqual(result.missingMixingIndicators, view.missingMixingIndicators)
+  const masses = result.measurements.filter((m: { measurementPurpose?: string }) => m.measurementPurpose === 'suspension_mass')
+  assert.deepEqual(masses.map((m: { measurementId: string }) => m.measurementId), [mass.measurementId, newer.measurementId])
+  assert.deepEqual([masses[1].value, masses[1].unit, masses[1].authorId, masses[1].corrections[0].authorId],
+    [massEdit.newValue, 'kg', receiver, receiver])
+  for (const [receipt, input] of [[massReceipt, mass], [newerReceipt, newer]]) {
+    const { rows: [sourceMass] } = await owner.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [receipt.eventId])
+    const { occurredAt, ...payload } = input
+    const saved = JSON.parse(sourceMass.original)
+    assert.deepEqual([saved.authorId, saved.occurredAt, saved.payload], [receiver, occurredAt, { ...payload, operationId: winner.operation }])
+    assert.deepEqual(sourceMass.original_hash, hashSecret(sourceMass.original))
+  }
+  assert.deepEqual(await effects(), beforeReplacement)
+  console.log('§10 suspension mass: explicit purpose, correction, replay, four indicators and stock unchanged.')
+
   const legacySnapshot = async () => (await owner.query('SELECT snapshot FROM production_order_versions WHERE id=$1',
     [multiMaterial.version])).rows[0].snapshot
   const prior = await legacySnapshot()
