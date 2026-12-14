@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { chromium } from 'playwright-core'
@@ -29,6 +30,61 @@ try {
   await row.getByText('Автор ' + fixture.first).waitFor()
   assert.equal(await row.locator('strong').innerText(), 'Проба — 0.0100 test')
   console.log('Chromium HTTPS: chief sees Android 0.0100 test and the assigned author on the same open operation')
+  await row.getByText('Без привязки к показателю', { exact: true }).waitFor()
+  await panel.getByText('Вязкость, Плотность, Тонкость помола, Доля сухого остатка', { exact: false }).waitFor()
+  assert.equal(await panel.locator('dd').count(), 0)
+
+  // Browser-only responses after checking the real Android observation above.
+  const data = await (await response).json()
+  const original = data.measurements.find(item => item.value === '0.0100')
+  const viscosity = { ...original, measurementId: randomUUID(), parameter: 'Проба А', mixingIndicator: 'viscosity' }
+  const density = { ...viscosity, measurementId: randomUUID(), mixingIndicator: 'density', value: '1.2040' }
+  const renamed = { ...viscosity, measurementId: randomUUID(), parameter: 'Проба Б', value: '0.0120',
+    corrections: [{ correctionId: randomUUID(), oldValue: '0.0110', newValue: '0.0120',
+      reason: 'Опечатка', authorId: original.authorId, occurredAt: original.occurredAt }] }
+  const projected = { ...data, measurements: [original, viscosity, density, renamed],
+    latestMeasurementIds: { viscosity: renamed.measurementId, density: density.measurementId },
+    missingMixingIndicators: ['grind_fineness', 'dry_solids_fraction'] }
+  const endpoint = (await response).url()
+  const refresh = () => button('Обновить измерения').click()
+  async function showResponse(json) {
+    await page.route(endpoint, route => route.fulfill({ json }), { times: 1 })
+    await refresh()
+  }
+  await showResponse({ ...data, latestMeasurementIds: undefined, missingMixingIndicators: undefined })
+  await panel.getByText('Сводка по показателям недоступна.').waitFor()
+  await row.waitFor()
+  await showResponse({ ...data, latestMeasurementIds: {}, missingMixingIndicators: [] })
+  await panel.getByText('Привязка показателей не подтверждена.').waitFor()
+  await showResponse(projected)
+  await panel.getByText('Тонкость помола, Доля сухого остатка').waitFor()
+  assert.deepEqual(await panel.locator('dt').allTextContents(), ['Вязкость', 'Плотность'])
+  const values = await panel.locator('dd').allTextContents()
+  assert.ok(values[0].includes('Проба Б — 0.0120 test · Автор ' + original.authorId))
+  assert.ok(values[1].includes('Проба А — 1.2040 test'))
+  assert.equal(await panel.getByRole('listitem').count(), 4)
+  await panel.getByText('Исправление 0.0110 → 0.0120 test · Опечатка').waitFor()
+
+  async function holdRefresh() {
+    const held = Promise.withResolvers()
+    await page.route(endpoint, route => held.resolve(route), { times: 1 })
+    await refresh()
+    return held.promise
+  }
+  const previous = await holdRefresh()
+  await button('ПЗ-2 · Учебное ПЗ').click()
+  await panel.waitFor({ state: 'detached' })
+  await previous.fulfill({ json: projected })
+  await button('ПЗ-3 · Учебное ПЗ').click()
+  await button('Показать измерения').click()
+  await row.waitFor()
+  assert.equal(await panel.locator('dd').count(), 0)
+  const pending = await holdRefresh()
+  await page.context().clearCookies()
+  await pending.fulfill({ json: projected })
+  await panel.getByText('Доступ к измерениям потерян. Проверьте сеанс.').waitFor()
+  assert.equal(await panel.locator('li, dd').count(), 0)
+  console.log('Chromium: coded summary, legacy history, delayed operation and expired session')
 } finally {
   await browser.close()
 }
