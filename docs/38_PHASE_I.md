@@ -1,5 +1,23 @@
 # Phase I — состояние кандидата
 
+## 14 декабря 2026 · №72 · Проверенный APK для первой установки в Test
+
+**Комплект получен и проверен.** [Скачать ZIP production-mf-debug-acceptance](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/49198864958/artifacts/16711804599) после входа в GitHub, либо открыть Artifacts в [запуске C1](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/49198864958). GitHub указывает срок до 13 января 2027, 02:43:13 UTC. Для длительной приёмки до истечения срока сохранить комплект в согласованном защищённом хранилище по [docs/36](https://github.com/LHONE-mf/Production-MF_V2/blob/93b3a4bda338ea053df3cda92d278951c8eed95f/docs/36_ARTIFACT_STORAGE_POLICY.md#L9-L13). Предыдущая запись об отсутствии сборки отражает состояние до этого запуска.
+
+**Происхождение.** Доступный ранее acceptance относился к другому SHA. Один штатный workflow_dispatch с apk_kind=acceptance, попытка 1, candidate/phase-i [93b3a4bda338ea053df3cda92d278951c8eed95f](https://github.com/LHONE-mf/Production-MF_V2/commit/93b3a4bda338ea053df3cda92d278951c8eed95f), tree `12d09c8af280bb6c687d86e7cf5b03c09f1c7f71`. C1 4/4, включая [Android](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/49198864958/job/151351383320) с обязательной instrumentation API 35 и запуском выдаваемого APK на эмуляторе. C0 не запускался. При принятии PR №72 оба workflow были исключены фильтрами, этот C1 выполнен позднее по отдельному поручению.
+
+**Проверка скачанного файла.** CLI получил 403 при переходе к хранилищу. Через интеграцию GitHub скачан тот же артефакт 16711804599. Проверены SHA-256 ZIP по GitHub и ровно три записи архива — app-debug.apk, APK-DETAILS.txt и SHA256SUMS. Оба SHA коммитов в метаданных совпали с кандидатом. Локально sha256sum --check, aapt и apksigner verify --verbose --print-certs из Build Tools 35.0.0 прошли. Временная копия ZIP и распакованный APK после сверки удалены.
+
+| Объект | SHA-256 |
+|---|---|
+| app-debug.apk | `501877cdecc04127b76def3755d0557d1ecf4b8f7b9d1fdf7daa137f6bcd18ad` |
+| Сертификат Android Debug, один подписант, схема v2 | `583e6aa2a747a246f00bb00ff57e9c94af8349d31e5b741d7717d1f5429c819f` |
+| ZIP | `f4c8f5f64d714bb8fa17a0da7608d0970fc1faae03f119d7a65b3217f7d1cf7a` |
+
+**Только первая установка Test на выделенном телефоне.** Debug, пакет ru.productionmf.v2, 0.5.2-debug-c215, versionCode 10, min/target SDK 26/35. Временная подпись CI. Если пакет уже установлен, остановиться, не удалять приложение и очередь. Обновление поверх и L3 не подтверждены. Ключи пользователя не использовались.
+
+**Маршрут подключения.** В манифесте и XML скачанного APK открытый HTTP запрещён, доверие к системным УЦ и в debug также пользовательским УЦ. Временный УЦ instrumentation в выдаваемый файл не включён. [Выбор среды](https://github.com/LHONE-mf/Production-MF_V2/blob/93b3a4bda338ea053df3cda92d278951c8eed95f/android/app/src/main/java/ru/productionmf/v2/MainActivity.kt#L876-L892) начинается с Test и пустого адреса. Переключатель Production существует. Оставить Test, использовать только согласованный HTTPS origin и UUID синтетической организации. [Проверка среды и instanceId](https://github.com/LHONE-mf/Production-MF_V2/blob/93b3a4bda338ea053df3cda92d278951c8eed95f/android/app/src/main/java/ru/productionmf/v2/MainActivity.kt#L134-L145) и [привязка DNS и соединения к разрешённому Wi-Fi](https://github.com/LHONE-mf/Production-MF_V2/blob/93b3a4bda338ea053df3cda92d278951c8eed95f/android/app/src/main/java/ru/productionmf/v2/WifiApi.kt#L126-L186) сверены по коду. Без разрешённого Test-хоста, доверенного TLS и маршрута не подключаться. Физических действий не было. M1–M8, L1–L4, A8.4 и A8.5 остаются открытыми.
+
 ## 14 декабря 2026 · Phase I · Порядок физической проверки кандидата №72
 
 **Стоп до доступа к серверу.** Удалённый [candidate/phase-i](https://github.com/LHONE-mf/Production-MF_V2/commit/93b3a4bda338ea053df3cda92d278951c8eed95f) — `93b3a4bda338ea053df3cda92d278951c8eed95f`, tree `12d09c8af280bb6c687d86e7cf5b03c09f1c7f71`, схема PostgreSQL 022, Room 3. Сверены только документы, история Git и имеющиеся свидетельства. Никаких установок, переключений или новых прогонов. Физические M1–M8 и L1–L4 не выполнены. Их результат относится к конкретным устройствам, хосту и сборке. [AGENTS](https://github.com/LHONE-mf/Production-MF_V2/blob/93b3a4bda338ea053df3cda92d278951c8eed95f/AGENTS.md#L35-L50) оставляет физическую приёмку и изменение Windows Test отдельным решением.
