@@ -2132,11 +2132,26 @@ paths:
               schema:
                 type: object
                 additionalProperties: false
-                required: [operationId, versionId, operationStatus, measurements]
+                required: [operationId, versionId, operationStatus, measurements, latestMeasurementIds, missingMixingIndicators]
                 properties:
                   operationId: { type: string, format: uuid }
                   versionId: { type: string, format: uuid }
                   operationStatus: { type: string, const: Операция не закрыта }
+                  latestMeasurementIds:
+                    type: object
+                    propertyNames: { $ref: '#/components/schemas/MixingIndicator' }
+                    additionalProperties: { type: string, format: uuid }
+                    description: >-
+                      Код §10 → ID последнего применённого замера в порядке списка. Код и единица
+                      должны соответствовать версии ПЗ запуска. Исправление меняет значение в истории,
+                      сохраняя место замера. Записи без явного кода не участвуют.
+                  missingMixingIndicators:
+                    type: array
+                    uniqueItems: true
+                    items: { $ref: '#/components/schemas/MixingIndicator' }
+                    description: >-
+                      Обязательные показатели §10, для которых нет такого замера, включая отсутствие
+                      привязки в версии ПЗ. Пустой список не разрешает закрытие и не удостоверяет качество.
                   startAuthorizationId:
                     type: string
                     format: uuid

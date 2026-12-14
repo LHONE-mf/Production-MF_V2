@@ -15,6 +15,12 @@ const text = (maxLength: number) => ({
   type: 'string', maxLength, pattern: '^(?=[\\s\\S]*\\S)[^\\u0000\\uD800-\\uDFFF]+$',
 })
 
+function matchesIndicator(requirements: Requirements | null, code: MixingIndicator, unit: string) {
+  const { targets = [], criteria = [] } = requirements ?? {}
+  const matches = [...targets, ...criteria].filter(row => row.mixingIndicator === code)
+  return matches.length > 0 && matches.every(row => row.unit === unit)
+}
+
 export function registerMixingMeasurements(api: FastifyInstance, { withAccess, fail, command }: RouteAccess) {
   const path = '/operations/:operationId/measurements'
   const params = { type: 'object', properties: { operationId: uuid }, required: ['operationId'] }
@@ -30,9 +36,10 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         return fail(403, 'permission_denied', 'Недостаточно полномочий для просмотра измерений')
       }
 
-      const { rows: [batch] } = await tx.query<{ id: string; version: string }>(`
-        SELECT a.id, a.order_version_id AS version
+      const { rows: [batch] } = await tx.query<{ id: string; version: string; requirements: Requirements | null }>(`
+        SELECT a.id, a.order_version_id AS version, v.snapshot #> '{plan,requirements}' AS requirements
         FROM start_authorizations a
+        JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(a.org_id,a.order_id,a.order_version_id)
         JOIN operations o ON (o.org_id,o.id)=(a.org_id,a.operation_id)
         JOIN production_orders p ON (p.org_id,p.id,p.current_version_id,p.approved_version_id)=
           (a.org_id,a.order_id,a.order_version_id,a.order_version_id)
@@ -64,10 +71,15 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         ) history
         WHERE (m.org_id,m.authorization_id)=($1,$2) AND e.kind='measurement_recorded' AND p.status='applied'
         ORDER BY m.occurred_at,m.id`, [org, batch.id])
+      // The journal is already ordered by observation time and ID. Corrections never reorder it.
+      const latestMeasurementIds: Partial<Record<MixingIndicator, string>> = {}
       for (const row of measurements) {
+        const code: MixingIndicator | null = row.mixingIndicator
+        if (code && matchesIndicator(batch.requirements, code, row.unit)) latestMeasurementIds[code] = row.measurementId
         if (row.mixingIndicator === null) delete row.mixingIndicator
       }
-      return { operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements,
+      const missingMixingIndicators = mixingIndicator.enum.filter(code => !latestMeasurementIds[code])
+      return { latestMeasurementIds, missingMixingIndicators, operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements,
         ...(actor.role === 'operator' && { startAuthorizationId: batch.id }) }
     }))
 
@@ -111,9 +123,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
             const { rows: [version] } = await tx.query<{ requirements: Requirements | null }>(`
               SELECT snapshot #> '{plan,requirements}' AS requirements FROM production_order_versions
               WHERE (org_id,id)=($1,$2)`, [org, versionId])
-            const { targets = [], criteria = [] } = version.requirements ?? {}
-            const matches = [...targets, ...criteria].filter(row => row.mixingIndicator === input.mixingIndicator)
-            if (!matches.length || matches.some(row => row.unit !== unit)) {
+            if (!matchesIndicator(version.requirements, input.mixingIndicator, unit)) {
               return fail(400, 'invalid_request', 'Проверьте показатель и единицу по версии ПЗ запуска')
             }
           }

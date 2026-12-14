@@ -66,10 +66,12 @@ export async function verifyCriticalStart({
       [{ itemId: lossItem, quantityPerBatch: '1' }],
     ]) {
       const mass = materials[0].itemId === lossItem ? '18' : '8'
+      // Keep the multi-material version as a legacy snapshot without indicator codes.
+      const legacy = materials.length > 1
       const plan = { requirements: {
         operations: [{ stage, critical: true, requirements: 'Учебная рецептура' }],
-        targets: [{ field: 'Показатель', mixingIndicator: 'viscosity', unit: 'Па·с', value: '1' }],
-        criteria: [{ field: 'Показатель', mixingIndicator: 'density', unit: 'г/см³', value: '1', comparison: 'min', method: 'Тест' }],
+        targets: [{ field: 'Показатель', mixingIndicator: legacy ? undefined : 'viscosity', unit: 'Па·с', value: '1' }],
+        criteria: [{ field: 'Показатель', mixingIndicator: legacy ? undefined : 'density', unit: 'г/см³', value: '1', comparison: 'min', method: 'Тест' }],
         materials, stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
       }, route: { mixing: true, mixingStage: stage, batches: [{ count: 1, mass, unit: 'kg' }] } }
       const [draft, event, order, version, operation] = Array.from({ length: 5 }, randomUUID)
@@ -253,7 +255,8 @@ export async function verifyCriticalStart({
   await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold])
   assert.deepEqual(await totals(), unchanged)
   console.log('Mixing balance preview: exact package discrepancy, no consumption or reserve change.')
-  const open = { operationId: winner.operation, versionId: winner.version, operationStatus: 'Операция не закрыта' }
+  const noIndicators = { latestMeasurementIds: {}, missingMixingIndicators: ['viscosity', 'density', 'grind_fineness', 'dry_solids_fraction'] }
+  const open = { ...noIndicators, operationId: winner.operation, versionId: winner.version, operationStatus: 'Операция не закрыта' }
   assert.deepEqual(expect(await read(operator), 200), { ...open, startAuthorizationId: authorization, measurements: [] })
   reading.occurredAt = started.startedAt
   const measurementKey = randomUUID()
@@ -498,7 +501,11 @@ export async function verifyCriticalStart({
   expect(await record({ ...coded, mixingIndicator: 'density' }, codedKey), 409, 'idempotency_mismatch')
   const byCriterion = { ...density, parameter: coded.parameter, measurementId: randomUUID(), mixingIndicator: 'density' }
   expect(await record(byCriterion), 201)
-  const journal = expect(await read(chief), 200).measurements
+  const { measurements: journal, latestMeasurementIds, missingMixingIndicators } = expect(await read(chief), 200)
+  assert.deepEqual(latestMeasurementIds, { viscosity: coded.measurementId, density: byCriterion.measurementId })
+  assert.deepEqual(missingMixingIndicators, ['grind_fineness', 'dry_solids_fraction'])
+  assert.equal(journal.filter((m: typeof coded & { isLatestForParameter: boolean }) =>
+    m.parameter === coded.parameter && m.isLatestForParameter).length, 1)
   assert.equal(journal.length, 6)
   for (const input of [coded, byCriterion]) {
     const row = journal.find((m: { measurementId: string }) => m.measurementId === input.measurementId)
@@ -508,6 +515,26 @@ export async function verifyCriticalStart({
   const codedEvent = (await owner.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [savedReading.eventId])).rows[0]
   assert.equal(JSON.parse(codedEvent.original).payload.mixingIndicator, coded.mixingIndicator)
   assert.deepEqual(codedEvent.original_hash, hashSecret(codedEvent.original))
+  assert.deepEqual(await effects(), beforeReplacement)
+
+  const renamed = { ...coded, measurementId: randomUUID(), parameter: 'Новое название', occurredAt: new Date().toISOString() }
+  expect(await record(renamed), 201)
+  expect(await record({ ...coded, measurementId: randomUUID(), occurredAt: oneMicrosecondBefore(coded.occurredAt) }), 201)
+  const fix = { ...correction, oldValue: coded.value, occurredAt: new Date().toISOString() }
+  expect(await correct({ ...fix, measurementId: coded.measurementId }), 201)
+  expect(await correct({ ...fix, measurementId: renamed.measurementId }), 201)
+  const view = expect(await read(readers.master), 200)
+  assert.deepEqual(view.latestMeasurementIds, { viscosity: renamed.measurementId, density: byCriterion.measurementId })
+  assert.deepEqual(view.missingMixingIndicators, missingMixingIndicators)
+  const latest = view.measurements.find((m: { measurementId: string }) => m.measurementId === view.latestMeasurementIds.viscosity)
+  assert.deepEqual([latest.value, latest.authorId, latest.corrections[0].authorId], [fix.newValue, receiver, receiver])
+  const legacySnapshot = async () => (await owner.query('SELECT snapshot FROM production_order_versions WHERE id=$1',
+    [multiMaterial.version])).rows[0].snapshot
+  const prior = await legacySnapshot()
+  assert.equal(prior.plan.requirements.targets[0].mixingIndicator, undefined)
+  assert.deepEqual(expect(await read(chief, multiMaterial.operation), 200), { ...open,
+    operationId: multiMaterial.operation, versionId: multiMaterial.version, measurements: [] })
+  assert.deepEqual(await legacySnapshot(), prior)
   assert.deepEqual(await effects(), beforeReplacement)
 
   const ledger = async () => (await owner.query(`
