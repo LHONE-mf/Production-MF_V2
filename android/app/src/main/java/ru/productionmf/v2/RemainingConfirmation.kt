@@ -8,6 +8,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,10 +49,28 @@ internal sealed interface RemainingAction {
     data class Retry(val key: String) : RemainingAction
 }
 
-internal sealed interface RemainingView {
-    data class Choose(val sources: List<RemainingBasis>, val results: List<Confirmed>) : RemainingView
-    data class Pending(val key: String, val pack: String, val amount: String, val time: String) : RemainingView
-    data class Confirmed(val pack: String, val amount: String, val event: String) : RemainingView
+internal data class RemainingView(
+    val sources: List<RemainingBasis>,
+    val missing: List<String>?,
+    val results: List<Confirmed>,
+    val pending: Pending? = null,
+    val confirmed: Confirmed? = null,
+) {
+    data class Pending(val key: String, val pack: String, val amount: String, val time: String)
+    data class Confirmed(val pack: String, val amount: String, val event: String)
+}
+
+internal fun missingPackages(sources: List<RemainingBasis>, reported: List<*>?): List<String>? {
+    val packs = sources.map { it.pack }.toSet()
+    if (reported == null || packs.isEmpty() || packs.size != sources.size) return null
+    val missing = reported.filterIsInstance<String>()
+    if (missing.toSet().size != reported.size || !packs.containsAll(missing)) return null
+    return missing
+}
+
+internal fun JSONObject.remainingCoverage(bases: List<RemainingBasis>): List<String>? {
+    val reported = optJSONArray("missingConfirmationHandlingUnitIds") ?: return null
+    return missingPackages(bases, List(reported.length(), reported::opt))
 }
 
 internal suspend fun confirmRemaining(
@@ -91,6 +110,9 @@ internal suspend fun confirmRemaining(
         return RemainingView.Confirmed(receipt.getString("handlingUnitId"),
             receipt.getString("actualRemaining") + " " + receipt.getString("unit"), event.toString())
     }
+    val snapshot = RemainingView(bases, batch.remainingCoverage(bases), List(results.length()) {
+        confirmed(results.getJSONObject(it).getJSONObject("receipt"))
+    })
     val pending = saved.optJSONObject("pending")
     val command = if (pending != null) {
         check(pending.getString("authorId") == author)
@@ -98,15 +120,13 @@ internal suspend fun confirmRemaining(
         check(body.getString("versionId") == version)
         val key = pending.getString("key")
         if (action !is RemainingAction.Retry) {
-            return RemainingView.Pending(key, body.getString("handlingUnitId"),
-                body.getString("actualRemaining") + " " + body.getString("unit"), body.getString("occurredAt"))
+            return snapshot.copy(pending = RemainingView.Pending(key, body.getString("handlingUnitId"),
+                body.getString("actualRemaining") + " " + body.getString("unit"), body.getString("occurredAt")))
         }
         check(key == action.key)
         pending
     } else when (action) {
-        RemainingAction.Open -> return RemainingView.Choose(bases, List(results.length()) {
-            confirmed(results.getJSONObject(it).getJSONObject("receipt"))
-        })
+        RemainingAction.Open -> return snapshot
         is RemainingAction.Retry -> error("Нет сохранённого подтверждения")
         is RemainingAction.Confirm -> {
             val record = JSONObject().put("authorId", author).put("key", UUID.randomUUID().toString())
@@ -146,11 +166,11 @@ internal suspend fun confirmRemaining(
     saved.put("results", results.put(command.put("receipt", receipt)))
     saved.remove("pending")
     store()
-    return result
+    return snapshot.copy(missing = null, confirmed = result)
 }
 
 @Composable
-internal fun RemainingControls(operation: String, stage: String, run: suspend (String, RemainingAction) -> RemainingView) {
+internal fun RemainingControls(operation: String, stage: String, refresh: Int, run: suspend (String, RemainingAction) -> RemainingView) {
     val scope = rememberCoroutineScope()
     var view by remember { mutableStateOf<RemainingView?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -159,23 +179,42 @@ internal fun RemainingControls(operation: String, stage: String, run: suspend (S
         if (busy) return
         busy = true
         error = null
+        view = view?.copy(missing = null)
         scope.launch {
+            var reading = action == RemainingAction.Open
             try {
-                view = run(operation, action)
+                if (!reading) {
+                    view = run(operation, action)
+                    reading = true
+                }
+                val last = view?.confirmed
+                val fresh = run(operation, RemainingAction.Open)
+                view = fresh.copy(confirmed = last?.takeIf { it in fresh.results && fresh.pending == null })
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                // A failed refresh loses coverage, never the personal command or receipt.
+                val unavailable = when (failure) {
+                    is ApiRejected -> failure.status == 429 || failure.status >= 500
+                    is java.io.IOException, is org.json.JSONException -> true
+                    else -> false
+                }
+                if (reading && unavailable && view != null) return@launch
                 view = null
                 error = when {
                     failure is ApiRejected && failure.status == 409 -> "Откройте остаток заново и проверьте свежее основание."
                     failure is ApiRejected && failure.status == 404 -> "Нет доступных расходов этого замеса."
-                    failure is ApiRejected -> failure.message
+                    failure is ApiRejected && !unavailable -> failure.message
+                    reading -> "Статус остатков замеса неизвестен. Откройте снова по Wi-Fi."
                     else -> "Нет квитанции. Откройте остаток снова по Wi-Fi."
                 }
             } finally {
                 busy = false
             }
         }
+    }
+    LaunchedEffect(refresh) {
+        if (view != null) submit(RemainingAction.Open)
     }
     OutlinedButton(enabled = !busy, onClick = { submit(RemainingAction.Open) }) { Text("Остаток · $stage") }
     error?.let { Text(it) }
@@ -185,27 +224,35 @@ internal fun RemainingControls(operation: String, stage: String, run: suspend (S
         title = { Text("Остаток упаковки · $stage") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                when (current) {
-                    is RemainingView.Choose -> {
-                        if (current.results.isNotEmpty()) {
-                            Text("Сохранённые подтверждения этого замеса")
-                            current.results.asReversed().forEach { RemainingReceipt(it) }
-                            Text("Новое подтверждение")
-                        }
-                        RemainingForm(current.sources, busy, ::submit)
+                Text("Остатки всего замеса")
+                when {
+                    current.missing == null -> Text("Статус подтверждений неизвестен")
+                    current.missing.isEmpty() -> Text("Все использованные упаковки подтверждены. Это не разрешение на закрытие.")
+                    else -> current.missing.forEach { Text("Требует подтверждения · $it") }
+                }
+                Text("Мои подтверждения")
+                current.pending?.let { pending ->
+                    Text("Квитанция не получена")
+                    Text("Упаковка ${pending.pack}")
+                    Text("${pending.amount} · ${pending.time}")
+                    OutlinedButton(enabled = !busy, onClick = { submit(RemainingAction.Retry(pending.key)) }) {
+                        Text("Повторить подтверждение")
                     }
-                    is RemainingView.Pending -> {
-                        Text("Квитанция не получена")
-                        Text("Упаковка ${current.pack}")
-                        Text("${current.amount} · ${current.time}")
-                        OutlinedButton(enabled = !busy, onClick = { submit(RemainingAction.Retry(current.key)) }) {
-                            Text("Повторить подтверждение")
-                        }
-                    }
-                    is RemainingView.Confirmed -> {
-                        Text("Остаток подтверждён сервером")
-                        RemainingReceipt(current)
-                    }
+                }
+                current.confirmed?.let {
+                    Text("Остаток подтверждён сервером")
+                    RemainingReceipt(it)
+                }
+                val history = current.results - listOfNotNull(current.confirmed)
+                if (history.isNotEmpty()) {
+                    Text("Сохранённые подтверждения этого замеса")
+                    history.asReversed().forEach { RemainingReceipt(it) }
+                } else if (current.pending == null && current.confirmed == null) {
+                    Text("На этом устройстве ваших квитанций нет")
+                }
+                if (current.pending == null && current.confirmed == null) {
+                    Text("Новое подтверждение")
+                    RemainingForm(current.sources, busy, ::submit)
                 }
             }
         },
@@ -222,7 +269,7 @@ private fun RemainingReceipt(result: RemainingView.Confirmed) {
 
 @Composable
 private fun RemainingForm(sources: List<RemainingBasis>, busy: Boolean, submit: (RemainingAction) -> Unit) {
-    var selected by remember { mutableStateOf(sources.singleOrNull()) }
+    var selected by remember(sources) { mutableStateOf(sources.singleOrNull()) }
     val basis = selected
     if (basis == null) {
         Text("Выберите упаковку по её идентификатору")

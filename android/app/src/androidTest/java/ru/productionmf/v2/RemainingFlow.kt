@@ -16,6 +16,7 @@ internal fun QueueDeviceUi.checkRemaining(
     val open = "Остаток · " + fixture.getString("criticalStage")
     val retry = "Повторить подтверждение"
     val success = "Остаток подтверждён сервером"
+    val covered = "Все использованные упаковки подтверждены. Это не разрешение на закрытие."
     val settings = checkNotNull(Vault(app).settings())
     fun probe(path: String = "/__queue_probe") = runBlocking {
         WifiApi(app).use { it.request(fixture.getString("origin"), path) }
@@ -62,11 +63,14 @@ internal fun QueueDeviceUi.checkRemaining(
         switchTo("queue-a")
         press(open)
         await(retry)
+        await(covered)
+        await("Квитанция не получена")
         assertMissing(success)
         assertTrue(original == pending().toString())
         assertEquals(2, posts().length())
         press(retry)
         await(success)
+        await(covered)
         val rows = posts()
         assertEquals(3, rows.length())
         val first = rows.getJSONObject(1)
@@ -86,6 +90,7 @@ internal fun QueueDeviceUi.checkRemaining(
     check(zero || phase == "difference")
     val count = if (zero) 0 else 1
     press(open)
+    await("Требует подтверждения · " + receipt.getString("handlingUnitId"))
     await("После расхода в этом замесе: " + receipt.getString("remainingObserved") + " kg")
     await("Упаковка " + receipt.getString("handlingUnitId"))
     assertMissing(success)
@@ -108,6 +113,7 @@ internal fun QueueDeviceUi.checkRemaining(
         press("Очередь участка")
         press(open)
         await("Сохранённые подтверждения этого замеса")
+        await(covered)
         assertMissing(retry)
     } else {
         await("Нет квитанции. Откройте остаток снова по Wi-Fi.")

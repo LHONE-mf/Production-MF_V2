@@ -9,6 +9,16 @@ import org.junit.Test
 class RemainingConfirmationTest {
     private val basis = RemainingBasis("mix", "version", "start", "pack", "event", "2.00", "kg")
 
+    @Test fun coverageUsesOnlyTheServerListForThesePackages() {
+        val sources = listOf(basis, basis.copy(pack = "other", event = "second"))
+        assertEquals(listOf("other"), missingPackages(sources, listOf("other")))
+        assertEquals(emptyList<String>(), missingPackages(sources, emptyList<String>()))
+        for (invalid in listOf(null, listOf("unknown"), listOf("pack", "pack"), listOf(1))) {
+            assertEquals(null, missingPackages(sources, invalid))
+        }
+        assertEquals(null, missingPackages(emptyList(), emptyList<String>()))
+    }
+
     @Test fun exactComparisonIncludingZero() {
         assertFalse(basis.differs("2.000"))
         assertTrue(basis.differs("2.000000000000000001"))

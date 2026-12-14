@@ -170,6 +170,7 @@ internal fun WorkshopQueueScreen(
         attempt += 1
     }
 
+    var refresh by remember { mutableStateOf(0) }
     // The default workshop comes from this read. Publishing it must not restart the load.
     LaunchedEffect(viewer, network, visible, selected, attempt) {
         if (!visible) return@LaunchedEffect
@@ -196,6 +197,7 @@ internal fun WorkshopQueueScreen(
                 workshops = snapshot.workshops
                 error = null
                 result = snapshot
+                refresh++
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (rejected: ApiRejected) {
@@ -339,7 +341,7 @@ internal fun WorkshopQueueScreen(
                         CriticalStartControls(operation.operationId, operation.stage, start)
                         if (measure != null) MeasurementControls(operation.operationId, operation.stage, measure)
                         if (consume != null) ConsumptionControls(operation.operationId, operation.stage, consume)
-                        if (remaining != null) RemainingControls(operation.operationId, operation.stage, remaining)
+                        if (remaining != null) RemainingControls(operation.operationId, operation.stage, refresh, remaining)
                     }
                 }
             }

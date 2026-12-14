@@ -216,6 +216,15 @@ class MixingConsumptionTest {
                 receipt.keys().forEach { assertEquals(receipt.getString(it), recovered.getString(it)) }
                 assertFalse(checkNotNull(Vault(app).criticalStart(settings, author, address)).has("pending"))
                 press("Закрыть")
+                if (partial) {
+                    // A is covered by the earlier zero confirmation. B has just been used.
+                    press("Остаток · $stage")
+                    await("Требует подтверждения · " + receipt.getString("handlingUnitId"))
+                    val covered = JSONObject(posts().getJSONObject(0).getString("receipt"))
+                    assertMissing("Требует подтверждения · " + covered.getString("handlingUnitId"))
+                    await("Сохранённые подтверждения этого замеса")
+                    press("Закрыть")
+                }
                 if (preparation) {
                     press(open)
                     await("Нет доступного резерва начатого замеса.")
