@@ -31,6 +31,26 @@ internal fun QueueDeviceUi.checkRemaining(app: Application, fixture: JSONObject,
     await(open)
     if (phase == "recover") {
         val original = pending().toString()
+        try {
+            wifi(false)
+            await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
+            assertMissing(open)
+            assertMissing(retry)
+            val failure = runBlocking {
+                WifiApi(app).use { api ->
+                    runCatching {
+                        confirmRemaining(api, Vault(app), settings, checkNotNull(Vault(app).session()), author,
+                            operation, RemainingAction.Retry(pending().getString("key")))
+                    }.exceptionOrNull()
+                }
+            }
+            assertTrue("Offline retry must stop at Wi-Fi policy", failure is WifiUnavailable)
+            assertTrue(original == pending().toString())
+        } finally {
+            wifi(true)
+        }
+        awaitTestServer(app, fixture.getString("origin"))
+        assertEquals(2, posts().length())
         press("На главный экран")
         switchTo("queue-b")
         assertMissing(open)

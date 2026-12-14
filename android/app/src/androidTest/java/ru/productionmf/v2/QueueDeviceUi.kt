@@ -1,15 +1,51 @@
 package ru.productionmf.v2
 
+import android.app.Application
 import android.app.UiAutomation
+import android.os.ParcelFileDescriptor
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 
 // Drive the installed app through Android accessibility with its normal Compose recomposer.
 internal class QueueDeviceUi(private val automation: UiAutomation, private val packageName: String) {
+    fun wifi(enabled: Boolean) {
+        val action = if (enabled) "enable" else "disable"
+        val command = automation.executeShellCommand("svc wifi $action")
+        ParcelFileDescriptor.AutoCloseInputStream(command).use { it.readBytes() }
+    }
+
+    fun awaitTestServer(application: Application, origin: String) = runBlocking {
+        WifiApi(application).use { api ->
+            kotlinx.coroutines.withTimeout(45_000) {
+                while (true) {
+                    try {
+                        assertEquals("test", api.request(origin, "/environment").getString("environment"))
+                        // Android can still change the default route after the first successful probe.
+                        val revision = api.networkChanges.value
+                        val changed = kotlinx.coroutines.withTimeoutOrNull(3_000) {
+                            api.networkChanges.first { it != revision }
+                        }
+                        if (changed != null) continue
+                        assertEquals("test", api.request(origin, "/environment").getString("environment"))
+                        if (api.networkChanges.value == revision) break
+                    } catch (_: WifiUnavailable) {
+                        kotlinx.coroutines.delay(250)
+                    } catch (error: java.io.IOException) {
+                        if (error is ApiRejected || error is javax.net.ssl.SSLException) throw error
+                        kotlinx.coroutines.delay(250)
+                    }
+                }
+            }
+        }
+    }
+
     fun await(text: String) {
         waitFor(text) { it.matches(text) }
     }

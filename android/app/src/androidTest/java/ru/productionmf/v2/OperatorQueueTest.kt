@@ -1,12 +1,10 @@
 package ru.productionmf.v2
 
 import android.app.Application
-import android.os.ParcelFileDescriptor
 import android.util.Base64
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -26,37 +24,6 @@ class OperatorQueueTest {
         val value = InstrumentationRegistry.getArguments().getString("mfOperatorQueueFixture")
         assumeNotNull(value)
         return JSONObject(String(Base64.decode(checkNotNull(value), Base64.DEFAULT), Charsets.UTF_8))
-    }
-
-    private fun wifi(enabled: Boolean) {
-        val action = if (enabled) "enable" else "disable"
-        val command = instrumentation.uiAutomation.executeShellCommand("svc wifi $action")
-        ParcelFileDescriptor.AutoCloseInputStream(command).use { it.readBytes() }
-    }
-
-    private fun awaitTestServer(origin: String) = runBlocking {
-        WifiApi(application).use { api ->
-            kotlinx.coroutines.withTimeout(45_000) {
-                while (true) {
-                    try {
-                        assertEquals("test", api.request(origin, "/environment").getString("environment"))
-                        // Android can still change the default route after the first successful probe.
-                        val revision = api.networkChanges.value
-                        val changed = kotlinx.coroutines.withTimeoutOrNull(3_000) {
-                            api.networkChanges.first { it != revision }
-                        }
-                        if (changed != null) continue
-                        assertEquals("test", api.request(origin, "/environment").getString("environment"))
-                        if (api.networkChanges.value == revision) break
-                    } catch (_: WifiUnavailable) {
-                        kotlinx.coroutines.delay(250)
-                    } catch (error: java.io.IOException) {
-                        if (error is ApiRejected || error is javax.net.ssl.SSLException) throw error
-                        kotlinx.coroutines.delay(250)
-                    }
-                }
-            }
-        }
     }
 
     @Test fun signedInStaffSeeOnlyTheirCurrentWorkshopQueue() {
@@ -146,7 +113,7 @@ class OperatorQueueTest {
                 await("Вход сотрудника")
                 assertMissing("Обновить очередь")
                 wifi(true)
-                awaitTestServer(origin)
+                awaitTestServer(application, origin)
                 login("queue-b")
                 await(stage)
                 await("Выдано")
@@ -211,7 +178,7 @@ class OperatorQueueTest {
                 await("На главный экран")
                 assertMissing("Запрос материалов для замеса")
                 wifi(true)
-                awaitTestServer(origin)
+                awaitTestServer(application, origin)
                 mark("reopen after Wi-Fi")
                 press(materialAction)
                 await("Повторить отправку")
@@ -252,7 +219,7 @@ class OperatorQueueTest {
                 await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
                 assertMissing("Порядок подтверждён сервером.")
                 wifi(true)
-                awaitTestServer(origin)
+                awaitTestServer(application, origin)
                 await("Повторить перестановку")
                 awaitReceipt("Проверка порядка", 1)
                 press("Повторить перестановку")
@@ -289,7 +256,7 @@ class OperatorQueueTest {
                 wifi(false)
                 await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
                 wifi(true)
-                awaitTestServer(origin)
+                awaitTestServer(application, origin)
                 await("Повторить перестановку")
 
                 val readsBeforeSelection = runBlocking { probeCount("queueReads") }
@@ -341,7 +308,7 @@ class OperatorQueueTest {
                 press("Выйти")
                 await("Вход сотрудника")
                 wifi(true)
-                awaitTestServer(origin)
+                awaitTestServer(application, origin)
                 mark("operator after offline logout")
                 login("queue-a")
                 await(stage)
