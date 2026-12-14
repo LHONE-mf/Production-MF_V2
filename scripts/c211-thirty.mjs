@@ -1,0 +1,278 @@
+import { setTimeout as delay } from 'node:timers/promises'
+import assert from 'node:assert/strict'
+import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { request } from 'node:https'
+import { buildApp } from '../server/dist/app.js'
+import { connect, hashPassword, migrate, transaction } from '../server/dist/db.js'
+
+const state = process.argv[2]
+assert.match(state, /^\/tmp\/mf-thirty\.[a-zA-Z0-9]{8}$/)
+const ca = readFileSync(state + '/cert')
+const origin = 'https://127.0.0.1:38473'
+const headersWithKey = headers => ({ ...headers, 'Idempotency-Key': randomUUID() })
+
+async function seed(db) {
+  const password = randomUUID()
+  const passwordHash = await hashPassword(password)
+  const [org, source, empty, locationId, dest, itemId, finished] = Array.from({ length: 7 }, randomUUID)
+  await transaction(db, async tx => {
+    await tx.query("insert into organizations(id,name) values($1,'Synthetic route')", [org])
+    await tx.query("insert into workshops(org_id,id,code) values($1,$2,'Замес'),($1,$3,'Склад')", [org, source, empty])
+    await tx.query("insert into locations(org_id,id,workshop_id,code) values($1,$2,$3,'Склад'),($1,$4,$5,'Замес')", [org, locationId, empty, dest, source])
+    for (const role of ['chief', 'operator', 'technologist', 'warehouse', 'qa', 'supervisor']) {
+      const id = randomUUID()
+      await tx.query('insert into employees(org_id,id,name,login,role,password_hash,must_change_password) values($1,$2,$3,$3,$4,$5,false)', [org, id, 'test-' + role, role, passwordHash])
+      if (['operator', 'supervisor', 'warehouse', 'qa'].includes(role)) await tx.query('insert into employee_workshops(org_id,employee_id,workshop_id) values($1,$2,$3)', [org, id, ['warehouse', 'qa'].includes(role) ? empty : source])
+      if (role === 'chief') await tx.query("insert into items(org_id,id,sku,name,kind,unit,created_by) values ($1,$2,'TEST-RAW','Сырьё','raw','kg',$4),($1,$3,'TEST-FIN','Изделие','finished','шт',$4)", [org, itemId, finished, id])
+    }
+  })
+  return { organizationId: org, password, workshopId: source, locationId, dest, itemId, finished }
+}
+
+let active = 0, peak = 0
+const codes = new Map()
+const durations = []
+async function rest(method, path, status, headers = {}, payload) {
+  const start = performance.now()
+  peak = Math.max(peak, ++active)
+  let code = 'transport'
+  try {
+    const response = await new Promise((resolve, reject) => {
+      const req = request(origin + '/api/v1' + path, {
+        method, ca, rejectUnauthorized: true,
+        headers: { Origin: origin, ...(payload && { 'Content-Type': 'application/json' }), ...headers },
+      }, res => {
+        let raw = ''
+        res.setEncoding('utf8')
+        res.on('data', chunk => { raw += chunk })
+        res.on('error', reject)
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, raw }))
+      })
+      req.on('error', reject)
+      req.setTimeout(5000, () => req.destroy(new Error('HTTPS timeout')))
+      req.end(payload && JSON.stringify(payload))
+    })
+    code = response.status
+    assert.equal(code, status, method + ' ' + path.split('?')[0] + ' HTTP ' + code)
+    return { headers: response.headers, body: response.raw && JSON.parse(response.raw) }
+  } finally {
+    active--
+    codes.set(code, (codes.get(code) ?? 0) + 1)
+    durations.push(performance.now() - start)
+  }
+}
+
+async function wave(label, tasks) {
+  const start = performance.now()
+  peak = 0
+  codes.clear()
+  durations.length = 0
+  const results = await Promise.allSettled(tasks.map(run => run()))
+  const errors = results.filter(r => r.status === 'rejected')
+  durations.sort((a, b) => a - b)
+  const percentile = p => durations[Math.ceil(durations.length * p) - 1]?.toFixed(1)
+  console.log(label, {
+    tasks: tasks.length, failedTasks: errors.length, peak, http: Object.fromEntries(codes),
+    elapsedMs: (performance.now() - start).toFixed(1), p50ms: percentile(.5), p95ms: percentile(.95), maxMs: percentile(1)
+  })
+  if (errors.length) throw errors[0].reason
+  return results.map(r => r.value)
+}
+async function webLogin({ organizationId, password }, login = 'test-chief') {
+  const result = await rest('POST', '/auth/login', 200, {}, { organizationId, login, password })
+  return { cookie: result.headers['set-cookie'][0].split(';')[0], 'X-CSRF-Token': result.body.csrfToken }
+}
+async function firstShift(fixture) {
+  const chief = await webLogin(fixture)
+  const wh = await webLogin(fixture, 'test-warehouse')
+  const qa = await webLogin(fixture, 'test-qa')
+  return { ...fixture, chief, wh, qa }
+}
+
+async function secondShift(fixture) {
+  const { organizationId, password, chief } = fixture
+  async function login(account) {
+    const deviceId = randomUUID()
+    const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+    await rest('POST', '/devices', 201, headersWithKey({}),
+      {
+        organizationId,
+        deviceId,
+        publicKey: publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
+      })
+    await rest('POST', '/devices/' + deviceId + '/decision', 200, headersWithKey(chief),
+      { status: 'approved', reason: 'Synthetic route' })
+    const { body: { challengeId, nonce } } = await rest('POST', '/devices/' + deviceId + '/challenge', 200, {}, {})
+    const { body: { sessionToken } } = await rest('POST', '/auth/login', 200, {}, {
+      organizationId, deviceId, challengeId, login: account, password,
+      deviceSignature: sign('sha256', Buffer.from(nonce, 'base64url'), privateKey).toString('base64'),
+    })
+    return { authorization: 'Bearer ' + sessionToken }
+  }
+  const tech = await webLogin(fixture, 'test-technologist')
+  const a = await login('test-operator')
+  const master = await login('test-supervisor')
+  return { ...fixture, tech, a, master }
+}
+
+async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, tech, a, master, chief }) {
+  const get = async (h, path) => (await rest('GET', path, 200, h)).body
+  const send = async (h, path, data, status = 201, method = 'POST', key = randomUUID()) => (await rest(method, path, status, { ...h, 'Idempotency-Key': key }, data)).body
+  chief['X-MF-Draft-Plan'] = '3'
+  const reason = 'Синтетическая проверка', rawLot = randomUUID(), pack = randomUUID(), arrival = randomUUID()
+  await send(qa, '/incoming-quality/items/' + itemId + '/versions', {
+    baseRevision: 0,
+    required: true,
+    program: 'TEST-PROGRAM',
+    criteria: [{ field: 'Признак', unit: 'категория', criterion: 'TEST-CRITERION', method: 'TEST-METHOD' }],
+    reason
+  })
+  await send(wh, '/inventory/receipts', {
+    itemId,
+    positionId: randomUUID(),
+    lotId: rawLot,
+    locationId,
+    lotNumber: 'LOT-30',
+    supplier: 'TEST',
+    quantity: '20',
+    packaging: [{ handlingUnitId: pack, code: 'UNIT-30', kind: 'Пакет', quantity: '20' }]
+  }, 200, 'POST', arrival)
+  const raw = async () => (await get(wh, '/inventory?lotId=' + rawLot))[0]
+  assert.equal((await raw()).availableQuantity, '0')
+  const cases = '/incoming-quality/cases'
+  assert.equal((await get(qa, cases + '/' + arrival)).lotId, rawLot)
+  await send(qa, cases + '/' + arrival + '/reports', {
+    number: 'TEST-REPORT',
+    inspectedOn: new Date().toISOString().slice(0, 10),
+    expectedAttempt: 0,
+    observations: [{ field: 'Признак', value: 'Соответствие', observedAt: new Date().toISOString() }],
+    results: [{ field: 'Признак', result: 'conforms' }],
+    conclusion: 'positive',
+    reason,
+    fileIds: []
+  })
+  assert.equal((await raw()).availableQuantity, '20')
+  const root = '/production-orders', cardId = randomUUID(), draftId = randomUUID(), operationId = randomUUID()
+  const stages = ['Учебный замес', 'Контроль результата']
+  const requirements = {
+    stageDependencies: [{ predecessor: stages[0], successor: stages[1] }],
+    applicability: { product: 'Учебное изделие', format: 'Образец', resultKind: 'finished', itemId: finished },
+    operations: stages.map((stage, i) => ({ stage, critical: i === 0, requirements: 'Учебное' })),
+    materials: [{ itemId, quantityPerBatch: '1' }],
+    recipeBasis: { mass: '1', unit: 'kg' },
+    criteria: [{ field: 'Учебный показатель', unit: 'шт', comparison: 'equal', value: '1', method: 'Учебный метод' }]
+  }
+  const card = await send(tech, root + '/tech-cards', { cardId, code: 'TEST-30', reason, requirements })
+  await send(tech, root + '/tech-cards/' + cardId + '/versions/' + card.versionId + '/decision', { action: 'publish', reason }, 204)
+  const { revision } = await send(chief, root + '/drafts/' + draftId, {
+    baseRevision: 0,
+    spec: {
+      title: 'Учебный маршрут',
+      description: '',
+      orderPlan: {
+        source: { type: 'card', cardId, versionId: card.versionId },
+        result: { quantity: '1', unit: 'шт' },
+        route: { mixing: true, batches: [{ count: 1, mass: '18', unit: 'kg' }] }
+      }
+    }
+  }, 200, 'PUT')
+  const { orderId, currentVersionId: baseVersionId } = await send(chief, root, { draftId, draftRevision: revision, mixingStage: stages[0], orderId: randomUUID() })
+  const order = root + '/' + orderId
+  await send(tech, order + '/decision', { baseVersionId, action: 'approve', reason }, 200)
+  await send(chief, order + '/route', {
+    baseVersionId,
+    selectedInputs: [],
+    operations: [{ operationId, stage: stages[0], workshopId, predecessorIds: [] }, { operationId: randomUUID(), stage: stages[1], workshopId, predecessorIds: [operationId] }]
+  }, 200, 'PUT')
+  await send(chief, order + '/operations/' + operationId + '/issue', { baseVersionId }, 200, 'PUT')
+  const op = '/operations/' + operationId
+  const me = await get(a, "/me")
+  await send(chief, op + '/assignment', { employeeId: me.employee.employeeId, reason }, 200)
+  const demand = await send(master, order + '/material-request', { baseVersionId })
+  assert.equal(demand.operationId, operationId)
+  assert.deepEqual(demand.materials, [{ itemId, quantity: '18', unit: 'kg' }])
+  const pick = '/inventory/material-requests/' + operationId
+  await get(wh, pick + '/package-options')
+  const dispatch = await send(wh, pick + '/dispatches', { handlingUnitIds: [pack] })
+  assert.equal(dispatch.transfers[0].handlingUnitId, pack)
+  const queue = '/inventory/warehouse-transfers'
+  const { transfers } = await get(a, queue)
+  assert.equal(transfers.length, 1)
+  const [t] = transfers
+  assert.equal(t.operationId, operationId)
+  assert.equal(t.quantity, '20')
+  await send(a, queue + '/' + t.transferId + '/receipts', { operationId, dispatchEventId: t.dispatchEventId, locationId: dest }, 200)
+  const start = op + '/critical-start'
+  const { body: { versionId, requestedQuantity, unit } } = await rest('GET', start, 200, a)
+  assert.deepEqual([requestedQuantity, unit], ['18', 'kg'])
+  const startRequestId = randomUUID()
+  const { body: { confirmationToken, startAuthorizationId } } = await rest('POST', start, 200, { ...a, 'Idempotency-Key': startRequestId }, { versionId, requestedQuantity, unit })
+  const { body: { startedAt } } = await rest('POST', start + '/confirm', 200, headersWithKey(a), { startRequestId, confirmationToken, startAuthorizationId, versionId })
+  const path = op + '/mixing-inputs'
+  const { body: { sources } } = await rest('GET', path, 200, a)
+  assert.equal(sources.length, 1)
+  assert.ok(startedAt)
+  const source = sources[0]
+  assert.deepEqual([source.handlingUnitId, source.lotId, source.physicalQuantity, source.reservedRemaining,
+    source.unit, source.eligible], [pack, rawLot, '20', '18', 'kg', true])
+  return [
+    () => get(chief, order),
+    () => get(tech, root + '/tech-cards'),
+    // After transfer, QA at the warehouse opens its active queue, not the workshop's lot.
+    async () => assert.deepEqual((await get(qa, cases)).cases, []),
+    () => get(wh, '/inventory/material-requests'),
+    () => get(master, '/operations?workshopId=' + workshopId),
+    async () => assert.deepEqual((await get(a, path)).sources, sources)
+  ]
+}
+
+async function verify(db) {
+  const result = await db.query(`
+    SELECT
+      (SELECT count(DISTINCT id) FROM employees) AS employees,
+      (SELECT count(*) FROM start_authorizations) AS starts,
+      (SELECT count(*) FROM reservations) AS reservations,
+      (SELECT count(*) FROM stock_movements) AS movements,
+      (SELECT count(*) FROM stock_movements WHERE kind='consumption') AS consumption,
+      (SELECT count(DISTINCT a.org_id) FROM start_authorizations a
+        JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
+        JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
+        WHERE a.used_at IS NOT NULL AND a.unit='kg' AND a.max_quantity=18
+          AND p.physical_quantity=20 AND r.remaining=18) AS valid`)
+  const ledger = await db.query(`
+    SELECT kind, count(*)::int AS n, count(DISTINCT org_id)::int AS orgs,
+      bool_and(quantity = CASE WHEN kind='warehouse_dispatch' THEN -20 ELSE 20 END) AS exact
+    FROM stock_movements GROUP BY kind ORDER BY kind`)
+  assert.deepEqual(ledger.rows, ['inventory_inbound', 'warehouse_dispatch', 'warehouse_transfer_receipt']
+    .map(kind => ({kind, n:5, orgs:5, exact:true})))
+  console.log('SQL', result.rows[0])
+  assert.deepEqual(result.rows[0], { employees: '30', starts: '5', reservations: '5', movements: '15', consumption: '0', valid: '5' })
+}
+
+const pool = user => connect('postgres://' + user + '@localhost/postgres?host=' + state)
+const owner = pool('fixture')
+const db = pool('mf_thirty')
+let app
+try {
+  await owner.query('CREATE ROLE mf_thirty LOGIN')
+  await migrate(owner, 'test', 'mf_thirty')
+  const groups = []
+  for (let i = 0; i < 5; i++) groups.push(await seed(owner))
+  app = await buildApp({
+    db, environment: 'test', webOrigin: origin, signingSecret: randomBytes(48),
+    https: { key: readFileSync(state + '/key'), cert: ca, minVersion: 'TLSv1.2' }
+  })
+  await app.listen({ host: '127.0.0.1', port: 38473 })
+  // Same loopback IP for everyone. Respect /auth/login's 15 logins per minute.
+  const first = await wave('login 1', groups.map(group => () => firstShift(group)))
+  await delay(60_000)
+  const sessions = await wave('login 2', first.map(group => () => secondShift(group)))
+  const reads = await wave('routes', sessions.map(session => () => route(session)))
+  await wave('workplaces', reads.flat())
+  await verify(db)
+} finally {
+  await app?.close()
+  await db.end()
+  await owner.end()
+}
