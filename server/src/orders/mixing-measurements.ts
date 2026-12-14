@@ -44,7 +44,8 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       const { rows: measurements } = await tx.query(`
         SELECT m.id AS "measurementId", m.parameter, m.original_value AS value, m.unit,
           m.sample_context AS "sampleContext", m.lot_id AS "lotId", e.author_id AS "authorId",
-          to_jsonb(m.occurred_at) AS "occurredAt"
+          to_jsonb(m.occurred_at) AS "occurredAt",
+          lead(m.id) OVER (PARTITION BY m.parameter ORDER BY m.occurred_at,m.id) IS NULL AS "isLatestForParameter"
         FROM measurements m
         JOIN server_events e ON (e.org_id,e.event_id)=(m.org_id,m.event_id)
         JOIN event_processing p ON p.event_id=e.event_id

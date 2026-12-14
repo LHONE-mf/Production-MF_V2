@@ -188,7 +188,7 @@ export async function verifyCriticalStart({
   assert.equal((await owner.query('SELECT used_at FROM start_authorizations WHERE id=$1', [authorization])).rows[0].used_at, null)
   const reading = {
     versionId: winner.version, startAuthorizationId: authorization, measurementId: randomUUID(), lotId: fixture.lot,
-    parameter: 'Учебное измерение', value: '0.0100', unit: 'test', sampleContext: { method: 'synthetic' },
+    parameter: 'Вязкость', value: '0.0100', unit: 'Па·с', sampleContext: { method: 'synthetic' },
     occurredAt: new Date().toISOString(),
   }
   const record = (input: object, key = randomUUID(), access = operator) =>
@@ -363,7 +363,7 @@ export async function verifyCriticalStart({
   assert.deepEqual(await effects(), beforeReplacement)
   const { measurementId, parameter, value, unit, sampleContext, lotId } = reading
   const expected = { ...open, measurements: [{ measurementId, parameter, value, unit, sampleContext, lotId,
-    authorId: receiver, occurredAt: measurement.occurred_at.toISOString() }] }
+    isLatestForParameter: true, authorId: receiver, occurredAt: measurement.occurred_at.toISOString() }] }
   async function checkRead(access: Headers) {
     const response = await read(access)
     const result = expect(response, 200)
@@ -421,6 +421,31 @@ export async function verifyCriticalStart({
     (org_id,order_id,order_version_id,operation_id,employee_id,author_id,revision)
     SELECT org_id,order_id,order_version_id,id,$3,$4,4 FROM operations WHERE (org_id,id)=($1,$2)`,
   [org, winner.operation, receiver, author])
+  // A later observation changes the projection, never the first recorded fact.
+  const repeatedReading = { ...reading, measurementId: randomUUID(), value: '0.0120',
+    occurredAt: new Date().toISOString().replace('Z', '000Z'), sampleContext: { method: 'synthetic', note: 'После корректировки' } }
+  expect(await record(repeatedReading, randomUUID(), readers.master), 403, 'permission_denied')
+  expect(await record(repeatedReading), 201)
+  const density = { ...repeatedReading, measurementId: randomUUID(), parameter: 'Плотность', unit: 'г/см³', value: '1.2040' }
+  expect(await record(density), 201)
+  const delayed = { ...reading, measurementId: randomUUID(), occurredAt: oneMicrosecondBefore(repeatedReading.occurredAt) }
+  expect(await record(delayed), 201)
+  assert.deepEqual(expect(await record(reading, measurementKey), 201), { ...original, replayed: true })
+  for (const access of [chief, readers.master]) {
+    const { measurements } = expect(await read(access), 200)
+    assert.equal(measurements.length, 4)
+    for (const input of [reading, delayed, repeatedReading, density]) {
+      const row = measurements.find((m: { measurementId: string }) => m.measurementId === input.measurementId)
+      assert.equal(row.isLatestForParameter, input === repeatedReading || input === density)
+      assert.deepEqual([row.parameter, row.value, row.unit, row.authorId, row.sampleContext],
+        [input.parameter, input.value, input.unit, receiver, input.sampleContext])
+    }
+  }
+  const firstOriginal = await owner.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [original.eventId])
+  assert.deepEqual(firstOriginal.rows, [{ original: measurement.original, original_hash: measurement.original_hash }])
+  assert.deepEqual(await effects(), beforeReplacement)
+  console.log('Latest readings: history, delayed delivery, original replay, fresh supervisor and chief views.')
+
   const ledger = async () => (await owner.query(`
     SELECT trim_scale(p.physical_quantity)::text AS physical,trim_scale(r.remaining)::text AS remaining,trim_scale(r.quantity)::text AS initial,
       (SELECT trim_scale(sum(remaining))::text FROM reservations WHERE position_id=p.id AND id<>r.id) AS other,

@@ -2146,10 +2146,16 @@ paths:
                     items:
                       type: object
                       additionalProperties: false
-                      required: [measurementId, parameter, value, unit, sampleContext, lotId, authorId, occurredAt]
+                      required: [measurementId, parameter, value, unit, sampleContext, lotId, authorId, occurredAt, isLatestForParameter]
                       properties:
                         measurementId: { type: string, format: uuid }
                         parameter: { type: string }
+                        isLatestForParameter:
+                          type: boolean
+                          description: >-
+                            Последняя применённая запись оператора с тем же точным названием parameter
+                            в порядке этого списка. Вычисляется при чтении, без отбора по времени доставки.
+                            Не удостоверяет соответствие техкарте или готовность к закрытию.
                         value: { type: string, description: Исходная десятичная строка без округления }
                         unit: { type: string }
                         sampleContext: { type: object, additionalProperties: { type: string } }
