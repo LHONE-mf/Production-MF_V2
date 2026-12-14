@@ -56,12 +56,13 @@ try {
 JS
 )
 db_query() { "$1" exec -T db psql -X -U postgres -d mf_test -At -v ON_ERROR_STOP=1 -c "$2"; }
-[[ "$(db_query source_test 'SELECT count(*) FROM c11_migrations')" = 22 ]]
+[[ "$(db_query source_test 'SELECT count(*) FROM c11_migrations')" = 23 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='018_warehouse_dispatch.sql'")" = 1 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='019_warehouse_transfer_receipts.sql'")" = 1 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='020_critical_start.sql'")" = 1 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='021_mixing_measurements.sql'")" = 1 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='022_mixing_consumption.sql'")" = 1 ]]
+[[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='023_measurement_corrections.sql'")" = 1 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='008_production_orders.sql'")" = 1 ]]
 [[ "$(db_query source_test 'SELECT count(*) FROM route_confirmations')" = 0 ]]
 [[ "$(db_query source_test 'SELECT count(*) FROM operation_issues')" = 0 ]]

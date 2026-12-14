@@ -42,13 +42,24 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       if (!batch) return missing()
 
       const { rows: measurements } = await tx.query(`
-        SELECT m.id AS "measurementId", m.parameter, m.original_value AS value, m.unit,
+        SELECT m.id AS "measurementId", m.parameter, COALESCE(history.entries->-1->>'newValue',m.original_value) AS value, m.unit,
+          COALESCE(history.entries,'[]'::jsonb) AS corrections,
           m.sample_context AS "sampleContext", m.lot_id AS "lotId", e.author_id AS "authorId",
           to_jsonb(m.occurred_at) AS "occurredAt",
           lead(m.id) OVER (PARTITION BY m.parameter ORDER BY m.occurred_at,m.id) IS NULL AS "isLatestForParameter"
         FROM measurements m
         JOIN server_events e ON (e.org_id,e.event_id)=(m.org_id,m.event_id)
         JOIN event_processing p ON p.event_id=e.event_id
+        CROSS JOIN LATERAL (
+          SELECT jsonb_agg(jsonb_build_object(
+            'correctionId',c.id,'previousCorrectionId',c.previous_id,'oldValue',c.old_value,'newValue',c.new_value,
+            'reason',c.reason,'authorId',ce.author_id,'occurredAt',c.occurred_at,'receivedAt',ce.received_at
+          ) ORDER BY c.revision) AS entries
+          FROM measurement_corrections c
+          JOIN server_events ce USING (org_id,event_id)
+          JOIN event_processing cp USING (event_id)
+          WHERE (c.org_id,c.measurement_id)=(m.org_id,m.id) AND cp.status='applied'
+        ) history
         WHERE (m.org_id,m.authorization_id)=($1,$2) AND e.kind='measurement_recorded' AND p.status='applied'
         ORDER BY m.occurred_at,m.id`, [org, batch.id])
       return { operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements,

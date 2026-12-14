@@ -11,6 +11,7 @@ import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
 import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema } from './route-confirmation.js'
 import type { RouteConfirmationInput } from './route-confirmation.js'
 import { consumeMixingInput, missingComponentFacts, type Consumption } from './mixing-consumption.js'
+import { registerMeasurementCorrections } from './measurement-corrections.js'
 import { registerMixingMeasurements } from './mixing-measurements.js'
 import { registerCriticalStart } from './critical-start.js'
 import { assignedOperator, registerOperationAssignments } from './operation-assignments.js'
@@ -462,6 +463,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   })
 
   registerMixingMeasurements(api, { withAccess, command, fail })
+  registerMeasurementCorrections(api, { withAccess, command, fail })
   registerCriticalStart(api, { withAccess, command, fail }, async (tx, org, orderId, operationId, versionId) => {
     const order = await currentOrder(tx, org, orderId)
     await routeRequirements(tx, org, orderId, versionId, true)

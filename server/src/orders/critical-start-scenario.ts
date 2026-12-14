@@ -363,7 +363,7 @@ export async function verifyCriticalStart({
   assert.deepEqual(await effects(), beforeReplacement)
   const { measurementId, parameter, value, unit, sampleContext, lotId } = reading
   const expected = { ...open, measurements: [{ measurementId, parameter, value, unit, sampleContext, lotId,
-    isLatestForParameter: true, authorId: receiver, occurredAt: measurement.occurred_at.toISOString() }] }
+    corrections: [], isLatestForParameter: true, authorId: receiver, occurredAt: measurement.occurred_at.toISOString() }] }
   async function checkRead(access: Headers) {
     const response = await read(access)
     const result = expect(response, 200)
@@ -392,6 +392,13 @@ export async function verifyCriticalStart({
     SELECT org_id,order_id,order_version_id,id,$3,$4,2 FROM operations WHERE (org_id,id)=($1,$2)`,
   [org, winner.operation, [receiver, replacement], author])
   assert.equal(expect(await preview(observation, readers.teammate), 200).authorId, replacement)
+  const correct = (body: object, key = randomUUID(), access = operator) =>
+    request('POST', '/operations/' + winner.operation + '/measurements/corrections',
+      { ...access, 'idempotency-key': key }, body)
+  const correction = { measurementId, oldValue: value, newValue: '0.0105', reason: 'Исправлена опечатка',
+    occurredAt: new Date().toISOString() }
+  expect(await correct(correction, randomUUID(), readers.teammate), 404, 'not_found')
+  for (const actor of [chief, readers.master, readers.qa, readers.tech]) expect(await correct(correction, randomUUID(), actor), 403)
   await checkRead(readers.teammate)
   await owner.query(`INSERT INTO operation_assignments
     (org_id,order_id,order_version_id,operation_id,employee_id,author_id,revision)
@@ -399,6 +406,7 @@ export async function verifyCriticalStart({
   [org, winner.operation, replacement, author])
   assert.deepEqual(expect(await read(operator), 404, 'not_found'), missing)
   expect(await preview(observation), 403)
+  expect(await correct(correction), 403)
   await checkRead(readers.teammate)
   await owner.query('DELETE FROM employee_workshops WHERE (org_id,employee_id,workshop_id)=($1,$2,$3)',
     [org, replacement, workshop])
@@ -445,6 +453,38 @@ export async function verifyCriticalStart({
   assert.deepEqual(firstOriginal.rows, [{ original: measurement.original, original_hash: measurement.original_hash }])
   assert.deepEqual(await effects(), beforeReplacement)
   console.log('Latest readings: history, delayed delivery, original replay, fresh supervisor and chief views.')
+
+  const correctionKey = randomUUID()
+  expect(await correct({ ...correction, reason: ' ' }), 400)
+  expect(await correct({ ...correction, oldValue: '0.01' }), 409, 'version_stale')
+  const fixed = expect(await correct(correction, correctionKey), 201)
+  assert.equal(fixed.authorId, receiver)
+  expect(await correct({ ...correction, newValue: '0.0106' }, correctionKey), 409, 'idempotency_mismatch')
+  const followup = { ...correction, previousCorrectionId: fixed.correctionId, oldValue: correction.newValue,
+    newValue: '0.0108', reason: 'Сверено с прибором', occurredAt: new Date().toISOString() }
+  const competing = await Promise.all([correct(followup), correct({ ...followup, newValue: '0.0109' })])
+  assert.deepEqual(competing.map(r => r.statusCode).sort(), [201, 409])
+  const accepted = expect(competing.find(r => r.statusCode === 201)!, 201)
+  expect(competing.find(r => r.statusCode === 409)!, 409, 'version_stale')
+  const finalValue = competing[0].statusCode === 201 ? followup.newValue : '0.0109'
+  assert.deepEqual(expect(await correct(correction, correctionKey), 201), { ...fixed, replayed: true })
+  const updatedReadings = expect(await read(readers.master), 200).measurements
+  assert.equal(updatedReadings.length, 4)
+  const corrected = updatedReadings.find((m: { measurementId: string }) => m.measurementId === measurementId)
+  assert.equal(corrected.isLatestForParameter, false)
+  assert.equal(corrected.value, finalValue)
+  assert.deepEqual(corrected.corrections.map((c: Record<string, unknown>) => [c.correctionId, c.previousCorrectionId, c.oldValue, c.newValue, c.reason, c.authorId]), [
+    [fixed.correctionId, null, value, correction.newValue, correction.reason, receiver],
+    [accepted.correctionId, fixed.correctionId, correction.newValue, finalValue, followup.reason, receiver],
+  ])
+  const proof = await owner.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [original.eventId])
+  assert.deepEqual(proof.rows, firstOriginal.rows)
+  const changes = await owner.query(`SELECT e.original,e.original_hash FROM server_events e
+    JOIN measurement_corrections c USING (org_id,event_id) WHERE c.measurement_id=$1`, [measurementId])
+  assert.equal(changes.rowCount, 2)
+  for (const row of changes.rows) assert.deepEqual(row.original_hash, hashSecret(row.original))
+  assert.deepEqual(await effects(), beforeReplacement)
+  console.log('§24.3: own corrections, historical replay, two competing updates, original and reserve preserved.')
 
   const ledger = async () => (await owner.query(`
     SELECT trim_scale(p.physical_quantity)::text AS physical,trim_scale(r.remaining)::text AS remaining,trim_scale(r.quantity)::text AS initial,

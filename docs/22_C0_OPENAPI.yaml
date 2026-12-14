@@ -2146,7 +2146,7 @@ paths:
                     items:
                       type: object
                       additionalProperties: false
-                      required: [measurementId, parameter, value, unit, sampleContext, lotId, authorId, occurredAt, isLatestForParameter]
+                      required: [measurementId, parameter, value, unit, sampleContext, lotId, authorId, occurredAt, isLatestForParameter, corrections]
                       properties:
                         measurementId: { type: string, format: uuid }
                         parameter: { type: string }
@@ -2156,7 +2156,23 @@ paths:
                             Последняя применённая запись оператора с тем же точным названием parameter
                             в порядке этого списка. Вычисляется при чтении, без отбора по времени доставки.
                             Не удостоверяет соответствие техкарте или готовность к закрытию.
-                        value: { type: string, description: Исходная десятичная строка без округления }
+                        value: { type: string, description: Действующая десятичная строка без округления с учётом исправлений }
+                        corrections:
+                          type: array
+                          description: Цепочка от первой правки до текущей. Первое oldValue хранит исходное значение. Без правок список пуст.
+                          items:
+                            type: object
+                            additionalProperties: false
+                            required: [correctionId, previousCorrectionId, oldValue, newValue, reason, authorId, occurredAt, receivedAt]
+                            properties:
+                              correctionId: { type: string, format: uuid }
+                              previousCorrectionId: { type: [string, 'null'], format: uuid }
+                              oldValue: { type: string }
+                              newValue: { type: string }
+                              reason: { type: string }
+                              authorId: { type: string, format: uuid }
+                              occurredAt: { type: string, format: date-time }
+                              receivedAt: { type: string, format: date-time }
                         unit: { type: string }
                         sampleContext: { type: object, additionalProperties: { type: string } }
                         lotId: { type: [string, 'null'], format: uuid }
@@ -2234,6 +2250,68 @@ paths:
         '400': { $ref: '#/components/responses/E400' }
         '401': { $ref: '#/components/responses/E401' }
         '403': { $ref: '#/components/responses/E403' }
+        '409': { $ref: '#/components/responses/E409' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/measurements/corrections:
+    post:
+      operationId: correctOwnMixingMeasurement
+      tags: [operations]
+      description: >-
+        §24.3, A6.3. Назначенный оператор онлайн исправляет только числовое значение
+        собственного измерения открытого замеса. Исходная запись, единица и время замера
+        сохраняются. oldValue передаётся точно как в журнале. Первая правка без
+        previousCorrectionId, далее обязателен ID последней правки. Устаревшая основа
+        даёт 409 version_stale. Повтор того же ключа и тела возвращает прежнюю квитанцию.
+        Исправление записи не является технологической корректировкой замеса.
+      security:
+      - bearerSession: []
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [measurementId, oldValue, newValue, reason, occurredAt]
+              properties:
+                measurementId: { type: string, format: uuid }
+                previousCorrectionId: { type: string, format: uuid }
+                oldValue: { type: string, maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\.[0-9]+)?$' }
+                newValue: { type: string, maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\.[0-9]+)?$' }
+                reason: { type: string, maxLength: 800, pattern: '^(?=[\s\S]*\S)[^\u0000\uD800-\uDFFF]+$' }
+                occurredAt: { type: string, format: date-time, description: Время исправления между измерением и регистрацией }
+      responses:
+        '201':
+          description: Исправление зарегистрировано или возвращена его квитанция
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [operationId, measurementId, correctionId, eventId, authorId, occurredAt, receivedAt, replayed]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  measurementId: { type: string, format: uuid }
+                  correctionId: { type: string, format: uuid }
+                  eventId: { type: string, format: uuid }
+                  authorId: { type: string, format: uuid }
+                  occurredAt: { type: string, format: date-time }
+                  receivedAt: { type: string, format: date-time }
+                  replayed: { type: boolean }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
         '409': { $ref: '#/components/responses/E409' }
         '429': { $ref: '#/components/responses/E429' }
         '503': { $ref: '#/components/responses/E503' }
