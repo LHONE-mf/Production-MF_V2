@@ -45,7 +45,7 @@ internal sealed interface RemainingAction {
 }
 
 internal sealed interface RemainingView {
-    data class Choose(val sources: List<RemainingBasis>) : RemainingView
+    data class Choose(val sources: List<RemainingBasis>, val results: List<Confirmed>) : RemainingView
     data class Pending(val key: String, val pack: String, val amount: String, val time: String) : RemainingView
     data class Confirmed(val pack: String, val amount: String, val event: String) : RemainingView
 }
@@ -79,6 +79,14 @@ internal suspend fun confirmRemaining(
             row.getString("remainingObserved"), row.getString("unit"))
     }
     check(bases.isNotEmpty() && bases.all { it.unit.isNotBlank() && it.observed.validObservation() })
+    val results = saved.optJSONArray("results") ?: JSONArray()
+    fun confirmed(receipt: JSONObject): RemainingView.Confirmed {
+        check(receipt.getString("operationId") == operation && receipt.getString("authorId") == author &&
+            receipt.getString("versionId") == version && receipt.getString("startAuthorizationId") == start)
+        val event = UUID.fromString(receipt.getString("eventId"))
+        return RemainingView.Confirmed(receipt.getString("handlingUnitId"),
+            receipt.getString("actualRemaining") + " " + receipt.getString("unit"), event.toString())
+    }
     val pending = saved.optJSONObject("pending")
     val command = if (pending != null) {
         check(pending.getString("authorId") == author)
@@ -92,7 +100,9 @@ internal suspend fun confirmRemaining(
         check(key == action.key)
         pending
     } else when (action) {
-        RemainingAction.Open -> return RemainingView.Choose(bases)
+        RemainingAction.Open -> return RemainingView.Choose(bases, List(results.length()) {
+            confirmed(results.getJSONObject(it).getJSONObject("receipt"))
+        })
         is RemainingAction.Retry -> error("Нет сохранённого подтверждения")
         is RemainingAction.Confirm -> {
             val record = JSONObject().put("authorId", author).put("key", UUID.randomUUID().toString())
@@ -119,15 +129,15 @@ internal suspend fun confirmRemaining(
         throw failure
     }
     val input = JSONObject(raw)
-    check(receipt.getString("operationId") == operation && receipt.getString("authorId") == author &&
-        receipt.getString("startAuthorizationId") == start && receipt.getString("receivedAt").isNotBlank() &&
+    check(receipt.getString("receivedAt").isNotBlank() &&
         receipt.getString("remainingObserved") == command.getString("observed") &&
         input.keys().asSequence().all { receipt.get(it) == input.get(it) })
-    val event = UUID.fromString(receipt.getString("eventId"))
+    val result = confirmed(receipt)
+    // Commit the original and receipt together before the UI can discard a late result.
+    saved.put("results", results.put(command.put("receipt", receipt)))
     saved.remove("pending")
     store()
-    return RemainingView.Confirmed(input.getString("handlingUnitId"),
-        input.getString("actualRemaining") + " " + input.getString("unit"), event.toString())
+    return result
 }
 
 @Composable
@@ -167,7 +177,14 @@ internal fun RemainingControls(operation: String, stage: String, run: suspend (S
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 when (current) {
-                    is RemainingView.Choose -> RemainingForm(current.sources, busy, ::submit)
+                    is RemainingView.Choose -> {
+                        if (current.results.isNotEmpty()) {
+                            Text("Сохранённые подтверждения этого замеса")
+                            current.results.asReversed().forEach { RemainingReceipt(it) }
+                            Text("Новое подтверждение")
+                        }
+                        RemainingForm(current.sources, busy, ::submit)
+                    }
                     is RemainingView.Pending -> {
                         Text("Квитанция не получена")
                         Text("Упаковка ${current.pack}")
@@ -178,15 +195,20 @@ internal fun RemainingControls(operation: String, stage: String, run: suspend (S
                     }
                     is RemainingView.Confirmed -> {
                         Text("Остаток подтверждён сервером")
-                        Text("Упаковка ${current.pack}")
-                        Text(current.amount)
-                        Text("Квитанция ${current.event}")
+                        RemainingReceipt(current)
                     }
                 }
             }
         },
         confirmButton = { OutlinedButton(enabled = !busy, onClick = { view = null }) { Text("Закрыть") } },
     )
+}
+
+@Composable
+private fun RemainingReceipt(result: RemainingView.Confirmed) {
+    Text("Упаковка ${result.pack}")
+    Text(result.amount)
+    Text("Квитанция ${result.event}")
 }
 
 @Composable

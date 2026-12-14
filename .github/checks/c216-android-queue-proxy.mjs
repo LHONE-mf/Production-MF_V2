@@ -7,11 +7,23 @@ const ca = readFileSync(caFile)
 let materialPostsReceived = 0
 let queueReads = 0
 let measurementReads = 0
+const committed = Promise.withResolvers()
+const leaveScreen = Promise.withResolvers()
 const lostConsumption = new Set()
 const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [], criticalContext: [], criticalCheck: [], criticalConfirm: [], measurement: [], consumption: [], remaining: [] }
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
+  if (incoming.url === '/api/v1/__remaining_committed') {
+    await committed.promise
+    outgoing.end('{}')
+    return
+  }
+  if (incoming.url === '/api/v1/__remaining_release') {
+    leaveScreen.resolve()
+    outgoing.end('{}')
+    return
+  }
   if (incoming.url === '/api/v1/__queue_probe') {
     outgoing.setHeader('Content-Type', 'application/json')
     outgoing.end(JSON.stringify({ ...attempts, materialPostsReceived, queueReads, measurementReads }))
@@ -61,11 +73,16 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     }
     const reply = []
     response.on('data', chunk => reply.push(chunk))
-    response.on('end', () => {
+    response.on('end', async () => {
       process.stdout.write(`Queue receipt ${reason}: ${response.statusCode}\n`)
       const receipt = Buffer.concat(reply)
       tracked.push({ key: incoming.headers['idempotency-key'], revision: incoming.headers['x-queue-revision'],
         path: incoming.url, body: body.toString(), status: response.statusCode, waiting: !outgoing.destroyed, ...(capture && { receipt: receipt.toString() }) })
+      // Hold the real zero confirmation until the operator has left the queue.
+      if (remaining && response.statusCode === 201 && tracked.length === 1 && !JSON.parse(body).remeasured) {
+        committed.resolve()
+        await leaveScreen.promise
+      }
       // Drop the first committed reply for each mode, never the manual replay.
       const draw = consumption && JSON.parse(body)
       const mode = consumption && (draw.lossReason ? 'preparation' : Object.hasOwn(draw, 'expectedReservedRemaining') ? 'partial' : 'full')

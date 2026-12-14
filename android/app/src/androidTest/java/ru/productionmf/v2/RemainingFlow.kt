@@ -8,15 +8,17 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 
-internal fun QueueDeviceUi.checkRemaining(app: Application, fixture: JSONObject, phase: String, switchTo: (String) -> Unit) {
+internal fun QueueDeviceUi.checkRemaining(
+    app: Application, fixture: JSONObject, phase: String, switchTo: (String) -> Unit, leaveQueue: () -> Unit,
+) {
     val author = fixture.getString("first")
     val operation = fixture.getString("criticalOperation")
     val open = "Остаток · " + fixture.getString("criticalStage")
     val retry = "Повторить подтверждение"
     val success = "Остаток подтверждён сервером"
     val settings = checkNotNull(Vault(app).settings())
-    fun probe() = runBlocking {
-        WifiApi(app).use { it.request(fixture.getString("origin"), "/__queue_probe") }
+    fun probe(path: String = "/__queue_probe") = runBlocking {
+        WifiApi(app).use { it.request(fixture.getString("origin"), path) }
     }
     fun posts() = probe().getJSONArray("remaining")
     val draw = probe().getJSONArray("consumption").let { rows ->
@@ -94,7 +96,22 @@ internal fun QueueDeviceUi.checkRemaining(app: Application, fixture: JSONObject,
     }
     assertEquals(count, posts().length())
     press(if (zero) "Подтвердить остаток" else "Подтвердить перемер")
-    await(if (zero) success else "Нет квитанции. Откройте остаток снова по Wi-Fi.")
+    if (zero) {
+        probe("/__remaining_committed")
+        try {
+            assertTrue(pending().has("key"))
+            leaveQueue()
+            await("Выйти")
+        } finally {
+            probe("/__remaining_release")
+        }
+        press("Очередь участка")
+        press(open)
+        await("Сохранённые подтверждения этого замеса")
+        assertMissing(retry)
+    } else {
+        await("Нет квитанции. Откройте остаток снова по Wi-Fi.")
+    }
     val post = posts().also { assertEquals(count + 1, it.length()) }.getJSONObject(count)
     assertEquals(201, post.getInt("status"))
     val input = JSONObject(post.getString("body"))
@@ -102,7 +119,33 @@ internal fun QueueDeviceUi.checkRemaining(app: Application, fixture: JSONObject,
     for (field in listOf("unit", "versionId", "handlingUnitId")) assertEquals(receipt.getString(field), input.getString(field))
     assertEquals(!zero, input.getBoolean("remeasured"))
     assertEquals(if (zero) "0.0" else "0.00", input.getString("actualRemaining"))
-    if (!zero) {
+    if (zero) {
+        val committed = JSONObject(post.getString("receipt"))
+        val label = "Квитанция " + committed.getString("eventId")
+        await(label)
+        await("0.0 kg")
+        val saved = checkNotNull(Vault(app).criticalStart(settings, author, address))
+        assertFalse(saved.has("pending"))
+        assertNull(Vault(app).criticalStart(settings.copy(instanceId = java.util.UUID.randomUUID().toString()), author, address))
+        assertNull(Vault(app).criticalStart(settings, author, address.replace(operation, java.util.UUID.randomUUID().toString())))
+        val result = saved.getJSONArray("results").also { assertEquals(1, it.length()) }.getJSONObject(0)
+        for (field in listOf("key", "body")) assertTrue(post.getString(field) == result.getString(field))
+        val receiptCopy = result.getJSONObject("receipt")
+        assertEquals(committed.length(), receiptCopy.length())
+        committed.keys().forEach { assertEquals(committed.get(it), receiptCopy.get(it)) }
+        press("Закрыть")
+        press("На главный экран")
+        switchTo("queue-b")
+        assertMissing(open)
+        assertMissing(label)
+        assertNull(Vault(app).criticalStart(settings, fixture.getString("second"), address))
+        press("На главный экран")
+        switchTo("queue-a")
+        press(open)
+        await(label)
+        assertMissing(retry)
+        assertEquals(1, posts().length())
+    } else {
         assertMissing(success)
         assertTrue(post.getString("body") == pending().getString("body"))
         assertTrue(post.getString("key") == pending().getString("key"))
