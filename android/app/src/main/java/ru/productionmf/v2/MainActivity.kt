@@ -262,6 +262,19 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         return result
     }
 
+    internal suspend fun supervisorReadings(operationId: String): JSONObject {
+        val secret = checkNotNull(token)
+        val identity = session.identity
+        val network = wifi.networkChanges.value
+        val settings = checkNotNull(ui.value.settings)
+        check(ui.value.profile?.role == "supervisor" && ui.value.page == Page.WorkshopQueue)
+        wifi.confirm(settings)
+        val response = wifi.request(settings.origin, "/operations/$operationId/measurements", token = secret)
+        if (session.identity !== identity || token != secret || ui.value.profile?.role != "supervisor" ||
+            ui.value.page != Page.WorkshopQueue || wifi.networkChanges.value != network) throw CancellationException()
+        return response
+    }
+
     internal suspend fun reorderWorkshopQueue(command: QueueCommand) {
         val secret = checkNotNull(token)
         val identity = session.identity
@@ -702,7 +715,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     key(model.queueSessionIdentity) {
                         WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::reorderWorkshopQueue,
                             model::requestWorkshopMaterials, model::workshopCriticalStart, model::workshopMeasurement,
-                            model::workshopConsumption, model::readWorkshopQueue)
+                            model::workshopConsumption, model::supervisorReadings, model::readWorkshopQueue)
                     }
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }

@@ -102,6 +102,7 @@ internal fun WorkshopQueueScreen(
     start: (suspend (String, StartAction, LiveStart?) -> StartView)? = null,
     measure: (suspend (String, MeasurementInput?) -> MeasurementView)? = null,
     consume: (suspend (String, ConsumptionAction) -> ConsumptionView)? = null,
+    readings: (suspend (String) -> JSONObject)? = null,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
     // Keep only the explicit selection while this session refreshes its access.
@@ -325,6 +326,11 @@ internal fun WorkshopQueueScreen(
                     OutlinedButton(enabled = materialRetry?.first?.let { it == target } ?: true, onClick = {
                         if (networkChanges.value == network) materialTarget = target
                     }) { Text("Запрос материалов · ${operation.stage}") }
+                }
+                if (profile.role == "supervisor" && readings != null && materialVersion != null && workshopContext != null) {
+                    key(viewer, workshopContext, operation.operationId, materialVersion, network) {
+                        SupervisorMeasurements(operation.operationId, materialVersion, operation.stage, readings)
+                    }
                 }
                 if (operation.assignedToMe) {
                     Text("Назначено вам")

@@ -14,6 +14,10 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
         waitFor(text) { it.matches(text) }
     }
 
+    fun awaitContaining(text: String) {
+        waitFor(text) { it.matches(text, substring = true) }
+    }
+
     fun awaitGone(text: String) {
         val deadline = SystemClock.uptimeMillis() + 40_000
         do {

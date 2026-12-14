@@ -489,6 +489,7 @@ class OperatorQueueTest {
                 assertEquals(false, firstReading.getBoolean("replayed"))
                 assertEquals(employee, firstReading.getString("authorId"))
                 press("Закрыть")
+                assertMissing("Журнал замеса · $criticalStage")
                 mark("ordinary measurement confirmed")
                 enter("-2.500")
                 val lost = awaitReceipt("measurement", 2, 201).getJSONObject(1)
@@ -579,6 +580,14 @@ class OperatorQueueTest {
                 press("На главный экран")
                 press("Выйти")
                 login("queue-master")
+                press("Журнал замеса · $criticalStage")
+                await("Операция не закрыта")
+                await("Нет подтверждённого замера по коду · Вязкость, Плотность, Тонкость помола, Доля сухого остатка")
+                for (value in listOf("0.0100", "-2.500")) {
+                    awaitContaining("Без привязки к показателю\nПроба — $value test\nАвтор $employee")
+                }
+                press("Скрыть журнал")
+                mark("supervisor reads both unbound measurements and missing codes")
                 press("На главный экран")
                 press("Приёмка упаковок")
                 await("Принята · Android mix")
