@@ -15,8 +15,11 @@ const bool = { type: 'boolean' }
 const stageDependency = object({ predecessor: text(80), successor: text(80) })
 const stage = object({ stage: text(80), critical: bool, requirements: text(2500) })
 const material = object({ itemId: uuid, quantityPerBatch: quantity })
-const criterion = object({ field: text(100), unit: text(32), comparison: { enum: ['min', 'max', 'equal'] }, value: decimal, method: text(250) })
-const target = object({ field: text(100), unit: text(32), value: decimal })
+export const mixingIndicator = { enum: ['viscosity', 'density', 'grind_fineness', 'dry_solids_fraction'] as const }
+export type MixingIndicator = typeof mixingIndicator.enum[number]
+const target = object({ field: text(100), unit: text(32), value: decimal, mixingIndicator }, ['field', 'unit', 'value'])
+const criterion = object({ ...target.properties, comparison: { enum: ['min', 'max', 'equal'] }, method: text(250) },
+  [...target.required, 'comparison', 'method'])
 export const massInMilligrams = { mg: 1n, g: 1000n, kg: 1000000n, t: 1000000000n,
   'мг': 1n, 'г': 1000n, 'кг': 1000000n, 'т': 1000000000n } as const
 export const recipeBasisSchema = object({ mass: quantity, unit: { enum: Object.keys(massInMilligrams) } })
@@ -82,7 +85,7 @@ export type OrderSource =
   | { type: 'copy'; orderId: string }
 
 type OrderResult = { kind: 'intermediate' | 'finished'; itemId: string; quantity: string; unit: string; format: string }
-type Target = { field: string; unit: string; value: string }
+type Target = { mixingIndicator?: MixingIndicator; field: string; unit: string; value: string }
 type Stage = { stage: string; critical: boolean; requirements: string }
 type Material = { itemId: string; quantityPerBatch: string }
 type Need = { itemId: string; quantity: string; unit: string }
@@ -109,7 +112,7 @@ export function stageGraphIssue(stages: string[], dependencies: StageDependency[
   if (ready.length !== stages.length) return 'Зависимости стадий образуют цикл'
 }
 
-type Requirements = {
+export type Requirements = {
   construction?: string; operations?: Stage[]; stageDependencies?: StageDependency[]; materials?: Material[]; targets?: Target[];
   recipeBasis?: { mass: string; unit: keyof typeof massInMilligrams };
   criteria?: (Target & { comparison: 'min' | 'max' | 'equal'; method: string })[];

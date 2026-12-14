@@ -2149,6 +2149,7 @@ paths:
                       required: [measurementId, parameter, value, unit, sampleContext, lotId, authorId, occurredAt, isLatestForParameter, corrections]
                       properties:
                         measurementId: { type: string, format: uuid }
+                        mixingIndicator: { $ref: '#/components/schemas/MixingIndicator' }
                         parameter: { type: string }
                         isLatestForParameter:
                           type: boolean
@@ -2221,6 +2222,7 @@ paths:
                 startAuthorizationId: { type: string, format: uuid }
                 lotId: { type: string, format: uuid }
                 occurredAt: { type: string, format: date-time }
+                mixingIndicator: { $ref: '#/components/schemas/MixingIndicator' }
                 parameter: { type: string, maxLength: 160, pattern: '^(?=[\s\S]*\S)[^\u0000\uD800-\uDFFF]+$' }
                 value: { type: string, maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\.[0-9]+)?$' }
                 unit: { type: string, maxLength: 32, pattern: '^(?=[\s\S]*\S)[^\u0000\uD800-\uDFFF]+$' }
@@ -5825,11 +5827,19 @@ components:
       type: string
       maxLength: 36
       pattern: '^-?(0|[1-9][0-9]*)(\.[0-9]+)?$'
+    MixingIndicator:
+      type: string
+      enum: [viscosity, density, grind_fineness, dry_solids_fraction]
+      description: >-
+        Явный код §10 для вязкости, плотности, тонкости помола (степени перетира) или доли сухого остатка.
+        У замера код и точная единица должны соответствовать требованиям версии ПЗ запуска.
+        Без кода привязки нет. Сам код не подтверждает соответствие или полноту результата.
     OrderTarget:
       type: object
       additionalProperties: false
       required: [field, unit, value]
       properties:
+        mixingIndicator: { $ref: '#/components/schemas/MixingIndicator' }
         field: { type: string, minLength: 1, maxLength: 100 }
         unit: { type: string, minLength: 1, maxLength: 32 }
         value: { $ref: '#/components/schemas/OrderDecimal' }
@@ -5838,6 +5848,7 @@ components:
       additionalProperties: false
       required: [field, unit, value, comparison, method]
       properties:
+        mixingIndicator: { $ref: '#/components/schemas/MixingIndicator' }
         field: { type: string, minLength: 1, maxLength: 100 }
         unit: { type: string, minLength: 1, maxLength: 32 }
         value: { $ref: '#/components/schemas/OrderDecimal' }
@@ -6643,6 +6654,7 @@ components:
     Measurement:
       type: object
       properties:
+        mixingIndicator: { $ref: '#/components/schemas/MixingIndicator' }
         operationId:
           type: string
           format: uuid

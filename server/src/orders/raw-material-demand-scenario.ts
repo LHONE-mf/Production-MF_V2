@@ -34,7 +34,10 @@ export async function verifyRawMaterialDemand({
   const demandCard = randomUUID()
   const cardPath = root + '/tech-cards/' + demandCard + '/versions'
   const recipeBasis = { mass: '1', unit: 'кг' }
-  const recipe = { ...requirements, recipeBasis, materials: [{ itemId: raw, quantityPerBatch: '100' }] }
+  const targets = ['viscosity', 'density', 'grind_fineness', 'dry_solids_fraction'].map(mixingIndicator =>
+    ({ field: 'Показатель', unit: 'тест', value: '1.000', mixingIndicator }))
+  const criteria = ['min', 'max'].map(comparison => ({ ...targets[1], comparison, method: 'Учебный метод' }))
+  const recipe = { ...requirements, targets, criteria, recipeBasis, materials: [{ itemId: raw, quantityPerBatch: '100' }] }
   const { versionId: version } = expect(await request('POST', root + '/tech-cards', {
     cardId: demandCard, code: 'TEST-DEMAND-CARD', reason: 'Базовая масса', requirements: recipe,
   }, header(tech)), 201)
@@ -54,6 +57,8 @@ export async function verifyRawMaterialDemand({
 
   const released = expect(await decide(half, 'approve'), 200)
   assert.deepEqual(released.versions[0].snapshot.plan.requirements.recipeBasis, recipeBasis)
+  assert.deepEqual(released.versions[0].snapshot.plan.requirements.targets, targets)
+  assert.deepEqual(released.versions[0].snapshot.plan.requirements.criteria, criteria)
   const check = (body: unknown, versionId: string, quantity: string, orderId = half.orderId) =>
     assert.deepEqual(body, { orderId, versionId, materials: [{ itemId: raw, quantity, unit: 'г' }] })
   check(expect(await getDemand(half.orderId), 200), half.currentVersionId, '50')

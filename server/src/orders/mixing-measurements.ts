@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../db.js'
+import { mixingIndicator, type MixingIndicator, type Requirements } from '../documents/order-planning.js'
 import type { RouteAccess } from '../identity/route-access.js'
 import { assignedOperator } from './operation-assignments.js'
 
 type Reading = {
   measurementId: string; versionId: string; startAuthorizationId: string; lotId?: string;
-  occurredAt: string; parameter: string; value: string; unit: string; sampleContext: Record<string, string>;
+  mixingIndicator?: MixingIndicator; occurredAt: string; parameter: string; value: string; unit: string; sampleContext: Record<string, string>;
 }
 
 const uuid = { type: 'string', pattern: uuidPattern }
@@ -44,6 +45,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       const { rows: measurements } = await tx.query(`
         SELECT m.id AS "measurementId", m.parameter, COALESCE(history.entries->-1->>'newValue',m.original_value) AS value, m.unit,
           COALESCE(history.entries,'[]'::jsonb) AS corrections,
+          e.original::jsonb #>> '{payload,mixingIndicator}' AS "mixingIndicator",
           m.sample_context AS "sampleContext", m.lot_id AS "lotId", e.author_id AS "authorId",
           to_jsonb(m.occurred_at) AS "occurredAt",
           lead(m.id) OVER (PARTITION BY m.parameter ORDER BY m.occurred_at,m.id) IS NULL AS "isLatestForParameter"
@@ -62,6 +64,9 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         ) history
         WHERE (m.org_id,m.authorization_id)=($1,$2) AND e.kind='measurement_recorded' AND p.status='applied'
         ORDER BY m.occurred_at,m.id`, [org, batch.id])
+      for (const row of measurements) {
+        if (row.mixingIndicator === null) delete row.mixingIndicator
+      }
       return { operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements,
         ...(actor.role === 'operator' && { startAuthorizationId: batch.id }) }
     }))
@@ -73,7 +78,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         type: 'object', additionalProperties: false,
         required: ['measurementId', 'versionId', 'startAuthorizationId', 'occurredAt', 'parameter', 'value', 'unit', 'sampleContext'],
         properties: {
-          measurementId: uuid, versionId: uuid, startAuthorizationId: uuid, lotId: uuid,
+          measurementId: uuid, mixingIndicator, versionId: uuid, startAuthorizationId: uuid, lotId: uuid,
           occurredAt: { type: 'string', format: 'date-time' }, parameter: text(160), unit: text(32),
           value: { type: 'string', maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$' },
           sampleContext: { type: 'object', maxProperties: 32, propertyNames: text(80), additionalProperties: text(400) },
@@ -102,6 +107,16 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
           if (!start.in_range) {
             return fail(400, 'invalid_request', 'Проверьте время измерения относительно старта и времени сервера')
           }
+          if (input.mixingIndicator) {
+            const { rows: [version] } = await tx.query<{ requirements: Requirements | null }>(`
+              SELECT snapshot #> '{plan,requirements}' AS requirements FROM production_order_versions
+              WHERE (org_id,id)=($1,$2)`, [org, versionId])
+            const { targets = [], criteria = [] } = version.requirements ?? {}
+            const matches = [...targets, ...criteria].filter(row => row.mixingIndicator === input.mixingIndicator)
+            if (!matches.length || matches.some(row => row.unit !== unit)) {
+              return fail(400, 'invalid_request', 'Проверьте показатель и единицу по версии ПЗ запуска')
+            }
+          }
           if (input.lotId && !(await tx.query(`
             SELECT 1 FROM reservations r JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
             WHERE (r.org_id,r.authorization_id,p.lot_id)=($1,$2,$3)`, [org, startAuthorizationId, input.lotId])).rowCount) {
@@ -110,6 +125,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
           const eventId = randomUUID()
           const original = canonicalJson({ type: 'measurement_recorded', eventId, authorId, deviceId, occurredAt,
             payload: { operationId, measurementId, parameter, value, unit, sampleContext, versionId, startAuthorizationId,
+              ...(input.mixingIndicator && { mixingIndicator: input.mixingIndicator }),
               ...(input.lotId && { lotId: input.lotId }) } })
           const { rows: [event] } = await tx.query<{ received_at: Date }>(`
             INSERT INTO server_events (org_id,event_id,author_id,device_id,kind,original,original_hash,scope_revision)

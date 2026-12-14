@@ -68,6 +68,8 @@ export async function verifyCriticalStart({
       const mass = materials[0].itemId === lossItem ? '18' : '8'
       const plan = { requirements: {
         operations: [{ stage, critical: true, requirements: 'Учебная рецептура' }],
+        targets: [{ field: 'Показатель', mixingIndicator: 'viscosity', unit: 'Па·с', value: '1' }],
+        criteria: [{ field: 'Показатель', mixingIndicator: 'density', unit: 'г/см³', value: '1', comparison: 'min', method: 'Тест' }],
         materials, stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
       }, route: { mixing: true, mixingStage: stage, batches: [{ count: 1, mass, unit: 'kg' }] } }
       const [draft, event, order, version, operation] = Array.from({ length: 5 }, randomUUID)
@@ -485,6 +487,28 @@ export async function verifyCriticalStart({
   for (const row of changes.rows) assert.deepEqual(row.original_hash, hashSecret(row.original))
   assert.deepEqual(await effects(), beforeReplacement)
   console.log('§24.3: own corrections, historical replay, two competing updates, original and reserve preserved.')
+
+  const coded = { ...repeatedReading, parameter: 'Переименован', measurementId: randomUUID(), mixingIndicator: 'viscosity' }
+  for (const mixingIndicator of ['other', 'dry_solids_fraction', 'density']) {
+    expect(await record({ ...coded, mixingIndicator }), 400, 'invalid_request')
+  }
+  const codedKey = randomUUID()
+  const savedReading = expect(await record(coded, codedKey), 201)
+  assert.deepEqual(expect(await record(coded, codedKey), 201), { ...savedReading, replayed: true })
+  expect(await record({ ...coded, mixingIndicator: 'density' }, codedKey), 409, 'idempotency_mismatch')
+  const byCriterion = { ...density, parameter: coded.parameter, measurementId: randomUUID(), mixingIndicator: 'density' }
+  expect(await record(byCriterion), 201)
+  const journal = expect(await read(chief), 200).measurements
+  assert.equal(journal.length, 6)
+  for (const input of [coded, byCriterion]) {
+    const row = journal.find((m: { measurementId: string }) => m.measurementId === input.measurementId)
+    assert.equal(row.mixingIndicator, input.mixingIndicator)
+  }
+  assert.deepEqual(journal.find((m: { measurementId: string }) => m.measurementId === measurementId), corrected)
+  const codedEvent = (await owner.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [savedReading.eventId])).rows[0]
+  assert.equal(JSON.parse(codedEvent.original).payload.mixingIndicator, coded.mixingIndicator)
+  assert.deepEqual(codedEvent.original_hash, hashSecret(codedEvent.original))
+  assert.deepEqual(await effects(), beforeReplacement)
 
   const ledger = async () => (await owner.query(`
     SELECT trim_scale(p.physical_quantity)::text AS physical,trim_scale(r.remaining)::text AS remaining,trim_scale(r.quantity)::text AS initial,
