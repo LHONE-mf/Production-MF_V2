@@ -206,13 +206,13 @@ export async function verifyCriticalStart({
   const bases = (path: string, access = operator) => request('GET', path + '/remaining-bases', access)
   type Draw = { handlingUnitId: string; eventId: string; remainingObserved: string; unit: string }
   async function checkBases(path: string, receipt: Draw & { operationId: string; versionId: string; startAuthorizationId: string },
-    ...others: Draw[]) {
+    missingConfirmationHandlingUnitIds: string[], ...others: Draw[]) {
     const response = await bases(path)
     assert.equal(response.headers['cache-control'], 'no-store')
     const { operationId, versionId, startAuthorizationId } = receipt
     const sources = [receipt, ...others].map(({ handlingUnitId, eventId, remainingObserved, unit }) =>
       ({ handlingUnitId, eventId, remainingObserved, unit })).sort((a, b) => a.handlingUnitId.localeCompare(b.handlingUnitId))
-    assert.deepEqual(expect(response, 200), { operationId, versionId, startAuthorizationId, sources })
+    assert.deepEqual(expect(response, 200), { operationId, versionId, startAuthorizationId, sources, missingConfirmationHandlingUnitIds })
   }
   expect(await bases(inputsPath), 404, 'not_found')
   const observation = { versionId: winner.version, reservationId: receipt.reservationIds[0], unit: 'kg',
@@ -776,8 +776,8 @@ export async function verifyCriticalStart({
   } finally {
     await owner.query("UPDATE event_processing SET status='applied',reason_code=NULL WHERE event_id=$1", [applied.eventId])
   }
-  await checkBases(inputsPath, applied)
-  await checkBases(sharedPath, secondReceipt)
+  await checkBases(inputsPath, applied, [applied.handlingUnitId])
+  await checkBases(sharedPath, secondReceipt, [secondReceipt.handlingUnitId])
   assert.deepEqual(await effects(), stockBeforeReads)
   const matching = confirmation(applied, '2.000')
   const matchKey = randomUUID()
@@ -794,12 +794,22 @@ export async function verifyCriticalStart({
     startAuthorizationId: applied.startAuthorizationId, remainingObserved: '2.00', lossObserved: '0', receivedAt: matched.receivedAt })
   assert.deepEqual(expect(await recordRemaining(inputsPath, matching, matchKey), 201), matched)
   expect(await recordRemaining(inputsPath, { ...matching, actualRemaining: '3' }, matchKey), 409, 'idempotency_mismatch')
+  await checkBases(inputsPath, applied, [])
+  await checkBases(sharedPath, secondReceipt, [secondReceipt.handlingUnitId])
   expect(await recordRemaining(sharedPath, confirmation(secondReceipt, '0.750000000000000001')), 409, 'invalid_request')
   const zero = confirmation(secondReceipt, '0.00', true)
   const zeroKey = randomUUID()
   const measured = expect(await recordRemaining(sharedPath, zero, zeroKey), 201)
   assert.deepEqual([measured.actualRemaining, measured.remainingObserved, measured.remeasured], ['0.00', '0.750', true])
   assert.deepEqual(expect(await recordRemaining(sharedPath, zero, zeroKey), 201), measured)
+  await checkBases(sharedPath, secondReceipt, [])
+  await owner.query("UPDATE event_processing SET status='waiting_dependency',reason_code='dependency_missing' WHERE event_id=$1",
+    [measured.eventId])
+  try {
+    await checkBases(sharedPath, secondReceipt, [secondReceipt.handlingUnitId])
+  } finally {
+    await owner.query("UPDATE event_processing SET status='applied',reason_code=NULL WHERE event_id=$1", [measured.eventId])
+  }
   assert.deepEqual(await ledger(), beforeConfirmation)
   const confirmations = await owner.query(`
     SELECT e.original::jsonb AS original,e.original_hash=sha256(convert_to(e.original,'UTF8')) AS intact
@@ -828,8 +838,12 @@ export async function verifyCriticalStart({
     remainingObserved: '0.00', physicalActionId: randomUUID(), occurredAt: new Date().toISOString(),
   }), 201)
   assert.deepEqual([emptied.remainingObserved, emptied.reservedRemaining], ['0.00', '0'])
-  await checkBases(sharedPath, secondReceipt, emptied)
-  await checkBases(inputsPath, applied)
+  await checkBases(sharedPath, secondReceipt, [emptied.handlingUnitId], emptied)
+  await checkBases(inputsPath, applied, [])
+  const emptyCheck = confirmation(emptied, '0')
+  expect(await recordRemaining(sharedPath, { ...emptyCheck,
+    consumptionEventId: emptied.eventId.toUpperCase(), handlingUnitId: emptied.handlingUnitId.toUpperCase() }), 201)
+  await checkBases(sharedPath, secondReceipt, [], emptied)
 
   // C0 event protocol § success: 10 physical, 4 reserved, 3 used, 6 still available.
   const position = await inboundPosition(fixture.lotB, 'T02-partial', 10)
@@ -861,7 +875,9 @@ export async function verifyCriticalStart({
   const firstPart = expect(one, 201)
   assert.deepEqual(expect(duplicate, 201), firstPart)
   assert.deepEqual([firstPart.quantity, firstPart.reservedRemaining, firstPart.authorId], ['3.000', '1', receiver])
-  await checkBases(path, firstPart)
+  await checkBases(path, firstPart, [firstPart.handlingUnitId])
+  expect(await recordRemaining(path, confirmation(firstPart, '7')), 201)
+  await checkBases(path, firstPart, [])
   await checkBalance('7', '1')
   const next = { ...part, expectedReservedRemaining: '1', quantity: '0.125000000000000001',
     remainingObserved: '6.874999999999999999', occurredAt: new Date().toISOString(), physicalActionId: randomUUID() }
@@ -881,7 +897,7 @@ export async function verifyCriticalStart({
   assert.deepEqual(expect(await post(part), 201), firstPart)
   expect(await post({ ...part, expectedReservedRemaining: '1' }, partKey), 409, 'idempotency_mismatch')
   expect(await recordRemaining(path, confirmation(firstPart, '7')), 409, 'version_stale')
-  await checkBases(path, finalDraw)
+  await checkBases(path, finalDraw, [finalDraw.handlingUnitId])
   // Simulate equal registration times on the isolated fixture, preserving both originals.
   const originalTime = (await owner.query('SELECT received_at::text AS stamp FROM server_events WHERE event_id=$1',
     [firstPart.eventId])).rows[0].stamp
@@ -893,7 +909,7 @@ export async function verifyCriticalStart({
   } finally {
     await owner.query('UPDATE server_events SET received_at=$1 WHERE event_id=$2', [originalTime, firstPart.eventId])
   }
-  await checkBases(path, finalDraw)
+  await checkBases(path, finalDraw, [finalDraw.handlingUnitId])
   await checkBalance('6', '0')
   console.log('§9.3 remaining basis: scoped packages, zero reserve, exact zero, latest receipt, ties and read-only stock.')
   const { rows: [parts] } = await owner.query(`
@@ -945,12 +961,14 @@ export async function verifyCriticalStart({
     assert.deepEqual(expect(await submit(), 201), applied)
     await checkComponents(preparation, [])
     await checkComponents(preparation, [])
-    await checkBases(lossPath, applied)
+    await checkBases(lossPath, applied, [applied.handlingUnitId])
     const check = confirmation(applied, '2')
     const key = randomUUID()
     const result = expect(await recordRemaining(lossPath, check, key), 201)
     assert.deepEqual([result.remainingObserved, result.lossObserved, result.remeasured], ['2.00', '2.0', false])
     assert.deepEqual(expect(await recordRemaining(lossPath, check, key), 201), result)
+    await checkBases(lossPath, applied, [])
+    console.log('§9.3 remaining coverage: applied per latest draw and start, zero, pending, shared and exhausted packages.')
     console.log('§9.3 remaining: two mixes, exact match, remeasured zero, stale source, losses and replay.')
     assert.deepEqual(await balance(), { physical: '2', reserved: '0', movements: 1, delta: '-18' })
     const { rows: facts } = await owner.query(`

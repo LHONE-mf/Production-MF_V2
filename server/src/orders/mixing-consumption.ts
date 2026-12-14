@@ -173,13 +173,21 @@ const latestDraws = `
 export async function remainingBases(tx: PoolClient, org: string, operationId: string, versionId: string,
   fail: RouteAccess['fail']) {
   const { rows } = await tx.query(`
-    SELECT id, handling_unit_id, event_id, observation->>'remainingObserved' AS remaining, observation->>'unit' AS unit
+    SELECT id, handling_unit_id, event_id, observation->>'remainingObserved' AS remaining, observation->>'unit' AS unit,
+      NOT EXISTS (
+        SELECT 1 FROM server_events e JOIN event_processing p ON p.event_id=e.event_id
+        WHERE e.org_id=$1 AND e.kind='remaining_confirmed' AND p.status='applied'
+          AND e.original::jsonb->>'startAuthorizationId'=draws.id::text
+          AND lower(e.original::jsonb#>>'{payload,handlingUnitId}')=draws.handling_unit_id::text
+          AND lower(e.original::jsonb#>>'{payload,consumptionEventId}')=draws.event_id::text
+      ) AS missing
     FROM (${latestDraws}) draws WHERE recency=1 ORDER BY handling_unit_id`, [org, operationId, versionId])
   if (!rows.length) return fail(404, 'not_found', 'Нет проведённого расхода этого замеса')
   if (new Set(rows.map(row => row.handling_unit_id)).size !== rows.length) {
     return fail(409, 'version_stale', 'Не удалось однозначно определить последний расход упаковки')
   }
   return { operationId, versionId, startAuthorizationId: rows[0].id,
+    missingConfirmationHandlingUnitIds: rows.filter(row => row.missing).map(row => row.handling_unit_id),
     sources: rows.map(row => ({ handlingUnitId: row.handling_unit_id, eventId: row.event_id,
       remainingObserved: row.remaining, unit: row.unit })) }
 }
