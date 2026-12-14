@@ -2116,6 +2116,56 @@ paths:
         '404': { $ref: '#/components/responses/E404' }
         '409': { $ref: '#/components/responses/E409' }
         '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/mixing-inputs/remaining-bases:
+    get:
+      operationId: listMixingRemainingBases
+      tags: [operations]
+      description: >-
+        §9.3, §10, №49. Назначенный оператор участка на одобренном устройстве читает
+        последнее применённое наблюдение расхода каждой использованной упаковки данного
+        запуска текущей утверждённой версии ПЗ, включая полностью израсходованные резервы.
+        eventId передаётся как consumptionEventId в confirm-remaining. remainingObserved
+        сохраняет исходную десятичную строку с учётом потерь. Текущий баланс не используется.
+        Ответ не подтверждает остаток. При записи сервер заново проверяет основание.
+      security:
+      - bearerSession: []
+      parameters:
+      - {name: operationId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: Основания по упаковкам одного запуска
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [operationId, versionId, startAuthorizationId, sources]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  startAuthorizationId: { type: string, format: uuid }
+                  sources:
+                    type: array
+                    minItems: 1
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [handlingUnitId, eventId, remainingObserved, unit]
+                      properties:
+                        handlingUnitId: { type: string, format: uuid }
+                        eventId: { type: string, format: uuid }
+                        remainingObserved: { type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
+                        unit: { type: string, minLength: 1, maxLength: 32 }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404':
+          $ref: '#/components/responses/E404'
+          description: Нет применённых расходов подтверждённого запуска.
+        '409':
+          $ref: '#/components/responses/E409'
+          description: Версия недоступна либо у упаковки совпало время регистрации последних расходов. Список не выдаётся.
+        '503': { $ref: '#/components/responses/E503' }
   /operations/{operationId}/mixing-inputs/missing-consumption:
     get:
       operationId: listMissingMixingConsumption

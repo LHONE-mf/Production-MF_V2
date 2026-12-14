@@ -156,6 +156,34 @@ export async function missingComponentFacts(tx: PoolClient, actor: AuthorizedAct
   return { operationId, versionId: rows[0].version, missingConsumptionItemIds: rows.filter(r => !r.recorded).map(r => r.item) }
 }
 
+// Keep all ties for the latest server receipt per package. A UUID cannot resolve a time tie.
+const latestDraws = `
+  SELECT a.id, s.handling_unit_id, e.event_id, e.original::jsonb->'payload' AS observation, m.consumed_at,
+    rank() OVER (PARTITION BY s.handling_unit_id ORDER BY e.received_at DESC) AS recency
+  FROM start_authorizations a
+  JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
+  JOIN stock_movements m ON (m.org_id,m.reservation_id)=(r.org_id,r.id)
+  JOIN stock_positions s ON (s.org_id,s.id)=(m.org_id,m.position_id)
+  JOIN physical_actions f ON (f.org_id,f.action_id)=(m.org_id,m.action_id)
+  JOIN server_events e ON (e.org_id,e.event_id)=(f.org_id,f.event_id)
+  JOIN event_processing p ON p.event_id=e.event_id
+  WHERE (a.org_id,a.operation_id,a.order_version_id)=($1,$2,$3)
+    AND a.used_at IS NOT NULL AND m.kind='consumption' AND e.kind='material_consumed' AND p.status='applied'`
+
+export async function remainingBases(tx: PoolClient, org: string, operationId: string, versionId: string,
+  fail: RouteAccess['fail']) {
+  const { rows } = await tx.query(`
+    SELECT id, handling_unit_id, event_id, observation->>'remainingObserved' AS remaining, observation->>'unit' AS unit
+    FROM (${latestDraws}) draws WHERE recency=1 ORDER BY handling_unit_id`, [org, operationId, versionId])
+  if (!rows.length) return fail(404, 'not_found', 'Нет проведённого расхода этого замеса')
+  if (new Set(rows.map(row => row.handling_unit_id)).size !== rows.length) {
+    return fail(409, 'version_stale', 'Не удалось однозначно определить последний расход упаковки')
+  }
+  return { operationId, versionId, startAuthorizationId: rows[0].id,
+    sources: rows.map(row => ({ handlingUnitId: row.handling_unit_id, eventId: row.event_id,
+      remainingObserved: row.remaining, unit: row.unit })) }
+}
+
 export type RemainingConfirmation = {
   versionId: string; consumptionEventId: string; handlingUnitId: string; unit: string
   actualRemaining: string; remeasured: boolean; occurredAt: string
@@ -173,19 +201,10 @@ export function confirmRemaining(tx: PoolClient, actor: AuthorizedActor, operati
   return command(tx, request, org, authorId + ':' + deviceId, kind, [operationId, canonicalJson(input)], async () => {
     // The organization write lock serializes draws and confirmations. Never read the current balance.
     const { rows } = await tx.query(`
-      SELECT a.id, e.event_id, e.original::jsonb->'payload' AS observation,
-        (e.original::jsonb#>>'{payload,remainingObserved}')::numeric = $5::numeric AS matches,
-        $6::timestamptz BETWEEN m.consumed_at AND clock_timestamp() AS in_range
-      FROM start_authorizations a
-      JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
-      JOIN stock_movements m ON (m.org_id,m.reservation_id)=(r.org_id,r.id)
-      JOIN stock_positions s ON (s.org_id,s.id)=(m.org_id,m.position_id)
-      JOIN physical_actions f ON (f.org_id,f.action_id)=(m.org_id,m.action_id)
-      JOIN server_events e ON (e.org_id,e.event_id)=(f.org_id,f.event_id)
-      JOIN event_processing p ON p.event_id=e.event_id
-      WHERE (a.org_id,a.operation_id,a.order_version_id,s.handling_unit_id)=($1,$2,$3,$4)
-        AND a.used_at IS NOT NULL AND m.kind='consumption' AND e.kind='material_consumed' AND p.status='applied'
-      ORDER BY e.received_at DESC FETCH FIRST 1 ROW WITH TIES`,
+      SELECT id, event_id, observation,
+        (observation->>'remainingObserved')::numeric = $5::numeric AS matches,
+        $6::timestamptz BETWEEN consumed_at AND clock_timestamp() AS in_range
+      FROM (${latestDraws}) draws WHERE handling_unit_id=$4 AND recency=1`,
     [org, operationId, versionId, handlingUnitId, actualRemaining, occurredAt])
     const [source] = rows
     if (rows.length !== 1 || source.event_id !== consumptionEventId.toLowerCase() ||

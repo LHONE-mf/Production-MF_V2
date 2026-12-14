@@ -11,7 +11,7 @@ import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
 import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema } from './route-confirmation.js'
 import type { RouteConfirmationInput } from './route-confirmation.js'
 import {
-  confirmRemaining, consumeMixingInput, missingComponentFacts, type Consumption, type RemainingConfirmation,
+  confirmRemaining, consumeMixingInput, missingComponentFacts, remainingBases, type Consumption, type RemainingConfirmation,
 } from './mixing-consumption.js'
 import { registerMeasurementCorrections } from './measurement-corrections.js'
 import { registerMixingMeasurements } from './mixing-measurements.js'
@@ -419,6 +419,13 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   api.get<{ Params: Operation }>(inputsPath + '/missing-consumption', { schema: { params } },
     request => withAccess(request, 'read', 'active', (tx, actor) =>
       missingComponentFacts(tx, actor, request.params.operationId.toLowerCase(), fail)))
+
+  api.get<{ Params: Operation }>(inputsPath + '/remaining-bases', { schema: { params } },
+    request => withAccess(request, 'read', 'active', async (tx, actor) => {
+      const operationId = request.params.operationId.toLowerCase()
+      const { versionId } = await assignedBatch(tx, actor, operationId)
+      return remainingBases(tx, actor.org_id, operationId, versionId, fail)
+    }))
 
   api.get<{ Params: Operation }>(inputsPath, { schema: { params } },
     request => withAccess(request, 'read', 'active', (tx, actor) =>

@@ -203,6 +203,18 @@ export async function verifyCriticalStart({
   assert.deepEqual(expect(await read(operator), 404, 'not_found'), missing)
   expect(await record(reading), 409, 'version_stale')
   const inputsPath = '/operations/' + winner.operation + '/mixing-inputs'
+  const bases = (path: string, access = operator) => request('GET', path + '/remaining-bases', access)
+  type Draw = { handlingUnitId: string; eventId: string; remainingObserved: string; unit: string }
+  async function checkBases(path: string, receipt: Draw & { operationId: string; versionId: string; startAuthorizationId: string },
+    ...others: Draw[]) {
+    const response = await bases(path)
+    assert.equal(response.headers['cache-control'], 'no-store')
+    const { operationId, versionId, startAuthorizationId } = receipt
+    const sources = [receipt, ...others].map(({ handlingUnitId, eventId, remainingObserved, unit }) =>
+      ({ handlingUnitId, eventId, remainingObserved, unit })).sort((a, b) => a.handlingUnitId.localeCompare(b.handlingUnitId))
+    assert.deepEqual(expect(response, 200), { operationId, versionId, startAuthorizationId, sources })
+  }
+  expect(await bases(inputsPath), 404, 'not_found')
   const observation = { versionId: winner.version, reservationId: receipt.reservationIds[0], unit: 'kg',
     quantity: '7.1250', remainingObserved: '2.7', lossObserved: '0.125' }
   const preview = (body: object, actor = operator) => request('POST', inputsPath + '/preview', actor, body)
@@ -411,6 +423,7 @@ export async function verifyCriticalStart({
   [org, winner.operation, replacement, author])
   assert.deepEqual(expect(await read(operator), 404, 'not_found'), missing)
   expect(await preview(observation), 403)
+  expect(await bases(inputsPath), 403, 'permission_denied')
   expect(await correct(correction), 403)
   await checkRead(readers.teammate)
   await owner.query('DELETE FROM employee_workshops WHERE (org_id,employee_id,workshop_id)=($1,$2,$3)',
@@ -719,6 +732,7 @@ export async function verifyCriticalStart({
       ...input, expectedReservedRemaining: initial.source.reservedRemaining, physicalActionId, occurredAt,
       lotId: fixture.lot, positionId: fixture.position, handlingUnitId: source.handlingUnitId,
     })
+  expect(await bases(sharedPath), 404, 'not_found')
   const beforeStale = await ledger()
   expect(await sharedPost(draw, randomUUID(), randomUUID(), new Date().toISOString()), 409, 'invalid_request')
   assert.deepEqual(await ledger(), beforeStale)
@@ -744,6 +758,27 @@ export async function verifyCriticalStart({
   const recordRemaining = (path: string, input: object, key = randomUUID(), access = operator) =>
     request('POST', path + '/confirm-remaining', { ...access, 'idempotency-key': key }, input)
   const beforeConfirmation = await ledger()
+  const stockBeforeReads = await effects()
+  for (const access of [chief, readers.master, readers.foreignChief, otherOperator, readers.teammate]) {
+    expect(await bases(inputsPath, access), 403, 'permission_denied')
+  }
+  expect(await request('GET', inputsPath, operator), 404)
+  await owner.query("UPDATE production_orders SET status='returned',approved_version_id=NULL WHERE id=$1", [winner.order])
+  try {
+    expect(await bases(inputsPath), 409, 'version_stale')
+  } finally {
+    await owner.query("UPDATE production_orders SET status='approved',approved_version_id=$2 WHERE id=$1", [winner.order, winner.version])
+  }
+  await owner.query("UPDATE event_processing SET status='waiting_dependency',reason_code='dependency_missing' WHERE event_id=$1",
+    [applied.eventId])
+  try {
+    expect(await bases(inputsPath), 404, 'not_found')
+  } finally {
+    await owner.query("UPDATE event_processing SET status='applied',reason_code=NULL WHERE event_id=$1", [applied.eventId])
+  }
+  await checkBases(inputsPath, applied)
+  await checkBases(sharedPath, secondReceipt)
+  assert.deepEqual(await effects(), stockBeforeReads)
   const matching = confirmation(applied, '2.000')
   const matchKey = randomUUID()
   expect(await recordRemaining(inputsPath, matching, matchKey, chief), 403)
@@ -784,6 +819,18 @@ export async function verifyCriticalStart({
   assert.deepEqual(preserved, { original: posted.original, original_hash: posted.original_hash })
   console.log('T02 shared package: stale preview refused, 8 + 1.250 kg consumed once, 0.75 kg still reserved.')
 
+  // The other package is now empty. Recover both sources even when the live reserve omits it.
+  const emptyLine = expect(await request('GET', sharedPath, operator), 200).sources
+    .find((row: { positionId: string }) => row.positionId === firstB)
+  const emptied = expect(await request('POST', sharedPath + '/consume', { ...operator, 'idempotency-key': randomUUID() }, {
+    versionId: multiMaterial.version, reservationId: emptyLine.reservationId, positionId: firstB,
+    handlingUnitId: emptyLine.handlingUnitId, lotId: fixture.lotB, unit: 'kg', quantity: '1', lossObserved: '0',
+    remainingObserved: '0.00', physicalActionId: randomUUID(), occurredAt: new Date().toISOString(),
+  }), 201)
+  assert.deepEqual([emptied.remainingObserved, emptied.reservedRemaining], ['0.00', '0'])
+  await checkBases(sharedPath, secondReceipt, emptied)
+  await checkBases(inputsPath, applied)
+
   // C0 event protocol § success: 10 physical, 4 reserved, 3 used, 6 still available.
   const position = await inboundPosition(fixture.lotB, 'T02-partial', 10)
   const startKey = randomUUID()
@@ -814,6 +861,7 @@ export async function verifyCriticalStart({
   const firstPart = expect(one, 201)
   assert.deepEqual(expect(duplicate, 201), firstPart)
   assert.deepEqual([firstPart.quantity, firstPart.reservedRemaining, firstPart.authorId], ['3.000', '1', receiver])
+  await checkBases(path, firstPart)
   await checkBalance('7', '1')
   const next = { ...part, expectedReservedRemaining: '1', quantity: '0.125000000000000001',
     remainingObserved: '6.874999999999999999', occurredAt: new Date().toISOString(), physicalActionId: randomUUID() }
@@ -827,12 +875,27 @@ export async function verifyCriticalStart({
   await checkBalance(next.remainingObserved, remainder)
   const last = { ...next, expectedReservedRemaining: undefined, physicalActionId: randomUUID(),
     occurredAt: new Date().toISOString(), quantity: remainder, remainingObserved: '6' }
-  assert.equal(expect(await post(last), 201).reservedRemaining, '0')
+  const finalDraw = expect(await post(last), 201)
+  assert.equal(finalDraw.reservedRemaining, '0')
   assert.deepEqual(expect(await post(part, partKey), 201), firstPart)
   assert.deepEqual(expect(await post(part), 201), firstPart)
   expect(await post({ ...part, expectedReservedRemaining: '1' }, partKey), 409, 'idempotency_mismatch')
   expect(await recordRemaining(path, confirmation(firstPart, '7')), 409, 'version_stale')
+  await checkBases(path, finalDraw)
+  // Simulate equal registration times on the isolated fixture, preserving both originals.
+  const originalTime = (await owner.query('SELECT received_at::text AS stamp FROM server_events WHERE event_id=$1',
+    [firstPart.eventId])).rows[0].stamp
+  await owner.query('UPDATE server_events SET received_at=(SELECT received_at FROM server_events WHERE event_id=$1) WHERE event_id=$2',
+    [finalDraw.eventId, firstPart.eventId])
+  try {
+    expect(await bases(path), 409, 'version_stale')
+    expect(await recordRemaining(path, confirmation(finalDraw, '6')), 409, 'version_stale')
+  } finally {
+    await owner.query('UPDATE server_events SET received_at=$1 WHERE event_id=$2', [originalTime, firstPart.eventId])
+  }
+  await checkBases(path, finalDraw)
   await checkBalance('6', '0')
+  console.log('§9.3 remaining basis: scoped packages, zero reserve, exact zero, latest receipt, ties and read-only stock.')
   const { rows: [parts] } = await owner.query(`
     SELECT count(DISTINCT e.event_id)::int AS facts,count(m.id)::int AS movements,
       trim_scale(sum(m.quantity))::text AS delta FROM stock_movements m
@@ -882,6 +945,7 @@ export async function verifyCriticalStart({
     assert.deepEqual(expect(await submit(), 201), applied)
     await checkComponents(preparation, [])
     await checkComponents(preparation, [])
+    await checkBases(lossPath, applied)
     const check = confirmation(applied, '2')
     const key = randomUUID()
     const result = expect(await recordRemaining(lossPath, check, key), 201)
