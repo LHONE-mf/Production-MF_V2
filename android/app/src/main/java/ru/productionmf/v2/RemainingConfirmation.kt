@@ -15,7 +15,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -115,10 +119,15 @@ internal suspend fun confirmRemaining(
 
     // Only the original POST can recover its receipt. A newer draw must never replace its event ID.
     val raw = command.getString("body")
-    checkSession()
+    currentCoroutineContext().ensureActive()
     val receipt = try {
-        wifi.request(settings.origin, "$path/confirm-remaining", "POST", token = session,
-            idempotencyKey = command.getString("key"), rawBody = raw)
+        // Once submitted, finish reading this one bounded reply even if the screen leaves.
+        // WifiApi still cancels the call on route loss. store() rechecks the author and session.
+        withContext(NonCancellable) {
+            checkSession()
+            wifi.request(settings.origin, "$path/confirm-remaining", "POST", token = session,
+                idempotencyKey = command.getString("key"), rawBody = raw)
+        }
     } catch (failure: ApiRejected) {
         if (failure.status == 400 || failure.status == 409) {
             val rejected = saved.optJSONArray("rejected") ?: JSONArray()
