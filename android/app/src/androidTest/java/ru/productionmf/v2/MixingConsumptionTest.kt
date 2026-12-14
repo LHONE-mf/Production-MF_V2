@@ -87,6 +87,12 @@ class MixingConsumptionTest {
                     ready(Page.Login)
                     signIn(login)
                 }
+                // Each phase runs in a new instrumentation process, with the previous Vault intact.
+                val remainingPhase = InstrumentationRegistry.getArguments().getString("mfRemaining")
+                if (remainingPhase != null) {
+                    checkRemaining(app, fixture, remainingPhase, ::switchTo)
+                    return@use
+                }
                 val offset = when {
                     saved != null -> {
                         press("Очередь участка")

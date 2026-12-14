@@ -34,7 +34,7 @@ internal data class ReservedPackage(
 
 private val massUnits = setOf("mg", "g", "kg", "t", "мг", "г", "кг", "т")
 private val decimal = Regex("(0|[1-9][0-9]*)([.][0-9]+)?")
-private fun String.validObservation() = length <= 36 && matches(decimal)
+internal fun String.validObservation() = length <= 36 && matches(decimal)
 
 private fun reserveAfter(reserved: String, quantity: String, loss: String) =
     (reserved.toBigDecimal() - quantity.toBigDecimal() - loss.toBigDecimal()).stripTrailingZeros().toPlainString()

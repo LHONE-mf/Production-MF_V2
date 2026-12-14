@@ -220,7 +220,28 @@ check_consumption() {
       AND u.code='$package' AND r.quantity=$initial AND r.remaining=$reserved AND p.physical_quantity=$physical") == 1 ]]
 }
 
+# A fresh instrumentation process keeps the synthetic profile and its Vault.
+check_remaining() {
+  local phase=$1 log="$state/remaining-$1.txt"
+  timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
+    -e mfRemaining "$phase" -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
+    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$log"
+  grep -Fxq 'OK (1 test)' "$log"
+  [[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='consumption'") == 1 ]]
+  [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='remaining_confirmed'") == 1 ]]
+  [[ $(queue_database "SELECT count(*) FROM server_events e JOIN event_processing ep USING(event_id)
+    JOIN command_idempotency c ON c.org_id=e.org_id AND c.request_id::text=e.original::jsonb->>'requestId'
+    JOIN security_audit s ON s.org_id=e.org_id AND s.detail->>'eventId'=e.event_id::text
+    JOIN server_events draw ON draw.org_id=e.org_id AND draw.event_id::text=c.response->>'consumptionEventId'
+    WHERE e.org_id='$queue_org' AND e.author_id='$queue_operator' AND e.kind='remaining_confirmed'
+      AND ep.status='applied' AND c.operation=e.kind AND c.status_code=201 AND c.response->>'eventId'=e.event_id::text
+      AND c.response->>'operationId'='$critical_operation' AND draw.kind='material_consumed'
+      AND c.response->>'remainingObserved'=draw.original::jsonb#>>'{payload,remainingObserved}'
+      AND e.original_hash=sha256(convert_to(e.original,'UTF8')) AND s.action=e.kind AND s.actor_id=e.author_id") == 1 ]]
+}
+
 check_consumption false 1 'Android mix' 0.4 0.4 0 0
+check_remaining zero
 [[ $(queue_database "SELECT count(*) FROM reservations r
   JOIN start_authorizations a ON (a.org_id,a.id)=(r.org_id,r.authorization_id)
   JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
@@ -299,6 +320,10 @@ echo "T09: epoch changed, regular 409, snapshot 200, both streams acknowledged, 
     AND e.original::jsonb#>>'{payload,remainingObserved}'='2.00'
     AND e.original::jsonb#>>'{payload,expectedReservedRemaining}'='18'") == 1 ]]
 echo "Preparation SQL: 16 kg in mix + 2 kg loss, one -18 kg movement after replay, physical 2 kg, reserved 0"
+check_remaining difference
+check_remaining recover
+[[ $(preparation_digest) == "$before_restore" ]]
+echo "Remaining SQL: one confirmation after lost reply and manual retry, original movement and balances unchanged"
 kill "$proxy_pid"
 wait "$proxy_pid" || true
 proxy_pid=
