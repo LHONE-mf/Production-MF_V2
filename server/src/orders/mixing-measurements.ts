@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../db.js'
 import { massInMilligrams, mixingIndicator, type MixingIndicator, type Requirements } from '../documents/order-planning.js'
 import type { RouteAccess } from '../identity/route-access.js'
+import { remainingCoverage } from './mixing-consumption.js'
 import { assignedOperator } from './operation-assignments.js'
 
 type Reading = {
@@ -84,8 +85,18 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         if (row.mixingIndicator === null) delete row.mixingIndicator
       }
       const missingMixingIndicators = mixingIndicator.enum.filter(code => !latestMeasurementIds[code])
-      return { suspensionMassMeasurementId, latestMeasurementIds, missingMixingIndicators, operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements,
-        ...(actor.role === 'operator' && { startAuthorizationId: batch.id }) }
+      const journal = { suspensionMassMeasurementId, latestMeasurementIds, missingMixingIndicators,
+        operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements }
+      if (actor.role === 'operator') return { ...journal, startAuthorizationId: batch.id }
+
+      // Same read-only snapshot as the journal. Never expose package data or infer permission to close.
+      const reviewGaps = []
+      if (missingMixingIndicators.length) reviewGaps.push('mixing_indicators')
+      if (!suspensionMassMeasurementId) reviewGaps.push('suspension_mass')
+      const coverage = await remainingCoverage(tx, org, operationId, batch.version)
+      if (typeof coverage === 'string') reviewGaps.push(coverage)
+      else if (coverage.missingConfirmationHandlingUnitIds.length) reviewGaps.push('remaining_confirmations')
+      return { ...journal, reviewGaps }
     }))
 
   api.post<{ Params: { operationId: string }; Body: Reading }>(path, {

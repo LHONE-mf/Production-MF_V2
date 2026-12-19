@@ -70,7 +70,11 @@ export async function verifyCriticalStart({
       const legacy = materials.length > 1
       const plan = { requirements: {
         operations: [{ stage, critical: true, requirements: 'Учебная рецептура' }],
-        targets: [{ field: 'Показатель', mixingIndicator: legacy ? undefined : 'viscosity', unit: 'Па·с', value: '1' }],
+        targets: [{ field: 'Показатель', mixingIndicator: legacy ? undefined : 'viscosity', unit: 'Па·с', value: '1' },
+          ...(materials[0].itemId === lossItem ? [
+            { field: 'Помол', mixingIndicator: 'grind_fineness', unit: 'мкм', value: '1' },
+            { field: 'Сухой остаток', mixingIndicator: 'dry_solids_fraction', unit: '%', value: '1' },
+          ] : [])],
         criteria: [{ field: 'Показатель', mixingIndicator: legacy ? undefined : 'density', unit: 'г/см³', value: '1', comparison: 'min', method: 'Тест' }],
         materials, stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
       }, route: { mixing: true, mixingStage: stage, batches: [{ count: 1, mass, unit: 'kg' }] } }
@@ -267,6 +271,19 @@ export async function verifyCriticalStart({
   await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold])
   assert.deepEqual(await totals(), unchanged)
   console.log('Mixing balance preview: exact package discrepancy, no consumption or reserve change.')
+  const absentReadings = ['mixing_indicators', 'suspension_mass']
+  const emptyReview = { reviewGaps: [...absentReadings, 'no_consumption'] }
+  async function checkReview(operation: typeof winner.operation, gaps: string[]) {
+    for (const access of [chief, readers.master]) {
+      const response = await read(access, operation)
+      assert.equal(response.headers['cache-control'], 'no-store')
+      const journal = expect(response, 200)
+      assert.equal(journal.operationStatus, 'Операция не закрыта')
+      assert.deepEqual(journal.reviewGaps, gaps)
+      assert.equal(journal.startAuthorizationId, undefined)
+      assert.equal(journal.missingConfirmationHandlingUnitIds, undefined)
+    }
+  }
   const noIndicators = { latestMeasurementIds: {}, missingMixingIndicators: ['viscosity', 'density', 'grind_fineness', 'dry_solids_fraction'] }
   const open = { ...noIndicators, operationId: winner.operation, versionId: winner.version, operationStatus: 'Операция не закрыта' }
   assert.deepEqual(expect(await read(operator), 200), { ...open, startAuthorizationId: authorization, measurements: [] })
@@ -388,7 +405,7 @@ export async function verifyCriticalStart({
     assert.equal(result.measurements.length, 1)
     result.measurements[0].occurredAt = new Date(result.measurements[0].occurredAt).toISOString()
     assert.deepEqual(result, access === operator || access === readers.teammate
-      ? { ...expected, startAuthorizationId: authorization } : expected)
+      ? { ...expected, startAuthorizationId: authorization } : { ...expected, ...emptyReview })
   }
   expect(await read(), 401)
   for (const access of [operator, chief, readers.master]) await checkRead(access)
@@ -400,7 +417,7 @@ export async function verifyCriticalStart({
   // Simulate an observation whose processing has not been confirmed. Keep the original intact.
   await owner.query("UPDATE event_processing SET status='waiting_dependency',reason_code='dependency_missing' WHERE event_id=$1",
     [original.eventId])
-  assert.deepEqual(expect(await read(chief), 200), { ...open, measurements: [] })
+  assert.deepEqual(expect(await read(chief), 200), { ...open, ...emptyReview, measurements: [] })
   await owner.query("UPDATE event_processing SET status='applied',reason_code=NULL WHERE event_id=$1", [original.eventId])
 
   // Synthetic history only. The production command above still refuses replacement after start.
@@ -604,6 +621,7 @@ export async function verifyCriticalStart({
   const result = expect(await read(chief), 200)
   assert.deepEqual(expect(await read(readers.master), 200), result)
   assert.equal(result.suspensionMassMeasurementId, newer.measurementId)
+  assert.deepEqual(result.reviewGaps, ['mixing_indicators', 'no_consumption'])
   assert.deepEqual(result.latestMeasurementIds, view.latestMeasurementIds)
   assert.deepEqual(result.missingMixingIndicators, view.missingMixingIndicators)
   const masses = result.measurements.filter((m: { measurementPurpose?: string }) => m.measurementPurpose === 'suspension_mass')
@@ -624,7 +642,7 @@ export async function verifyCriticalStart({
     [multiMaterial.version])).rows[0].snapshot
   const prior = await legacySnapshot()
   assert.equal(prior.plan.requirements.targets[0].mixingIndicator, undefined)
-  assert.deepEqual(expect(await read(chief, multiMaterial.operation), 200), { ...open,
+  assert.deepEqual(expect(await read(chief, multiMaterial.operation), 200), { ...open, ...emptyReview,
     operationId: multiMaterial.operation, versionId: multiMaterial.version, measurements: [] })
   assert.deepEqual(await legacySnapshot(), prior)
   assert.deepEqual(await effects(), beforeReplacement)
@@ -779,6 +797,7 @@ export async function verifyCriticalStart({
   await checkBases(inputsPath, applied, [applied.handlingUnitId])
   await checkBases(sharedPath, secondReceipt, [secondReceipt.handlingUnitId])
   assert.deepEqual(await effects(), stockBeforeReads)
+  await checkReview(winner.operation, ['mixing_indicators', 'remaining_confirmations'])
   const matching = confirmation(applied, '2.000')
   const matchKey = randomUUID()
   expect(await recordRemaining(inputsPath, matching, matchKey, chief), 403)
@@ -795,6 +814,8 @@ export async function verifyCriticalStart({
   assert.deepEqual(expect(await recordRemaining(inputsPath, matching, matchKey), 201), matched)
   expect(await recordRemaining(inputsPath, { ...matching, actualRemaining: '3' }, matchKey), 409, 'idempotency_mismatch')
   await checkBases(inputsPath, applied, [])
+  await checkReview(winner.operation, ['mixing_indicators'])
+  await checkReview(multiMaterial.operation, [...absentReadings, 'remaining_confirmations'])
   await checkBases(sharedPath, secondReceipt, [secondReceipt.handlingUnitId])
   expect(await recordRemaining(sharedPath, confirmation(secondReceipt, '0.750000000000000001')), 409, 'invalid_request')
   const zero = confirmation(secondReceipt, '0.00', true)
@@ -803,10 +824,12 @@ export async function verifyCriticalStart({
   assert.deepEqual([measured.actualRemaining, measured.remainingObserved, measured.remeasured], ['0.00', '0.750', true])
   assert.deepEqual(expect(await recordRemaining(sharedPath, zero, zeroKey), 201), measured)
   await checkBases(sharedPath, secondReceipt, [])
+  await checkReview(multiMaterial.operation, absentReadings)
   await owner.query("UPDATE event_processing SET status='waiting_dependency',reason_code='dependency_missing' WHERE event_id=$1",
     [measured.eventId])
   try {
     await checkBases(sharedPath, secondReceipt, [secondReceipt.handlingUnitId])
+    await checkReview(multiMaterial.operation, [...absentReadings, 'remaining_confirmations'])
   } finally {
     await owner.query("UPDATE event_processing SET status='applied',reason_code=NULL WHERE event_id=$1", [measured.eventId])
   }
@@ -878,6 +901,7 @@ export async function verifyCriticalStart({
   await checkBases(path, firstPart, [firstPart.handlingUnitId])
   expect(await recordRemaining(path, confirmation(firstPart, '7')), 201)
   await checkBases(path, firstPart, [])
+  await checkReview(partial.operation, absentReadings)
   await checkBalance('7', '1')
   const next = { ...part, expectedReservedRemaining: '1', quantity: '0.125000000000000001',
     remainingObserved: '6.874999999999999999', occurredAt: new Date().toISOString(), physicalActionId: randomUUID() }
@@ -898,6 +922,7 @@ export async function verifyCriticalStart({
   expect(await post({ ...part, expectedReservedRemaining: '1' }, partKey), 409, 'idempotency_mismatch')
   expect(await recordRemaining(path, confirmation(firstPart, '7')), 409, 'version_stale')
   await checkBases(path, finalDraw, [finalDraw.handlingUnitId])
+  await checkReview(partial.operation, [...absentReadings, 'remaining_confirmations'])
   // Simulate equal registration times on the isolated fixture, preserving both originals.
   const originalTime = (await owner.query('SELECT received_at::text AS stamp FROM server_events WHERE event_id=$1',
     [firstPart.eventId])).rows[0].stamp
@@ -905,6 +930,7 @@ export async function verifyCriticalStart({
     [finalDraw.eventId, firstPart.eventId])
   try {
     expect(await bases(path), 409, 'version_stale')
+    await checkReview(partial.operation, [...absentReadings, 'ambiguous_consumption'])
     expect(await recordRemaining(path, confirmation(finalDraw, '6')), 409, 'version_stale')
   } finally {
     await owner.query('UPDATE server_events SET received_at=$1 WHERE event_id=$2', [originalTime, firstPart.eventId])
@@ -962,12 +988,30 @@ export async function verifyCriticalStart({
     await checkComponents(preparation, [])
     await checkComponents(preparation, [])
     await checkBases(lossPath, applied, [applied.handlingUnitId])
+    await checkReview(preparation.operation, [...absentReadings, 'remaining_confirmations'])
+    for (const [mixingIndicator, unit] of [['viscosity', 'Па·с'], ['density', 'г/см³'],
+      ['grind_fineness', 'мкм'], ['dry_solids_fraction', '%'], [undefined, 'kg']]) {
+      const input = { measurementId: randomUUID(), versionId: preparation.version,
+        startAuthorizationId: lossStart.startAuthorizationId, occurredAt: lossStart.startedAt,
+        parameter: 'Проба', unit, value: '1', sampleContext: {},
+        ...(mixingIndicator ? { mixingIndicator } : { measurementPurpose: 'suspension_mass' }) }
+      expect(await request('POST', '/operations/' + preparation.operation + '/measurements',
+        { ...operator, 'idempotency-key': randomUUID() }, input), 201)
+      if (mixingIndicator === 'dry_solids_fraction') await checkReview(preparation.operation, ['suspension_mass', 'remaining_confirmations'])
+    }
+    await checkReview(preparation.operation, ['remaining_confirmations'])
     const check = confirmation(applied, '2')
     const key = randomUUID()
     const result = expect(await recordRemaining(lossPath, check, key), 201)
     assert.deepEqual([result.remainingObserved, result.lossObserved, result.remeasured], ['2.00', '2.0', false])
     assert.deepEqual(expect(await recordRemaining(lossPath, check, key), 201), result)
     await checkBases(lossPath, applied, [])
+    const beforeReview = await effects()
+    await checkReview(preparation.operation, [])
+    await checkReview(winner.operation, ['mixing_indicators'])
+    assert.equal(expect(await read(operator, preparation.operation), 200).reviewGaps, undefined)
+    assert.deepEqual(await effects(), beforeReview)
+    console.log('§10 review gaps: scoped readings, mass, latest confirmations, empty gaps still open, stock unchanged.')
     console.log('§9.3 remaining coverage: applied per latest draw and start, zero, pending, shared and exhausted packages.')
     console.log('§9.3 remaining: two mixes, exact match, remeasured zero, stale source, losses and replay.')
     assert.deepEqual(await balance(), { physical: '2', reserved: '0', movements: 1, delta: '-18' })

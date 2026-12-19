@@ -170,8 +170,7 @@ const latestDraws = `
   WHERE (a.org_id,a.operation_id,a.order_version_id)=($1,$2,$3)
     AND a.used_at IS NOT NULL AND m.kind='consumption' AND e.kind='material_consumed' AND p.status='applied'`
 
-export async function remainingBases(tx: PoolClient, org: string, operationId: string, versionId: string,
-  fail: RouteAccess['fail']) {
+export async function remainingCoverage(tx: PoolClient, org: string, operationId: string, versionId: string) {
   const { rows } = await tx.query(`
     SELECT id, handling_unit_id, event_id, observation->>'remainingObserved' AS remaining, observation->>'unit' AS unit,
       NOT EXISTS (
@@ -182,14 +181,22 @@ export async function remainingBases(tx: PoolClient, org: string, operationId: s
           AND lower(e.original::jsonb#>>'{payload,consumptionEventId}')=draws.event_id::text
       ) AS missing
     FROM (${latestDraws}) draws WHERE recency=1 ORDER BY handling_unit_id`, [org, operationId, versionId])
-  if (!rows.length) return fail(404, 'not_found', 'Нет проведённого расхода этого замеса')
-  if (new Set(rows.map(row => row.handling_unit_id)).size !== rows.length) {
-    return fail(409, 'version_stale', 'Не удалось однозначно определить последний расход упаковки')
-  }
+  if (!rows.length) return 'no_consumption' as const
+  if (new Set(rows.map(row => row.handling_unit_id)).size !== rows.length) return 'ambiguous_consumption' as const
   return { operationId, versionId, startAuthorizationId: rows[0].id,
     missingConfirmationHandlingUnitIds: rows.filter(row => row.missing).map(row => row.handling_unit_id),
     sources: rows.map(row => ({ handlingUnitId: row.handling_unit_id, eventId: row.event_id,
       remainingObserved: row.remaining, unit: row.unit })) }
+}
+
+export async function remainingBases(tx: PoolClient, org: string, operationId: string, versionId: string,
+  fail: RouteAccess['fail']) {
+  const coverage = await remainingCoverage(tx, org, operationId, versionId)
+  if (coverage === 'no_consumption') return fail(404, 'not_found', 'Нет проведённого расхода этого замеса')
+  if (coverage === 'ambiguous_consumption') {
+    return fail(409, 'version_stale', 'Не удалось однозначно определить последний расход упаковки')
+  }
+  return coverage
 }
 
 export type RemainingConfirmation = {

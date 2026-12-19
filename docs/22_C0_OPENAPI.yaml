@@ -2245,6 +2245,21 @@ paths:
                   operationId: { type: string, format: uuid }
                   versionId: { type: string, format: uuid }
                   operationStatus: { type: string, const: Операция не закрыта }
+                  reviewGaps:
+                    type: array
+                    uniqueItems: true
+                    description: >-
+                      Только для начальника и мастера участка. Пропуски в трёх группах фактов
+                      на момент чтения журнала. mixing_indicators — см. missingMixingIndicators,
+                      suspension_mass — нет явного замера массы суспензии. По упаковкам
+                      no_consumption — нет проведённого расхода, ambiguous_consumption —
+                      неоднозначное последнее основание, remaining_confirmations — не все
+                      последние расходы подтверждены. Пустой список не разрешает закрытие
+                      и не проверяет полноту расхода компонентов, подготовки или допуски.
+                      При отсутствии поля сводка недоступна.
+                    items:
+                      type: string
+                      enum: [mixing_indicators, suspension_mass, no_consumption, ambiguous_consumption, remaining_confirmations]
                   suspensionMassMeasurementId:
                     type: string
                     format: uuid
