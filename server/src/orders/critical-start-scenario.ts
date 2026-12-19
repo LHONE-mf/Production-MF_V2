@@ -64,10 +64,11 @@ export async function verifyCriticalStart({
       [{ itemId: item, quantityPerBatch: '0.5' }, { itemId: itemB, quantityPerBatch: '0.375' }],
       [{ itemId: itemB, quantityPerBatch: '0.5' }],
       [{ itemId: lossItem, quantityPerBatch: '1' }],
+      [{ itemId: lossItem, quantityPerBatch: '0.25' }, { itemId: itemB, quantityPerBatch: '0.75' }],
     ]) {
-      const mass = materials[0].itemId === lossItem ? '18' : '8'
-      // Keep the multi-material version as a legacy snapshot without indicator codes.
-      const legacy = materials.length > 1
+      const mass = materials[0].itemId === lossItem && materials.length === 1 ? '18' : '8'
+      // Keep the first multi-material version as a legacy snapshot without indicator codes.
+      const legacy = materials.length > 1 && materials[0].itemId === item
       const plan = { requirements: {
         operations: [{ stage, critical: true, requirements: 'Учебная рецептура' }],
         targets: [{ field: 'Показатель', mixingIndicator: legacy ? undefined : 'viscosity', unit: 'Па·с', value: '1' },
@@ -108,7 +109,7 @@ export async function verifyCriticalStart({
     }
     return { item, itemB, lossItem, location, position, operations, lot, lotB, lossLot, action }
   })
-  const [first, second, multiMaterial, partial, preparation] = fixture.operations
+  const [first, second, multiMaterial, partial, preparation, twoInputs] = fixture.operations
   const send = (target: typeof first, key = randomUUID(), existingAuthorizationId?: string, access = operator,
     versionId = target.version, requestedQuantity = '8',
   ) => request('POST', '/operations/' + target.operation + '/critical-start',
@@ -272,7 +273,7 @@ export async function verifyCriticalStart({
   assert.deepEqual(await totals(), unchanged)
   console.log('Mixing balance preview: exact package discrepancy, no consumption or reserve change.')
   const absentReadings = ['mixing_indicators', 'suspension_mass']
-  const emptyReview = { reviewGaps: [...absentReadings, 'no_consumption'] }
+  const emptyReview = { hasMissingConsumptionFact: true, reviewGaps: [...absentReadings, 'no_consumption'] }
   async function checkReview(operation: typeof winner.operation, gaps: string[]) {
     for (const access of [chief, readers.master]) {
       const response = await read(access, operation)
@@ -345,6 +346,7 @@ export async function verifyCriticalStart({
   const firstB = await inboundPosition(fixture.lotB, 'T03-B-1', 1)
   const effects = async () => (await owner.query(`
     SELECT (SELECT jsonb_agg(a ORDER BY a.id) FROM start_authorizations a WHERE a.org_id=$1) AS authorizations,
+      (SELECT jsonb_agg(p ORDER BY p.id) FROM stock_positions p WHERE p.org_id=$1) AS positions,
       (SELECT jsonb_agg(r ORDER BY r.id) FROM reservations r WHERE r.org_id=$1) AS reserves,
       (SELECT jsonb_agg(m ORDER BY m.id) FROM stock_movements m WHERE m.org_id=$1) AS movements`, [org])).rows[0]
   const before = await effects()
@@ -949,6 +951,67 @@ export async function verifyCriticalStart({
   console.log('T02: 10/4/6 -> 7/1/6 kg, exact partial race, whole remainder, historical receipt, three movements totalling -4 kg.')
 
   await verifyPreparationLoss()
+  await verifyComponentReview()
+
+  async function verifyComponentReview() {
+    // Both lots already have applied consumption in other starts.
+    const key = randomUUID()
+    const start = expect(await confirm(twoInputs, key, expect(await send(twoInputs, key), 200)), 200)
+    const inputs = '/operations/' + twoInputs.operation + '/mixing-inputs'
+    const { sources } = expect(await request('GET', inputs, operator), 200)
+    assert.equal(sources.length, 2)
+    async function postDraw(lot: string, quantity: string, remaining: string) {
+      const source = sources.find((row: { lotId: string }) => row.lotId === lot)
+      const input = { versionId: twoInputs.version, reservationId: source.reservationId, positionId: source.positionId,
+        handlingUnitId: source.handlingUnitId, lotId: lot, physicalActionId: randomUUID(), unit: 'kg',
+        expectedReservedRemaining: source.reservedRemaining, quantity, remainingObserved: remaining,
+        lossObserved: '0', occurredAt: start.startedAt }
+      const headers = { ...operator, 'idempotency-key': randomUUID() }
+      const post = () => request('POST', inputs + '/consume', headers, input)
+      const receipt = expect(await post(), 201)
+      const before = await effects()
+      assert.deepEqual(expect(await post(), 201), receipt)
+      assert.deepEqual(await effects(), before)
+      return receipt
+    }
+    const firstDraw = await postDraw(fixture.lossLot, '2', '0')
+    await recordReviewReadings(twoInputs, start)
+    expect(await recordRemaining(inputs, confirmation(firstDraw, '0')), 201)
+    await checkComponentReview([fixture.itemB])
+    const secondDraw = await postDraw(fixture.lotB, '1', '5')
+    assert.equal(secondDraw.reservedRemaining, '5')
+    expect(await recordRemaining(inputs, confirmation(secondDraw, '5')), 201)
+    await checkComponentReview([])
+    console.log('§10 component review: missing second input, partial draw, separate starts, replay and read-only stock.')
+
+    async function checkComponentReview(missing: string[]) {
+      const before = await effects()
+      await checkComponents(twoInputs, missing)
+      for (const access of [chief, readers.master]) {
+        const journal = expect(await read(access, twoInputs.operation), 200)
+        assert.deepEqual(journal.reviewGaps, [])
+        assert.equal(journal.operationStatus, 'Операция не закрыта')
+        assert.equal(journal.hasMissingConsumptionFact, missing.length > 0)
+        assert.equal(journal.missingConsumptionItemIds, undefined)
+      }
+      assert.equal(expect(await read(operator, twoInputs.operation), 200).hasMissingConsumptionFact, undefined)
+      assert.deepEqual(await effects(), before)
+    }
+  }
+
+  async function recordReviewReadings(batch: typeof first, start: { startAuthorizationId: string; startedAt: string }) {
+    for (const [mixingIndicator, unit] of [['viscosity', 'Па·с'], ['density', 'г/см³'],
+      ['grind_fineness', 'мкм'], ['dry_solids_fraction', '%'], [undefined, 'kg']]) {
+      const input = { measurementId: randomUUID(), versionId: batch.version,
+        startAuthorizationId: start.startAuthorizationId, occurredAt: start.startedAt,
+        parameter: 'Проба', unit, value: '1', sampleContext: {},
+        ...(mixingIndicator ? { mixingIndicator } : { measurementPurpose: 'suspension_mass' }) }
+      expect(await request('POST', '/operations/' + batch.operation + '/measurements',
+        { ...operator, 'idempotency-key': randomUUID() }, input), 201)
+      if (mixingIndicator === 'dry_solids_fraction') await checkReview(batch.operation, ['suspension_mass', 'remaining_confirmations'])
+    }
+    await checkReview(batch.operation, ['remaining_confirmations'])
+  }
 
   async function verifyPreparationLoss() {
     // §30.7: the same reserved line covers both the input to the mix and preparation loss.
@@ -989,17 +1052,7 @@ export async function verifyCriticalStart({
     await checkComponents(preparation, [])
     await checkBases(lossPath, applied, [applied.handlingUnitId])
     await checkReview(preparation.operation, [...absentReadings, 'remaining_confirmations'])
-    for (const [mixingIndicator, unit] of [['viscosity', 'Па·с'], ['density', 'г/см³'],
-      ['grind_fineness', 'мкм'], ['dry_solids_fraction', '%'], [undefined, 'kg']]) {
-      const input = { measurementId: randomUUID(), versionId: preparation.version,
-        startAuthorizationId: lossStart.startAuthorizationId, occurredAt: lossStart.startedAt,
-        parameter: 'Проба', unit, value: '1', sampleContext: {},
-        ...(mixingIndicator ? { mixingIndicator } : { measurementPurpose: 'suspension_mass' }) }
-      expect(await request('POST', '/operations/' + preparation.operation + '/measurements',
-        { ...operator, 'idempotency-key': randomUUID() }, input), 201)
-      if (mixingIndicator === 'dry_solids_fraction') await checkReview(preparation.operation, ['suspension_mass', 'remaining_confirmations'])
-    }
-    await checkReview(preparation.operation, ['remaining_confirmations'])
+    await recordReviewReadings(preparation, lossStart)
     const check = confirmation(applied, '2')
     const key = randomUUID()
     const result = expect(await recordRemaining(lossPath, check, key), 201)

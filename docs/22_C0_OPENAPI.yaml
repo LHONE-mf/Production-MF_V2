@@ -2245,6 +2245,16 @@ paths:
                   operationId: { type: string, format: uuid }
                   versionId: { type: string, format: uuid }
                   operationStatus: { type: string, const: Операция не закрыта }
+                  hasMissingConsumptionFact:
+                    type: boolean
+                    description: >-
+                      Только для начальника своей организации и мастера участка. В том же снимке,
+                      что reviewGaps, true означает, что хотя бы для одного компонента рецептуры
+                      утверждённой версии нет применённого расхода по резерву этого запуска
+                      (listMissingMixingConsumption). Для false достаточно хотя бы одного факта
+                      на компонент, в том числе частичного. Это не проверка итоговых количеств,
+                      исчерпания резерва или права закрытия. Отсутствие поля означает, что результат
+                      неизвестен (в том числе на старом сервере). Состав reviewGaps не меняется.
                   reviewGaps:
                     type: array
                     uniqueItems: true

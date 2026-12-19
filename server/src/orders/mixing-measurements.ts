@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../db.js'
 import { massInMilligrams, mixingIndicator, type MixingIndicator, type Requirements } from '../documents/order-planning.js'
 import type { RouteAccess } from '../identity/route-access.js'
-import { remainingCoverage } from './mixing-consumption.js'
+import { missingComponentFacts, remainingCoverage } from './mixing-consumption.js'
 import { assignedOperator } from './operation-assignments.js'
 
 type Reading = {
@@ -96,7 +96,9 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       const coverage = await remainingCoverage(tx, org, operationId, batch.version)
       if (typeof coverage === 'string') reviewGaps.push(coverage)
       else if (coverage.missingConfirmationHandlingUnitIds.length) reviewGaps.push('remaining_confirmations')
-      return { ...journal, reviewGaps }
+      if (!batch.requirements?.materials?.length) return { ...journal, reviewGaps }
+      const components = await missingComponentFacts(tx, actor, operationId, fail)
+      return { ...journal, reviewGaps, hasMissingConsumptionFact: components.missingConsumptionItemIds.length > 0 }
     }))
 
   api.post<{ Params: { operationId: string }; Body: Reading }>(path, {
