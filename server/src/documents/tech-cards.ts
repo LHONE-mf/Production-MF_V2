@@ -14,7 +14,7 @@ const text = (maxLength: number) => ({
 })
 const object = (properties: object, required = Object.keys(properties)) =>
   ({ type: 'object', properties, required, additionalProperties: false })
-const { construction, targets, criteria, stageDependencies, recipeBasis } = orderPlanSchema.properties.requirements.properties
+const { construction, materials, targets, criteria, stageDependencies, recipeBasis } = orderPlanSchema.properties.requirements.properties
 const versionFields = {
   reason: text(500),
   requirements: object({
@@ -25,9 +25,7 @@ const versionFields = {
     operations: { type: 'array', maxItems: 20, items: object({
       stage: text(80), critical: { type: 'boolean' }, requirements: text(2500),
     }) },
-    materials: { type: 'array', maxItems: 30, items: object({
-      itemId: uuid, quantityPerBatch: { type: 'string', maxLength: 36, pattern: '^([1-9][0-9]*(\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)$' },
-    }) },
+    materials,
   }, []),
 }
 type Requirements = NonNullable<OrderPlan['requirements']> & {

@@ -28,8 +28,10 @@ export async function verifyRawMaterialDemand({
   expect(await getDemand(randomUUID()), 404)
 
   const raw = randomUUID()
+  const secondRaw = randomUUID()
   await owner.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
-    VALUES ($1,$2,'TEST-DEMAND-G','Учебное сырьё','raw','г',$3)`, [organizationId, raw, order.createdBy])
+    VALUES ($1,$2,'TEST-DEMAND-G','Учебное сырьё','raw','г',$3),
+           ($1,$4,'TEST-DEMAND-B','Учебное сырьё Б','raw','г',$3)`, [organizationId, raw, order.createdBy, secondRaw])
   const stockBefore = await routeEffects()
   const demandCard = randomUUID()
   const cardPath = root + '/tech-cards/' + demandCard + '/versions'
@@ -70,6 +72,31 @@ export async function verifyRawMaterialDemand({
   const third = await submit(cardUpdated.versionId, demandCard, [{ count: 1, mass: '1', unit: 'kg' }])
   expect(await decide(third, 'approve'), 200)
   assert.match(expect(await getDemand(third.orderId), 409, 'invalid_request').message, /округления/)
+
+  // Only an explicit value on this recipe line determines applicability.
+  const materials = [
+    { itemId: raw, quantityPerBatch: '100', preparationRequired: true },
+    { itemId: secondRaw, quantityPerBatch: '100', preparationRequired: false },
+  ]
+  const reviseCard = (baseVersionId: string, rows: object[]) => request('POST', cardPath, {
+    baseVersionId, reason: 'Подготовка компонентов', requirements: { ...recipe, materials: rows },
+  }, header(tech))
+  expect(await reviseCard(cardUpdated.versionId, [{ ...materials[0], preparationRequired: 'false' }]), 400)
+  const prepared = expect(await reviseCard(cardUpdated.versionId, materials), 200)
+  expect(await publish(prepared.versionId), 204)
+  const batch = await submit(prepared.versionId, demandCard, [{ count: 1, mass: '1', unit: 'kg' }])
+  expect(await decide(batch, 'approve'), 200)
+  const changed = expect(await reviseCard(prepared.versionId,
+    materials.map(row => ({ ...row, preparationRequired: !row.preparationRequired }))), 200)
+  expect(await publish(changed.versionId), 204)
+  for (const [source, cardVersion, expected] of [
+    [half, version, recipe.materials], [batch, prepared.versionId, materials],
+  ] as const) {
+    const saved = expect(await request('GET', root + '/' + source.orderId, undefined, session), 200)
+    assert.equal(saved.approvedVersionId, source.currentVersionId)
+    assert.equal(saved.versions[0].cardVersionId, cardVersion)
+    assert.deepEqual(saved.versions[0].snapshot.plan.requirements.materials, expected)
+  }
 
   const { recipeBasis: omittedBasis, ...legacyRequirements } = released.versions[0].snapshot.plan.requirements
   assert.deepEqual(omittedBasis, recipeBasis)

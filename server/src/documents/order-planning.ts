@@ -14,7 +14,8 @@ const priority = { enum: ['low', 'normal', 'high'] }
 const bool = { type: 'boolean' }
 const stageDependency = object({ predecessor: text(80), successor: text(80) })
 const stage = object({ stage: text(80), critical: bool, requirements: text(2500) })
-const material = object({ itemId: uuid, quantityPerBatch: quantity })
+const draftMaterial = object({ itemId: uuid, quantityPerBatch: quantity })
+const material = object({ ...draftMaterial.properties, preparationRequired: bool }, draftMaterial.required)
 export const mixingIndicator = { enum: ['viscosity', 'density', 'grind_fineness', 'dry_solids_fraction'] as const }
 export type MixingIndicator = typeof mixingIndicator.enum[number]
 const target = object({ field: text(100), unit: text(32), value: decimal, mixingIndicator }, ['field', 'unit', 'value'])
@@ -56,7 +57,7 @@ export const draftPlanSchema = object({
     object({ type: { const: 'copy' }, orderId: uuid }, ['type']),
   ] },
   requirements: object({
-    construction: text(1000), operations: optionalRows(stage, 20), stageDependencies: optionalRows(stageDependency, 190), materials: optionalRows(material, 30),
+    construction: text(1000), operations: optionalRows(stage, 20), stageDependencies: optionalRows(stageDependency, 190), materials: optionalRows(draftMaterial, 30),
     targets: optionalRows(target, 32), criteria: optionalRows(criterion, 32),
   }, []),
   route: object({ mixing: bool, batches: optionalRows(batch, 32), needs: optionalRows(need, 32),
@@ -87,7 +88,7 @@ export type OrderSource =
 type OrderResult = { kind: 'intermediate' | 'finished'; itemId: string; quantity: string; unit: string; format: string }
 type Target = { mixingIndicator?: MixingIndicator; field: string; unit: string; value: string }
 type Stage = { stage: string; critical: boolean; requirements: string }
-type Material = { itemId: string; quantityPerBatch: string }
+type Material = { itemId: string; quantityPerBatch: string; preparationRequired?: boolean }
 type Need = { itemId: string; quantity: string; unit: string }
 export type StageDependency = { predecessor: string; successor: string }
 
