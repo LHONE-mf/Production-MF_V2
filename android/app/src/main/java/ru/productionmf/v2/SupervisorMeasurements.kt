@@ -22,19 +22,39 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 
-private fun indicatorName(code: String) = when (code) {
-    "viscosity" -> "Вязкость"
-    "density" -> "Плотность"
-    "grind_fineness" -> "Тонкость помола"
-    "dry_solids_fraction" -> "Доля сухого остатка"
-    else -> throw JSONException("Неизвестный показатель")
-}
+private val indicatorNames = mapOf(
+    "viscosity" to "Вязкость",
+    "density" to "Плотность",
+    "grind_fineness" to "Тонкость помола",
+    "dry_solids_fraction" to "Доля сухого остатка"
+)
+
+private fun indicatorName(code: String) = indicatorNames[code] ?: throw JSONException("Неизвестный показатель")
 
 private fun observation(row: JSONObject) =
     "${row.getString("parameter")} — ${row.getString("value")} ${row.getString("unit")}\n" +
         "Автор ${row.getString("authorId")} · ${row.getString("occurredAt")}"
 
-private data class Journal(val summary: List<String>, val history: List<String>)
+private const val unknownReview = "Сводка проверки недоступна."
+
+internal fun reviewGapText(gaps: List<Any?>?): String {
+    if (gaps == null || gaps.distinct().size != gaps.size) return unknownReview
+    if (gaps.isEmpty()) return "По данным сервера нет пропусков только в трёх группах: показатели, масса суспензии и подтверждения остатков. Это не разрешает закрытие."
+    if (gaps.count { it != "mixing_indicators" && it != "suspension_mass" } > 1) return unknownReview
+    val lines = gaps.map {
+        when (it) {
+            "mixing_indicators" -> "Не хватает обязательных замеров."
+            "suspension_mass" -> "Нет замера массы суспензии."
+            "no_consumption" -> "Нет проведённого расхода."
+            "ambiguous_consumption" -> "Не удалось однозначно определить последний расход."
+            "remaining_confirmations" -> "Подтверждены не все остатки."
+            else -> return unknownReview
+        }
+    }
+    return lines.joinToString("\n")
+}
+
+private data class Journal(val review: String, val summary: List<String>, val history: List<String>)
 
 private fun journal(data: JSONObject, operation: String, version: String): Journal {
     check(data.getString("operationId") == operation && data.getString("versionId") == version &&
@@ -68,7 +88,21 @@ private fun journal(data: JSONObject, operation: String, version: String): Journ
             }
         }
     }
-    return Journal(summary, history)
+    val gaps = data.optJSONArray("reviewGaps")?.let { List(it.length(), it::get) }
+    val mass = data.opt("suspensionMassMeasurementId") as? String
+    // Reject contradictions in the response. Never derive gaps from local observations.
+    val review = gaps?.takeIf {
+        val missingCodes = missing?.let { codes -> List(codes.length(), codes::get) }.orEmpty()
+        latest != null && missing != null &&
+            ("mixing_indicators" in it) == (missing.length() > 0) &&
+            latest.length() + missingCodes.size == indicatorNames.size &&
+            (latest.keys().asSequence().toSet() + missingCodes) == indicatorNames.keys &&
+            if ("suspension_mass" in it) !data.has("suspensionMassMeasurementId")
+            else !mass.isNullOrBlank() && rows.any { row ->
+                row.optString("measurementId") == mass && row.optString("measurementPurpose") == "suspension_mass"
+            }
+    }
+    return Journal(reviewGapText(review), summary, history)
 }
 
 @Composable
@@ -103,6 +137,9 @@ internal fun SupervisorMeasurements(operation: String, version: String, stage: S
                 val data = result
                 if (data == null) Text(message) else {
                     Text("Операция не закрыта", style = MaterialTheme.typography.titleMedium)
+                    Text("Проверка на момент запроса", style = MaterialTheme.typography.titleMedium)
+                    Text(data.review)
+                    HorizontalDivider()
                     Text("Последние замеры на момент запроса")
                     data.summary.forEach { Text(it) }
                     HorizontalDivider()

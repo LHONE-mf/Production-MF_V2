@@ -78,6 +78,7 @@ class OperatorQueueSessionTest {
                 contains("Вязкость · Проба — 1 test").assertDoesNotExist()
                 contains("Исправление 2 → 2.0100 test\nОпечатка · Автор c").assertExists()
                 contains("Тонкость помола, Доля сухого остатка").assertExists()
+                await("Сводка проверки недоступна.")
                 compose.runOnIdle { operation.value = "B" }
                 await("Журнал замеса · B")
                 contains("Исправление").assertDoesNotExist()
@@ -93,6 +94,61 @@ class OperatorQueueSessionTest {
             } finally {
                 release.complete(Unit)
             }
+        }
+    }
+
+    @Test fun supervisorReviewIsOnlyShownForTheCurrentValidResponse() {
+        assumeNotNull(InstrumentationRegistry.getArguments().getString("mfOperatorQueueFixture"))
+        val latest = JSONObject()
+        val rows = JSONArray()
+        for (code in listOf("viscosity", "density", "grind_fineness", "dry_solids_fraction", "mass")) {
+            val row = JSONObject().put("measurementId", code).put("parameter", "Проба")
+                .put("value", "1").put("unit", "test").put("sampleContext", JSONObject())
+                .put("authorId", "a").put("occurredAt", "2026-12-14T08:00:00Z")
+            if (code == "mass") row.put("measurementPurpose", "suspension_mass")
+            else {
+                latest.put(code, code)
+                row.put("mixingIndicator", code)
+            }
+            rows.put(row)
+        }
+        val data = JSONObject().put("operationId", "A").put("versionId", "v").put("operationStatus", "Операция не закрыта")
+            .put("latestMeasurementIds", latest).put("missingMixingIndicators", JSONArray())
+            .put("measurements", rows).put("suspensionMassMeasurementId", "mass").put("reviewGaps", JSONArray())
+        val release = CompletableDeferred<Unit>()
+        var request = 0
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    SupervisorMeasurements("A", "v", "A") {
+                        when (++request) {
+                            1 -> data
+                            2 -> {
+                                release.await()
+                                throw java.io.IOException()
+                            }
+                            3 -> JSONObject(data.toString()).put("reviewGaps", JSONArray().put("remaining_confirmations"))
+                            else -> JSONObject(data.toString()).put("suspensionMassMeasurementId", "missing")
+                        }
+                    }
+                }
+            }
+            await("Журнал замеса · A")
+            compose.onNodeWithText("Журнал замеса · A").performClick()
+            await(reviewGapText(emptyList()))
+            fun refresh() = compose.onNodeWithText("Обновить измерения").performClick()
+            refresh()
+            await("Загрузка измерений…")
+            compose.onNodeWithText(reviewGapText(emptyList())).assertDoesNotExist()
+            release.complete(Unit)
+            await("Не удалось получить измерения по Wi-Fi.")
+            compose.onNodeWithText(reviewGapText(emptyList())).assertDoesNotExist()
+            refresh()
+            await("Подтверждены не все остатки.")
+            refresh()
+            await("Сводка проверки недоступна.")
+            compose.onNodeWithText(reviewGapText(emptyList())).assertDoesNotExist()
+            compose.onNodeWithText("История измерений").assertExists()
         }
     }
 
