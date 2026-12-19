@@ -263,6 +263,11 @@ check_web_journal partial
   JOIN lots l ON (l.org_id,l.id)=(p.org_id,p.lot_id)
   WHERE r.org_id='$queue_org'") == t ]]
 echo "Partial SQL: one additional movement -0.125000000000000001 kg, 0.474999999999999999 reserved, 1 kg available"
+# Reuse the approved device and the published card + draft saved by Chromium.
+timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.LivePreparationCardTest \
+  -e mfRecipeFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
+  ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/recipe-card.txt"
+grep -Fxq 'OK (1 test)' "$state/recipe-card.txt"
 # Separate organization and fresh emulator profile for the 20/18 kg preparation case.
 node .github/checks/c216-android-queue-fixture.mjs --preparation |
   jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' > "$state/proxy-queue.json"
