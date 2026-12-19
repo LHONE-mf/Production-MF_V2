@@ -7,12 +7,15 @@ const indicatorNames = {
 }
 type Indicator = keyof typeof indicatorNames
 type Reading = {
+  measurementPurpose?: 'suspension_mass'
   mixingIndicator?: Indicator
   corrections?: { correctionId: string; oldValue: string; newValue: string; reason: string; authorId: string; occurredAt: string }[]
   measurementId: string; occurredAt: string; parameter: string; value: string; unit: string
   sampleContext: Record<string, string>; authorId: string; lotId: string | null
 }
 type Result = {
+  reviewGaps?: unknown
+  suspensionMassMeasurementId?: string
   latestMeasurementIds?: Partial<Record<Indicator, string>>
   missingMixingIndicators?: Indicator[]
   operationId: string; versionId: string; operationStatus: 'Операция не закрыта'; measurements: Reading[]
@@ -26,6 +29,54 @@ function failure(error: unknown) {
     if (error.status === 404) return 'Замес ещё не начат или больше недоступен.'
   }
   return error instanceof TypeError ? disconnected : 'Не удалось получить измерения. Повторите запрос.'
+}
+
+function validJournal({ missingMixingIndicators: missing, latestMeasurementIds: latest, measurements }: Result) {
+  const indicator = (code: unknown) => typeof code === 'string' && Object.hasOwn(indicatorNames, code)
+  if (missing !== undefined && (!Array.isArray(missing) || !missing.every(indicator))) return false
+  if (latest !== undefined && (!latest || typeof latest !== 'object' || Array.isArray(latest) ||
+    !Object.keys(latest).every(indicator))) return false
+  return measurements.every(row => row && typeof row.measurementId === 'string' && row.measurementId &&
+    [row.parameter, row.value, row.unit, row.authorId, row.occurredAt].every(value => typeof value === 'string') &&
+    (row.mixingIndicator === undefined || indicator(row.mixingIndicator)) &&
+    row.sampleContext && typeof row.sampleContext === 'object' && !Array.isArray(row.sampleContext) &&
+    Object.values(row.sampleContext).every(value => typeof value === 'string') &&
+    (row.corrections === undefined || Array.isArray(row.corrections) && row.corrections.every(change =>
+      change && [change.oldValue, change.newValue, change.reason, change.authorId, change.occurredAt]
+        .every(value => typeof value === 'string'))))
+}
+
+const gapLabels = {
+  mixing_indicators: 'Не хватает обязательных замеров.',
+  suspension_mass: 'Нет замера массы суспензии.',
+  no_consumption: 'Нет проведённого расхода.',
+  ambiguous_consumption: 'Не удалось однозначно определить последний расход.',
+  remaining_confirmations: 'Подтверждены не все остатки.',
+}
+
+function ReviewSummary({ result }: { result: Result }) {
+  const { reviewGaps: gaps, missingMixingIndicators: missing, latestMeasurementIds: latest,
+    suspensionMassMeasurementId: mass, measurements } = result
+  const unavailable = <p>Сводка проверки недоступна.</p>
+  if (!Array.isArray(gaps) || !gaps.every((code): code is keyof typeof gapLabels =>
+    typeof code === 'string' && Object.hasOwn(gapLabels, code)) ||
+    new Set(gaps).size !== gaps.length ||
+    gaps.filter(code => code !== 'mixing_indicators' && code !== 'suspension_mass').length > 1) return unavailable
+
+  // Check the server's references, never select replacements from history.
+  if (!latest || !Array.isArray(missing) || gaps.includes('mixing_indicators') !== !!missing.length) return unavailable
+  const codes = [...Object.keys(latest), ...missing]
+  if (codes.length !== Object.keys(indicatorNames).length || new Set(codes).size !== codes.length ||
+    Object.entries(latest).some(([code, id]) => !id ||
+      !measurements.some(row => row.measurementId === id && row.mixingIndicator === code))) return unavailable
+  if (gaps.includes('suspension_mass') ? mass !== undefined :
+    !mass || !measurements.some(row => row.measurementId === mass && row.measurementPurpose === 'suspension_mass')) return unavailable
+
+  return <>
+    <h4>Проверка на момент запроса</h4>
+    {gaps.length ? gaps.map(code => <p key={code}>{gapLabels[code]}</p>) :
+      <p>Нет пропусков в трёх группах данных — контрольные показатели, масса суспензии и подтверждения остатков. Это не разрешает закрытие замеса.</p>}
+  </>
 }
 
 function IndicatorSummary({ result }: { result: Result }) {
@@ -86,6 +137,7 @@ export function MixingMeasurements({ csrf, operationId, versionId }: {
         if (signal.aborted) return
         if (data.operationId !== operationId || data.versionId !== versionId ||
           data.operationStatus !== 'Операция не закрыта' || !Array.isArray(data.measurements)) return clear(denied)
+        if (!validJournal(data)) return clear('Не удалось прочитать журнал замеса.')
         setResult(data)
         window.clearTimeout(timer)
         timer = window.setTimeout(() => setAttempt(n => n + 1), 30000)
@@ -115,6 +167,7 @@ export function MixingMeasurements({ csrf, operationId, versionId }: {
       : typeof result === 'string' ? <p role="alert">{result}</p>
       : <>
         <p role="status"><strong>{result.operationStatus}</strong></p>
+        <ReviewSummary result={result} />
         <IndicatorSummary result={result} />
         {!result.measurements.length ? <p>Подтверждённых измерений пока нет.</p> : <>
           <h4>История подтверждённых измерений</h4>

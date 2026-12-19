@@ -34,6 +34,11 @@ try {
   await panel.getByText('Вязкость, Плотность, Тонкость помола, Доля сухого остатка', { exact: false }).waitFor()
   assert.equal(await panel.locator('dd').count(), 0)
 
+  for (const reason of ['Не хватает обязательных замеров.', 'Нет замера массы суспензии.', 'Нет проведённого расхода.']) {
+    await panel.getByText(reason, { exact: true }).waitFor()
+  }
+  console.log('Chromium HTTPS: chief sees three server review gaps before consumption')
+
   // Browser-only responses after checking the real Android observation above.
   const data = await (await response).json()
   const original = data.measurements.find(item => item.value === '0.0100')
@@ -71,19 +76,53 @@ try {
     await refresh()
     return held.promise
   }
+  const grind = { ...original, measurementId: randomUUID(), mixingIndicator: 'grind_fineness' }
+  const solids = { ...original, measurementId: randomUUID(), mixingIndicator: 'dry_solids_fraction' }
+  const mass = { ...original, measurementId: randomUUID(), measurementPurpose: 'suspension_mass', unit: 'kg' }
+  const complete = { ...projected, measurements: [...projected.measurements, grind, solids, mass],
+    latestMeasurementIds: { ...projected.latestMeasurementIds, grind_fineness: grind.measurementId,
+      dry_solids_fraction: solids.measurementId },
+    missingMixingIndicators: [], suspensionMassMeasurementId: mass.measurementId, reviewGaps: [] }
+  const empty = panel.getByText('Нет пропусков в трёх группах данных')
+  await showResponse(complete)
+  await empty.waitFor()
+  assert.match(await empty.innerText(), /Это не разрешает закрытие замеса/)
+  await panel.getByText('Операция не закрыта', { exact: true }).waitFor()
+  const failed = await holdRefresh()
+  await panel.getByText('Загрузка измерений…').waitFor()
+  assert.equal(await empty.count(), 0)
+  await failed.fulfill({ status: 503, json: {} })
+  await panel.getByRole('alert').waitFor()
+  assert.equal(await empty.count(), 0)
+
+  for (const invalid of [{ reviewGaps: undefined }, { reviewGaps: '[]' }, { reviewGaps: ['unknown'] },
+    { reviewGaps: ['no_consumption', 'no_consumption'] }, { reviewGaps: ['no_consumption', 'remaining_confirmations'] }, { suspensionMassMeasurementId: randomUUID() }]) {
+    await showResponse({ ...complete, reviewGaps: ['remaining_confirmations'] })
+    await panel.getByText('Подтверждены не все остатки.').waitFor()
+    await showResponse({ ...complete, ...invalid })
+    await panel.getByText('Сводка проверки недоступна.').waitFor()
+    assert.equal(await empty.count(), 0)
+  }
+  await showResponse({ ...complete, missingMixingIndicators: '[]' })
+  await panel.getByText('Не удалось прочитать журнал замеса.').waitFor()
+  assert.equal(await empty.count(), 0)
+  await showResponse({ ...complete, reviewGaps: ['ambiguous_consumption'] })
+  await panel.getByText('Не удалось однозначно определить последний расход.').waitFor()
+  console.log('Chromium: scoped empty review, loading, failure, legacy and invalid summaries, incomplete and ambiguous consumption')
   const previous = await holdRefresh()
   await button('ПЗ-2 · Учебное ПЗ').click()
   await panel.waitFor({ state: 'detached' })
-  await previous.fulfill({ json: projected })
+  await previous.fulfill({ json: complete })
   await button('ПЗ-3 · Учебное ПЗ').click()
   await button('Показать измерения').click()
   await row.waitFor()
   assert.equal(await panel.locator('dd').count(), 0)
   const pending = await holdRefresh()
   await page.context().clearCookies()
-  await pending.fulfill({ json: projected })
+  await pending.fulfill({ json: complete })
   await panel.getByText('Доступ к измерениям потерян. Проверьте сеанс.').waitFor()
   assert.equal(await panel.locator('li, dd').count(), 0)
+  assert.equal(await empty.count(), 0)
   console.log('Chromium: coded summary, legacy history, delayed operation and expired session')
 } finally {
   await browser.close()
