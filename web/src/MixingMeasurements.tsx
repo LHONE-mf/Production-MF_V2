@@ -15,6 +15,7 @@ type Reading = {
 }
 type Result = {
   reviewGaps?: unknown
+  hasMissingConsumptionFact?: unknown
   suspensionMassMeasurementId?: string
   latestMeasurementIds?: Partial<Record<Indicator, string>>
   missingMixingIndicators?: Indicator[]
@@ -80,6 +81,14 @@ function ReviewSummary({ result }: { result: Result }) {
     {gaps.length ? gaps.map(code => <p key={code}>{gapLabels[code]}</p>) :
       <p>Нет пропусков в трёх группах данных — контрольные показатели, масса суспензии и подтверждения остатков. Это не разрешает закрытие замеса.</p>}
   </>
+}
+
+function consumptionText({ hasMissingConsumptionFact, reviewGaps }: Result) {
+  if (hasMissingConsumptionFact === true) return 'По одному или нескольким компонентам нет записи о расходе.'
+  if (hasMissingConsumptionFact === false && !(Array.isArray(reviewGaps) && reviewGaps.includes('no_consumption'))) {
+    return 'По каждому компоненту есть запись о расходе. Она может быть частичной.'
+  }
+  return 'Наличие записей о расходе по компонентам неизвестно.'
 }
 
 function IndicatorSummary({ result }: { result: Result }) {
@@ -171,6 +180,8 @@ export function MixingMeasurements({ csrf, operationId, versionId }: {
       : <>
         <p role="status"><strong>{result.operationStatus}</strong></p>
         <ReviewSummary result={result} />
+        <h4>Расход по компонентам</h4>
+        <p>{consumptionText(result)}</p>
         <IndicatorSummary result={result} />
         {!result.measurements.length ? <p>Подтверждённых измерений пока нет.</p> : <>
           <h4>История подтверждённых измерений</h4>

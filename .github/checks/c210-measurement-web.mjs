@@ -39,8 +39,15 @@ try {
   }
   console.log('Chromium HTTPS: chief sees three server review gaps before consumption')
 
-  // Browser-only responses after checking the real Android observation above.
   const data = await (await response).json()
+  const missingFact = panel.getByText('По одному или нескольким компонентам нет записи о расходе.', { exact: true })
+  const recorded = panel.getByText('По каждому компоненту есть запись о расходе. Она может быть частичной.', { exact: true })
+  const unknown = panel.getByText('Наличие записей о расходе по компонентам неизвестно.', { exact: true })
+  assert.equal(data.hasMissingConsumptionFact, true)
+  await missingFact.waitFor()
+  console.log('Chromium HTTPS: chief sees hasMissingConsumptionFact=true from the journal GET')
+
+  // Browser-only responses after checking the real Android observation above.
   const original = data.measurements.find(item => item.value === '0.0100')
   const viscosity = { ...original, measurementId: randomUUID(), parameter: 'Проба А', mixingIndicator: 'viscosity' }
   const density = { ...viscosity, measurementId: randomUUID(), mixingIndicator: 'density', value: '1.2040' }
@@ -56,6 +63,10 @@ try {
     await page.route(endpoint, route => route.fulfill({ json }), { times: 1 })
     await refresh()
   }
+  await showResponse({ ...data, hasMissingConsumptionFact: false })
+  await unknown.waitFor()
+  await panel.getByText('Нет проведённого расхода.', { exact: true }).waitFor()
+  assert.equal(await recorded.count(), 0)
   await showResponse({ ...data, latestMeasurementIds: undefined, missingMixingIndicators: undefined })
   await panel.getByText('Сводка по показателям недоступна.').waitFor()
   await row.waitFor()
@@ -82,12 +93,28 @@ try {
   const complete = { ...projected, measurements: [...projected.measurements, grind, solids, mass],
     latestMeasurementIds: { ...projected.latestMeasurementIds, grind_fineness: grind.measurementId,
       dry_solids_fraction: solids.measurementId },
-    missingMixingIndicators: [], suspensionMassMeasurementId: mass.measurementId, reviewGaps: [] }
+    missingMixingIndicators: [], suspensionMassMeasurementId: mass.measurementId, reviewGaps: [], hasMissingConsumptionFact: false }
   const empty = panel.getByText('Нет пропусков в трёх группах данных')
-  await showResponse(complete)
+  await showResponse({ ...complete, hasMissingConsumptionFact: true })
   await empty.waitFor()
+  await missingFact.waitFor()
+  await showResponse(complete)
+  await recorded.waitFor()
   assert.match(await empty.innerText(), /Это не разрешает закрытие замеса/)
   await panel.getByText('Операция не закрыта', { exact: true }).waitFor()
+
+  for (const value of [undefined, null, 'false', 0]) {
+    await recorded.waitFor()
+    await showResponse({ ...complete, hasMissingConsumptionFact: value })
+    await unknown.waitFor()
+    assert.equal(await recorded.count(), 0)
+    assert.equal(await empty.count(), 1)
+    assert.equal(await panel.getByRole('listitem').count(), 7)
+    await panel.getByText('Исправление 0.0110 → 0.0120 test · Опечатка').waitFor()
+    await showResponse(complete)
+  }
+  await recorded.waitFor()
+  console.log('Chromium: partial consumption label, unknown on legacy or non-boolean fields, independent review and history')
 
   const combined = { ...mass, parameter: 'Контрольная проба', mixingIndicator: 'grind_fineness' }
   await showResponse({ ...complete, measurements: [...projected.measurements, solids, combined],
@@ -105,9 +132,11 @@ try {
 
   const failed = await holdRefresh()
   await panel.getByText('Загрузка измерений…').waitFor()
+  assert.equal(await recorded.count(), 0)
   assert.equal(await empty.count(), 0)
   await failed.fulfill({ status: 503, json: {} })
   await panel.getByRole('alert').waitFor()
+  assert.equal(await recorded.count(), 0)
   assert.equal(await empty.count(), 0)
 
   for (const invalid of [{ reviewGaps: undefined }, { reviewGaps: '[]' }, { reviewGaps: ['unknown'] },
@@ -132,11 +161,15 @@ try {
   await button('Показать измерения').click()
   await row.waitFor()
   assert.equal(await panel.locator('dd').count(), 0)
+  await missingFact.waitFor()
+  assert.equal(await recorded.count(), 0)
   const pending = await holdRefresh()
   await page.context().clearCookies()
   await pending.fulfill({ json: complete })
   await panel.getByText('Доступ к измерениям потерян. Проверьте сеанс.').waitFor()
   assert.equal(await panel.locator('li, dd').count(), 0)
+  assert.equal(await recorded.count(), 0)
+  assert.equal(await missingFact.count(), 0)
   assert.equal(await empty.count(), 0)
   console.log('Chromium: coded summary, legacy history, delayed operation and expired session')
 } finally {
