@@ -5987,6 +5987,16 @@ components:
       type: string
       maxLength: 36
       pattern: '^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$'
+    RecipeMaterial:
+      type: object
+      additionalProperties: false
+      required: [itemId, quantityPerBatch]
+      properties:
+        itemId: { type: string, format: uuid }
+        quantityPerBatch: { $ref: '#/components/schemas/OrderQuantity' }
+        preparationRequired:
+          type: boolean
+          description: Требуется ли подготовка компонента по этой версии рецептуры. Отсутствие поля означает, что применимость неизвестна.
     OrderDecimal:
       type: string
       maxLength: 36
@@ -6081,13 +6091,7 @@ components:
             materials:
               type: array
               maxItems: 30
-              items:
-                type: object
-                additionalProperties: false
-                required: [itemId, quantityPerBatch]
-                properties:
-                  itemId: { type: string, format: uuid }
-                  quantityPerBatch: { $ref: '#/components/schemas/OrderQuantity' }
+              items: { $ref: '#/components/schemas/RecipeMaterial' }
             targets:
               type: array
               maxItems: 32
@@ -6245,16 +6249,7 @@ components:
         materials:
           type: array
           maxItems: 30
-          items:
-            type: object
-            additionalProperties: false
-            required: [itemId, quantityPerBatch]
-            properties:
-              itemId: { type: string, format: uuid }
-              quantityPerBatch:
-                type: string
-                maxLength: 36
-                pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
+          items: { $ref: '#/components/schemas/RecipeMaterial' }
     CatalogItem:
       type: object
       additionalProperties: false
