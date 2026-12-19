@@ -78,7 +78,7 @@ try {
   }
   const grind = { ...original, measurementId: randomUUID(), mixingIndicator: 'grind_fineness' }
   const solids = { ...original, measurementId: randomUUID(), mixingIndicator: 'dry_solids_fraction' }
-  const mass = { ...original, measurementId: randomUUID(), measurementPurpose: 'suspension_mass', unit: 'kg' }
+  const mass = { ...original, measurementId: randomUUID(), measurementPurpose: 'suspension_mass', lotId: null, unit: 'kg' }
   const complete = { ...projected, measurements: [...projected.measurements, grind, solids, mass],
     latestMeasurementIds: { ...projected.latestMeasurementIds, grind_fineness: grind.measurementId,
       dry_solids_fraction: solids.measurementId },
@@ -88,6 +88,21 @@ try {
   await empty.waitFor()
   assert.match(await empty.innerText(), /Это не разрешает закрытие замеса/)
   await panel.getByText('Операция не закрыта', { exact: true }).waitFor()
+
+  const combined = { ...mass, parameter: 'Контрольная проба', mixingIndicator: 'grind_fineness' }
+  await showResponse({ ...complete, measurements: [...projected.measurements, solids, combined],
+    latestMeasurementIds: { ...complete.latestMeasurementIds, grind_fineness: combined.measurementId } })
+  const history = panel.getByRole('listitem').filter({ hasText: 'Контрольная проба' })
+  await history.getByText('Автор ' + combined.authorId).waitFor()
+  assert.equal(await empty.count(), 0)
+  assert.equal(await panel.getByText('Сводка проверки недоступна.', { exact: true }).count(), 1)
+  assert.equal(await panel.getByRole('listitem').count(), 6)
+  await panel.getByText('Исправление 0.0110 → 0.0120 test · Опечатка').waitFor()
+  await showResponse(complete)
+  await empty.waitFor()
+  assert.equal(await panel.getByRole('listitem').count(), 7)
+  console.log('Chromium: conflicting measurement purposes hide only the review, separate readings restore it')
+
   const failed = await holdRefresh()
   await panel.getByText('Загрузка измерений…').waitFor()
   assert.equal(await empty.count(), 0)

@@ -65,6 +65,9 @@ function ReviewSummary({ result }: { result: Result }) {
 
   // Check the server's references, never select replacements from history.
   if (!latest || !Array.isArray(missing) || gaps.includes('mixing_indicators') !== !!missing.length) return unavailable
+  if (measurements.some(row => row.measurementPurpose === 'suspension_mass' &&
+    (row.mixingIndicator !== undefined || row.lotId != null))) return unavailable
+  if (mass && Object.values(latest).includes(mass)) return unavailable
   const codes = [...Object.keys(latest), ...missing]
   if (codes.length !== Object.keys(indicatorNames).length || new Set(codes).size !== codes.length ||
     Object.entries(latest).some(([code, id]) => !id ||
