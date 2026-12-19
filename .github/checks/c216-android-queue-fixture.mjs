@@ -33,6 +33,14 @@ try {
     await tx.query("INSERT INTO workshops (org_id,id,code) VALUES ($1,$2,'А · Выдано'),($1,$3,'Б · Пусто')", [org, source, empty])
     await tx.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$4),($1,$2,$5),($1,$3,$4),($1,$6,$4)',
       [org, first, second, source, empty, supervisor])
+    if (!preparation) {
+      await tx.query(`INSERT INTO employees (org_id,id,name,login,role,password_hash,must_change_password)
+        VALUES ($1,$2,'Учебный технолог','queue-tech','technologist',$3,false)`, [org, randomUUID(), passwordHash])
+      await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
+        SELECT $1,gen_random_uuid(),'R'||i,'Сырьё '||i,'raw','г',$2 FROM generate_series(0,8) i`, [org, chief])
+      await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
+        VALUES ($1,$2,'F','Изделие','finished','шт',$3)`, [org, randomUUID(), chief])
+    }
     for (const [index, entry] of cases.entries()) {
       const { order, version, operation, event, draft, stage, priority, critical } = entry
       const spec = { title: 'Учебное ПЗ', description: '' }

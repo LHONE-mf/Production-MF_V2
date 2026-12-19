@@ -193,7 +193,7 @@ async function checkJournal() {
 
 try {
   await checkJournal()
-  if (!process.argv[4]) await checkRecipeEditors(browser, fixture.origin)
+  if (!process.argv[4]) await checkRecipeEditors(browser, fixture)
 } finally {
   await browser.close()
 }

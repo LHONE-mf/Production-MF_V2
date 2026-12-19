@@ -1,38 +1,74 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 
-// Real forms with isolated responses. Inspect submitted JSON without saving to the live journal fixture.
-export async function checkRecipeEditors(browser, origin) {
+export async function checkRecipeEditors(browser, fixture) {
   const page = await browser.newPage()
-  const items = Array.from({ length: 9 }, (_, i) =>
-    ({ itemId: randomUUID(), sku: 'R' + i, name: 'Сырьё ' + i, kind: 'raw', unit: 'г' }))
+  const click = name => page.getByRole('button', { name, exact: true }).click()
+  await page.goto(fixture.origin)
+  async function login(name) {
+    await page.locator('[name=organizationId]').fill(fixture.organizationId)
+    await page.locator('[name=login]').fill(name)
+    await page.locator('[name=password]').fill(fixture.password)
+    await click('Войти')
+    await page.getByRole('button', { name: 'ПЗ', exact: true }).waitFor()
+  }
+  await login('queue-chief')
+
+  // Use the browser's authenticated HTTPS session for setup and independent reads.
+  let csrf
+  const api = (path, body, method = body ? 'POST' : 'GET') => page.evaluate(async ({ path, method, body, csrf }) => {
+    const headers = { 'X-MF-Draft-Plan': '3' }
+    if (body) Object.assign(headers, {
+      'Content-Type': 'application/json', 'X-CSRF-Token': csrf, 'Idempotency-Key': crypto.randomUUID(),
+    })
+    const response = await fetch('/api/v1' + path, { method, headers, body: JSON.stringify(body), cache: 'no-store' })
+    if (!response.ok) throw Error(path + ' ' + response.status + ' ' + (await response.json()).message)
+    if (response.status !== 204) return response.json()
+  }, { path, method, body, csrf })
+  csrf = (await api('/auth/session')).csrfToken
+  const catalog = (await api('/items')).items
+  const items = Array.from({ length: 9 }, (_, i) => catalog.find(item => item.sku === 'R' + i))
   const materials = [true, false, undefined, true, false, undefined].map((flag, i) => ({
     itemId: items[i].itemId, quantityPerBatch: '100', ...(flag === undefined ? {} : { preparationRequired: flag }),
   }))
-  const requirements = { materials, stageDependencies: [] }
-  const versionId = randomUUID()
-  const card = { cardId: randomUUID(), headVersionId: versionId, code: 'TEST',
-    versions: [{ versionId, version: 1, status: 'published', requirements, decisions: [] }] }
-  const order = { orderId: randomUUID(), number: 'ПЗ-1', title: 'Проверка', status: 'submitted', decisions: [],
-    currentVersionId: versionId, versions: [{ versionId, version: 1, cardVersionId: versionId,
-      snapshot: { title: 'Проверка', description: '', proposedItems: [], plan: { requirements } } }] }
   const root = '/production-orders'
   const cards = root + '/tech-cards'
-  const responses = new Map([
-    ['/auth/session', { role: 'technologist', status: 'active', csrfToken: 'test' }],
-    ['/environment', { environment: 'test' }], ['/items', { items }],
-    [cards, { cards: [card] }], [root, { orders: [order] }], [root + '/' + order.orderId, order],
-  ])
-  await page.route('**/api/v1/**', route => {
-    const path = new URL(route.request().url()).pathname.slice('/api/v1'.length)
-    if (path.endsWith('/versions')) return route.fulfill({ json: order })
-    return responses.has(path) ? route.fulfill({ json: responses.get(path) }) : route.abort()
-  })
-  const click = name => page.getByRole('button', { name, exact: true }).click()
-  await page.goto(origin)
+  const cardId = randomUUID()
+  const reason = 'Учебная рецептура'
+  const { versionId } = await api(cards, { cardId, code: 'TEST', reason, requirements: {
+    materials, stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
+    applicability: { product: 'Изделие', format: 'Образец', resultKind: 'finished',
+      itemId: catalog.find(item => item.sku === 'F').itemId },
+    operations: [{ stage: 'Замес', critical: true, requirements: 'Учебная стадия' }],
+    criteria: [{ field: 'Проба', unit: 'шт', comparison: 'equal', value: '1', method: 'Учебный метод' }],
+  } })
+  await api(cards + '/' + cardId + '/versions/' + versionId + '/decision', { action: 'publish', reason })
+  const draftId = randomUUID()
+  const { revision } = await api(root + '/drafts/' + draftId, { baseRevision: 0, spec: {
+    title: 'Проверка', description: '', orderPlan: {
+      source: { type: 'card', cardId, versionId }, result: { quantity: '1', unit: 'шт' },
+      route: { mixing: true, batches: [{ count: 1, mass: '1', unit: 'kg' }] },
+    },
+  } }, 'PUT')
+  const orderId = randomUUID()
+  const order = await api(root, { draftId, draftRevision: revision, orderId, action: 'force_approve', reason })
+  assert.equal(order.status, 'approved')
+  assert.equal(order.currentVersionId, order.approvedVersionId)
+  await click('Выйти')
+  await login('queue-tech')
+  assert.equal((await api('/auth/session')).role, 'technologist')
+  const readCard = async () => (await api(cards)).cards.find(card => card.cardId === cardId)
+  const readOrder = () => api(root + '/' + orderId)
+  const [originalCard] = (await readCard()).versions
+  const [originalOrder] = (await readOrder()).versions
+  assert.equal(originalCard.versionId, versionId)
+  assert.equal(originalOrder.versionId, order.approvedVersionId)
+  assert.equal(originalOrder.cardVersionId, versionId)
+  assert.deepEqual(originalCard.requirements.materials, materials)
+  assert.deepEqual(originalOrder.snapshot.plan.requirements.materials, materials)
   for (const isCard of [true, false]) {
     await click(isCard ? 'Техкарты' : 'ПЗ')
-    if (!isCard) await click('ПЗ-1 · Проверка')
+    if (!isCard) await click(order.number + ' · Проверка')
     await click(isCard ? 'Подготовить новую версию' : 'Изменить требования')
     const rows = page.locator(isCard ? 'form.inline-form' : 'form.inline-form fieldset:has(legend:text-is("Рецептура"))')
     const quantity = rows.getByLabel(isCard ? 'Количество материала на базовую массу' : 'Норма материала')
@@ -42,16 +78,26 @@ export async function checkRecipeEditors(browser, origin) {
       await choice.nth(i + 3).selectOption(items[i + 6].itemId)
     }
     await page.getByLabel('Причина изменения').fill('Изменение рецептуры')
-    const path = isCard ? cards + '/' + card.cardId : root + '/' + order.orderId
-    const sent = page.waitForRequest(origin + '/api/v1' + path + '/versions')
+    const path = isCard ? cards + '/' + cardId : root + '/' + orderId
+    const sent = page.waitForResponse(fixture.origin + '/api/v1' + path + '/versions')
     await click(isCard ? 'Сохранить черновик' : 'Сохранить версию')
-    const body = (await sent).postDataJSON()
-    assert.equal(body.baseVersionId, versionId)
-    assert.deepEqual((isCard ? body : body.plan).requirements.materials, [
+    const response = await sent
+    assert.equal(response.status(), 200)
+    const body = response.request().postDataJSON()
+    assert.equal(body.baseVersionId, isCard ? versionId : order.currentVersionId)
+    const expected = [
       ...materials.slice(0, 3).map(row => ({ ...row, quantityPerBatch: '101' })),
       ...items.slice(6).map(item => ({ itemId: item.itemId, quantityPerBatch: '100' })),
-    ])
+    ]
+    assert.deepEqual((isCard ? body : body.plan).requirements.materials, expected)
+    const saved = isCard ? await readCard() : await readOrder()
+    const [current, previous] = saved.versions
+    assert.equal(saved.versions.length, 2)
+    assert.equal(isCard ? saved.defaultPublishedVersionId : saved.approvedVersionId, previous.versionId)
+    assert.equal(current.versionId, isCard ? saved.headVersionId : saved.currentVersionId)
+    assert.deepEqual((isCard ? current : current.snapshot.plan).requirements.materials, expected)
+    assert.deepEqual(previous, isCard ? originalCard : originalOrder)
   }
   await page.close()
-  console.log('Chromium prepared responses: both recipe editors preserve true/false/absent only on unchanged items')
+  console.log('Chromium HTTPS: recipe editors preserve true/false/absent on unchanged items, clear replacements and retain both original versions')
 }
