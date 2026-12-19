@@ -4,7 +4,7 @@ import { StageDependenciesEditor, StageDependenciesSummary } from './StageDepend
 import type { StageDependency } from './StageDependencies'
 
 type Stage = { stage: string; critical: boolean; requirements: string }
-type Material = { itemId: string; quantityPerBatch: string }
+type Material = { itemId: string; quantityPerBatch: string; preparationRequired?: boolean }
 const massUnits = ['мг', 'г', 'кг', 'т', 'mg', 'g', 'kg', 't'] as const
 type MassUnit = typeof massUnits[number]
 type Requirements = {
@@ -196,7 +196,10 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
     </fieldset>
     {materials.map((material, index) => <fieldset key={index} disabled={busy}>
       <legend>Материал</legend>
-      <label>Номенклатура<select value={material.itemId} required onChange={event => changeMaterial(index, { ...material, itemId: event.target.value })}>
+      <label>Номенклатура<select value={material.itemId} required onChange={event => {
+        const itemId = event.target.value
+        if (itemId !== material.itemId) changeMaterial(index, { itemId, quantityPerBatch: material.quantityPerBatch })
+      }}>
         <option value="" disabled>Выберите материал</option>
         {items.map(item => <option key={item.itemId} value={item.itemId}>{item.sku} · {item.name} · {item.unit}</option>)}
       </select></label>

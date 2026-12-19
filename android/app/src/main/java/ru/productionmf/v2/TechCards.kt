@@ -33,13 +33,14 @@ data class TechCardsSnapshot(val asOf: Instant, val cards: List<JSONObject>) {
     }
 }
 
-private data class Edit(val cardId: String, val baseVersionId: String?, val requirements: JSONObject)
+internal data class TechCardEdit(val cardId: String, val baseVersionId: String?, val requirements: JSONObject)
 private data class Decision(val cardId: String, val versionId: String, val withdraw: Boolean)
 private data class Stage(val stage: String = "", val critical: Boolean = false, val requirements: String = "") {
     fun json() = JSONObject().put("stage", stage.trim()).put("critical", critical).put("requirements", requirements.trim())
 }
-private data class Material(val itemId: String = "", val quantity: String = "") {
+private data class Material(val itemId: String = "", val quantity: String = "", val preparationRequired: Boolean? = null) {
     fun json() = JSONObject().put("itemId", itemId).put("quantityPerBatch", quantity.trim().replace(',', '.'))
+        .putOpt("preparationRequired", preparationRequired)
 }
 
 internal fun recipeNormLabel(requirements: JSONObject): String {
@@ -52,7 +53,7 @@ internal fun recipeNormLabel(requirements: JSONObject): String {
 
 @Composable
 internal fun TechCardsScreen(snapshot: TechCardsSnapshot, materials: List<CatalogItem>, busy: Boolean, model: FoundationModel) {
-    var edit by remember { mutableStateOf<Edit?>(null) }
+    var edit by remember { mutableStateOf<TechCardEdit?>(null) }
     var decision by remember { mutableStateOf<Decision?>(null) }
     var pending by remember { mutableStateOf<Pair<String, String>?>(null) }
     fun submit(path: String, body: JSONObject, finished: () -> Unit) {
@@ -67,7 +68,7 @@ internal fun TechCardsScreen(snapshot: TechCardsSnapshot, materials: List<Catalo
     Text("Техкарты", style = MaterialTheme.typography.titleLarge)
     Text("Подтверждено сервером: ${snapshot.asOf}")
     Button(enabled = !busy, onClick = {
-        edit = Edit(UUID.randomUUID().toString(), null, JSONObject())
+        edit = TechCardEdit(UUID.randomUUID().toString(), null, JSONObject())
         decision = null
     }) { Text("Новая техкарта") }
     OutlinedButton(enabled = !busy, onClick = model::refresh) { Text("Обновить техкарты") }
@@ -105,7 +106,7 @@ internal fun TechCardsScreen(snapshot: TechCardsSnapshot, materials: List<Catalo
             version.getJSONArray("decisions").objects().forEach {
                 Text("${statuses.getValue(it.getString("status"))} · ${it.getString("reason")} · ${it.getString("at")} · ${it.getString("authorId")}")
             }
-            TextButton(enabled = !busy, onClick = { edit = Edit(cardId, head, requirements); decision = null }) {
+            TextButton(enabled = !busy, onClick = { edit = TechCardEdit(cardId, head, requirements); decision = null }) {
                 Text("Подготовить новую версию")
             }
             if ((status == "draft" && versionId == head) || status == "published") {
@@ -144,7 +145,7 @@ private fun <T> CardChoice(label: String, current: T?, list: List<T>, busy: Bool
 }
 
 @Composable
-private fun TechCardEditor(edit: Edit, items: List<CatalogItem>, busy: Boolean, close: () -> Unit, send: (String, JSONObject) -> Unit) {
+internal fun TechCardEditor(edit: TechCardEdit, items: List<CatalogItem>, busy: Boolean, close: () -> Unit, send: (String, JSONObject) -> Unit) {
     val applies = edit.requirements.optJSONObject("applicability")
     var code by remember { mutableStateOf("") }
     var product by remember { mutableStateOf(applies?.optString("product").orEmpty()) }
@@ -155,7 +156,8 @@ private fun TechCardEditor(edit: Edit, items: List<CatalogItem>, busy: Boolean, 
     }.orEmpty()) }
     var stageDependencies by remember { mutableStateOf(edit.requirements.optJSONArray("stageDependencies")) }
     var materials by remember { mutableStateOf(edit.requirements.optJSONArray("materials")?.objects()?.map {
-        Material(it.getString("itemId"), (it.opt("quantityPerBatch") as? String).orEmpty())
+        Material(it.getString("itemId"), (it.opt("quantityPerBatch") as? String).orEmpty(),
+            it.opt("preparationRequired") as? Boolean)
     }.orEmpty()) }
     var reason by remember { mutableStateOf("") }
     if (edit.baseVersionId == null) {
@@ -182,7 +184,9 @@ private fun TechCardEditor(edit: Edit, items: List<CatalogItem>, busy: Boolean, 
         HorizontalDivider()
         fun change(next: Material) { materials = materials.mapIndexed { i, previous -> if (i == index) next else previous } }
         val item = items.firstOrNull { it.itemId == material.itemId }
-        CardChoice("Выберите материал", item, items, busy, { "${it.sku} · ${it.name}" }) { change(material.copy(itemId = it.itemId)) }
+        CardChoice("Выберите материал", item, items, busy, { "${it.sku} · ${it.name}" }) {
+            if (it.itemId != material.itemId) change(Material(it.itemId, material.quantity))
+        }
         OutlinedTextField(material.quantity, { change(material.copy(quantity = it)) },
             label = { Text(listOfNotNull(recipeNormLabel(edit.requirements), item?.unit).joinToString(" · ")) }, enabled = !busy, modifier = Modifier.fillMaxWidth())
         TextButton(enabled = !busy, onClick = { materials = materials.filterIndexed { i, _ -> i != index } }) { Text("Убрать материал") }

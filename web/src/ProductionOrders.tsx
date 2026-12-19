@@ -80,8 +80,11 @@ function PlanRows({ label, fields, rows, items, maximum, update }: {
   return <fieldset>
     <legend>{label}</legend>
     {rows.map((entry, index) => {
-      const fieldValue = (name: string, value: string | boolean | number | undefined) =>
-        update(rows.map((row, i) => i === index ? { ...row, [name]: value } : row))
+      const fieldValue = (name: string, value: string | boolean | number | undefined) => {
+        const next = { ...entry, [name]: value }
+        if (name === 'itemId' && value !== entry.itemId) delete next.preparationRequired
+        update(rows.map((row, i) => i === index ? next : row))
+      }
       return <div key={index} className="plan-row">
         {fields.map(field => {
           const value = entry[field.key]

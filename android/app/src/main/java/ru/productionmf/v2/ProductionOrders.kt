@@ -80,7 +80,9 @@ private fun PlanRows(title: String, rows: List<JSONObject>, fields: List<PlanFie
     Text(title, style = MaterialTheme.typography.titleMedium)
     rows.forEachIndexed { index, row ->
         fun edit(field: String, value: Any?) = change(JSONArray(rows.mapIndexed { i, previous ->
-            if (i == index) revised(previous, field, value) else previous
+            if (i != index) previous else revised(previous, field, value).apply {
+                if (field == "itemId" && value != previous.opt("itemId")) remove("preparationRequired")
+            }
         }))
         for (field in fields) {
             when (field.kind) {
