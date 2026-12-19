@@ -4,6 +4,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ReviewGapTest {
+    @Test fun onlyJsonBooleansReportConsumptionFacts() {
+        assertEquals("По одному или нескольким компонентам нет записи о расходе.", consumptionFactText(true))
+        assertEquals("По каждому компоненту есть запись о расходе. Она может быть частичной.", consumptionFactText(false))
+        for (invalid in listOf(null, "true", "false", 0, 1, emptyList<String>(), Any())) {
+            assertEquals("Наличие записей о расходе по компонентам неизвестно.", consumptionFactText(invalid))
+        }
+    }
+
     @Test fun onlyExplicitEmptyListDescribesTheThreeGroups() {
         assertEquals("По данным сервера нет пропусков только в трёх группах: показатели, масса суспензии и подтверждения остатков. Это не разрешает закрытие.",
             reviewGapText(emptyList()))

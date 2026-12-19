@@ -63,7 +63,9 @@ class OperatorQueueSessionTest {
                                 release.await()
                                 finished.complete(Unit)
                             }
-                            JSONObject(data.toString()).put("operationId", id)
+                            JSONObject(data.toString()).put("operationId", id).apply {
+                                if (id == "B") put("hasMissingConsumptionFact", false)
+                            }
                         }
                     }
                 }
@@ -79,6 +81,7 @@ class OperatorQueueSessionTest {
                 contains("Исправление 2 → 2.0100 test\nОпечатка · Автор c").assertExists()
                 contains("Тонкость помола, Доля сухого остатка").assertExists()
                 await("Сводка проверки недоступна.")
+                await(consumptionFactText(null))
                 compose.runOnIdle { operation.value = "B" }
                 await("Журнал замеса · B")
                 contains("Исправление").assertDoesNotExist()
@@ -91,6 +94,7 @@ class OperatorQueueSessionTest {
                 compose.waitForIdle()
                 contains("История измерений").assertDoesNotExist()
                 contains("Опечатка").assertDoesNotExist()
+                compose.onNodeWithText(consumptionFactText(false)).assertDoesNotExist()
             } finally {
                 release.complete(Unit)
             }
@@ -122,13 +126,17 @@ class OperatorQueueSessionTest {
                 activity.setContent {
                     SupervisorMeasurements("A", "v", "A") {
                         when (++request) {
-                            1 -> data
+                            1 -> JSONObject(data.toString()).put("hasMissingConsumptionFact", false)
                             2 -> {
                                 release.await()
                                 throw java.io.IOException()
                             }
                             3 -> JSONObject(data.toString()).put("reviewGaps", JSONArray().put("remaining_confirmations"))
-                            else -> JSONObject(data.toString()).put("suspensionMassMeasurementId", "missing")
+                            4 -> JSONObject(data.toString()).put("suspensionMassMeasurementId", "missing")
+                                .put("hasMissingConsumptionFact", true)
+                            5 -> JSONObject(data.toString()).put("hasMissingConsumptionFact", JSONObject.NULL)
+                            6 -> JSONObject(data.toString()).put("hasMissingConsumptionFact", true)
+                            else -> JSONObject(data.toString()).put("hasMissingConsumptionFact", "false")
                         }
                     }
                 }
@@ -136,19 +144,32 @@ class OperatorQueueSessionTest {
             await("Журнал замеса · A")
             compose.onNodeWithText("Журнал замеса · A").performClick()
             await(reviewGapText(emptyList()))
+            val recorded = compose.onNodeWithText(consumptionFactText(false))
+            recorded.assertExists()
             fun refresh() = compose.onNodeWithText("Обновить измерения").performClick()
             refresh()
             await("Загрузка измерений…")
+            recorded.assertDoesNotExist()
             compose.onNodeWithText(reviewGapText(emptyList())).assertDoesNotExist()
             release.complete(Unit)
             await("Не удалось получить измерения по Wi-Fi.")
+            recorded.assertDoesNotExist()
             compose.onNodeWithText(reviewGapText(emptyList())).assertDoesNotExist()
             refresh()
             await("Подтверждены не все остатки.")
+            await(consumptionFactText(null))
             refresh()
             await("Сводка проверки недоступна.")
             compose.onNodeWithText(reviewGapText(emptyList())).assertDoesNotExist()
             compose.onNodeWithText("История измерений").assertExists()
+            await(consumptionFactText(true))
+            for (expected in listOf(null, true, null)) {
+                refresh()
+                await(consumptionFactText(expected))
+                recorded.assertDoesNotExist()
+                compose.onNodeWithText(reviewGapText(emptyList())).assertExists()
+                compose.onNodeWithText("История измерений").assertExists()
+            }
         }
     }
 

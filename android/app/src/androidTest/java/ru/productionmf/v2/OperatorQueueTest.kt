@@ -550,6 +550,8 @@ class OperatorQueueTest {
                 press("Журнал замеса · $criticalStage")
                 await("Операция не закрыта")
                 await("Не хватает обязательных замеров.\nНет замера массы суспензии.\nНет проведённого расхода.")
+                await("По одному или нескольким компонентам нет записи о расходе.")
+                mark("supervisor journal: missing component consumption fact from server")
                 await("Нет подтверждённого замера по коду · Вязкость, Плотность, Тонкость помола, Доля сухого остатка")
                 for (value in listOf("0.0100", "-2.500")) {
                     awaitContaining("Без привязки к показателю\nПроба — $value test\nАвтор $employee")

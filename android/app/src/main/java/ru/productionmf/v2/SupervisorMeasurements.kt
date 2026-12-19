@@ -54,7 +54,13 @@ internal fun reviewGapText(gaps: List<Any?>?): String {
     return lines.joinToString("\n")
 }
 
-private data class Journal(val review: String, val summary: List<String>, val history: List<String>)
+internal fun consumptionFactText(value: Any?) = when (value as? Boolean) {
+    true -> "По одному или нескольким компонентам нет записи о расходе."
+    false -> "По каждому компоненту есть запись о расходе. Она может быть частичной."
+    null -> "Наличие записей о расходе по компонентам неизвестно."
+}
+
+private data class Journal(val review: String, val consumption: String, val summary: List<String>, val history: List<String>)
 
 private fun journal(data: JSONObject, operation: String, version: String): Journal {
     check(data.getString("operationId") == operation && data.getString("versionId") == version &&
@@ -102,7 +108,7 @@ private fun journal(data: JSONObject, operation: String, version: String): Journ
                 row.optString("measurementId") == mass && row.optString("measurementPurpose") == "suspension_mass"
             }
     }
-    return Journal(reviewGapText(review), summary, history)
+    return Journal(reviewGapText(review), consumptionFactText(data.opt("hasMissingConsumptionFact")), summary, history)
 }
 
 @Composable
@@ -139,6 +145,9 @@ internal fun SupervisorMeasurements(operation: String, version: String, stage: S
                     Text("Операция не закрыта", style = MaterialTheme.typography.titleMedium)
                     Text("Проверка на момент запроса", style = MaterialTheme.typography.titleMedium)
                     Text(data.review)
+                    HorizontalDivider()
+                    Text("Расход по компонентам", style = MaterialTheme.typography.titleMedium)
+                    Text(data.consumption)
                     HorizontalDivider()
                     Text("Последние замеры на момент запроса")
                     data.summary.forEach { Text(it) }
