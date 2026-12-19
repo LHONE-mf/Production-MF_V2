@@ -1,5 +1,16 @@
 # Phase I — состояние кандидата
 
+## 19 декабря 2026 · №86 принят, в №87 сводка в журнале мастера
+
+[№86](https://github.com/LHONE-mf/Production-MF_V2/pull/86) принят после независимого APPROVE обычным fast-forward только в candidate/phase-i от прямого родителя `7142d53fb1e9257eed098801a43d50d92958ba3d` до [c492283684073e95fc184374e735b7c8971d4c87](https://github.com/LHONE-mf/Production-MF_V2/commit/c492283684073e95fc184374e735b7c8971d4c87). Удалённая ветка и GitHub merged подтверждены. Дерево `869fbfb20e2152238ff786cda28b1446e32d3a1f` совпало с проверочным коммитом [C0](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50475757803) и [C1 4/4](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50475757834). Повтора CI №86 не было.
+
+[Draft №87](https://github.com/LHONE-mf/Production-MF_V2/pull/87) от №86, [adbc91dbf1c59e333ca651b1c91d670254d20119](https://github.com/LHONE-mf/Production-MF_V2/commit/adbc91dbf1c59e333ca651b1c91d670254d20119), дерево `9e4028b50b63d463b87266e63dcc250e22e64795` совпадает с проверочным коммитом GitHub `07eeef404b683911438e49c0f892b9df17a4e3ce`.
+
+- [§8, №76](01_BUSINESS_LOGIC_APPROVED_1-83.md#L137-L138), [§9.3/10](01_BUSINESS_LOGIC_APPROVED_1-83.md#L158-L183), [A4.5](05_DECISION_LOG.md#L77), C0.6 и E2. [Журнал мастера](https://github.com/LHONE-mf/Production-MF_V2/blob/adbc91dbf1c59e333ca651b1c91d670254d20119/android/app/src/main/java/ru/productionmf/v2/SupervisorMeasurements.kt) показывает причины из [GET №86](https://github.com/LHONE-mf/Production-MF_V2/blob/c492283684073e95fc184374e735b7c8971d4c87/docs/22_C0_OPENAPI.yaml#L2249-L2262). Пустой массив относится только к показателям, массе суспензии и подтверждениям остатков. Он не разрешает закрывать замес. Нет локального подбора замеров, новых прав, выдачи упаковок и квитанций или изменений учёта.
+- Локально прошли C0, 17/17 JVM без пропусков и компиляция instrumentation. GitHub C0 отфильтрован по путям. Deslop Kotlin v0.3.0 выдал одинаковые восемь замечаний на №86 и №87 (поле FoundationModel.state, размер каталога, шесть мест использования часов или задержек в прежних тестах). Новых замечаний нет, общий результат анализатора остаётся красным.
+- [C1 4/4](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50481098793) с первой попытки. [Android API 35](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50481098793/job/155763124716) выполнил группу очереди и журнала 4/4, exit 0. На реальном HTTPS с ограниченной ролью синтетической PostgreSQL мастер увидел отсутствие обязательных замеров, массы и расхода. В Compose на подготовленных ответах проверены пустая и частичная сводки, отсутствие поля, несогласованная ссылка массы, обновление, загрузка, сбой и изоляция при смене операции и сеанса. [Server-web](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50481098793/job/155763124806) прошёл 27/27 без пропусков.
+- Локально эмулятор недоступен без /dev/kvm. Физические M1–M8/L1–L4 и полная A8.4 не проверялись. Закрытие, допуски и выпуск вне среза. №87 остаётся draft до независимого ревью точного SHA.
+
 ## 19 декабря 2026 · №85 принят, в №86 сводка для проверки замеса
 
 [№84](https://github.com/LHONE-mf/Production-MF_V2/pull/84) принят на `d2ad51287e69a91f3fef1f3b8691f3e1673de20f`. GitHub подтверждает merged. Этот коммит стал базой №85.
