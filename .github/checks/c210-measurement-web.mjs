@@ -11,7 +11,7 @@ const browser = await chromium.launch({
   env: { HOME: process.env.HOME, PATH: process.env.PATH },
   args: ['--host-resolver-rules=MAP 10.0.2.2 127.0.0.1', '--no-proxy-server'],
 })
-try {
+async function checkJournal() {
   const page = await browser.newPage()
   const button = name => page.getByRole('button', { name, exact: true })
   await page.goto(fixture.origin)
@@ -34,15 +34,31 @@ try {
   await panel.getByText('Вязкость, Плотность, Тонкость помола, Доля сухого остатка', { exact: false }).waitFor()
   assert.equal(await panel.locator('dd').count(), 0)
 
+  const data = await (await response).json()
+  const missingFact = panel.getByText('По одному или нескольким компонентам нет записи о расходе.', { exact: true })
+  const recorded = panel.getByText('По каждому компоненту есть запись о расходе. Она может быть частичной.', { exact: true })
+  const unknown = panel.getByText('Наличие записей о расходе по компонентам неизвестно.', { exact: true })
+  const phase = process.argv[4]
+  if (phase) {
+    assert.ok(phase === 'first' || phase === 'partial')
+    const partial = phase === 'partial'
+    assert.equal(data.hasMissingConsumptionFact, !partial)
+    await (partial ? recorded : missingFact).waitFor()
+    assert.equal(await (partial ? missingFact : recorded).count(), 0)
+    assert.deepEqual(data.reviewGaps, ['mixing_indicators', 'suspension_mass', ...(partial ? ['remaining_confirmations'] : [])])
+    if (partial) await panel.getByText('Подтверждены не все остатки.').waitFor()
+    await panel.getByText('Не хватает обязательных замеров.').waitFor()
+    await panel.getByText('Нет замера массы суспензии.').waitFor()
+    assert.equal(data.measurements.length, 2)
+    await panel.getByRole('listitem').filter({ hasText: 'Проба — -2.500 test' }).getByText('Автор ' + fixture.first).waitFor()
+    console.log(`Chromium HTTPS: ${phase} draw, hasMissingConsumptionFact=${data.hasMissingConsumptionFact}, open with both observations`)
+    return
+  }
   for (const reason of ['Не хватает обязательных замеров.', 'Нет замера массы суспензии.', 'Нет проведённого расхода.']) {
     await panel.getByText(reason, { exact: true }).waitFor()
   }
   console.log('Chromium HTTPS: chief sees three server review gaps before consumption')
 
-  const data = await (await response).json()
-  const missingFact = panel.getByText('По одному или нескольким компонентам нет записи о расходе.', { exact: true })
-  const recorded = panel.getByText('По каждому компоненту есть запись о расходе. Она может быть частичной.', { exact: true })
-  const unknown = panel.getByText('Наличие записей о расходе по компонентам неизвестно.', { exact: true })
   assert.equal(data.hasMissingConsumptionFact, true)
   await missingFact.waitFor()
   console.log('Chromium HTTPS: chief sees hasMissingConsumptionFact=true from the journal GET')
@@ -172,6 +188,10 @@ try {
   assert.equal(await missingFact.count(), 0)
   assert.equal(await empty.count(), 0)
   console.log('Chromium: coded summary, legacy history, delayed operation and expired session')
+}
+
+try {
+  await checkJournal()
 } finally {
   await browser.close()
 }

@@ -284,6 +284,16 @@ class MixingConsumptionTest {
                     await("Android mix B · $reserved kg")
                     assertMissing(retry)
                     assertEquals(offset + 3, posts().length())
+                    press("Закрыть")
+                    press("На главный экран")
+                    switchTo("queue-master")
+                    press("Журнал замеса · $stage")
+                    await("Операция не закрыта")
+                    await("По каждому компоненту есть запись о расходе. Она может быть частичной.")
+                    await("Не хватает обязательных замеров.\nНет замера массы суспензии.\nПодтверждены не все остатки.")
+                    for (value in listOf("0.0100", "-2.500")) {
+                        awaitContaining("Без привязки к показателю\nПроба — $value test\nАвтор $author")
+                    }
                     return@use
                 }
                 val spentSummary = original.getString("summary")
@@ -299,7 +309,7 @@ class MixingConsumptionTest {
                 val early = checkNotNull(ConsumptionInput.read(body.getString("versionId"), source, "1.00")).observation()
                     .put("positionId", source.position).put("lotId", source.lot).put("handlingUnitId", source.handlingUnit)
                     .put("occurredAt", time)
-                val earlySummary = "Android mix B · партия Android mix\nРасход 0.6 kg\nОстаток 1.00 kg · потери 0\n$time"
+                val earlySummary = "Android mix B · партия Android mix B\nРасход 0.6 kg\nОстаток 1.00 kg · потери 0\n$time"
                 val invalid = reject(early, earlySummary, 400, 4)
                 val before = saved().toString()
                 fun readHistory() {

@@ -12,7 +12,7 @@ try {
   const [org, chief, first, second, source, empty, order, version, operation, event, draft, supervisor] =
     Array.from({ length: 12 }, randomUUID)
   const [item, location, lot, unit, adjacentUnit] = Array.from({ length: 5 }, randomUUID)
-  // Allocation orders by position UUID. Keep the same 2 kg available for the shortfall test.
+  const [itemB, lotB] = [randomUUID(), randomUUID()]
   const [position, adjacent] = [randomUUID(), randomUUID()].sort()
   const stage = 'Учебная выданная операция'
   const cases = [
@@ -50,24 +50,35 @@ try {
       if (index === 0) {
         plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: '5', unit: 'kg', count: 2 }] }
         plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
-        plan.requirements.materials = [{ itemId: item, quantityPerBatch: '1' }]
+        // 10 kg planned: 8.4 - 0.4 = 8 kg missing for A, 1.6 - 1.6 = 0 for B.
+        plan.requirements.materials = preparation ? [{ itemId: item, quantityPerBatch: '1' }] : [
+          { itemId: item, quantityPerBatch: '0.84' }, { itemId: itemB, quantityPerBatch: '0.16' },
+        ]
         await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
           VALUES ($1,$2,'android-mix','Учебное сырьё','raw','kg',$3)`, [org, item, chief])
         await tx.query("INSERT INTO locations (org_id,id,workshop_id,code) VALUES ($1,$2,$3,'Android mix')",
           [org, location, source])
         await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
           VALUES ($1,$2,$3,'Android mix','Test',false,$4)`, [org, lot, item, event])
-        await tx.query("INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,'Android mix','package'),($1,$4,$3,'Android mix B','package')",
-          [org, unit, lot, adjacentUnit])
+        if (!preparation) {
+          await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
+            VALUES ($1,$2,'android-mix-b','Учебное сырьё Б','raw','kg',$3)`, [org, itemB, chief])
+          await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
+            VALUES ($1,$2,$3,'Android mix B','Test',false,$4)`, [org, lotB, itemB, event])
+        }
+        await tx.query("INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,'Android mix','package'),($1,$4,$5,'Android mix B','package')",
+          [org, unit, lot, adjacentUnit, preparation ? lot : lotB])
         await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
           VALUES ($1,$2,$3,$4,$5,$6)`, [org, position, lot, unit, location, preparation ? '20' : '0.4'])
         if (!preparation) await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
-          VALUES ($1,$2,$3,$4,$5,1.6)`, [org, adjacent, lot, adjacentUnit, location])
+          VALUES ($1,$2,$3,$4,$5,1.6)`, [org, adjacent, lotB, adjacentUnit, location])
       }
       if (critical) {
         plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: preparation ? '18' : '1', unit: 'kg', count: 1 }] }
         plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
-        plan.requirements.materials = [{ itemId: item, quantityPerBatch: '1' }]
+        plan.requirements.materials = preparation ? [{ itemId: item, quantityPerBatch: '1' }] : [
+          { itemId: item, quantityPerBatch: '0.4' }, { itemId: itemB, quantityPerBatch: '0.6' },
+        ]
       }
       await tx.query(`INSERT INTO production_order_versions (org_id,order_id,id,version,proposal,author_id,reason,snapshot)
         VALUES ($1,$2,$3,1,false,$4,'Учебная версия',$5)`, [org, order, version, chief,

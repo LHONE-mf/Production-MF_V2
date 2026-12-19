@@ -147,7 +147,10 @@ for nss in "$state/browser/.pki/nssdb" "$state/browser/.local/share/pki/nssdb"; 
   certutil -N --empty-password -d "sql:$nss"
   certutil -A -d "sql:$nss" -n mf-test -t 'C,,' -i "$debug_ca"
 done
-HOME="$state/browser" node .github/checks/c210-measurement-web.mjs "$state/operator-queue.json" "$(command -v google-chrome)"
+check_web_journal() {
+  HOME="$state/browser" node .github/checks/c210-measurement-web.mjs "$state/operator-queue.json" "$(command -v google-chrome)" "$@"
+}
+check_web_journal
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM workshop_queue_reorders') == 3 ]]
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM security_audit WHERE action = 'workshop_queue_reordered' AND reason = 'Проверка порядка'") == 1 ]]
 [[ $(queue_database "SELECT count(*) FROM material_requests WHERE org_id='$queue_org'") == 2 ]]
@@ -242,6 +245,7 @@ check_remaining() {
 
 check_consumption false 1 'Android mix' 0.4 0.4 0 0
 check_remaining zero
+check_web_journal first
 [[ $(queue_database "SELECT count(*) FROM reservations r
   JOIN start_authorizations a ON (a.org_id,a.id)=(r.org_id,r.authorization_id)
   JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
@@ -251,6 +255,13 @@ check_remaining zero
 echo "Consumption SQL: one -0.4 kg movement, first position and reserve 0, adjacent 1.6 kg with 0.6 kg reserved"
 
 check_consumption true 2 'Android mix B' 0.6 0.125000000000000001 0.474999999999999999 1.474999999999999999
+before_journal=$(queue_stock_digest)
+check_web_journal partial
+[[ "$before_journal" == "$(queue_stock_digest)" ]]
+[[ $(queue_database "SELECT count(DISTINCT l.item_id)=2 AND sum(r.remaining)=0.474999999999999999
+  FROM reservations r JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
+  JOIN lots l ON (l.org_id,l.id)=(p.org_id,p.lot_id)
+  WHERE r.org_id='$queue_org'") == t ]]
 echo "Partial SQL: one additional movement -0.125000000000000001 kg, 0.474999999999999999 reserved, 1 kg available"
 # Separate organization and fresh emulator profile for the 20/18 kg preparation case.
 node .github/checks/c216-android-queue-fixture.mjs --preparation |
