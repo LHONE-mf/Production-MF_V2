@@ -1030,6 +1030,42 @@ export async function verifyCriticalStart({
     assert.deepEqual(after.reserves, reserved.reserves)
     assert.deepEqual(after.movements, reserved.movements)
     console.log('T03 PICK-4 start: one assigned operator confirmation, receipt recovered, same 4 + 4 g reserved, no draw.')
+
+    // The operator selects PICK-4 explicitly. PICK-DELAYED is the same lot, with its own reservation.
+    const drawKey = randomUUID()
+    const draw = { versionId, reservationId: incoming.id, positionId: incoming.position_id,
+      handlingUnitId: delivery.incomingUnit, lotId: delivery.lotId, physicalActionId: randomUUID(),
+      expectedReservedRemaining: '4', quantity: '4', unit: 'г', remainingObserved: '0',
+      lossObserved: '0', occurredAt: started.startedAt }
+    const post = () => request('POST', '/operations/' + operationId + '/mixing-inputs/consume',
+      { ...operator, 'idempotency-key': drawKey }, draw)
+    const receipt = expect(await post(), 201)
+    const { eventId: drawEvent, movementId, receivedAt } = receipt
+    const payload = { ...draw, operationId, orderId, itemId: delivery.itemId,
+      startAuthorizationId: fact.startAuthorizationId, movementId }
+    assert.deepEqual(receipt, { ...payload, eventId: drawEvent, receivedAt, authorId: receiver, reservedRemaining: '0' })
+    const drawn = await effects()
+    assert.equal(drawn.movements.length, after.movements.length + 1)
+    assert.deepEqual(drawn.positions, after.positions.map((p: { id: string }) =>
+      p.id === draw.positionId ? { ...p, physical_quantity: 0 } : p))
+    assert.deepEqual(drawn.reserves, after.reserves.map((r: { id: string }) =>
+      r.id === draw.reservationId ? { ...r, remaining: 0 } : r))
+    assert.deepEqual(expect(await post(), 201), receipt)
+    assert.deepEqual(await effects(), drawn)
+
+    const { rows: debits } = await owner.query(`
+      SELECT e.event_id, e.author_id, e.original::jsonb AS original,
+        e.original_hash=sha256(convert_to(e.original,'UTF8')) AS intact, m.id, m.quantity::text
+      FROM stock_movements m JOIN physical_actions a USING (org_id,action_id)
+      JOIN server_events e USING (org_id,event_id) JOIN event_processing p USING (event_id)
+      WHERE m.org_id=$1 AND m.reservation_id=$2 AND m.position_id=$3 AND m.action_id=$4
+        AND m.kind='consumption' AND e.kind='material_consumed' AND p.status='applied'`,
+    [org, draw.reservationId, draw.positionId, draw.physicalActionId])
+    assert.equal(debits.length, 1)
+    const { original: saved, ...debit } = debits[0]
+    assert.deepEqual(debit, { event_id: drawEvent, author_id: receiver, intact: true, id: movementId, quantity: '-4' })
+    assert.deepEqual([saved.eventId, saved.requestId, saved.authorId, saved.payload], [drawEvent, drawKey, receiver, payload])
+    console.log('T03 PICK-4 draw: one -4 g movement, original receipt replayed, PICK-DELAYED retains 4 g reserved.')
   }
 
   async function verifyComponentReview() {
