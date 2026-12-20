@@ -92,3 +92,93 @@ class LivePreparationCardTest {
         }
     }
 }
+
+class LivePreparationOrderTest {
+    @OptIn(ExperimentalTestApi::class)
+    @get:Rule val compose = createEmptyComposeRule()
+
+    @Test fun technologistRevisesWebOrder() {
+        assumeNotNull(InstrumentationRegistry.getArguments().getString("mfRecipeOrder"))
+        // Restore the technologist session on the same approved device after LivePreparationCardTest.
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            lateinit var model: FoundationModel
+            scenario.onActivity { model = ViewModelProvider(it)[FoundationModel::class.java] }
+            fun ready(page: Page): UiState = runBlocking {
+                val state = withTimeout(40_000) {
+                    model.state.first { !it.busy && (it.error != null || it.page == page && it.catalog != null) }
+                }
+                assertNull("Переход к $page", state.error)
+                state
+            }
+            val home = ready(Page.Home)
+            assertEquals("technologist", home.profile?.role)
+            val items = checkNotNull(home.catalog).items.associateBy { it.sku }
+            fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+            tap("ПЗ")
+            ready(Page.Orders)
+
+            // Independent authenticated GET, never the editor's POST response.
+            fun read(path: String): JSONObject {
+                lateinit var result: JSONObject
+                scenario.onActivity { model.orderRequest(path, null, null) { result = it } }
+                ready(Page.Orders)
+                return result
+            }
+            val entry = read(ordersPath).getJSONArray("orders").objects().single { it.getString("title") == "Проверка" }
+            val path = "$ordersPath/${entry.getString("orderId")}"
+            val initial = read(path)
+            val versions = initial.getJSONArray("versions").objects()
+            assertEquals(listOf(2, 1), versions.map { it.getInt("version") })
+            val approved = initial.getString("approvedVersionId")
+            assertEquals(versions.last().getString("versionId"), approved)
+            val decision = initial.getJSONArray("decisions").objects().single()
+            assertEquals("force_approve", decision.getString("action"))
+            assertEquals(approved, decision.getString("versionId"))
+
+            fun checkRows(version: JSONObject, norm: String, replaced: Boolean) {
+                val rows = version.getJSONObject("snapshot").getJSONObject("plan")
+                    .getJSONObject("requirements").getJSONArray("materials")
+                val expected = listOf(true, false, null, null, null, null).mapIndexed { i, flag ->
+                    val index = if (i < 3 && !replaced) i else i + 3
+                    JSONObject().put("itemId", items.getValue("R$index").itemId)
+                        .put("quantityPerBatch", if (i < 3) norm else "100")
+                        .putOpt("preparationRequired", if (replaced) null else flag)
+                }
+                assertEquals(canonicalOrderPlan(JSONArray(expected)), canonicalOrderPlan(rows))
+            }
+            checkRows(versions.first(), "101", false)
+            tap("Загрузить ПЗ по Wi-Fi")
+            ready(Page.Orders)
+            tap("${entry.getString("number")} · Проверка")
+            ready(Page.Orders)
+            var previous = initial
+            for (replace in listOf(false, true)) {
+                tap("Изменить требования")
+                repeat(3) { i ->
+                    if (replace) {
+                        tap("Материал: Сырьё $i · г")
+                        tap("Сырьё ${i + 3} · г")
+                    } else {
+                        compose.onAllNodesWithText("101")[0].performScrollTo().performTextReplacement("103")
+                    }
+                }
+                compose.onNodeWithText("Причина изменения").performScrollTo()
+                    .performTextReplacement(if (replace) "Замена сырья" else "Изменение нормы")
+                tap("Сохранить версию")
+                ready(Page.Orders)
+                val saved = read(path)
+                val history = saved.getJSONArray("versions").objects()
+                val head = history.first()
+                assertEquals(saved.getString("currentVersionId"), head.getString("versionId"))
+                assertEquals(previous.getString("currentVersionId"), head.getString("baseVersionId"))
+                assertEquals(versions.first().getString("authorId"), head.getString("authorId"))
+                assertEquals("submitted", saved.getString("status"))
+                assertEquals(approved, saved.getString("approvedVersionId"))
+                assertEquals(canonicalOrderPlan(initial.getJSONArray("decisions")), canonicalOrderPlan(saved.getJSONArray("decisions")))
+                assertEquals(canonicalOrderPlan(previous.getJSONArray("versions")), canonicalOrderPlan(JSONArray(history.drop(1))))
+                checkRows(head, "103", replace)
+                previous = saved
+            }
+        }
+    }
+}
