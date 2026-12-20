@@ -123,6 +123,7 @@ class LivePreparationOrderTest {
             assertEquals("technologist", home.profile?.role)
             val items = checkNotNull(home.catalog).items.associateBy { it.sku }
             fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+            assertEquals(0, compose.onAllNodesWithText("Приёмка упаковок").fetchSemanticsNodes().size)
             tap("ПЗ")
             ready(Page.Orders)
 
@@ -302,6 +303,40 @@ class LivePreparationOrderTest {
 
 // Continue the approved order in the same supervisor session after Chromium dispatch.
 class LiveTransferReceiptTest {
+    @OptIn(ExperimentalTestApi::class)
+    @get:Rule val compose = createEmptyComposeRule()
+
+    private fun acceptOnScreen(sent: IncomingTransfer, place: ReceiptLocation) {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            fun await(text: String, count: Int = 1) {
+                compose.waitUntil(40_000) { compose.onAllNodesWithText(text).fetchSemanticsNodes().size == count }
+            }
+            fun tap(text: String) = compose.onNodeWithText(text).performScrollTo().performClick()
+
+            await("Приёмка упаковок")
+            scenario.onActivity {
+                val model = ViewModelProvider(it)[FoundationModel::class.java]
+                assertEquals("supervisor", model.state.value.profile?.role)
+            }
+            tap("Приёмка упаковок")
+            await("R3-60 · Сырьё 3")
+            await("ПЗ ${sent.orderNumber} · А · Выдано · партия R3-v4 · 60 г")
+            // Package A was already received at this location. B must remain waiting.
+            val accepted = "Принята · ${place.code}"
+            await(accepted)
+            tap("Принять · R3-60")
+            await("Место фактической приёмки")
+            compose.onNodeWithText(place.code).performClick()
+            await("Выбрано · ${place.code}")
+            compose.onNodeWithText("Подтвердить приёмку упаковки").performClick()
+            await("Приёмка подтверждена.")
+            await(accepted, 2)
+            await("R3-60 · Сырьё 3")
+            await("Принять · Учебная упаковка B")
+            assertEquals(0, compose.onAllNodesWithText("Принять · R3-60").fetchSemanticsNodes().size)
+        }
+    }
+
     @Test fun receiveDispatchedPackage() {
         val args = InstrumentationRegistry.getArguments()
         val id = args.getString("mfDispatch")
@@ -310,7 +345,7 @@ class LiveTransferReceiptTest {
         val vault = Vault(context)
         val settings = checkNotNull(vault.settings())
         val token = checkNotNull(vault.session())
-        val key = checkNotNull(args.getString("mfReceiptKey"))
+        val replay = args.getString("mfPhase") == "replay"
         runBlocking {
             WifiApi(context).use { wifi ->
                 val queue = loadTransferReceipts(wifi, settings, token)
@@ -320,9 +355,13 @@ class LiveTransferReceiptTest {
                 assertEquals("Сырьё 3", sent.item)
                 assertEquals("60 г", sent.amount)
                 val place = queue.locations.single { it.workshopId == sent.workshopId && it.code == "Android mix" }
-                assertEquals(if (args.getString("mfPhase") == "replay") place.code else null, sent.receivedLocation)
-                val command = TransferReceiptCommand(sent, place, key)
-                assertEquals("applied", sendTransferReceipt(wifi, settings, token, command))
+                assertEquals(if (replay) place.code else null, sent.receivedLocation)
+                if (replay) {
+                    val command = TransferReceiptCommand(sent, place, checkNotNull(args.getString("mfReceiptKey")))
+                    assertEquals("applied", sendTransferReceipt(wifi, settings, token, command))
+                } else {
+                    acceptOnScreen(sent, place)
+                }
                 val received = loadTransferReceipts(wifi, settings, token).transfers.single { it.id == id }
                 assertEquals(sent.copy(receivedLocation = place.code), received)
             }
