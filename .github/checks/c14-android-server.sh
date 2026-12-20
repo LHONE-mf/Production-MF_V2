@@ -282,6 +282,7 @@ timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.Liv
 grep -Fxq 'OK (1 test)' "$state/recipe-order.txt"
 [[ "$before_order" == "$(order_stock)" ]]
 echo "Android order: stale demand refused, approved revision supplies six lines to supervisor request, positions/movements/reservations/transfers unchanged"
+check_web_journal dispatch
 # Separate organization and fresh emulator profile for the 20/18 kg preparation case.
 node .github/checks/c216-android-queue-fixture.mjs --preparation |
   jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' > "$state/proxy-queue.json"

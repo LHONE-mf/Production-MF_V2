@@ -104,10 +104,14 @@ try {
 
     if (preparation) return
     const warehouse = randomUUID()
+    const keeper = randomUUID()
     const shelf = randomUUID()
     const target = cases[1]
+    await tx.query(`INSERT INTO employees (org_id,id,name,login,role,password_hash,must_change_password)
+      VALUES ($1,$2,'Учебный кладовщик','queue-store','warehouse',$3,false)`, [org, keeper, passwordHash])
     await tx.query("INSERT INTO workshops (org_id,id,code) VALUES ($1,$2,'Склад')", [org, warehouse])
     await tx.query("INSERT INTO locations (org_id,id,workshop_id,code) VALUES ($1,$2,$3,'Полка отправки')", [org, shelf, warehouse])
+    await tx.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$3)', [org, keeper, warehouse])
     await tx.query(`INSERT INTO material_requests (org_id,order_id,order_version_id,operation_id,author_id,at,materials)
       VALUES ($1,$2,$3,$4,$5,statement_timestamp(),$6)`,
     [org, target.order, target.version, target.operation, supervisor, JSON.stringify([{ itemId: item, quantity: '5', unit: 'kg' }])])

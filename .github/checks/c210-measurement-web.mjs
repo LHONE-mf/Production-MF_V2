@@ -192,7 +192,10 @@ async function checkJournal() {
 }
 
 try {
-  await checkJournal()
+  if (process.argv[4] === 'dispatch') {
+    const { checkDispatch } = await import('./c2111-dispatch.mjs')
+    await checkDispatch(browser, fixture)
+  } else await checkJournal()
   if (!process.argv[4]) await checkRecipeEditors(browser, fixture)
 } finally {
   await browser.close()
