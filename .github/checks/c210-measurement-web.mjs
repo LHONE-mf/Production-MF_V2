@@ -12,7 +12,7 @@ const browser = await chromium.launch({
   env: { HOME: process.env.HOME, PATH: process.env.PATH },
   args: ['--host-resolver-rules=MAP 10.0.2.2 127.0.0.1', '--no-proxy-server'],
 })
-async function checkJournal() {
+async function openOrders() {
   const page = await browser.newPage()
   const button = name => page.getByRole('button', { name, exact: true })
   await page.goto(fixture.origin)
@@ -21,6 +21,32 @@ async function checkJournal() {
   await page.locator('[name=password]').fill(fixture.password)
   await button('Войти').click()
   await button('ПЗ').click()
+  return { page, button }
+}
+
+async function checkShortfall(dispatch, phase) {
+  const { orderId, number, versionId, operationId, itemId } = dispatch
+  const { page, button } = await openOrders()
+  const pending = page.waitForResponse(fixture.origin + '/api/v1/production-orders/' + orderId + '/raw-material-shortfall')
+  await button(number + ' · Проверка').click()
+  const response = await pending
+  assert.equal(response.status(), 200)
+  const { materials, ...context } = await response.json()
+  assert.deepEqual(context, { orderId, versionId, operationId, workshopId: fixture.source })
+  assert.equal(materials.length, 6)
+  // Dispatch alone gives no credit. Receipt changes the shortfall, never the approved demand.
+  const [creditedQuantity, shortfallQuantity] = phase === 'sent' ? ['0', '103'] : ['60', '43']
+  assert.deepEqual(materials.filter(row => row.itemId === itemId),
+    [{ itemId, unit: 'г', quantity: '103', creditedQuantity, shortfallQuantity }])
+  const panel = page.getByRole('region', { name: 'Исходная потребность' })
+  const row = panel.getByRole('listitem').filter({ hasText: 'Сырьё 3 · 103 г' })
+  await row.getByText('Зачтено: ' + creditedQuantity + ' г · Предварительный дефицит: ' + shortfallQuantity + ' г',
+    { exact: true }).waitFor()
+  console.log('Chromium HTTPS R3-60', phase, 'demand 103 g, credit', creditedQuantity, 'g, shortfall', shortfallQuantity, 'g')
+}
+
+async function checkJournal() {
+  const { page, button } = await openOrders()
   await button('ПЗ-3 · Учебное ПЗ').click()
   const response = page.waitForResponse(fixture.origin + '/api/v1/operations/' + fixture.criticalOperation + '/measurements')
   await button('Показать измерения').click()
@@ -194,7 +220,9 @@ async function checkJournal() {
 try {
   if (process.argv[4] === 'dispatch') {
     const { checkDispatch } = await import('./c2111-dispatch.mjs')
-    writeFileSync(process.argv[5], await checkDispatch(browser, fixture))
+    writeFileSync(process.argv[5], JSON.stringify(await checkDispatch(browser, fixture)))
+  } else if (['sent', 'received'].includes(process.argv[4])) {
+    await checkShortfall(JSON.parse(readFileSync(process.argv[5], 'utf8')), process.argv[4])
   } else await checkJournal()
   if (!process.argv[4]) await checkRecipeEditors(browser, fixture)
 } finally {

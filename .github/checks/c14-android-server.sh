@@ -282,9 +282,17 @@ timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.Liv
 grep -Fxq 'OK (1 test)' "$state/recipe-order.txt"
 [[ "$before_order" == "$(order_stock)" ]]
 echo "Android order: stale demand refused, approved revision supplies six lines to supervisor request, positions/movements/reservations/transfers unchanged"
-check_web_journal dispatch "$state/dispatch-id"
+check_web_journal dispatch "$state/dispatch.json"
+check_shortfall() {
+  local before
+  before=$(order_stock)
+  check_web_journal "$1" "$state/dispatch.json"
+  [[ "$before" == "$(order_stock)" ]]
+  echo "R3-60 $1: shortfall read left positions, movements, reservations and transfers unchanged"
+}
+check_shortfall sent
 # Keep the master's approved session. Only the transfer ID comes from the Chromium receipt.
-dispatch_id=$(cat "$state/dispatch-id")
+dispatch_id=$(jq -er .transferId "$state/dispatch.json")
 [[ $dispatch_id =~ ^[0-9a-f-]{36}$ ]]
 receipt_keys() {
   awk -v id="$dispatch_id" '$1 == id {print $2}' "$state/receipt-keys"
@@ -319,6 +327,7 @@ receipt_key=$(receipt_keys)
     AND m.kind='warehouse_transfer_receipt' AND m.quantity=t.sent_quantity AND m.quantity=60
     AND placed.physical_quantity=60 AND NOT EXISTS (
       SELECT FROM reservations x WHERE x.org_id=placed.org_id AND x.position_id=placed.id)") == 1 ]]
+check_shortfall received
 after_receipt=$(order_stock)
 receive_package replay -e mfReceiptKey "$receipt_key"
 [[ $(receipt_keys) == "$receipt_key"$'\n'"$receipt_key" ]]
