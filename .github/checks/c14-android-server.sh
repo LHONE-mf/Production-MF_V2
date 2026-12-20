@@ -272,15 +272,16 @@ grep -Fxq 'OK (1 test)' "$state/recipe-card.txt"
 order_stock() {
   queue_database "SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM stock_positions p WHERE org_id='$queue_org';
     SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM stock_movements m WHERE org_id='$queue_org';
-    SELECT jsonb_agg(to_jsonb(r) ORDER BY to_jsonb(r)) FROM reservations r WHERE org_id='$queue_org'"
+    SELECT jsonb_agg(to_jsonb(r) ORDER BY to_jsonb(r)) FROM reservations r WHERE org_id='$queue_org';
+    SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM transfers t WHERE org_id='$queue_org'"
 }
 before_order=$(order_stock)
 # Reopen the same technologist session before the next fixture clears the emulator profile.
 timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.LivePreparationOrderTest \
-  -e mfRecipeOrder true ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/recipe-order.txt"
+  -e mfRecipeOrder "$(base64 -w 0 "$state/proxy-queue.json")" ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/recipe-order.txt"
 grep -Fxq 'OK (1 test)' "$state/recipe-order.txt"
 [[ "$before_order" == "$(order_stock)" ]]
-echo "Android order: stale demand refused, approved revision supplies six lines, positions/movements/reservations unchanged"
+echo "Android order: stale demand refused, approved revision supplies six lines to supervisor request, positions/movements/reservations/transfers unchanged"
 # Separate organization and fresh emulator profile for the 20/18 kg preparation case.
 node .github/checks/c216-android-queue-fixture.mjs --preparation |
   jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' > "$state/proxy-queue.json"

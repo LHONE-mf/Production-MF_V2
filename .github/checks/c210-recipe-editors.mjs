@@ -51,7 +51,7 @@ export async function checkRecipeEditors(browser, fixture) {
     },
   } }, 'PUT')
   const orderId = randomUUID()
-  const order = await api(root, { draftId, draftRevision: revision, orderId, action: 'force_approve', reason })
+  const order = await api(root, { draftId, draftRevision: revision, orderId, mixingStage: 'Замес', action: 'force_approve', reason })
   assert.equal(order.status, 'approved')
   assert.equal(order.currentVersionId, order.approvedVersionId)
   await click('Выйти')

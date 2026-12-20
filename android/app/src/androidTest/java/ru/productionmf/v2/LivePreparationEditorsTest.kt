@@ -21,6 +21,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assume.assumeNotNull
 import org.junit.Rule
 import org.junit.Test
+import java.util.UUID
 
 class LivePreparationCardTest {
     @OptIn(ExperimentalTestApi::class)
@@ -98,7 +99,9 @@ class LivePreparationOrderTest {
     @get:Rule val compose = createEmptyComposeRule()
 
     @Test fun technologistRevisesWebOrder() {
-        assumeNotNull(InstrumentationRegistry.getArguments().getString("mfRecipeOrder"))
+        val value = InstrumentationRegistry.getArguments().getString("mfRecipeOrder")
+        assumeNotNull(value)
+        val fixture = JSONObject(String(Base64.decode(checkNotNull(value), Base64.DEFAULT), Charsets.UTF_8))
         // Restore the technologist session on the same approved device after LivePreparationCardTest.
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             lateinit var model: FoundationModel
@@ -222,6 +225,58 @@ class LivePreparationOrderTest {
                 assertEquals("г", line.getString("unit"))
                 assertEquals(if (i < 6) "103" else "100", line.get("quantity"))
             }
+
+            requestApprovedMaterials(scenario, model, fixture, demand)
         }
+    }
+
+    private fun requestApprovedMaterials(
+        scenario: ActivityScenario<MainActivity>, model: FoundationModel, fixture: JSONObject, demand: JSONObject,
+    ) {
+        val path = "$ordersPath/${demand.getString("orderId")}"
+        val base = JSONObject().put("baseVersionId", demand.getString("versionId"))
+        val operation = UUID.randomUUID().toString()
+        val workshop = fixture.getString("source")
+        val chief = ServerFlowTest.Office(fixture.getString("officeOrigin"))
+        runBlocking {
+            chief.request("/auth/login", JSONObject().put("organizationId", fixture.getString("organizationId"))
+                .put("login", "queue-chief").put("password", fixture.getString("password")))
+            val stage = JSONObject().put("stage", "Замес").put("operationId", operation)
+                .put("workshopId", workshop).put("predecessorIds", JSONArray())
+            chief.request("$path/route", JSONObject(base.toString()).put("selectedInputs", JSONArray())
+                .append("operations", stage), method = "PUT")
+            chief.request("$path/operations/$operation/issue", base, method = "PUT")
+        }
+
+        scenario.onActivity { model.logout() }
+        runBlocking { withTimeout(40_000) { model.state.first { !it.busy && it.page == Page.Login } } }
+        scenario.onActivity { model.login("queue-master", fixture.getString("password")) }
+        fun awaitText(text: String) {
+            compose.waitUntil(40_000) { compose.onAllNodesWithText(text).fetchSemanticsNodes().size == 1 }
+        }
+        awaitText("Очередь участка")
+        compose.onNodeWithText("Очередь участка").performScrollTo().performClick()
+        awaitText("Запрос материалов · Замес")
+        compose.onNodeWithText("Запрос материалов · Замес").performScrollTo().performClick()
+        awaitText("Отправить запрос")
+        compose.onNodeWithText("Отправить запрос").performClick()
+        // None of R3–R8 has stock in this workshop. All six demand lines must reach the request.
+        val expected = demand.getJSONArray("materials").objects()
+        for (row in expected) {
+            awaitText("${row.getString("itemId")} · ${row.getString("quantity")} ${row.getString("unit")}")
+        }
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val receipt = runBlocking {
+            WifiApi(context).use { api ->
+                api.request(fixture.getString("origin"), "$path/material-request", token = checkNotNull(Vault(context).session()))
+            }
+        }
+        assertEquals(fixture.getString("supervisor"), receipt.getString("authorId"))
+        assertEquals(workshop, receipt.getString("workshopId"))
+        assertEquals(operation, receipt.getString("operationId"))
+        assertEquals(demand.getString("orderId"), receipt.getString("orderId"))
+        assertEquals(demand.getString("versionId"), receipt.getString("versionId"))
+        assertEquals(expected.map(::canonicalOrderPlan).sorted(),
+            receipt.getJSONArray("materials").objects().map(::canonicalOrderPlan).sorted())
     }
 }
