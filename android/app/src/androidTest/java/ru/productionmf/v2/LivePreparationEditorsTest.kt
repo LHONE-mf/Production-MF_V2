@@ -1,7 +1,13 @@
 package ru.productionmf.v2
 
 import android.util.Base64
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -219,19 +225,22 @@ class LivePreparationOrderTest {
             assertEquals(revision, demand.getString("versionId"))
             val lines = demand.getJSONArray("materials").objects()
             assertEquals(6, lines.size)
-            for (i in 3..8) {
+            val expectedRows = (3..8).map { i ->
                 val id = items.getValue("R$i").itemId
                 val line = lines.single { it.getString("itemId") == id }
                 assertEquals("г", line.getString("unit"))
-                assertEquals(if (i < 6) "103" else "100", line.get("quantity"))
+                val grams = if (i < 6) "103" else "100"
+                assertEquals(grams, line.get("quantity"))
+                "$id · $grams г"
             }
 
-            requestApprovedMaterials(scenario, model, fixture, demand)
+            requestApprovedMaterials(scenario, model, fixture, demand, expectedRows)
         }
     }
 
     private fun requestApprovedMaterials(
         scenario: ActivityScenario<MainActivity>, model: FoundationModel, fixture: JSONObject, demand: JSONObject,
+        expectedRows: List<String>,
     ) {
         val path = "$ordersPath/${demand.getString("orderId")}"
         val base = JSONObject().put("baseVersionId", demand.getString("versionId"))
@@ -261,10 +270,20 @@ class LivePreparationOrderTest {
         awaitText("Отправить запрос")
         compose.onNodeWithText("Отправить запрос").performClick()
         // None of R3–R8 has stock in this workshop. All six demand lines must reach the request.
-        val expected = demand.getJSONArray("materials").objects()
-        for (row in expected) {
-            awaitText("${row.getString("itemId")} · ${row.getString("quantity")} ${row.getString("unit")}")
+        val body = hasAnyAncestor(isDialog()) and hasAnyAncestor(hasScrollAction())
+        val accepted = "Запрос принят · "
+        compose.waitUntil(40_000) {
+            compose.onAllNodes(body and hasText(accepted, substring = true), useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty()
         }
+        // Exclude only the receipt timestamp. Keep every material text, including duplicates.
+        val texts = compose.onAllNodes(body and SemanticsMatcher.keyIsDefined(SemanticsProperties.Text), useUnmergedTree = true)
+            .fetchSemanticsNodes().flatMap { it.config[SemanticsProperties.Text] }.map { it.text }
+        val actualRows = texts - texts.single { it.startsWith(accepted) }
+        assertEquals(6, actualRows.size)
+        assertEquals(expectedRows.sorted(), actualRows.sorted())
+
+        val expected = demand.getJSONArray("materials").objects()
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val receipt = runBlocking {
             WifiApi(context).use { api ->
