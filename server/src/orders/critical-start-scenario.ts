@@ -978,7 +978,7 @@ export async function verifyCriticalStart({
     assert.equal(reserved.reserves.length, received.reserves.length + 2)
     assert.equal(reserved.authorizations.length, received.authorizations.length + 1)
     const { rows } = await owner.query(`
-      SELECT r.id, p.handling_unit_id, w.transfer_id, w.action_id
+      SELECT r.id, r.position_id, p.handling_unit_id, w.transfer_id, w.action_id
       FROM start_authorizations a
       JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
       JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
@@ -996,6 +996,40 @@ export async function verifyCriticalStart({
     assert.deepEqual(expect(await send(fromWarehouse, key), 200), { ...original, replayed: true })
     assert.deepEqual(await effects(), reserved)
     console.log('T03 receipt: insufficient before PICK-4, then 4 + 4 g reserved once, isolated 12.5 g excluded, no draw.')
+
+    const confirmKey = randomUUID()
+    const started = expect(await confirm(fromWarehouse, key, allowed, confirmKey), 200)
+    const { operation: operationId, version: versionId, order: orderId } = fromWarehouse
+    const fact = { operationId, versionId, startAuthorizationId: allowed.startAuthorizationId, startedAt: started.startedAt }
+    assert.deepEqual(started, { ...fact, replayed: false })
+    assert.deepEqual(expect(await confirm(fromWarehouse, key, allowed, confirmKey, true), 200), { ...fact, replayed: true })
+    const { rows: starts } = await owner.query(`
+      SELECT s.actor_id, s.detail FROM start_authorizations a
+      JOIN current_operation_assignments c ON (c.org_id,c.operation_id,c.revision,c.employee_id)
+        =(a.org_id,a.operation_id,a.assignment_revision,a.employee_id)
+      JOIN security_audit s ON s.org_id=a.org_id AND s.action='critical_start_confirmed'
+        AND s.detail->>'operationId'=a.operation_id::text
+      WHERE (a.org_id,a.order_id,a.operation_id,a.order_version_id,a.employee_id,a.id)=($1,$2,$3,$4,$5,$6)
+        AND a.used_at=$7::timestamptz`, [org, orderId, operationId, versionId, receiver, fact.startAuthorizationId, fact.startedAt])
+    assert.deepEqual(starts, [{ actor_id: receiver, detail: fact }])
+
+    const { sources, ...context } = expect(await request('GET', '/operations/' + operationId + '/mixing-inputs', operator), 200)
+    assert.deepEqual(context, { operationId, versionId, orderId })
+    assert.equal(sources.length, 2)
+    for (const row of rows) {
+      const input = sources.find((s: { reservationId: string }) => s.reservationId === row.id)
+      assert.ok(input)
+      assert.deepEqual([input.positionId, input.handlingUnitId, input.lotId, input.itemId, input.unit,
+        input.physicalQuantity, input.reservedRemaining, input.eligible],
+      [row.position_id, row.handling_unit_id, delivery.lotId, delivery.itemId, 'г', '4', '4', true])
+    }
+    await checkComponents(fromWarehouse, [delivery.itemId])
+    const after = await effects()
+    assert.equal(after.authorizations.length, reserved.authorizations.length)
+    assert.deepEqual(after.positions, reserved.positions)
+    assert.deepEqual(after.reserves, reserved.reserves)
+    assert.deepEqual(after.movements, reserved.movements)
+    console.log('T03 PICK-4 start: one assigned operator confirmation, receipt recovered, same 4 + 4 g reserved, no draw.')
   }
 
   async function verifyComponentReview() {
