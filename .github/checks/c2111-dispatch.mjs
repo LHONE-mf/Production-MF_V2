@@ -34,6 +34,9 @@ export async function checkDispatch(browser, fixture) {
       WHERE r.org_id=$1 AND r.author_id=$2 AND p.status='approved' AND v.version=4`, [org, supervisor])
     assert.equal(requests.rowCount, 1)
     const target = requests.rows[0]
+    const catalog = await db.query("SELECT id FROM items WHERE org_id=$1 AND sku='R3'", [org])
+    assert.equal(catalog.rowCount, 1)
+    const material = { item_id: catalog.rows[0].id, sku: 'R3', unit: 'г' }
     const page = await browser.newPage()
     await page.goto(origin)
     await page.locator('[name=organizationId]').fill(org)
@@ -41,6 +44,18 @@ export async function checkDispatch(browser, fixture) {
     await page.locator('[name=password]').fill(fixture.password)
     await page.getByRole('button', { name: 'Войти', exact: true }).click()
     const inbound = await receivePackages(page, origin)
+    assert.equal(inbound.itemId, material.item_id)
+    const arrival = await db.query(`SELECT e.original::jsonb->'payload' AS payload
+      FROM lots l JOIN server_events e ON (e.org_id,e.event_id)=(l.org_id,l.created_event_id)
+      WHERE l.org_id=$1 AND l.id=$2 AND e.kind='inventory_inbound'`, [org, inbound.lotId])
+    assert.equal(arrival.rowCount, 1)
+    const { payload } = arrival.rows[0]
+    assert.equal(payload.itemId, material.item_id)
+    assert.equal(payload.lotId, inbound.lotId)
+    assert.deepEqual(payload.packaging, ['60', '50'].map((quantity, i) => ({
+      handlingUnitId: inbound.packaging[i].handlingUnitId, code: 'R3-' + quantity, kind: 'Пакет', quantity,
+    })))
+
     const card = page.locator('details').filter({ hasText: 'ПЗ №' + target.number + ' · А · Выдано' })
     await card.locator('summary').click()
     const expected = [3, 4, 5, 6, 7, 8].map(i => 'Сырьё ' + i + ' · ' + (i < 6 ? 103 : 100) + ' г')
@@ -72,10 +87,13 @@ export async function checkDispatch(browser, fixture) {
       sourcePositionId: inbound.positionId, destinationWorkshopId: source, lotId: inbound.lotId,
       handlingUnitId: inbound.packaging[0].handlingUnitId, quantity: '60', unit: 'г',
     } }])
-    const stock = await db.query(`SELECT h.code, trim_scale(p.physical_quantity)::text AS remaining,
+    const stock = await db.query(`SELECT l.item_id, i.sku, i.unit, h.id, h.code, trim_scale(p.physical_quantity)::text AS remaining,
       t.id AS transfer, trim_scale(t.sent_quantity)::text AS sent, trim_scale(m.quantity)::text AS movement,
       m.kind, t.operation_id, t.destination_workshop_id
-      FROM stock_positions p JOIN handling_units h ON (h.org_id,h.id)=(p.org_id,p.handling_unit_id)
+      FROM stock_positions p
+      JOIN handling_units h ON (h.org_id,h.lot_id,h.id)=(p.org_id,p.lot_id,p.handling_unit_id)
+      JOIN lots l ON (l.org_id,l.id)=(p.org_id,p.lot_id)
+      JOIN items i ON (i.org_id,i.id)=(l.org_id,l.item_id)
       LEFT JOIN stock_movements m ON (m.org_id,m.position_id)=(p.org_id,p.id) AND m.kind<>'inventory_inbound'
       LEFT JOIN transfers t ON (t.org_id,t.id,t.source_position_id)=(m.org_id,m.action_id,m.position_id)
       WHERE p.org_id=$1 AND p.lot_id=$2
@@ -83,12 +101,14 @@ export async function checkDispatch(browser, fixture) {
         AND NOT EXISTS (SELECT FROM warehouse_transfer_receipts w WHERE w.org_id=t.org_id AND w.transfer_id=t.id)
       ORDER BY h.code`, [org, inbound.lotId])
     assert.deepEqual(stock.rows, [
-      { code: 'R3-50', remaining: '50', transfer: null, sent: null, movement: null, kind: null,
+      { ...material, id: inbound.packaging[1].handlingUnitId, code: 'R3-50',
+        remaining: '50', transfer: null, sent: null, movement: null, kind: null,
         operation_id: null, destination_workshop_id: null },
-      { code: 'R3-60', remaining: '0', transfer: transferId, sent: '60', movement: '-60', kind: 'warehouse_dispatch',
+      { ...material, id: inbound.packaging[0].handlingUnitId, code: 'R3-60',
+        remaining: '0', transfer: transferId, sent: '60', movement: '-60', kind: 'warehouse_dispatch',
         operation_id: target.operation_id, destination_workshop_id: source },
     ])
-    console.log('Chromium HTTPS: Android v4 request, six lines, one whole 60 g package dispatched, 50 g untouched')
+    console.log('Chromium HTTPS: Android v4 request, six lines, R3 inbound and both package IDs verified, one whole 60 g package dispatched, 50 g untouched')
   } finally {
     await db.end()
   }
