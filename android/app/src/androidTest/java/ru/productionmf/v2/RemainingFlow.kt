@@ -24,6 +24,8 @@ internal fun QueueDeviceUi.checkRemaining(
         WifiApi(app).use { it.request(fixture.getString("origin"), path) }
     }
     fun posts() = probe().getJSONArray("remaining")
+    // The proxy spans both organizations. The first sends exactly one confirmation each for A and B.
+    val priorPosts = 2
     val draws = probe().getJSONArray("consumption")
     val draw = draws.let { rows ->
         (rows.length() - 1 downTo 0).map { rows.getJSONObject(it) }
@@ -35,7 +37,14 @@ internal fun QueueDeviceUi.checkRemaining(
         val first = JSONObject(draws.getJSONObject(0).getString("receipt"))
         assertEquals(operation, first.getString("operationId"))
         assertEquals(first.getString("startAuthorizationId"), receipt.getString("startAuthorizationId"))
+        assertEquals(1, posts().length())
         checkMasterJournal(app, fixture, first, receipt, switchTo)
+        val sent = posts()
+        assertEquals(priorPosts, sent.length())
+        val command = JSONObject(sent.getJSONObject(1).getString("body"))
+        assertEquals(receipt.getString("eventId"), command.getString("consumptionEventId"))
+        assertEquals(receipt.getString("remainingObserved"), command.getString("actualRemaining"))
+        assertFalse(command.getBoolean("remeasured"))
         return
     }
     val address = "remaining:$operation:" + receipt.getString("versionId") + ":" + receipt.getString("startAuthorizationId")
@@ -63,7 +72,7 @@ internal fun QueueDeviceUi.checkRemaining(
             wifi(true)
         }
         awaitTestServer(app, fixture.getString("origin"))
-        assertEquals(2, posts().length())
+        assertEquals(priorPosts + 1, posts().length())
         press("На главный экран")
         switchTo("queue-b")
         assertMissing(open)
@@ -77,14 +86,14 @@ internal fun QueueDeviceUi.checkRemaining(
         await("Квитанция не получена")
         assertMissing(success)
         assertTrue(original == pending().toString())
-        assertEquals(2, posts().length())
+        assertEquals(priorPosts + 1, posts().length())
         press(retry)
         await(success)
         await(covered)
         val rows = posts()
-        assertEquals(3, rows.length())
-        val first = rows.getJSONObject(1)
-        val repeated = rows.getJSONObject(2)
+        assertEquals(priorPosts + 2, rows.length())
+        val first = rows.getJSONObject(priorPosts)
+        val repeated = rows.getJSONObject(priorPosts + 1)
         assertEquals(201, repeated.getInt("status"))
         for (field in listOf("key", "body", "path")) assertTrue(first.getString(field) == repeated.getString(field))
         val recovered = JSONObject(repeated.getString("receipt"))
@@ -98,7 +107,7 @@ internal fun QueueDeviceUi.checkRemaining(
 
     val zero = phase == "zero"
     check(zero || phase == "difference")
-    val count = if (zero) 0 else 1
+    val count = if (zero) 0 else priorPosts
     press(open)
     await("Требует подтверждения · " + receipt.getString("handlingUnitId"))
     await("После расхода в этом замесе: " + receipt.getString("remainingObserved") + " kg")
