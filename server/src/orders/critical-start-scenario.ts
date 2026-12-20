@@ -906,7 +906,11 @@ export async function verifyCriticalStart({
   assert.deepEqual(expect(duplicate, 201), firstPart)
   assert.deepEqual([firstPart.quantity, firstPart.reservedRemaining, firstPart.authorId], ['3.000', '1', receiver])
   await checkBases(path, firstPart, [firstPart.handlingUnitId])
-  expect(await recordRemaining(path, confirmation(firstPart, '7')), 201)
+  const firstObservation = confirmation(firstPart, '7')
+  const observationKey = randomUUID()
+  const recoverObservation = () => recordRemaining(path, firstObservation, observationKey)
+  const firstConfirmation = expect(await recoverObservation(), 201)
+  assert.deepEqual([firstConfirmation.consumptionEventId, firstConfirmation.actualRemaining], [firstPart.eventId, '7'])
   await checkBases(path, firstPart, [])
   await checkReview(partial.operation, absentReadings)
   await checkBalance('7', '1')
@@ -927,7 +931,14 @@ export async function verifyCriticalStart({
   assert.deepEqual(expect(await post(part, partKey), 201), firstPart)
   assert.deepEqual(expect(await post(part), 201), firstPart)
   expect(await post({ ...part, expectedReservedRemaining: '1' }, partKey), 409, 'idempotency_mismatch')
+  // Same body, different intent: recover the prior receipt or submit a new command on a stale basis.
+  const afterFinalDraw = await effects()
+  await checkBases(path, finalDraw, [line.handlingUnitId])
+  assert.deepEqual(expect(await recoverObservation(), 201), firstConfirmation)
+  await checkBases(path, finalDraw, [line.handlingUnitId])
+  expect(await recordRemaining(path, firstObservation), 409, 'version_stale')
   expect(await recordRemaining(path, confirmation(firstPart, '7')), 409, 'version_stale')
+  assert.deepEqual(await effects(), afterFinalDraw)
   await checkBases(path, finalDraw, [finalDraw.handlingUnitId])
   await checkReview(partial.operation, [...absentReadings, 'remaining_confirmations'])
   // Simulate equal registration times on the isolated fixture, preserving both originals.
@@ -945,6 +956,27 @@ export async function verifyCriticalStart({
   await checkBases(path, finalDraw, [finalDraw.handlingUnitId])
   await checkBalance('6', '0')
   console.log('§9.3 remaining basis: scoped packages, zero reserve, exact zero, latest receipt, ties and read-only stock.')
+  const finalObservation = confirmation(finalDraw, '6')
+  const currentConfirmation = expect(await recordRemaining(path, finalObservation), 201)
+  assert.notEqual(currentConfirmation.eventId, firstConfirmation.eventId)
+  assert.deepEqual([currentConfirmation.consumptionEventId, currentConfirmation.actualRemaining], [finalDraw.eventId, '6'])
+  await checkBases(path, finalDraw, [])
+  assert.deepEqual(expect(await recoverObservation(), 201), firstConfirmation)
+  await checkBases(path, finalDraw, [])
+  assert.deepEqual(await effects(), afterFinalDraw)
+  const { rows: remainingHistory } = await owner.query(`
+    SELECT e.event_id, e.author_id, e.original::jsonb->'payload' AS payload, p.status,
+      e.original_hash=sha256(convert_to(e.original,'UTF8')) AS intact, s.actor_id
+    FROM server_events e LEFT JOIN event_processing p USING (event_id)
+    LEFT JOIN security_audit s ON s.org_id=e.org_id AND s.action=e.kind AND s.detail->>'eventId'=e.event_id::text
+    WHERE e.org_id=$1 AND e.kind='remaining_confirmed' AND e.original::jsonb->>'startAuthorizationId'=$2`,
+  [org, firstPart.startAuthorizationId])
+  assert.equal(remainingHistory.length, 2)
+  for (const [result, payload] of [[firstConfirmation, firstObservation], [currentConfirmation, finalObservation]]) {
+    assert.deepEqual(remainingHistory.find(row => row.event_id === result.eventId),
+      { event_id: result.eventId, author_id: receiver, payload, status: 'applied', intact: true, actor_id: receiver })
+  }
+  console.log('T02 remaining replay: original 7 kg receipt recovered, stale new key refused, only latest draw confirms 6 kg.')
   const { rows: [parts] } = await owner.query(`
     SELECT count(DISTINCT e.event_id)::int AS facts,count(m.id)::int AS movements,
       trim_scale(sum(m.quantity))::text AS delta FROM stock_movements m
