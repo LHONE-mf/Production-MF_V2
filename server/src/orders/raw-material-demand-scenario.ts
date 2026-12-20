@@ -29,9 +29,11 @@ export async function verifyRawMaterialDemand({
 
   const raw = randomUUID()
   const secondRaw = randomUUID()
+  const thirdRaw = randomUUID()
   await owner.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
     VALUES ($1,$2,'TEST-DEMAND-G','Учебное сырьё','raw','г',$3),
-           ($1,$4,'TEST-DEMAND-B','Учебное сырьё Б','raw','г',$3)`, [organizationId, raw, order.createdBy, secondRaw])
+           ($1,$4,'TEST-DEMAND-B','Учебное сырьё Б','raw','г',$3),
+           ($1,$5,'TEST-DEMAND-C','Учебное сырьё В','raw','г',$3)`, [organizationId, raw, order.createdBy, secondRaw, thirdRaw])
   const stockBefore = await routeEffects()
   const demandCard = randomUUID()
   const cardPath = root + '/tech-cards/' + demandCard + '/versions'
@@ -78,16 +80,30 @@ export async function verifyRawMaterialDemand({
     { itemId: raw, quantityPerBatch: '100', preparationRequired: true },
     { itemId: secondRaw, quantityPerBatch: '100', preparationRequired: false },
   ]
-  const reviseCard = (baseVersionId: string, rows: object[]) => request('POST', cardPath, {
-    baseVersionId, reason: 'Подготовка компонентов', requirements: { ...recipe, materials: rows },
-  }, header(tech))
+  const reviseCard = (baseVersionId: string, rows: object[], preparationChanges?: object[], headers = header(tech)) =>
+    request('POST', cardPath, {
+      baseVersionId, reason: 'Подготовка компонентов', requirements: { ...recipe, materials: rows }, preparationChanges,
+    }, headers)
+  const readCard = async () => expect(await request('GET', root + '/tech-cards', undefined, tech), 200)
+    .cards.find((row: { cardId: string }) => row.cardId === demandCard).versions
+  const setFlags = materials.map(({ itemId, preparationRequired }) => ({ itemId, preparationRequired }))
+  const flip = setFlags.map(row => ({ ...row, preparationRequired: !row.preparationRequired }))
   expect(await reviseCard(cardUpdated.versionId, [{ ...materials[0], preparationRequired: 'false' }]), 400)
-  const prepared = expect(await reviseCard(cardUpdated.versionId, materials), 200)
+  const before = await readCard()
+  expect(await reviseCard(cardUpdated.versionId, materials), 400, 'invalid_request')
+  expect(await reviseCard(cardUpdated.versionId, materials, flip), 400)
+  expect(await reviseCard(cardUpdated.versionId, materials, [...setFlags, setFlags[0]]), 400)
+  expect(await reviseCard(cardUpdated.versionId, materials, [...setFlags, { itemId: thirdRaw, preparationRequired: true }]), 400)
+  assert.deepEqual(await readCard(), before)
+  const key = header(tech)
+  const prepared = expect(await reviseCard(cardUpdated.versionId, materials, setFlags, key), 200)
+  assert.deepEqual(expect(await reviseCard(cardUpdated.versionId, materials, setFlags, key), 200), prepared)
+  expect(await reviseCard(cardUpdated.versionId, materials, undefined, key), 409, 'idempotency_mismatch')
   expect(await publish(prepared.versionId), 204)
   const batch = await submit(prepared.versionId, demandCard, [{ count: 1, mass: '1', unit: 'kg' }])
   expect(await decide(batch, 'approve'), 200)
   const changed = expect(await reviseCard(prepared.versionId,
-    materials.map(row => ({ ...row, preparationRequired: !row.preparationRequired }))), 200)
+    materials.map(row => ({ ...row, preparationRequired: !row.preparationRequired })), flip), 200)
   expect(await publish(changed.versionId), 204)
   for (const [source, cardVersion, expected] of [
     [half, version, recipe.materials], [batch, prepared.versionId, materials],
@@ -97,6 +113,67 @@ export async function verifyRawMaterialDemand({
     assert.equal(saved.versions[0].cardVersionId, cardVersion)
     assert.deepEqual(saved.versions[0].snapshot.plan.requirements.materials, expected)
   }
+
+  // The web editor can copy old contents while sending the current head as base.
+  const history = await readCard()
+  expect(await reviseCard(changed.versionId, materials), 400, 'invalid_request')
+  const replacement = { itemId: thirdRaw, quantityPerBatch: '90' }
+  expect(await reviseCard(changed.versionId, [{ ...replacement, preparationRequired: false }]), 400)
+  assert.deepEqual(await readCard(), history)
+  const legacy = [{ itemId: secondRaw, quantityPerBatch: '95' }, { itemId: raw, quantityPerBatch: '105' }, replacement]
+  const preserved = [{ ...legacy[0], preparationRequired: true }, { ...legacy[1], preparationRequired: false }, replacement]
+  const latest = expect(await reviseCard(changed.versionId, legacy), 200)
+  const revisedCards = await readCard()
+  assert.deepEqual(revisedCards[0].requirements.materials, preserved)
+  assert.deepEqual(revisedCards.slice(1), history)
+  expect(await reviseCard(prepared.versionId, materials.map(({ itemId }) => ({ itemId, quantityPerBatch: '99' }))),
+    409, 'version_stale')
+  const [proposal] = await readCard()
+  assert.equal(proposal.status, 'proposal')
+  assert.deepEqual(proposal.requirements.materials, materials.map(row => ({ ...row, quantityPerBatch: '99' })))
+  expect(await publish(latest.versionId), 204)
+
+  const path = root + '/' + batch.orderId
+  const readOrder = async () => expect(await request('GET', path, undefined, session), 200)
+  const initial = await readOrder()
+  const plan = initial.versions[0].snapshot.plan
+  const reviseOrder = (rows: object[], options: object = {}, baseVersionId = batch.currentVersionId) =>
+    request('POST', path + '/versions', {
+      baseVersionId, reason: 'Проверка подготовки', title: 'Учебный замес', description: '',
+      plan: { ...plan, requirements: { ...plan.requirements, materials: rows } }, ...options,
+    }, header(tech))
+  expect(await reviseOrder([{ ...replacement, preparationRequired: true }]), 400)
+  expect(await reviseOrder(preserved), 400)
+  const replace = { replacementCard: { cardId: demandCard, versionId: latest.versionId } }
+  expect(await reviseOrder(materials, replace), 400)
+  assert.deepEqual(await readOrder(), initial)
+  const edited = expect(await reviseOrder(legacy), 200)
+  assert.deepEqual(edited.versions[0].snapshot.plan.requirements.materials,
+    [{ ...legacy[0], preparationRequired: false }, { ...legacy[1], preparationRequired: true }, replacement])
+  assert.deepEqual(edited.versions.slice(1), initial.versions)
+  const switched = expect(await reviseOrder(legacy, { ...replace, preparationChanges: flip }, edited.currentVersionId), 200)
+  assert.deepEqual(switched.versions[0].snapshot.plan.requirements.materials, preserved)
+  const changedOrder = expect(await reviseOrder(materials, { preparationChanges: setFlags }, switched.currentVersionId), 200)
+  const priorCards = await readCard()
+  expect(await reviseOrder(materials, { cardDraft: true }, changedOrder.currentVersionId), 400)
+  assert.deepEqual(await readCard(), priorCards)
+  assert.deepEqual(await readOrder(), changedOrder)
+  const both = expect(await reviseOrder(materials, { cardDraft: true, preparationChanges: setFlags }, changedOrder.currentVersionId), 200)
+  const [draft] = await readCard()
+  assert.equal(draft.versionId, both.versions[0].cardDraftVersionId)
+  assert.deepEqual(draft.requirements.materials, materials)
+  assert.deepEqual(both.versions.at(-1), initial.versions[0])
+  assert.deepEqual(both.decisions, initial.decisions)
+
+  // Only an explicit reset removes the stored flag. A legacy omission still preserves false.
+  const unknown = { itemId: raw.toUpperCase(), preparationRequired: null }
+  expect(await reviseOrder(materials, { preparationChanges: [unknown] }, both.currentVersionId), 400)
+  const reset = expect(await reviseOrder(legacy, { preparationChanges: [unknown] }, both.currentVersionId), 200)
+  assert.deepEqual(reset.versions[0].snapshot.plan.requirements.materials,
+    [{ ...legacy[0], preparationRequired: false }, legacy[1], replacement])
+  assert.deepEqual(reset.versions.slice(1), both.versions)
+  expect(await reviseOrder(preserved, {}, both.currentVersionId), 400)
+  assert.deepEqual(await readOrder(), reset)
 
   const { recipeBasis: omittedBasis, ...legacyRequirements } = released.versions[0].snapshot.plan.requirements
   assert.deepEqual(omittedBasis, recipeBasis)

@@ -1383,6 +1383,8 @@ paths:
                   type: string
                   minLength: 1
                   maxLength: 500
+                preparationChanges:
+                  $ref: '#/components/schemas/PreparationChanges'
                 requirements:
                   $ref: '#/components/schemas/TechCardRequirements'
               required:
@@ -5962,6 +5964,8 @@ components:
         reason:
           type: string
           maxLength: 500
+        preparationChanges:
+          $ref: '#/components/schemas/PreparationChanges'
         cardDraft:
           type: boolean
         replacementCard:
@@ -5976,6 +5980,25 @@ components:
             versionId:
               type: string
               format: uuid
+    PreparationChanges:
+      type: array
+      maxItems: 30
+      description: >-
+        Только для команд новой версии ТК и ПЗ. Без команды пропущенный preparationRequired
+        сохраняется по itemId из baseVersionId. У нового материала без команды признак отсутствует.
+        Другое значение требует явного подтверждения по itemId и совпадения с итоговой строкой рецептуры.
+        null в команде подтверждает возврат к неизвестной применимости, в строке поле при этом отсутствует.
+        При replacementCard проверяется рецептура выбранной карты, при cardDraft также проверяется
+        перенос в отдельную версию ТК. Копируемый снимок не дополняется из другого документа.
+        Повтор itemId, отсутствующий в рецептуре адресат или противоречие дают 400 invalid_request
+        без записи версии или предложения. Список не является частью снимка или события v3.
+      items:
+        type: object
+        additionalProperties: false
+        required: [itemId, preparationRequired]
+        properties:
+          itemId: { type: string, format: uuid }
+          preparationRequired: { enum: [true, false, null] }
     RecipeBasis:
       type: object
       additionalProperties: false

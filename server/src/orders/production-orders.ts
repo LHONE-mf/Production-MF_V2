@@ -5,8 +5,10 @@ import { normalizeItem, proposedItemsSchema, publishOrderItems } from '../catalo
 import type { CatalogItem } from '../catalog.js'
 import { audit, canonicalJson, uuidPattern } from '../db.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
-import { incompletePlanRows, massInMilligrams, orderPlanSchema, stageGraphIssue } from '../documents/order-planning.js'
-import type { OrderPlan } from '../documents/order-planning.js'
+import {
+  incompletePlanRows, massInMilligrams, orderPlanSchema, preparationChangesSchema, protectPreparation, stageGraphIssue,
+} from '../documents/order-planning.js'
+import type { OrderPlan, PreparationChange } from '../documents/order-planning.js'
 import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
 import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSchema } from './route-confirmation.js'
 import type { RouteConfirmationInput } from './route-confirmation.js'
@@ -39,6 +41,7 @@ type Submission = DraftInput & { orderId: string; action?: 'submit' | 'force_app
 type Decision = { baseVersionId: string; action: typeof decisionActions[number]; reason?: string }
 type Revision = {
   baseVersionId: string; reason: string; title: string; description: string; plan: Omit<OrderPlan, 'source'>;
+  preparationChanges?: PreparationChange[];
   proposedItems?: CatalogItem[]; cardDraft?: boolean; replacementCard?: { cardId: string; versionId?: string };
 }
 type Snapshot = {
@@ -538,6 +541,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     schema: { params: orderParams, body: object({
       baseVersionId: uuid, reason: text(500), title: text(160), description: text(4000),
       plan: { ...orderPlanSchema, properties: Object.fromEntries(Object.entries(orderPlanSchema.properties).filter(([name]) => name !== 'source')) },
+      preparationChanges: preparationChangesSchema,
       proposedItems: proposedItemsSchema, cardDraft: { type: 'boolean' },
       replacementCard: object({ cardId: uuid, versionId: uuid }, ['cardId']),
     }, ['baseVersionId', 'reason', 'title', 'description', 'plan']) },
@@ -578,6 +582,10 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
         snapshot.plan.requirements = { ...snapshot.plan.requirements, recipeBasis: basis.snapshot.plan.requirements.recipeBasis }
       }
       const route = snapshot.plan.route
+      const requirements = snapshot.plan.requirements
+      const rows = protectPreparation(basis.snapshot.plan.requirements?.materials, requirements?.materials,
+        input.preparationChanges, invalid, replacement ? 'copy' : 'edit')
+      if (requirements?.materials) snapshot.plan.requirements = { ...requirements, materials: rows }
       const previousMixingStage = basis.snapshot.plan.route?.mixingStage
       if (route?.mixing && route.mixingStage === undefined && previousMixingStage !== undefined) {
         snapshot.plan.route = { ...route, mixingStage: previousMixingStage }
@@ -591,6 +599,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
         if (!card) return invalid('Для отдельной версии выберите действующую техкарту')
         const cardSource = await publishedCard(tx, actor.org_id, undefined, card) ?? withdrawn()
         const publishedResult = (await tx.query('SELECT 1 FROM items WHERE (org_id,id)=($1,$2)', [actor.org_id, result.itemId])).rowCount
+        protectPreparation(cardSource.requirements.materials, rows, input.preparationChanges, invalid, 'copy')
         cardDraft = await draftCardFromOrder(tx, actor.org_id, actor.employee_id, card, input.reason.trim(), {
           applicability: { product: cardSource.requirements.applicability!.product,
             format: result.format ?? cardSource.requirements.applicability!.format,

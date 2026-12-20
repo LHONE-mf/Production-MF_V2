@@ -16,6 +16,7 @@ const stageDependency = object({ predecessor: text(80), successor: text(80) })
 const stage = object({ stage: text(80), critical: bool, requirements: text(2500) })
 const draftMaterial = object({ itemId: uuid, quantityPerBatch: quantity })
 const material = object({ ...draftMaterial.properties, preparationRequired: bool }, draftMaterial.required)
+export const preparationChangesSchema = list(object({ itemId: uuid, preparationRequired: { enum: [true, false, null] } }), 30)
 export const mixingIndicator = { enum: ['viscosity', 'density', 'grind_fineness', 'dry_solids_fraction'] as const }
 export type MixingIndicator = typeof mixingIndicator.enum[number]
 const target = object({ field: text(100), unit: text(32), value: decimal, mixingIndicator }, ['field', 'unit', 'value'])
@@ -89,6 +90,33 @@ type OrderResult = { kind: 'intermediate' | 'finished'; itemId: string; quantity
 type Target = { mixingIndicator?: MixingIndicator; field: string; unit: string; value: string }
 type Stage = { stage: string; critical: boolean; requirements: string }
 type Material = { itemId: string; quantityPerBatch: string; preparationRequired?: boolean }
+
+export type PreparationChange = { itemId: string; preparationRequired: boolean | null }
+
+// A revision may echo a hidden flag or omit it. Only a separate, matching instruction changes it.
+// A snapshot copied from another document must already agree: never patch its source.
+export function protectPreparation(base: Material[] = [], rows: Material[] = [], changes: PreparationChange[] = [],
+  invalid: (message: string) => never, mode: 'edit' | 'copy' = 'edit',
+) {
+  const prior = new Map(base.map(row => [row.itemId.toLowerCase(), row.preparationRequired]))
+  const intent = new Map(changes.map(change => [change.itemId.toLowerCase(), change.preparationRequired]))
+  if (intent.size !== changes.length) invalid('Изменение подготовки для материала указано несколько раз')
+  const result = rows.map(row => {
+    const id = row.itemId.toLowerCase()
+    const previous = prior.get(id)
+    if (intent.has(id)) {
+      if (intent.get(id) !== (row.preparationRequired ?? null)) invalid('Изменение подготовки не совпадает с рецептурой')
+      intent.delete(id)
+    } else if (row.preparationRequired !== previous) {
+      if (mode === 'edit' && row.preparationRequired === undefined) return { ...row, preparationRequired: previous }
+      invalid('Явно подтвердите изменение подготовки материала')
+    }
+    return row
+  })
+  if (intent.size) invalid('Материал для изменения подготовки отсутствует в рецептуре')
+  return result
+}
+
 type Need = { itemId: string; quantity: string; unit: string }
 export type StageDependency = { predecessor: string; successor: string }
 

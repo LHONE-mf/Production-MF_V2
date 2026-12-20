@@ -3,8 +3,8 @@ import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
 import { canonicalJson, uuidPattern } from '../db.js'
 import type { RouteAccess } from '../identity/route-access.js'
-import { orderPlanSchema, stageGraphIssue } from './order-planning.js'
-import type { OrderPlan } from './order-planning.js'
+import { orderPlanSchema, preparationChangesSchema, protectPreparation, stageGraphIssue } from './order-planning.js'
+import type { OrderPlan, PreparationChange } from './order-planning.js'
 
 const readRoles = ['chief', 'technologist']
 const root = '/production-orders/tech-cards'
@@ -32,6 +32,7 @@ type Requirements = NonNullable<OrderPlan['requirements']> & {
   applicability?: { product: string; format: string; resultKind: 'intermediate' | 'finished'; itemId?: string };
 }
 type VersionInput = { reason: string; requirements: Requirements }
+type Revision = VersionInput & { baseVersionId?: string; preparationChanges?: PreparationChange[] }
 type Decision = { action: 'publish' | 'withdraw'; reason: string; severity?: 'critical' | 'noncritical' }
 type CardParams = { cardId: string }
 type VersionParams = CardParams & { versionId: string }
@@ -150,9 +151,11 @@ export function registerTechCards(api: FastifyInstance, { withAccess, command, f
     return reply.code(outcome.status).send(outcome.body)
   })
 
-  api.post<{ Params: CardParams; Body: VersionInput & { baseVersionId?: string } }>(root + '/:cardId/versions', {
+  api.post<{ Params: CardParams; Body: Revision }>(root + '/:cardId/versions', {
     bodyLimit: 256 * 1024,
-    schema: { params: object({ cardId: uuid }), body: object({ ...versionFields, baseVersionId: uuid }, ['reason', 'requirements']) },
+    schema: { params: object({ cardId: uuid }), body: object({
+      ...versionFields, baseVersionId: uuid, preparationChanges: preparationChangesSchema,
+    }, ['reason', 'requirements']) },
   }, async (request, reply) => {
     const input = request.body
     const card = request.params.cardId.toLowerCase()
@@ -160,11 +163,15 @@ export function registerTechCards(api: FastifyInstance, { withAccess, command, f
     const outcome = await withAccess(request, 'write', 'engineering', async (tx, access) => {
       requiredRole(access.role)
       return command(tx, request, access.org_id, access.employee_id, 'tech_card_revise',
-        [card, base ?? null, input.reason.trim(), canonicalJson(input.requirements)], async () => {
-          const versions = (await tx.query<{ id: string; version: number; proposal: boolean; recipeBasis?: Requirements['recipeBasis'] }>(`
-            SELECT id,version,proposal,requirements->'recipeBasis' AS "recipeBasis"
+        [card, base ?? null, input.reason.trim(), canonicalJson(input.requirements),
+          ...(input.preparationChanges ? [canonicalJson(input.preparationChanges)] : [])], async () => {
+          const versions = (await tx.query<{
+            id: string; version: number; proposal: boolean; recipeBasis?: Requirements['recipeBasis']; materials: Requirements['materials'] | null;
+          }>(`
+            SELECT id,version,proposal,requirements->'recipeBasis' AS "recipeBasis",
+              CASE WHEN id=$3 THEN requirements->'materials' END AS materials
             FROM tech_card_versions WHERE (org_id,card_id)=($1,$2) ORDER BY version DESC`,
-          [access.org_id, card])).rows
+          [access.org_id, card, base ?? null])).rows
           if (!versions.length) return missing()
           const previous = versions.find(version => version.id === base)
           if (!base || !previous) return fail(400, 'invalid_request', 'Выберите базовую версию этой карты')
@@ -172,6 +179,9 @@ export function registerTechCards(api: FastifyInstance, { withAccess, command, f
           const head = versions.find(version => !version.proposal)!
           const proposal = head.id !== base
           const requirements = { ...input.requirements, recipeBasis: input.requirements.recipeBasis ?? previous.recipeBasis ?? undefined }
+          const rows = protectPreparation(previous.materials ?? [], requirements.materials, input.preparationChanges,
+            message => fail(400, 'invalid_request', message))
+          if (requirements.materials) requirements.materials = rows
           const versionId = await appendVersion(tx, access.org_id, access.employee_id, card,
             { reason: input.reason, requirements }, versions[0].version + 1, base, proposal)
           return proposal ? {
