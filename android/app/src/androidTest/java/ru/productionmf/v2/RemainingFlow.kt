@@ -7,6 +7,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import java.time.Instant
+import java.util.UUID
 
 internal fun QueueDeviceUi.checkRemaining(
     app: Application, fixture: JSONObject, phase: String, switchTo: (String) -> Unit, leaveQueue: () -> Unit,
@@ -22,12 +24,20 @@ internal fun QueueDeviceUi.checkRemaining(
         WifiApi(app).use { it.request(fixture.getString("origin"), path) }
     }
     fun posts() = probe().getJSONArray("remaining")
-    val draw = probe().getJSONArray("consumption").let { rows ->
+    val draws = probe().getJSONArray("consumption")
+    val draw = draws.let { rows ->
         (rows.length() - 1 downTo 0).map { rows.getJSONObject(it) }
             .first { it.getInt("status") == 201 }
     }
     val receipt = JSONObject(draw.getString("receipt"))
     assertEquals(operation, receipt.getString("operationId"))
+    if (phase == "journal") {
+        val first = JSONObject(draws.getJSONObject(0).getString("receipt"))
+        assertEquals(operation, first.getString("operationId"))
+        assertEquals(first.getString("startAuthorizationId"), receipt.getString("startAuthorizationId"))
+        checkMasterJournal(app, fixture, first, receipt, switchTo)
+        return
+    }
     val address = "remaining:$operation:" + receipt.getString("versionId") + ":" + receipt.getString("startAuthorizationId")
     fun pending() = checkNotNull(Vault(app).criticalStart(settings, author, address)).getJSONObject("pending")
     press("Очередь участка")
@@ -156,4 +166,61 @@ internal fun QueueDeviceUi.checkRemaining(
         assertTrue(post.getString("body") == pending().getString("body"))
         assertTrue(post.getString("key") == pending().getString("key"))
     }
+}
+
+private fun QueueDeviceUi.checkMasterJournal(
+    app: Application, fixture: JSONObject, first: JSONObject, draw: JSONObject, switchTo: (String) -> Unit,
+) {
+    val author = fixture.getString("first")
+    val stage = fixture.getString("criticalStage")
+    val operation = fixture.getString("criticalOperation")
+    val pack = draw.getString("handlingUnitId")
+    val amount = "1.474999999999999999"
+    assertEquals(amount, draw.getString("remainingObserved"))
+    switchTo("queue-a")
+    runBlocking {
+        WifiApi(app).use { api ->
+            val session = checkNotNull(Vault(app).session())
+            // The synthetic observations correspond to the two successive draws in this start.
+            val earlier = first.getString("occurredAt")
+            val later = draw.getString("occurredAt")
+            assertTrue(Instant.parse(earlier).isBefore(Instant.parse(later)))
+            for ((value, time) in listOf("1.1000" to earlier, "1.2500" to later)) {
+                val input = JSONObject().put("measurementId", UUID.randomUUID().toString())
+                    .put("versionId", draw.getString("versionId"))
+                    .put("startAuthorizationId", draw.getString("startAuthorizationId"))
+                    .put("parameter", "Проба").put("mixingIndicator", "viscosity")
+                    .put("value", value).put("unit", "Па·с").put("sampleContext", JSONObject())
+                    .put("occurredAt", time)
+                val saved = api.request(fixture.getString("origin"), "/operations/$operation/measurements",
+                    "POST", input, session, UUID.randomUUID().toString())
+                assertEquals(author, saved.getString("authorId"))
+                assertEquals(input.getString("measurementId"), saved.getString("measurementId"))
+            }
+        }
+    }
+
+    fun journal(gaps: String) {
+        press("На главный экран")
+        switchTo("queue-master")
+        press("Журнал замеса · $stage")
+        await("Операция не закрыта")
+        await(gaps)
+        awaitContaining("Вязкость · Проба — 1.2500 Па·с\nАвтор $author")
+        awaitContaining("Вязкость\nПроба — 1.1000 Па·с\nАвтор $author")
+        awaitContaining("Вязкость\nПроба — 1.2500 Па·с\nАвтор $author")
+    }
+    val missing = "Не хватает обязательных замеров.\nНет замера массы суспензии."
+    journal("$missing\nПодтверждены не все остатки.")
+    press("Скрыть журнал")
+    press("На главный экран")
+    switchTo("queue-a")
+    press("Остаток · $stage")
+    await("Требует подтверждения · $pack")
+    press("$pack\n$amount kg")
+    type("Фактический остаток, kg", amount)
+    press("Подтвердить остаток")
+    await("Остаток подтверждён сервером")
+    press("Закрыть")
+    journal(missing)
 }

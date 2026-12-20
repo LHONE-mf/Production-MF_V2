@@ -225,13 +225,13 @@ check_consumption() {
 
 # A fresh instrumentation process keeps the synthetic profile and its Vault.
 check_remaining() {
-  local phase=$1 log="$state/remaining-$1.txt"
+  local phase=$1 expected=${2:-1} log="$state/remaining-$1.txt"
   timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
     -e mfRemaining "$phase" -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
     ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$log"
   grep -Fxq 'OK (1 test)' "$log"
-  [[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='consumption'") == 1 ]]
-  [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='remaining_confirmed'") == 1 ]]
+  [[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='consumption'") == "$expected" ]]
+  [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='remaining_confirmed'") == "$expected" ]]
   [[ $(queue_database "SELECT count(*) FROM server_events e JOIN event_processing ep USING(event_id)
     JOIN command_idempotency c ON c.org_id=e.org_id AND c.request_id::text=e.original::jsonb->>'requestId'
     JOIN security_audit s ON s.org_id=e.org_id AND s.detail->>'eventId'=e.event_id::text
@@ -240,7 +240,7 @@ check_remaining() {
       AND ep.status='applied' AND c.operation=e.kind AND c.status_code=201 AND c.response->>'eventId'=e.event_id::text
       AND c.response->>'operationId'='$critical_operation' AND draw.kind='material_consumed'
       AND c.response->>'remainingObserved'=draw.original::jsonb#>>'{payload,remainingObserved}'
-      AND e.original_hash=sha256(convert_to(e.original,'UTF8')) AND s.action=e.kind AND s.actor_id=e.author_id") == 1 ]]
+      AND e.original_hash=sha256(convert_to(e.original,'UTF8')) AND s.action=e.kind AND s.actor_id=e.author_id") == "$expected" ]]
 }
 
 check_consumption false 1 'Android mix' 0.4 0.4 0 0
@@ -258,6 +258,10 @@ check_consumption true 2 'Android mix B' 0.6 0.125000000000000001 0.474999999999
 before_journal=$(queue_stock_digest)
 check_web_journal partial
 [[ "$before_journal" == "$(queue_stock_digest)" ]]
+# Only after the existing live Chromium checks. B has a partial draw and no confirmation yet.
+check_remaining journal 2
+[[ "$before_journal" == "$(queue_stock_digest)" ]]
+echo "Android HTTPS: latest viscosity and history, missing remainder cleared by operator, two draws unchanged"
 [[ $(queue_database "SELECT count(DISTINCT l.item_id)=2 AND sum(r.remaining)=0.474999999999999999
   FROM reservations r JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
   JOIN lots l ON (l.org_id,l.id)=(p.org_id,p.lot_id)

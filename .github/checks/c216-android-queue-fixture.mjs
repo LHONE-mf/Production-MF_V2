@@ -82,6 +82,9 @@ try {
           VALUES ($1,$2,$3,$4,$5,1.6)`, [org, adjacent, lotB, adjacentUnit, location])
       }
       if (critical) {
+        if (!preparation) plan.requirements.targets = [
+          { field: 'Вязкость', mixingIndicator: 'viscosity', unit: 'Па·с', value: '1' },
+        ]
         plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: preparation ? '18' : '1', unit: 'kg', count: 1 }] }
         plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
         plan.requirements.materials = preparation ? [{ itemId: item, quantityPerBatch: '1' }] : [
