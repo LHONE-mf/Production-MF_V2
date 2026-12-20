@@ -962,6 +962,7 @@ export async function verifyCriticalStart({
   assert.deepEqual([currentConfirmation.consumptionEventId, currentConfirmation.actualRemaining], [finalDraw.eventId, '6'])
   await checkBases(path, finalDraw, [])
   assert.deepEqual(expect(await recoverObservation(), 201), firstConfirmation)
+  expect(await recordRemaining(path, firstObservation), 409, 'version_stale')
   await checkBases(path, finalDraw, [])
   assert.deepEqual(await effects(), afterFinalDraw)
   const { rows: remainingHistory } = await owner.query(`
