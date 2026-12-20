@@ -97,7 +97,8 @@ try {
   await choice.selectOption(item('R1'))
   await page.getByLabel('Причина изменения').fill('Замена материала')
   assert.ok(await editor.evaluate(el => el.isConnected))
-  const sent = page.waitForResponse(origin + '/api/v1' + cards + '/' + cardId + '/versions')
+  const versionsUrl = origin + '/api/v1' + cards + '/' + cardId + '/versions'
+  const sent = page.waitForResponse(versionsUrl)
   await click('Сохранить черновик')
   const response = await sent
   const body = response.request().postDataJSON()
@@ -111,6 +112,41 @@ try {
   await page.getByText(message, { exact: true }).waitFor()
   assert.deepEqual(await readCard(), original)
   console.log('Legacy tab HTTPS / restricted PG: R0 -> R1 with true, 400 invalid_request, published card and history unchanged')
+
+  // Correct the rejected edit in the same legacy form. Only the norm changes.
+  await choice.selectOption(item('R0'))
+  await page.getByLabel('Количество материала на базовую массу').fill('101')
+  const revisionReason = 'Уточнение нормы'
+  await page.getByLabel('Причина изменения').fill(revisionReason)
+  assert.ok(await editor.evaluate(el => el.isConnected))
+  const saving = page.waitForResponse(versionsUrl)
+  await click('Сохранить черновик')
+  const saved = await saving
+  const revision = saved.request().postDataJSON()
+  const expected = [{ itemId: item('R0'), quantityPerBatch: '101', preparationRequired: true }]
+  assert.equal(saved.request().method(), 'POST')
+  assert.equal(revision.baseVersionId, versionId)
+  assert.equal(Object.hasOwn(revision, 'preparationChanges'), false)
+  assert.deepEqual(revision.requirements.materials, expected)
+  assert.equal(saved.status(), 200)
+  const receipt = await saved.json()
+  assert.equal(receipt.status, 'draft')
+  const card = await readCard()
+  assert.equal(card.versions.length, 2)
+  const [draft, published] = card.versions
+  assert.deepEqual(published, original.versions[0])
+  assert.equal(card.defaultPublishedVersionId, versionId)
+  assert.equal(card.headVersionId, receipt.versionId)
+  assert.equal(draft.versionId, receipt.versionId)
+  assert.equal(draft.version, published.version + 1)
+  assert.equal(draft.baseVersionId, versionId)
+  assert.equal(draft.status, 'draft')
+  assert.equal(draft.reason, revisionReason)
+  assert.deepEqual(draft.requirements.materials, expected)
+  const author = await db.query(
+    "SELECT id FROM employees WHERE org_id=$1 AND login='queue-tech' AND role='technologist'", [fixture.organizationId])
+  assert.deepEqual(author.rows, [{ id: draft.authorId }])
+  console.log('Same legacy tab: R0 norm 100 -> 101, true preserved, one technologist draft, published history unchanged')
 } finally {
   await browser?.close()
   await app?.close()
