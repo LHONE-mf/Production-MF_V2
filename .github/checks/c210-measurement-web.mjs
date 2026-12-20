@@ -221,6 +221,9 @@ try {
   if (process.argv[4] === 'dispatch') {
     const { checkDispatch } = await import('./c2111-dispatch.mjs')
     writeFileSync(process.argv[5], JSON.stringify(await checkDispatch(browser, fixture)))
+  } else if (process.argv[4] === 'repick') {
+    const { checkAfterReceipt } = await import('./c2111-dispatch.mjs')
+    await checkAfterReceipt(browser, fixture, JSON.parse(readFileSync(process.argv[5], 'utf8')))
   } else if (['sent', 'received'].includes(process.argv[4])) {
     await checkShortfall(JSON.parse(readFileSync(process.argv[5], 'utf8')), process.argv[4])
   } else await checkJournal()

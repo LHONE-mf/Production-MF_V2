@@ -329,6 +329,9 @@ receipt_key=$(receipt_keys)
       SELECT FROM reservations x WHERE x.org_id=placed.org_id AND x.position_id=placed.id)") == 1 ]]
 check_shortfall received
 after_receipt=$(order_stock)
+check_web_journal repick "$state/dispatch.json"
+[[ "$after_receipt" == "$(order_stock)" ]]
+echo "R3-60: reopening the warehouse request and picking left positions, movements, reservations and transfers unchanged"
 receive_package replay -e mfReceiptKey "$receipt_key"
 [[ $(receipt_keys) == "$receipt_key"$'\n'"$receipt_key" ]]
 [[ "$after_receipt" == "$(order_stock)" ]]

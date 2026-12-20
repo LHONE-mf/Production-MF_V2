@@ -24,6 +24,16 @@ async function receivePackages(page, origin) {
   return response.request().postDataJSON()
 }
 
+async function openWarehouse(browser, fixture) {
+  const page = await browser.newPage()
+  await page.goto(fixture.origin)
+  await page.locator('[name=organizationId]').fill(fixture.organizationId)
+  await page.locator('[name=login]').fill('queue-store')
+  await page.locator('[name=password]').fill(fixture.password)
+  await page.getByRole('button', { name: 'Войти', exact: true }).click()
+  return page
+}
+
 export async function checkDispatch(browser, fixture) {
   const { origin, organizationId: org, source, supervisor } = fixture
   const db = connect(required('DATABASE_URL'))
@@ -37,12 +47,7 @@ export async function checkDispatch(browser, fixture) {
     const catalog = await db.query("SELECT id FROM items WHERE org_id=$1 AND sku='R3'", [org])
     assert.equal(catalog.rowCount, 1)
     const material = { item_id: catalog.rows[0].id, sku: 'R3', unit: 'г' }
-    const page = await browser.newPage()
-    await page.goto(origin)
-    await page.locator('[name=organizationId]').fill(org)
-    await page.locator('[name=login]').fill('queue-store')
-    await page.locator('[name=password]').fill(fixture.password)
-    await page.getByRole('button', { name: 'Войти', exact: true }).click()
+    const page = await openWarehouse(browser, fixture)
     const inbound = await receivePackages(page, origin)
     assert.equal(inbound.itemId, material.item_id)
     const arrival = await db.query(`SELECT e.original::jsonb->'payload' AS payload
@@ -110,8 +115,36 @@ export async function checkDispatch(browser, fixture) {
     ])
     console.log('Chromium HTTPS: Android v4 request, six lines, R3 inbound and both package IDs verified, one whole 60 g package dispatched, 50 g untouched')
     return { transferId, orderId: target.id, number: target.number, versionId: target.order_version_id,
-      operationId: target.operation_id, itemId: material.item_id }
+      operationId: target.operation_id, itemId: material.item_id,
+      receipt, remainingPackageId: inbound.packaging[1].handlingUnitId }
   } finally {
     await db.end()
   }
+}
+
+export async function checkAfterReceipt(browser, fixture, dispatch) {
+  const page = await openWarehouse(browser, fixture)
+  const card = page.locator('details').filter({ hasText: 'ПЗ №' + dispatch.number + ' · А · Выдано' })
+  const path = fixture.origin + '/api/v1/inventory/material-requests/' + dispatch.operationId
+  const history = page.waitForResponse(path + '/dispatches')
+  await card.locator('summary').click()
+  const response = await history
+  assert.equal(response.status(), 200)
+  assert.deepEqual(await response.json(), { receipts: [dispatch.receipt] })
+  await card.getByText('Отправлено на участок А · Выдано: R3-60.', { exact: true }).waitFor()
+
+  // The accepted package belongs to the workshop. Only its whole sibling is still at the warehouse.
+  const options = page.waitForResponse(path + '/package-options')
+  await card.getByText('Подобрать упаковки', { exact: true }).click()
+  const proposal = await options
+  assert.equal(proposal.status(), 200)
+  assert.deepEqual(await proposal.json(), { packages: [{
+    itemId: dispatch.itemId, handlingUnitId: dispatch.remainingPackageId, packageCode: 'R3-50',
+    lotNumber: 'R3-v4', locationCode: 'Полка отправки', quantity: '50', unit: 'г',
+  }] })
+  const choice = card.getByRole('checkbox', { name: 'R3-50 · партия R3-v4 · Полка отправки · 50 г', exact: true })
+  await choice.waitFor()
+  assert.equal(await card.getByRole('checkbox').count(), 1)
+  assert.equal(await choice.isChecked(), false)
+  console.log('Chromium HTTPS: original R3-60 receipt restored, only R3-50 offered and unselected')
 }
