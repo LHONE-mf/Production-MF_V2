@@ -1113,14 +1113,48 @@ export async function verifyCriticalStart({
       return receipt
     }
     const firstDraw = await postDraw(fixture.lossLot, '2', '0')
-    await recordReviewReadings(twoInputs, start)
+    const readings = await recordReviewReadings(twoInputs, start)
+    const [viscosity, density, grind, solids, mass] = readings
     expect(await recordRemaining(inputs, confirmation(firstDraw, '0')), 201)
     await checkComponentReview([fixture.itemB])
+    await checkMaster(viscosity.measurementId, true, [])
     const secondDraw = await postDraw(fixture.lotB, '1', '5')
     assert.equal(secondDraw.reservedRemaining, '5')
+    const afterDraw = await effects()
+    await checkMaster(viscosity.measurementId, false, ['remaining_confirmations'])
+
+    // A new observation changes the effective viscosity, not the pending confirmation or the original reading.
+    const newer = { ...viscosity, measurementId: randomUUID(), value: '1.2500', occurredAt: new Date().toISOString() }
+    expect(await request('POST', '/operations/' + twoInputs.operation + '/measurements',
+      { ...operator, 'idempotency-key': randomUUID() }, newer), 201)
+    readings.push(newer)
+    await checkMaster(newer.measurementId, false, ['remaining_confirmations'])
     expect(await recordRemaining(inputs, confirmation(secondDraw, '5')), 201)
+    await checkMaster(newer.measurementId, false, [])
+    assert.deepEqual(await effects(), afterDraw)
+    console.log('§10 master journal: four indicators, mass, both viscosity readings, remaining gap cleared only by confirmation, still open.')
     await checkComponentReview([])
     console.log('§10 component review: missing second input, partial draw, separate starts, replay and read-only stock.')
+
+    async function checkMaster(latestViscosity: string, missingFact: boolean, gaps: string[]) {
+      const journal = expect(await read(readers.master, twoInputs.operation), 200)
+      assert.deepEqual([journal.operationId, journal.versionId, journal.operationStatus],
+        [twoInputs.operation, twoInputs.version, 'Операция не закрыта'])
+      assert.deepEqual(journal.reviewGaps, gaps)
+      assert.equal(journal.hasMissingConsumptionFact, missingFact)
+      assert.deepEqual(journal.missingMixingIndicators, [])
+      assert.deepEqual(journal.latestMeasurementIds, { viscosity: latestViscosity, density: density.measurementId,
+        grind_fineness: grind.measurementId, dry_solids_fraction: solids.measurementId })
+      assert.equal(journal.suspensionMassMeasurementId, mass.measurementId)
+      assert.equal(journal.measurements.length, readings.length)
+      for (const input of readings) {
+        const row = journal.measurements.find((m: { measurementId: string }) => m.measurementId === input.measurementId)
+        assert.ok(row)
+        assert.deepEqual([row.authorId, row.value, row.unit], [receiver, input.value, input.unit])
+        assert.deepEqual([row.mixingIndicator, row.measurementPurpose], 'mixingIndicator' in input
+          ? [input.mixingIndicator, undefined] : [undefined, 'suspension_mass'])
+      }
+    }
 
     async function checkComponentReview(missing: string[]) {
       const before = await effects()
@@ -1138,6 +1172,7 @@ export async function verifyCriticalStart({
   }
 
   async function recordReviewReadings(batch: typeof first, start: { startAuthorizationId: string; startedAt: string }) {
+    const readings = []
     for (const [mixingIndicator, unit] of [['viscosity', 'Па·с'], ['density', 'г/см³'],
       ['grind_fineness', 'мкм'], ['dry_solids_fraction', '%'], [undefined, 'kg']]) {
       const input = { measurementId: randomUUID(), versionId: batch.version,
@@ -1146,9 +1181,11 @@ export async function verifyCriticalStart({
         ...(mixingIndicator ? { mixingIndicator } : { measurementPurpose: 'suspension_mass' }) }
       expect(await request('POST', '/operations/' + batch.operation + '/measurements',
         { ...operator, 'idempotency-key': randomUUID() }, input), 201)
+      readings.push(input)
       if (mixingIndicator === 'dry_solids_fraction') await checkReview(batch.operation, ['suspension_mass', 'remaining_confirmations'])
     }
     await checkReview(batch.operation, ['remaining_confirmations'])
+    return readings
   }
 
   async function verifyPreparationLoss() {
