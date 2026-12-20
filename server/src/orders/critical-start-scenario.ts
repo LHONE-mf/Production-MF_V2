@@ -1066,6 +1066,29 @@ export async function verifyCriticalStart({
     assert.deepEqual(debit, { event_id: drawEvent, author_id: receiver, intact: true, id: movementId, quantity: '-4' })
     assert.deepEqual([saved.eventId, saved.requestId, saved.authorId, saved.payload], [drawEvent, drawKey, receiver, payload])
     console.log('T03 PICK-4 draw: one -4 g movement, original receipt replayed, PICK-DELAYED retains 4 g reserved.')
+
+    // Only the used package needs confirmation, even though its reservation is now zero.
+    const inputs = '/operations/' + operationId + '/mixing-inputs'
+    await checkBases(inputs, receipt, [delivery.incomingUnit])
+    const match = confirmation(receipt, '0')
+    const matchKey = randomUUID()
+    const confirmed = expect(await recordRemaining(inputs, match, matchKey), 201)
+    assert.deepEqual(confirmed, { ...match, operationId, startAuthorizationId: fact.startAuthorizationId,
+      authorId: receiver, eventId: confirmed.eventId, receivedAt: confirmed.receivedAt,
+      remainingObserved: '0', lossObserved: '0', remeasured: false })
+    assert.deepEqual(await effects(), drawn)
+    assert.deepEqual(expect(await recordRemaining(inputs, match, matchKey), 201), confirmed)
+    await checkBases(inputs, receipt, [])
+    const sibling = sources.filter((s: { handlingUnitId: string }) => s.handlingUnitId === delivery.existingUnit)
+    assert.deepEqual(expect(await request('GET', inputs, operator), 200), { ...context, sources: sibling })
+    assert.deepEqual(await effects(), drawn)
+    const { rows: confirmations } = await owner.query(`
+      SELECT e.event_id, e.author_id, e.original::jsonb->'payload' AS payload
+      FROM server_events e JOIN event_processing p USING (event_id)
+      WHERE e.org_id=$1 AND e.kind='remaining_confirmed' AND p.status='applied'
+        AND e.original::jsonb->>'startAuthorizationId'=$2`, [org, fact.startAuthorizationId])
+    assert.deepEqual(confirmations, [{ event_id: confirmed.eventId, author_id: receiver, payload: match }])
+    console.log('T03 PICK-4 remaining: zero confirmed once without remeasurement, PICK-DELAYED still reserved, no new movement.')
   }
 
   async function verifyComponentReview() {
