@@ -109,6 +109,7 @@ export async function checkDispatch(browser, fixture) {
         operation_id: target.operation_id, destination_workshop_id: source },
     ])
     console.log('Chromium HTTPS: Android v4 request, six lines, R3 inbound and both package IDs verified, one whole 60 g package dispatched, 50 g untouched')
+    return transferId
   } finally {
     await db.end()
   }

@@ -299,3 +299,33 @@ class LivePreparationOrderTest {
             receipt.getJSONArray("materials").objects().map(::canonicalOrderPlan).sorted())
     }
 }
+
+// Continue the approved order in the same supervisor session after Chromium dispatch.
+class LiveTransferReceiptTest {
+    @Test fun receiveDispatchedPackage() {
+        val args = InstrumentationRegistry.getArguments()
+        val id = args.getString("mfDispatch")
+        assumeNotNull(id)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val vault = Vault(context)
+        val settings = checkNotNull(vault.settings())
+        val token = checkNotNull(vault.session())
+        val key = checkNotNull(args.getString("mfReceiptKey"))
+        runBlocking {
+            WifiApi(context).use { wifi ->
+                val queue = loadTransferReceipts(wifi, settings, token)
+                val sent = queue.transfers.single { it.id == id }
+                assertEquals("R3-60", sent.packageCode)
+                assertEquals("R3-v4", sent.lotNumber)
+                assertEquals("Сырьё 3", sent.item)
+                assertEquals("60 г", sent.amount)
+                val place = queue.locations.single { it.workshopId == sent.workshopId && it.code == "Android mix" }
+                assertEquals(if (args.getString("mfPhase") == "replay") place.code else null, sent.receivedLocation)
+                val command = TransferReceiptCommand(sent, place, key)
+                assertEquals("applied", sendTransferReceipt(wifi, settings, token, command))
+                val received = loadTransferReceipts(wifi, settings, token).transfers.single { it.id == id }
+                assertEquals(sent.copy(receivedLocation = place.code), received)
+            }
+        }
+    }
+}

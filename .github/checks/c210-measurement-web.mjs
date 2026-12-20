@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { chromium } from 'playwright-core'
 import { checkRecipeEditors } from './c210-recipe-editors.mjs'
 
@@ -194,7 +194,7 @@ async function checkJournal() {
 try {
   if (process.argv[4] === 'dispatch') {
     const { checkDispatch } = await import('./c2111-dispatch.mjs')
-    await checkDispatch(browser, fixture)
+    writeFileSync(process.argv[5], await checkDispatch(browser, fixture))
   } else await checkJournal()
   if (!process.argv[4]) await checkRecipeEditors(browser, fixture)
 } finally {

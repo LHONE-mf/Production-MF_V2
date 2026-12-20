@@ -282,7 +282,47 @@ timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.Liv
 grep -Fxq 'OK (1 test)' "$state/recipe-order.txt"
 [[ "$before_order" == "$(order_stock)" ]]
 echo "Android order: stale demand refused, approved revision supplies six lines to supervisor request, positions/movements/reservations/transfers unchanged"
-check_web_journal dispatch
+check_web_journal dispatch "$state/dispatch-id"
+# Keep the master's approved session. Only the transfer ID comes from the Chromium receipt.
+dispatch_id=$(cat "$state/dispatch-id")
+[[ $dispatch_id =~ ^[0-9a-f-]{36}$ ]]
+receipt_key=$(cat /proc/sys/kernel/random/uuid)
+receive_package() {
+  timeout -k 5s 90s adb shell am instrument -w -r -e class ru.productionmf.v2.LiveTransferReceiptTest \
+    -e mfDispatch "$dispatch_id" -e mfReceiptKey "$receipt_key" -e mfPhase "$1" \
+    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/receive-$1.txt"
+  grep -Fxq 'OK (1 test)' "$state/receive-$1.txt"
+}
+before_receipt=$(queue_stock_digest)
+receive_package first
+[[ "$before_receipt" == "$(queue_stock_digest)" ]]
+# Match the dispatched package to the applied credit, independently of the Android queue labels.
+[[ $(queue_database "SELECT count(*) FROM transfers t
+  JOIN physical_actions a ON (a.org_id,a.action_id)=(t.org_id,t.id)
+  JOIN warehouse_transfer_receipts r ON (r.org_id,r.transfer_id)=(t.org_id,t.id)
+  JOIN server_events e ON (e.org_id,e.event_id,e.dependency_id)=(r.org_id,r.action_id,a.event_id)
+  JOIN event_processing ep ON ep.event_id=e.event_id
+  JOIN employees receiver ON (receiver.org_id,receiver.id)=(e.org_id,e.author_id)
+  JOIN stock_positions sent ON (sent.org_id,sent.id)=(t.org_id,t.source_position_id)
+  JOIN stock_positions placed ON (placed.org_id,placed.id)=(r.org_id,r.position_id)
+  JOIN locations l ON (l.org_id,l.id)=(placed.org_id,placed.location_id)
+  JOIN stock_movements m ON (m.org_id,m.action_id,m.position_id)=(r.org_id,r.action_id,r.position_id)
+  WHERE t.org_id='$queue_org' AND t.id='$dispatch_id' AND r.action_id='$receipt_key'
+    AND e.kind='warehouse_transfer_receipt' AND ep.status='applied' AND receiver.login='queue-master'
+    AND e.original::jsonb->'payload'=jsonb_build_object('transferId',t.id,'operationId',t.operation_id,'locationId',l.id)
+    AND (placed.lot_id,placed.handling_unit_id)=(sent.lot_id,sent.handling_unit_id)
+    AND l.workshop_id=t.destination_workshop_id AND l.code='Android mix' AND sent.physical_quantity=0
+    AND m.kind='warehouse_transfer_receipt' AND m.quantity=t.sent_quantity AND m.quantity=60
+    AND placed.physical_quantity=60 AND NOT EXISTS (
+      SELECT FROM reservations x WHERE x.org_id=placed.org_id AND x.position_id=placed.id)") == 1 ]]
+after_receipt=$(order_stock)
+receive_package replay
+[[ "$after_receipt" == "$(order_stock)" ]]
+[[ $(queue_database "SELECT count(*) FROM stock_movements m JOIN stock_positions p
+  ON (p.org_id,p.id)=(m.org_id,m.position_id) JOIN handling_units h
+  ON (h.org_id,h.id)=(p.org_id,p.handling_unit_id)
+  WHERE m.org_id='$queue_org' AND h.code='R3-60' AND m.kind='warehouse_transfer_receipt'") == 1 ]]
+echo "R3-60 Android: master accepted Chromium dispatch, one +60 g credit, stock unchanged on same-key replay"
 # Separate organization and fresh emulator profile for the 20/18 kg preparation case.
 node .github/checks/c216-android-queue-fixture.mjs --preparation |
   jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' > "$state/proxy-queue.json"
