@@ -23,9 +23,12 @@ function oneMicrosecondBefore(startedAt: string) {
 }
 
 export async function verifyCriticalStart({
-  owner, org, workshop, author, receiver, replacement, operator, otherOperator, chief, request, readers,
+  owner, org, workshop, author, receiver, replacement, operator, otherOperator, chief, request, readers, delivery,
 }: {
   owner: Pool; org: string; workshop: string; author: string; receiver: string; replacement: string;
+  delivery: {
+    itemId: string; lotId: string; existingUnit: string; incomingUnit: string; transferId: string; receive: () => Promise<string>
+  }
   readers: Record<'master' | 'outsideMaster' | 'foreignChief' | 'teammate' | 'tech' | 'qa' | 'warehouse', Headers>;
   operator: Headers; otherOperator: Headers; chief: Headers; request: Request;
 }) {
@@ -65,6 +68,8 @@ export async function verifyCriticalStart({
       [{ itemId: itemB, quantityPerBatch: '0.5' }],
       [{ itemId: lossItem, quantityPerBatch: '1' }],
       [{ itemId: lossItem, quantityPerBatch: '0.25' }, { itemId: itemB, quantityPerBatch: '0.75' }],
+      // Separate approved batch needs 8 g of the material from the warehouse scenario.
+      [{ itemId: delivery.itemId, quantityPerBatch: '1' }],
     ]) {
       const mass = materials[0].itemId === lossItem && materials.length === 1 ? '18' : '8'
       // Keep the first multi-material version as a legacy snapshot without indicator codes.
@@ -109,7 +114,7 @@ export async function verifyCriticalStart({
     }
     return { item, itemB, lossItem, location, position, operations, lot, lotB, lossLot, action }
   })
-  const [first, second, multiMaterial, partial, preparation, twoInputs] = fixture.operations
+  const [first, second, multiMaterial, partial, preparation, twoInputs, fromWarehouse] = fixture.operations
   const send = (target: typeof first, key = randomUUID(), existingAuthorizationId?: string, access = operator,
     versionId = target.version, requestedQuantity = '8',
   ) => request('POST', '/operations/' + target.operation + '/critical-start',
@@ -952,6 +957,46 @@ export async function verifyCriticalStart({
 
   await verifyPreparationLoss()
   await verifyComponentReview()
+  await verifyReceivedStock()
+
+  async function verifyReceivedStock() {
+    // PICK-DELAYED supplies 4 g. PICK-12 is physically present but isolated. PICK-4 is still in transit.
+    const before = await effects()
+    expect(await send(fromWarehouse), 409, 'insufficient_quantity')
+    assert.deepEqual(await effects(), before)
+
+    const eventId = await delivery.receive()
+    const received = await effects()
+    assert.equal(received.movements.length, before.movements.length + 1)
+    assert.deepEqual(received.reserves, before.reserves)
+    const key = randomUUID()
+    const allowed = expect(await send(fromWarehouse, key), 200)
+    assert.equal(allowed.replayed, false)
+    const reserved = await effects()
+    assert.deepEqual(reserved.positions, received.positions)
+    assert.deepEqual(reserved.movements, received.movements)
+    assert.equal(reserved.reserves.length, received.reserves.length + 2)
+    assert.equal(reserved.authorizations.length, received.authorizations.length + 1)
+    const { rows } = await owner.query(`
+      SELECT r.id, p.handling_unit_id, w.transfer_id, w.action_id
+      FROM start_authorizations a
+      JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
+      JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
+      JOIN warehouse_transfer_receipts w ON (w.org_id,w.position_id)=(p.org_id,p.id)
+      WHERE (a.org_id,a.id,a.operation_id,a.order_version_id,a.employee_id)=($1,$2,$3,$4,$5)
+        AND a.used_at IS NULL AND p.lot_id=$6 AND p.physical_quantity=4 AND r.quantity=4 AND r.remaining=4`,
+    [org, allowed.startAuthorizationId, fromWarehouse.operation, fromWarehouse.version, receiver, delivery.lotId])
+    assert.equal(rows.length, 2)
+    assert.deepEqual(rows.map(row => row.id).sort(), [...allowed.reservationIds].sort())
+    assert.deepEqual(rows.map(row => row.handling_unit_id).sort(), [delivery.existingUnit, delivery.incomingUnit].sort())
+    const incoming = rows.find(row => row.handling_unit_id === delivery.incomingUnit)
+    assert.equal(incoming.transfer_id, delivery.transferId)
+    assert.equal(incoming.action_id, eventId)
+    const { confirmationToken: _, ...original } = allowed
+    assert.deepEqual(expect(await send(fromWarehouse, key), 200), { ...original, replayed: true })
+    assert.deepEqual(await effects(), reserved)
+    console.log('T03 receipt: insufficient before PICK-4, then 4 + 4 g reserved once, isolated 12.5 g excluded, no draw.')
+  }
 
   async function verifyComponentReview() {
     // Both lots already have applied consumption in other starts.

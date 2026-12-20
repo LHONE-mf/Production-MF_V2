@@ -436,6 +436,15 @@ export async function verifyWarehouseMaterialRequests({
   await verifyCriticalStart({ readers: { master: supervisor.access, outsideMaster: outsideMaster.access,
     foreignChief, teammate: replacement.access, tech, qa, warehouse },
     owner, org: organizationId, workshop: secondSite, author: author.author_id,
+    delivery: {
+      itemId: materialId, lotId: lot, existingUnit: newUnit, incomingUnit: ids[1], transferId: unreceived.transferId,
+      receive: async () => {
+        const accepted = expect(await sendReceipt(unreceived, operator.access), 200)
+        assert.equal(accepted.processingStatus, 'applied')
+        assert.equal(await receivedStock(), '20.5')
+        return accepted.eventId
+      },
+    },
     receiver: operator.author, replacement: replacement.author, operator: operator.access, otherOperator: otherWorkshop.access, chief, request })
 }
 
