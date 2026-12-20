@@ -179,6 +179,49 @@ class LivePreparationOrderTest {
                 checkRows(head, "103", replace)
                 previous = saved
             }
+
+            // v1 is still approved, but the submitted revision must not calculate against it.
+            val demandPath = "$path/raw-material-demand"
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            WifiApi(context).use { api ->
+                try {
+                    runBlocking {
+                        api.request(checkNotNull(home.settings).origin, demandPath, token = checkNotNull(Vault(context).session()))
+                    }
+                    error("Получена потребность до утверждения текущей версии")
+                } catch (rejection: ApiRejected) {
+                    assertEquals(409, rejection.status)
+                    assertEquals("version_stale", rejection.code)
+                }
+            }
+
+            tap("Утвердить")
+            tap("Подтвердить решение")
+            ready(Page.Orders)
+            val confirmed = read(path)
+            val revision = previous.getString("currentVersionId")
+            assertEquals("approved", confirmed.getString("status"))
+            assertEquals(revision, confirmed.getString("currentVersionId"))
+            assertEquals(revision, confirmed.getString("approvedVersionId"))
+            assertEquals(canonicalOrderPlan(previous.getJSONArray("versions")), canonicalOrderPlan(confirmed.getJSONArray("versions")))
+            val decisions = confirmed.getJSONArray("decisions").objects()
+            assertEquals(listOf("force_approve", "approve"), decisions.map { it.getString("action") })
+            assertEquals(canonicalOrderPlan(decision), canonicalOrderPlan(decisions.first()))
+            assertEquals(revision, decisions.last().getString("versionId"))
+            assertEquals(versions.first().getString("authorId"), decisions.last().getString("authorId"))
+
+            // One 1 kg batch on a 1 kg basis. Match exact quantities by item, independent of response order.
+            val demand = read(demandPath)
+            assertEquals(entry.getString("orderId"), demand.getString("orderId"))
+            assertEquals(revision, demand.getString("versionId"))
+            val lines = demand.getJSONArray("materials").objects()
+            assertEquals(6, lines.size)
+            for (i in 3..8) {
+                val id = items.getValue("R$i").itemId
+                val line = lines.single { it.getString("itemId") == id }
+                assertEquals("г", line.getString("unit"))
+                assertEquals(if (i < 6) "103" else "100", line.get("quantity"))
+            }
         }
     }
 }
