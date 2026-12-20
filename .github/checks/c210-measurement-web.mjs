@@ -28,7 +28,7 @@ async function checkShortfall(dispatch, phase) {
   const { orderId, number, versionId, operationId, itemId } = dispatch
   const { page, button } = await openOrders()
   const pending = page.waitForResponse(fixture.origin + '/api/v1/production-orders/' + orderId + '/raw-material-shortfall')
-  await button(number + ' · Проверка').click()
+  await button('ПЗ-' + number + ' · Проверка').click()
   const response = await pending
   assert.equal(response.status(), 200)
   const { materials, ...context } = await response.json()
