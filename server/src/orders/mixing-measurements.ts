@@ -126,6 +126,11 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
           if (batch.id !== request.body.startAuthorizationId.toLowerCase() || batch.version !== request.body.versionId.toLowerCase()) {
             return fail(409, 'version_stale', 'Проверьте запуск и утверждённую версию ПЗ')
           }
+          const alreadySubmitted = () => fail(409, 'version_stale', 'Этот замес уже передан на проверку')
+          const prior = await tx.query(`
+            SELECT 1 FROM server_events WHERE org_id=$1 AND kind='mixing_submitted'
+              AND (original::jsonb->>'startAuthorizationId')::uuid=$2`, [org, batch.id])
+          if (prior.rowCount) return alreadySubmitted()
           const materials = batch.requirements?.materials
           if (!materials?.length || materials.some(row => row.preparationRequired !== false)) {
             return fail(409, 'invalid_request', 'Передача пока доступна только для рецептуры явно без подготовки сырья')
@@ -146,7 +151,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
             INSERT INTO server_events (org_id,event_id,author_id,device_id,kind,original,original_hash,scope_revision)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING received_at`,
           [org, eventId, authorId, deviceId, kind, original, hashSecret(original), actor.access_revision])
-          if (!event) return fail(409, 'version_stale', 'Этот замес уже передан на проверку')
+          if (!event) return alreadySubmitted()
           await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [eventId])
           await audit(tx, org, kind, { actor: authorId, device: deviceId, detail: context })
           return { status: 201, body: { ...context, receivedAt: event.received_at.toISOString() } }

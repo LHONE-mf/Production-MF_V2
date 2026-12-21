@@ -1109,11 +1109,11 @@ export async function verifyCriticalStart({
     const inputs = '/operations/' + twoInputs.operation + '/mixing-inputs'
     const { sources } = expect(await request('GET', inputs, operator), 200)
     assert.equal(sources.length, 2)
-    async function postDraw(lot: string, quantity: string, remaining: string) {
+    async function postDraw(lot: string, quantity: string, remaining: string, reserved?: string) {
       const source = sources.find((row: { lotId: string }) => row.lotId === lot)
       const input = { versionId: twoInputs.version, reservationId: source.reservationId, positionId: source.positionId,
         handlingUnitId: source.handlingUnitId, lotId: lot, physicalActionId: randomUUID(), unit: 'kg',
-        expectedReservedRemaining: source.reservedRemaining, quantity, remainingObserved: remaining,
+        expectedReservedRemaining: reserved ?? source.reservedRemaining, quantity, remainingObserved: remaining,
         lossObserved: '0', occurredAt: start.startedAt }
       const headers = { ...operator, 'idempotency-key': randomUUID() }
       const post = () => request('POST', inputs + '/consume', headers, input)
@@ -1176,12 +1176,13 @@ export async function verifyCriticalStart({
     const receipt = expect(race[won], 201)
     assert.deepEqual(expect(await submitBatch(keys[won]), 201), receipt)
     expect(await submitBatch(keys[won], operator, { versionId: randomUUID() }), 409, 'idempotency_mismatch')
-    const { rows } = await owner.query(`
+    const submissions = async () => (await owner.query(`
       SELECT e.event_id,e.author_id,e.original,e.original_hash,e.received_at,p.status,
         (SELECT count(*)::int FROM security_audit WHERE org_id=e.org_id AND action=e.kind AND actor_id=e.author_id
           AND detail->>'eventId'=e.event_id::text) AS audits
       FROM server_events e LEFT JOIN event_processing p USING(event_id)
-      WHERE e.org_id=$1 AND e.kind='mixing_submitted'`, [org])
+      WHERE e.org_id=$1 AND e.kind='mixing_submitted'`, [org])).rows
+    const rows = await submissions()
     assert.equal(rows.length, 1)
     const [event] = rows
     assert.deepEqual(receipt, { ...context, operationId: twoInputs.operation, authorId: receiver,
@@ -1196,6 +1197,16 @@ export async function verifyCriticalStart({
     await checkMaster(newer.measurementId, false, [])
     assert.deepEqual(await effects(), beforeSubmission)
     console.log('§10 submission: assigned operator, two inputs, partial draw, one event and audit, replay, open and unchanged stock.')
+
+    const extra = await postDraw(fixture.lotB, '1', '4', secondDraw.reservedRemaining)
+    assert.equal(extra.reservedRemaining, '4')
+    await checkMaster(newer.measurementId, false, ['remaining_confirmations'])
+    const afterExtraDraw = await effects()
+    expect(await submitBatch(), 409, 'version_stale')
+    assert.deepEqual(expect(await submitBatch(keys[won]), 201), receipt)
+    assert.deepEqual(await submissions(), rows)
+    assert.deepEqual(await effects(), afterExtraDraw)
+    console.log('§10 submitted batch: new draw pending confirmation, new key stale, original receipt and effects unchanged.')
 
     async function checkMaster(latestViscosity: string, missingFact: boolean, gaps: string[]) {
       const journal = expect(await read(readers.master, twoInputs.operation), 200)
