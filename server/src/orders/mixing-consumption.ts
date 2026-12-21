@@ -130,6 +130,10 @@ export async function missingComponentFacts(tx: PoolClient, actor: AuthorizedAct
   if (actor.role !== 'chief' && actor.role !== 'supervisor') {
     return fail(403, 'permission_denied', 'Расход проверяет мастер участка или начальник производства')
   }
+  return componentFacts(tx, actor, operationId, fail)
+}
+
+async function componentFacts(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
   const { rows } = await tx.query<{ version: string; item: string; recorded: boolean }>(`
     SELECT DISTINCT a.order_version_id AS version, c."itemId" AS item, EXISTS (
       SELECT 1 FROM reservations r
@@ -187,6 +191,17 @@ export async function remainingCoverage(tx: PoolClient, org: string, operationId
     missingConfirmationHandlingUnitIds: rows.filter(row => row.missing).map(row => row.handling_unit_id),
     sources: rows.map(row => ({ handlingUnitId: row.handling_unit_id, eventId: row.event_id,
       remainingObserved: row.remaining, unit: row.unit })) }
+}
+
+// Called only after checking the current assignment. No supervisor data goes to the operator.
+export async function submissionDraws(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
+  const facts = await componentFacts(tx, actor, operationId, fail)
+  if (facts.missingConsumptionItemIds.length) return fail(409, 'invalid_request', 'Нет расхода по всем компонентам')
+  const coverage = await remainingCoverage(tx, actor.org_id, operationId, facts.versionId)
+  if (typeof coverage === 'string' || coverage.missingConfirmationHandlingUnitIds.length) {
+    return fail(409, 'invalid_request', 'Проверьте основания расхода и подтвердите остатки упаковок')
+  }
+  return coverage.sources.map(source => source.eventId)
 }
 
 export async function remainingBases(tx: PoolClient, org: string, operationId: string, versionId: string,

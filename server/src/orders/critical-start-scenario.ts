@@ -66,8 +66,9 @@ export async function verifyCriticalStart({
       single, single,
       [{ itemId: item, quantityPerBatch: '0.5' }, { itemId: itemB, quantityPerBatch: '0.375' }],
       [{ itemId: itemB, quantityPerBatch: '0.5' }],
-      [{ itemId: lossItem, quantityPerBatch: '1' }],
-      [{ itemId: lossItem, quantityPerBatch: '0.25' }, { itemId: itemB, quantityPerBatch: '0.75' }],
+      [{ itemId: lossItem, quantityPerBatch: '1', preparationRequired: true }],
+      [{ itemId: lossItem, quantityPerBatch: '0.25', preparationRequired: false },
+        { itemId: itemB, quantityPerBatch: '0.75', preparationRequired: false }],
       // Separate approved batch needs 8 g of the material from the warehouse scenario.
       [{ itemId: delivery.itemId, quantityPerBatch: '1' }],
     ]) {
@@ -231,6 +232,11 @@ export async function verifyCriticalStart({
   expect(await request('GET', inputsPath, operator), 404, 'not_found')
   expect(await preview(observation), 404, 'not_found')
   const started = expect(await confirm(winner, freshKey, fresh, confirmationKey), 200)
+  // Legacy recipe: missing preparationRequired must not be interpreted as false.
+  const unknown = expect(await request('POST', '/operations/' + winner.operation + '/mixing-submissions',
+    { ...operator, 'idempotency-key': randomUUID() },
+    { versionId: winner.version, startAuthorizationId: started.startAuthorizationId }), 409, 'invalid_request')
+  assert.match(unknown.message, /подготовки/)
   assert.equal(started.replayed, false)
   assert.equal(started.startAuthorizationId, authorization)
   assert.deepEqual(expect(await confirm(winner, freshKey, fresh, confirmationKey, true), 200), { ...started, replayed: true })
@@ -1095,6 +1101,11 @@ export async function verifyCriticalStart({
     // Both lots already have applied consumption in other starts.
     const key = randomUUID()
     const start = expect(await confirm(twoInputs, key, expect(await send(twoInputs, key), 200)), 200)
+    const context = { versionId: twoInputs.version, startAuthorizationId: start.startAuthorizationId }
+    const submitBatch = (id = randomUUID(), access = operator, change = {}) =>
+      request('POST', '/operations/' + twoInputs.operation + '/mixing-submissions',
+        { ...access, 'idempotency-key': id }, { ...context, ...change })
+    expect(await submitBatch(), 409, 'invalid_request')
     const inputs = '/operations/' + twoInputs.operation + '/mixing-inputs'
     const { sources } = expect(await request('GET', inputs, operator), 200)
     assert.equal(sources.length, 2)
@@ -1118,6 +1129,7 @@ export async function verifyCriticalStart({
     expect(await recordRemaining(inputs, confirmation(firstDraw, '0')), 201)
     await checkComponentReview([fixture.itemB])
     await checkMaster(viscosity.measurementId, true, [])
+    expect(await submitBatch(), 409, 'invalid_request')
     const secondDraw = await postDraw(fixture.lotB, '1', '5')
     assert.equal(secondDraw.reservedRemaining, '5')
     const afterDraw = await effects()
@@ -1129,12 +1141,61 @@ export async function verifyCriticalStart({
       { ...operator, 'idempotency-key': randomUUID() }, newer), 201)
     readings.push(newer)
     await checkMaster(newer.measurementId, false, ['remaining_confirmations'])
+    expect(await submitBatch(), 409, 'invalid_request')
     expect(await recordRemaining(inputs, confirmation(secondDraw, '5')), 201)
     await checkMaster(newer.measurementId, false, [])
     assert.deepEqual(await effects(), afterDraw)
     console.log('§10 master journal: four indicators, mass, both viscosity readings, remaining gap cleared only by confirmation, still open.')
     await checkComponentReview([])
     console.log('§10 component review: missing second input, partial draw, separate starts, replay and read-only stock.')
+
+    const beforeSubmission = await effects()
+    for (const access of [chief, readers.master, otherOperator]) {
+      expect(await submitBatch(randomUUID(), access), 403, 'permission_denied')
+    }
+    expect(await submitBatch(randomUUID(), operator, { versionId: randomUUID() }), 409, 'version_stale')
+    expect(await submitBatch(randomUUID(), operator, { startAuthorizationId: randomUUID() }), 409, 'version_stale')
+    expect(await submitBatch(randomUUID(), operator, { authorId: receiver }), 400)
+    const keys = [randomUUID(), randomUUID()]
+    await owner.query(`ALTER TABLE command_idempotency ADD CONSTRAINT test_submission_failure
+      CHECK (operation <> 'mixing_submitted')`)
+    try {
+      expect(await submitBatch(keys[0]), 503, 'storage_unavailable')
+      const pending = await owner.query(`
+        SELECT 1 FROM server_events WHERE org_id=$1 AND kind='mixing_submitted'
+        UNION ALL SELECT 1 FROM security_audit WHERE org_id=$1 AND action='mixing_submitted'`, [org])
+      assert.equal(pending.rowCount, 0)
+      assert.deepEqual(await effects(), beforeSubmission)
+    } finally {
+      await owner.query('ALTER TABLE command_idempotency DROP CONSTRAINT test_submission_failure')
+    }
+    const race = await Promise.all(keys.map(id => submitBatch(id)))
+    const won = race.findIndex(r => r.statusCode === 201)
+    assert.ok(won >= 0, race.map(r => r.body).join())
+    expect(race[1 - won], 409, 'version_stale')
+    const receipt = expect(race[won], 201)
+    assert.deepEqual(expect(await submitBatch(keys[won]), 201), receipt)
+    expect(await submitBatch(keys[won], operator, { versionId: randomUUID() }), 409, 'idempotency_mismatch')
+    const { rows } = await owner.query(`
+      SELECT e.event_id,e.author_id,e.original,e.original_hash,e.received_at,p.status,
+        (SELECT count(*)::int FROM security_audit WHERE org_id=e.org_id AND action=e.kind AND actor_id=e.author_id
+          AND detail->>'eventId'=e.event_id::text) AS audits
+      FROM server_events e LEFT JOIN event_processing p USING(event_id)
+      WHERE e.org_id=$1 AND e.kind='mixing_submitted'`, [org])
+    assert.equal(rows.length, 1)
+    const [event] = rows
+    assert.deepEqual(receipt, { ...context, operationId: twoInputs.operation, authorId: receiver,
+      eventId: event.event_id, receivedAt: event.received_at.toISOString() })
+    assert.deepEqual([event.author_id, event.status, event.audits], [receiver, 'applied', 1])
+    assert.deepEqual(event.original_hash, hashSecret(event.original))
+    const saved = JSON.parse(event.original)
+    assert.deepEqual([saved.payload, saved.requestId], [context, keys[won]])
+    assert.deepEqual(saved.latestDrawIds.sort(), [firstDraw.eventId, secondDraw.eventId].sort())
+    assert.deepEqual(saved.readings.map((row: { measurementId: string }) => row.measurementId).sort(),
+      [newer, density, grind, solids, mass].map(row => row.measurementId).sort())
+    await checkMaster(newer.measurementId, false, [])
+    assert.deepEqual(await effects(), beforeSubmission)
+    console.log('§10 submission: assigned operator, two inputs, partial draw, one event and audit, replay, open and unchanged stock.')
 
     async function checkMaster(latestViscosity: string, missingFact: boolean, gaps: string[]) {
       const journal = expect(await read(readers.master, twoInputs.operation), 200)
@@ -1254,6 +1315,9 @@ export async function verifyCriticalStart({
     assert.deepEqual(expect(await recordRemaining(lossPath, check, key), 201), result)
     await checkBases(lossPath, applied, [])
     const beforeReview = await effects()
+    expect(await request('POST', '/operations/' + preparation.operation + '/mixing-submissions',
+      { ...operator, 'idempotency-key': randomUUID() },
+      { versionId: preparation.version, startAuthorizationId: lossStart.startAuthorizationId }), 409, 'invalid_request')
     await checkReview(preparation.operation, [])
     await checkReview(winner.operation, ['mixing_indicators'])
     assert.equal(expect(await read(operator, preparation.operation), 200).reviewGaps, undefined)

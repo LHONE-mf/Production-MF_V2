@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../db.js'
 import { massInMilligrams, mixingIndicator, type MixingIndicator, type Requirements } from '../documents/order-planning.js'
-import type { RouteAccess } from '../identity/route-access.js'
-import { missingComponentFacts, remainingCoverage } from './mixing-consumption.js'
+import type { PoolClient } from 'pg'
+import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
+import { missingComponentFacts, remainingCoverage, submissionDraws } from './mixing-consumption.js'
 import { assignedOperator } from './operation-assignments.js'
 
 type Reading = {
@@ -23,6 +24,59 @@ function matchesIndicator(requirements: Requirements | null, code: MixingIndicat
   return matches.length > 0 && matches.every(row => row.unit === unit)
 }
 
+async function readBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
+  const org = actor.org_id
+  const { rows: [batch] } = await tx.query<{ id: string; version: string; requirements: Requirements | null }>(`
+    SELECT a.id, a.order_version_id AS version, v.snapshot #> '{plan,requirements}' AS requirements
+    FROM start_authorizations a
+    JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(a.org_id,a.order_id,a.order_version_id)
+    JOIN operations o ON (o.org_id,o.id)=(a.org_id,a.operation_id)
+    JOIN production_orders p ON (p.org_id,p.id,p.current_version_id,p.approved_version_id)=
+      (a.org_id,a.order_id,a.order_version_id,a.order_version_id)
+    WHERE (a.org_id,a.operation_id)=($1,$2) AND a.used_at IS NOT NULL AND p.status='approved'
+      AND ($3 OR EXISTS (SELECT 1 FROM employee_workshops ew
+        WHERE (ew.org_id,ew.workshop_id,ew.employee_id)=(o.org_id,o.workshop_id,$4)))`,
+  [org, operationId, actor.role === 'chief', actor.employee_id])
+  if (!batch) return fail(404, 'not_found', 'Начатый замес не найден')
+  const { rows: measurements } = await tx.query(`
+    SELECT m.id AS "measurementId", m.parameter, COALESCE(history.entries->-1->>'newValue',m.original_value) AS value, m.unit,
+      COALESCE(history.entries,'[]'::jsonb) AS corrections,
+      e.original::jsonb #>> '{payload,mixingIndicator}' AS "mixingIndicator",
+      e.original::jsonb #>> '{payload,measurementPurpose}' AS "measurementPurpose",
+      m.sample_context AS "sampleContext", m.lot_id AS "lotId", e.author_id AS "authorId",
+      to_jsonb(m.occurred_at) AS "occurredAt",
+      lead(m.id) OVER (PARTITION BY m.parameter ORDER BY m.occurred_at,m.id) IS NULL AS "isLatestForParameter"
+    FROM measurements m
+    JOIN server_events e ON (e.org_id,e.event_id)=(m.org_id,m.event_id)
+    JOIN event_processing p ON p.event_id=e.event_id
+    CROSS JOIN LATERAL (
+      SELECT jsonb_agg(jsonb_build_object(
+        'correctionId',c.id,'previousCorrectionId',c.previous_id,'oldValue',c.old_value,'newValue',c.new_value,
+        'reason',c.reason,'authorId',ce.author_id,'occurredAt',c.occurred_at,'receivedAt',ce.received_at
+      ) ORDER BY c.revision) AS entries
+      FROM measurement_corrections c
+      JOIN server_events ce USING (org_id,event_id)
+      JOIN event_processing cp USING (event_id)
+      WHERE (c.org_id,c.measurement_id)=(m.org_id,m.id) AND cp.status='applied'
+    ) history
+    WHERE (m.org_id,m.authorization_id)=($1,$2) AND e.kind='measurement_recorded' AND p.status='applied'
+    ORDER BY m.occurred_at,m.id`, [org, batch.id])
+  // The journal is already ordered by observation time and ID. Corrections never reorder it.
+  const latestMeasurementIds: Partial<Record<MixingIndicator, string>> = {}
+  let suspensionMassMeasurementId: string | undefined
+  for (const row of measurements) {
+    if (row.measurementPurpose === 'suspension_mass') suspensionMassMeasurementId = row.measurementId
+    else delete row.measurementPurpose
+    const code: MixingIndicator | null = row.mixingIndicator
+    if (code && matchesIndicator(batch.requirements, code, row.unit)) latestMeasurementIds[code] = row.measurementId
+    if (row.mixingIndicator === null) delete row.mixingIndicator
+  }
+  const missingMixingIndicators = mixingIndicator.enum.filter(code => !latestMeasurementIds[code])
+  const journal = { suspensionMassMeasurementId, latestMeasurementIds, missingMixingIndicators,
+    operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements }
+  return { journal, batch }
+}
+
 export function registerMixingMeasurements(api: FastifyInstance, { withAccess, fail, command }: RouteAccess) {
   const path = '/operations/:operationId/measurements'
   const params = { type: 'object', properties: { operationId: uuid }, required: ['operationId'] }
@@ -38,55 +92,8 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         return fail(403, 'permission_denied', 'Недостаточно полномочий для просмотра измерений')
       }
 
-      const { rows: [batch] } = await tx.query<{ id: string; version: string; requirements: Requirements | null }>(`
-        SELECT a.id, a.order_version_id AS version, v.snapshot #> '{plan,requirements}' AS requirements
-        FROM start_authorizations a
-        JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(a.org_id,a.order_id,a.order_version_id)
-        JOIN operations o ON (o.org_id,o.id)=(a.org_id,a.operation_id)
-        JOIN production_orders p ON (p.org_id,p.id,p.current_version_id,p.approved_version_id)=
-          (a.org_id,a.order_id,a.order_version_id,a.order_version_id)
-        WHERE (a.org_id,a.operation_id)=($1,$2) AND a.used_at IS NOT NULL AND p.status='approved'
-          AND ($3 OR EXISTS (SELECT 1 FROM employee_workshops ew
-            WHERE (ew.org_id,ew.workshop_id,ew.employee_id)=(o.org_id,o.workshop_id,$4)))`,
-      [org, operationId, actor.role === 'chief', actor.employee_id])
-      if (!batch) return missing()
-
-      const { rows: measurements } = await tx.query(`
-        SELECT m.id AS "measurementId", m.parameter, COALESCE(history.entries->-1->>'newValue',m.original_value) AS value, m.unit,
-          COALESCE(history.entries,'[]'::jsonb) AS corrections,
-          e.original::jsonb #>> '{payload,mixingIndicator}' AS "mixingIndicator",
-          e.original::jsonb #>> '{payload,measurementPurpose}' AS "measurementPurpose",
-          m.sample_context AS "sampleContext", m.lot_id AS "lotId", e.author_id AS "authorId",
-          to_jsonb(m.occurred_at) AS "occurredAt",
-          lead(m.id) OVER (PARTITION BY m.parameter ORDER BY m.occurred_at,m.id) IS NULL AS "isLatestForParameter"
-        FROM measurements m
-        JOIN server_events e ON (e.org_id,e.event_id)=(m.org_id,m.event_id)
-        JOIN event_processing p ON p.event_id=e.event_id
-        CROSS JOIN LATERAL (
-          SELECT jsonb_agg(jsonb_build_object(
-            'correctionId',c.id,'previousCorrectionId',c.previous_id,'oldValue',c.old_value,'newValue',c.new_value,
-            'reason',c.reason,'authorId',ce.author_id,'occurredAt',c.occurred_at,'receivedAt',ce.received_at
-          ) ORDER BY c.revision) AS entries
-          FROM measurement_corrections c
-          JOIN server_events ce USING (org_id,event_id)
-          JOIN event_processing cp USING (event_id)
-          WHERE (c.org_id,c.measurement_id)=(m.org_id,m.id) AND cp.status='applied'
-        ) history
-        WHERE (m.org_id,m.authorization_id)=($1,$2) AND e.kind='measurement_recorded' AND p.status='applied'
-        ORDER BY m.occurred_at,m.id`, [org, batch.id])
-      // The journal is already ordered by observation time and ID. Corrections never reorder it.
-      const latestMeasurementIds: Partial<Record<MixingIndicator, string>> = {}
-      let suspensionMassMeasurementId: string | undefined
-      for (const row of measurements) {
-        if (row.measurementPurpose === 'suspension_mass') suspensionMassMeasurementId = row.measurementId
-        else delete row.measurementPurpose
-        const code: MixingIndicator | null = row.mixingIndicator
-        if (code && matchesIndicator(batch.requirements, code, row.unit)) latestMeasurementIds[code] = row.measurementId
-        if (row.mixingIndicator === null) delete row.mixingIndicator
-      }
-      const missingMixingIndicators = mixingIndicator.enum.filter(code => !latestMeasurementIds[code])
-      const journal = { suspensionMassMeasurementId, latestMeasurementIds, missingMixingIndicators,
-        operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements }
+      const { journal, batch } = await readBatch(tx, actor, operationId, fail)
+      const { missingMixingIndicators, suspensionMassMeasurementId } = journal
       if (actor.role === 'operator') return { ...journal, startAuthorizationId: batch.id }
 
       // Same read-only snapshot as the journal. Never expose package data or infer permission to close.
@@ -100,6 +107,53 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       const components = await missingComponentFacts(tx, actor, operationId, fail)
       return { ...journal, reviewGaps, hasMissingConsumptionFact: components.missingConsumptionItemIds.length > 0 }
     }))
+
+  api.post<{ Params: { operationId: string }; Body: { versionId: string; startAuthorizationId: string } }>(
+    '/operations/:operationId/mixing-submissions', {
+      schema: { params, body: { type: 'object', additionalProperties: false,
+        required: ['versionId', 'startAuthorizationId'], properties: { versionId: uuid, startAuthorizationId: uuid } } },
+    }, async (request, reply) => {
+      const operationId = request.params.operationId.toLowerCase()
+      const kind = 'mixing_submitted'
+      const outcome = await withAccess(request, 'write', 'active', async (tx, actor) => {
+        const { org_id: org, employee_id: authorId, device_id: deviceId } = actor
+        if (actor.role !== 'operator' || !deviceId || !await assignedOperator(tx, actor, operationId)) {
+          return fail(403, 'permission_denied', 'Замес передаёт назначенный оператор участка')
+        }
+        // The organization write lock covers assignment, observations, consumption and this event.
+        return command(tx, request, org, authorId + ':' + deviceId, kind, [operationId, canonicalJson(request.body)], async () => {
+          const { batch, journal } = await readBatch(tx, actor, operationId, fail)
+          if (batch.id !== request.body.startAuthorizationId.toLowerCase() || batch.version !== request.body.versionId.toLowerCase()) {
+            return fail(409, 'version_stale', 'Проверьте запуск и утверждённую версию ПЗ')
+          }
+          const materials = batch.requirements?.materials
+          if (!materials?.length || materials.some(row => row.preparationRequired !== false)) {
+            return fail(409, 'invalid_request', 'Передача пока доступна только для рецептуры явно без подготовки сырья')
+          }
+          if (journal.missingMixingIndicators.length || !journal.suspensionMassMeasurementId) {
+            return fail(409, 'invalid_request', 'Запишите обязательные показатели и массу суспензии')
+          }
+          const latestDrawIds = await submissionDraws(tx, actor, operationId, fail)
+          const ids = new Set([...Object.values(journal.latestMeasurementIds), journal.suspensionMassMeasurementId])
+          const readings = journal.measurements.filter(row => ids.has(row.measurementId)).map(row => ({
+            measurementId: row.measurementId, correctionId: row.corrections.at(-1)?.correctionId ?? null,
+          }))
+          const eventId = randomUUID()
+          const context = { operationId, versionId: batch.version, startAuthorizationId: batch.id, eventId, authorId }
+          const original = canonicalJson({ ...context, type: kind, deviceId, requestId: request.headers['idempotency-key'],
+            payload: request.body, readings, latestDrawIds })
+          const { rows: [event] } = await tx.query(`
+            INSERT INTO server_events (org_id,event_id,author_id,device_id,kind,original,original_hash,scope_revision)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING received_at`,
+          [org, eventId, authorId, deviceId, kind, original, hashSecret(original), actor.access_revision])
+          if (!event) return fail(409, 'version_stale', 'Этот замес уже передан на проверку')
+          await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [eventId])
+          await audit(tx, org, kind, { actor: authorId, device: deviceId, detail: context })
+          return { status: 201, body: { ...context, receivedAt: event.received_at.toISOString() } }
+        })
+      })
+      return reply.code(outcome.status).send(outcome.body)
+    })
 
   api.post<{ Params: { operationId: string }; Body: Reading }>(path, {
     schema: {

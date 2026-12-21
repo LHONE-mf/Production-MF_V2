@@ -2215,6 +2215,65 @@ paths:
         '403': { $ref: '#/components/responses/E403' }
         '404': { $ref: '#/components/responses/E404' }
         '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/mixing-submissions:
+    post:
+      operationId: submitMixingForReview
+      tags: [operations]
+      description: >-
+        Назначенный оператор онлайн передаёт на проверку весь начатый замес один раз.
+        Первая реализация поддерживает только утверждённые версии с явным preparationRequired=false
+        у каждого компонента. Сервер проверяет наличие четырёх показателей, массы суспензии,
+        применённого расхода каждого компонента и подтверждений по последним основаниям всех
+        использованных упаковок. Частичный расход допустим. Передача не закрывает операцию,
+        не проверяет допуски и не создаёт выпуска, движения или решения ОТК.
+        Повтор исходного тела с тем же ключом при действующем доступе возвращает исходную квитанцию.
+        Смена тела под тем же ключом даёт idempotency_mismatch. Другая передача того же запуска
+        или несовпадение запуска и версии дают version_stale. Недостающие факты и неподдерживаемая
+        подготовка дают 409 invalid_request. Источник автора и времени регистрации — сервер.
+      security:
+      - bearerSession: []
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [versionId, startAuthorizationId]
+              properties:
+                versionId: { type: string, format: uuid }
+                startAuthorizationId: { type: string, format: uuid }
+      responses:
+        '201':
+          description: Зарегистрирована передача на проверку или возвращена её исходная квитанция.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [operationId, versionId, startAuthorizationId, authorId, eventId, receivedAt]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  startAuthorizationId: { type: string, format: uuid }
+                  authorId: { type: string, format: uuid }
+                  eventId: { type: string, format: uuid }
+                  receivedAt: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '503': { $ref: '#/components/responses/E503' }
   /operations/{operationId}/measurements:
     get:
       operationId: listOpenMixingMeasurements
