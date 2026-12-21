@@ -102,7 +102,13 @@ queue_db=mf_android
 queue_database() {
   docker exec "$database" psql -XAt -U postgres -d "$queue_db" -v ON_ERROR_STOP=1 -c "$1"
 }
+request_snapshot() {
+  queue_database "SELECT jsonb_agg(to_jsonb(r) ORDER BY operation_id)
+    FROM material_requests r WHERE org_id='$queue_org'"
+}
 create_backup() {
+  saved_requests=$(request_snapshot)
+  [[ -n "$saved_requests" ]]
   snapshot=$(docker exec -i -e PGUSER=postgres -e PGDATABASE="$queue_db" "$database" \
     bash -s -- create /tmp < scripts/c13-server-backup.sh)
   docker exec -i "$database" bash -s -- verify "$snapshot" < scripts/c13-server-backup.sh
@@ -342,6 +348,8 @@ node server/dist/admin.js migrate
 [[ $(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'") == "$old_epoch" ]]
 [[ -n "$installation" && $(queue_database "SELECT id FROM app_installation WHERE environment='test'") == "$installation" ]]
 [[ $(submission_digest) == "$submitted" ]]
+[[ $(request_snapshot) == "$saved_requests" ]]
+echo "Material requests: existing receipts unchanged across cluster restore (before R3-R8 request)"
 rotate_epoch
 start_server
 echo "T09 submission: source stopped, verified restore on a distinct cluster, original events and accounting preserved, new epoch"
@@ -476,6 +484,9 @@ old_epoch=$(queue_database "SELECT sync_epoch FROM app_installation WHERE enviro
 before_restore=$(preparation_digest)
 [[ $before_restore =~ ^[0-9a-f]{64}$ ]]
 create_backup
+# Only this later backup includes the supervisor request made after the cluster change.
+jq -e --slurpfile sent "$state/dispatch.json" 'any(.[]; .operation_id == $sent[0].operationId and
+  .order_id == $sent[0].orderId and .order_version_id == $sent[0].versionId and (.materials | length) == 6)' <<< "$saved_requests" >/dev/null
 queue_db=mf_android_restored
 docker exec "$database" createdb -U postgres "$queue_db"
 docker exec "$database" pg_restore --exit-on-error --single-transaction -U postgres -d "$queue_db" "$snapshot/database.dump"
@@ -484,6 +495,8 @@ export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
 node server/dist/admin.js migrate
 [[ $(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'") == "$old_epoch" ]]
 [[ $(preparation_digest) == "$before_restore" ]]
+[[ $(request_snapshot) == "$saved_requests" ]]
+echo "Material requests: identical stored receipts including six lines across second restore"
 echo "T09 restore: verified backup, same committed consumption and receipt in fresh database before epoch change"
 rotate_epoch
 start_server

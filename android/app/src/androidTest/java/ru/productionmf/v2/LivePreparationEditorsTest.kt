@@ -1,5 +1,6 @@
 package ru.productionmf.v2
 
+import android.os.Bundle
 import android.util.Base64
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -281,16 +282,44 @@ class LivePreparationOrderTest {
         val texts = compose.onAllNodes(body and SemanticsMatcher.keyIsDefined(SemanticsProperties.Text), useUnmergedTree = true)
             .fetchSemanticsNodes().flatMap { it.config[SemanticsProperties.Text] }.map { it.text }
         val actualRows = texts - texts.single { it.startsWith(accepted) }
-        assertEquals(6, actualRows.size)
-        assertEquals(expectedRows.sorted(), actualRows.sorted())
-
+        // Only classify the frozen snapshot for diagnostics. Never drop a non-material text.
+        fun trace(source: String, rows: List<String>) {
+            val labels = rows.map { text ->
+                val index = expectedRows.indexOf(text)
+                when {
+                    index >= 0 -> "R${index + 3}"
+                    text == "Квитанция не получена. Повтор использует исходный ключ." -> "uncertain"
+                    text == "Отправка запроса…" -> "sending"
+                    text == "Загрузка квитанции…" -> "loading"
+                    text.contains(" · ") -> "unexpected-row"
+                    else -> "other-text"
+                }
+            }
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+                putString("materialRows", "$source count=${rows.size} $labels")
+            })
+        }
+        trace("UI", actualRows)
         val expected = demand.getJSONArray("materials").objects()
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val receipt = runBlocking {
+        val origin = fixture.getString("origin")
+        val requestPath = "$path/material-request"
+        val (receipt, posted) = runBlocking {
             WifiApi(context).use { api ->
-                api.request(fixture.getString("origin"), "$path/material-request", token = checkNotNull(Vault(context).session()))
+                val saved = api.request(origin, requestPath, token = checkNotNull(Vault(context).session()))
+                val post = api.request(origin, "/__queue_probe").getJSONArray("Запрос материалов").objects()
+                    .single { it.getString("path") == "/api/v1$requestPath" && it.getInt("status") == 201 }
+                saved to JSONObject(post.getString("receipt"))
             }
         }
+        for ((source, response) in listOf("POST" to posted, "GET" to receipt)) {
+            trace(source, response.getJSONArray("materials").objects().map {
+                "${it.getString("itemId")} · ${it.getString("quantity")} ${it.getString("unit")}"
+            })
+        }
+        assertEquals(6, actualRows.size)
+        assertEquals(expectedRows.sorted(), actualRows.sorted())
+        assertEquals(canonicalOrderPlan(posted), canonicalOrderPlan(receipt))
         assertEquals(fixture.getString("supervisor"), receipt.getString("authorId"))
         assertEquals(workshop, receipt.getString("workshopId"))
         assertEquals(operation, receipt.getString("operationId"))
