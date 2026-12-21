@@ -62,9 +62,9 @@ export async function verifyCriticalStart({
     const operations = []
     const stage = 'Учебный критический замес'
     const single = [{ itemId: item, quantityPerBatch: '1' }]
+    const kit = [{ itemId: item, quantityPerBatch: '0.5' }, { itemId: itemB, quantityPerBatch: '0.375' }]
     for (const materials of [
-      single, single,
-      [{ itemId: item, quantityPerBatch: '0.5' }, { itemId: itemB, quantityPerBatch: '0.375' }],
+      single, single, kit, kit,
       [{ itemId: itemB, quantityPerBatch: '0.5' }],
       [{ itemId: lossItem, quantityPerBatch: '1', preparationRequired: true }],
       [{ itemId: lossItem, quantityPerBatch: '0.25', preparationRequired: false },
@@ -73,7 +73,7 @@ export async function verifyCriticalStart({
       [{ itemId: delivery.itemId, quantityPerBatch: '1' }],
     ]) {
       const mass = materials[0].itemId === lossItem && materials.length === 1 ? '18' : '8'
-      // Keep the first multi-material version as a legacy snapshot without indicator codes.
+      // Keep both competing versions as legacy snapshots without indicator codes.
       const legacy = materials.length > 1 && materials[0].itemId === item
       const plan = { requirements: {
         operations: [{ stage, critical: true, requirements: 'Учебная рецептура' }],
@@ -115,7 +115,7 @@ export async function verifyCriticalStart({
     }
     return { item, itemB, lossItem, location, position, operations, lot, lotB, lossLot, action }
   })
-  const [first, second, multiMaterial, partial, preparation, twoInputs, fromWarehouse] = fixture.operations
+  const [first, second, kitA, kitB, partial, preparation, twoInputs, fromWarehouse] = fixture.operations
   const send = (target: typeof first, key = randomUUID(), existingAuthorizationId?: string, access = operator,
     versionId = target.version, requestedQuantity = '8',
   ) => request('POST', '/operations/' + target.operation + '/critical-start',
@@ -361,14 +361,22 @@ export async function verifyCriticalStart({
       (SELECT jsonb_agg(r ORDER BY r.id) FROM reservations r WHERE r.org_id=$1) AS reserves,
       (SELECT jsonb_agg(m ORDER BY m.id) FROM stock_movements m WHERE m.org_id=$1) AS movements`, [org])).rows[0]
   const before = await effects()
-  const rejectedKey = randomUUID()
-  expect(await send(multiMaterial, rejectedKey), 409, 'insufficient_quantity')
-  assert.deepEqual(await effects(), before)
+  const contenders = [kitA, kitB]
+  for (const batch of contenders) {
+    expect(await send(batch), 409, 'insufficient_quantity')
+    assert.deepEqual(await effects(), before)
+  }
 
   const secondB = await inboundPosition(fixture.lotB, 'T03-B-2', 2)
   const replenished = await effects()
-  const multiKey = randomUUID()
-  const complete = expect(await send(multiMaterial, multiKey), 200)
+  const kitKeys = [randomUUID(), randomUUID()]
+  const replies = await Promise.all(contenders.map((batch, i) => send(batch, kitKeys[i])))
+  assert.deepEqual(replies.map(r => r.statusCode).sort(), [200, 409])
+  const kitWinner = replies.findIndex(r => r.statusCode === 200)
+  expect(replies[1 - kitWinner], 409, 'insufficient_quantity')
+  const multiMaterial = contenders[kitWinner]
+  const multiKey = kitKeys[kitWinner]
+  const complete = expect(replies[kitWinner], 200)
   assert.equal(complete.replayed, false)
   const { rows: lines } = await owner.query(`
     SELECT id,position_id,remaining::text AS quantity FROM reservations
@@ -382,6 +390,18 @@ export async function verifyCriticalStart({
   assert.equal(finished.authorizations.length, replenished.authorizations.length + 1)
   assert.equal(finished.reserves.length, replenished.reserves.length + 4)
   assert.deepEqual(finished.movements, replenished.movements)
+  assert.deepEqual(finished.positions, replenished.positions)
+  assert.deepEqual((await owner.query(`
+    SELECT id, operation_id, order_id, order_version_id, employee_id FROM start_authorizations
+    WHERE org_id=$1 AND operation_id IN ($2,$3)`, [org, kitA.operation, kitB.operation])).rows,
+  [{ id: complete.startAuthorizationId, operation_id: multiMaterial.operation, order_id: multiMaterial.order,
+    order_version_id: multiMaterial.version, employee_id: receiver }])
+  assert.deepEqual((await owner.query(`
+    SELECT p.id FROM stock_positions p LEFT JOIN reservations r ON (r.org_id,r.position_id)=(p.org_id,p.id)
+    WHERE p.org_id=$1 AND p.id=ANY($2::uuid[]) GROUP BY p.id,p.physical_quantity
+    HAVING p.physical_quantity < 0 OR p.physical_quantity <> coalesce(sum(r.remaining),0)`,
+  [org, [fixture.position, secondA, firstB, secondB]])).rows, [])
+  console.log('T03: two competing orders, one complete 4+3 kg kit across four positions, no debit or overbooking.')
   const missingPath = (operation: string) => '/operations/' + operation + '/mixing-inputs/missing-consumption'
   const checkComponents = async (batch: typeof multiMaterial, ids: string[]) => {
     for (const access of [chief, readers.master]) {
