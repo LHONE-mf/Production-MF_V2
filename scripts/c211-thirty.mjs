@@ -216,15 +216,30 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
   const source = sources[0]
   assert.deepEqual([source.handlingUnitId, source.lotId, source.physicalQuantity, source.reservedRemaining,
     source.unit, source.eligible], [pack, rawLot, '20', '18', 'kg', true])
-  return [
+  const consume = async () => {
+    const input = {
+      versionId, reservationId: source.reservationId, positionId: source.positionId,
+      handlingUnitId: pack, lotId: rawLot, physicalActionId: randomUUID(), unit,
+      expectedReservedRemaining: '18', quantity: '3', remainingObserved: '17',
+      lossObserved: '0', occurredAt: new Date().toISOString()
+    }
+    const receipt = await send(a, path + '/consume', input)
+    const { movementId, eventId, receivedAt } = receipt
+    const authorId = me.employee.employeeId
+    assert.deepEqual(receipt, { ...input, operationId, orderId, itemId, startAuthorizationId,
+      movementId, eventId, receivedAt, authorId, reservedRemaining: '15' })
+    return { movementId, eventId, authorId, positionId: source.positionId, reservationId: source.reservationId }
+  }
+  const readers = [
     () => get(chief, order),
     () => get(tech, root + '/tech-cards'),
     // After transfer, QA at the warehouse opens its active queue, not the workshop's lot.
     async () => assert.deepEqual((await get(qa, cases)).cases, []),
     () => get(wh, '/inventory/material-requests'),
-    () => get(master, '/operations?workshopId=' + workshopId),
-    async () => assert.deepEqual((await get(a, path)).sources, sources)
+    () => get(master, '/operations?workshopId=' + workshopId)
   ]
+  const inspect = async () => assert.deepEqual((await get(a, path)).sources, sources)
+  return { readers, inspect, consume }
 }
 
 async function verify(db) {
@@ -268,9 +283,29 @@ try {
   const first = await wave('login 1', groups.map(group => () => firstShift(group)))
   await delay(60_000)
   const sessions = await wave('login 2', first.map(group => () => secondShift(group)))
-  const reads = await wave('routes', sessions.map(session => () => route(session)))
-  await wave('workplaces', reads.flat())
+  const routes = await wave('routes', sessions.map(session => () => route(session)))
+  await wave('workplaces', routes.flatMap(r => [...r.readers, r.inspect]))
   await verify(db)
+
+  const staff = await db.query(`
+    SELECT count(DISTINCT employee_id)::int AS employees, count(DISTINCT (s.org_id,e.role))::int AS workplaces
+    FROM sessions s JOIN employees e ON (e.org_id,e.id)=(s.org_id,s.employee_id)
+    WHERE s.revoked_at IS NULL AND s.expires_at > now()`)
+  assert.deepEqual(staff.rows[0], { employees: 30, workplaces: 30 })
+  const results = await wave('mixed', [...routes.map(r => r.consume), ...routes.flatMap(r => r.readers)])
+  const debits = await db.query(`
+    SELECT m.id AS "movementId", e.event_id AS "eventId", e.author_id AS "authorId",
+      m.position_id AS "positionId", m.reservation_id AS "reservationId"
+    FROM stock_movements m JOIN physical_actions a USING (org_id,action_id)
+    JOIN server_events e USING (org_id,event_id) JOIN event_processing ep USING (event_id)
+    JOIN reservations r ON (r.org_id,r.id,r.position_id)=(m.org_id,m.reservation_id,m.position_id)
+    JOIN stock_positions p ON (p.org_id,p.id)=(m.org_id,m.position_id)
+    WHERE m.kind='consumption' AND m.quantity=-3 AND e.kind='material_consumed'
+      AND ep.status='applied' AND r.remaining=15 AND p.physical_quantity=17`)
+  assert.equal((await db.query('SELECT count(*)::int AS n FROM stock_movements')).rows[0].n, 20)
+  assert.equal(debits.rowCount, 5)
+  assert.deepEqual(new Set(debits.rows), new Set(results.slice(0, routes.length)))
+  console.log('Mixed: 30 employees, six roles in five organizations, five applied -3 kg, each 17 physical / 15 reserved')
 } finally {
   await app?.close()
   await db.end()
