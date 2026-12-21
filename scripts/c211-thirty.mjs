@@ -177,7 +177,10 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
       }
     }
   }, 200, 'PUT')
-  const { orderId, currentVersionId: baseVersionId } = await send(chief, root, { draftId, draftRevision: revision, mixingStage: stages[0], orderId: randomUUID() })
+  const orderId = randomUUID()
+  const { number, currentVersionId: baseVersionId } = await send(chief, root, {
+    draftId, draftRevision: revision, mixingStage: stages[0], orderId
+  })
   const order = root + '/' + orderId
   await send(tech, order + '/decision', { baseVersionId, action: 'approve', reason }, 200)
   await send(chief, order + '/route', {
@@ -190,7 +193,8 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
   const me = await get(a, "/me")
   await send(chief, op + '/assignment', { employeeId: me.employee.employeeId, reason }, 200)
   const demand = await send(master, order + '/material-request', { baseVersionId })
-  assert.equal(demand.operationId, operationId)
+  assert.deepEqual([demand.orderId, demand.versionId, demand.operationId, demand.workshopId],
+    [orderId, baseVersionId, operationId, workshopId])
   assert.deepEqual(demand.materials, [{ itemId, quantity: '18', unit: 'kg' }])
   const pick = '/inventory/material-requests/' + operationId
   await get(wh, pick + '/package-options')
@@ -231,12 +235,30 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
     return { movementId, eventId, authorId, positionId: source.positionId, reservationId: source.reservationId }
   }
   const readers = [
-    () => get(chief, order),
-    () => get(tech, root + '/tech-cards'),
+    async () => {
+      const current = await get(chief, order)
+      assert.deepEqual([current.orderId, current.currentVersionId, current.approvedVersionId, current.status],
+        [orderId, baseVersionId, baseVersionId, 'approved'])
+      assert.deepEqual(current.routeConfirmation.mixingOperation, { operationId, workshopId })
+      assert.deepEqual(current.versions.map(v => [v.versionId, v.cardVersionId]), [[baseVersionId, card.versionId]])
+    },
+    async () => {
+      const { cards } = await get(tech, root + '/tech-cards')
+      assert.deepEqual(cards.map(c => [c.cardId, c.headVersionId, c.defaultPublishedVersionId, c.versions.map(v => v.versionId)]),
+        [[cardId, card.versionId, card.versionId, [card.versionId]]])
+    },
     // After transfer, QA at the warehouse opens its active queue, not the workshop's lot.
     async () => assert.deepEqual((await get(qa, cases)).cases, []),
-    () => get(wh, '/inventory/material-requests'),
-    () => get(master, '/operations?workshopId=' + workshopId)
+    async () => {
+      const requests = await get(wh, '/inventory/material-requests')
+      assert.deepEqual(requests.map(r => [r.operationId, 'ПЗ-' + r.orderNumber, r.workshopCode, r.at, r.materials]),
+        [[operationId, number, 'Замес', demand.at, demand.materials]])
+    },
+    async () => {
+      const queue = await get(master, '/operations?workshopId=' + workshopId)
+      assert.deepEqual(queue.map(row => [row.operationId, row.orderId, row.versionId, row.workshopId, row.stage]),
+        [[operationId, orderId, baseVersionId, workshopId, stages[0]]])
+    }
   ]
   const inspect = async () => assert.deepEqual((await get(a, path)).sources, sources)
   return { readers, inspect, consume }
