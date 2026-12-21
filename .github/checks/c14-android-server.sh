@@ -102,9 +102,11 @@ queue_db=mf_android
 queue_database() {
   docker exec "$database" psql -XAt -U postgres -d "$queue_db" -v ON_ERROR_STOP=1 -c "$1"
 }
+# The preparation fixture switches queue_org before the second backup.
+readonly request_org="$queue_org"
 request_snapshot() {
   queue_database "SELECT jsonb_agg(to_jsonb(r) ORDER BY operation_id)
-    FROM material_requests r WHERE org_id='$queue_org'"
+    FROM material_requests r WHERE org_id='$request_org'"
 }
 create_backup() {
   saved_requests=$(request_snapshot)
