@@ -7,8 +7,9 @@ import { buildApp } from '../server/dist/app.js'
 import { connect, hashPassword, migrate, transaction } from '../server/dist/db.js'
 
 const state = process.argv[2]
-const singleBatch = process.argv[3] === '--single-batch'
-assert.equal(process.argv.length, singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--single-batch]')
+const withLoss = process.argv[3] === '--single-batch-loss'
+const singleBatch = withLoss || process.argv[3] === '--single-batch'
+assert.equal(process.argv.length, singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--single-batch|--single-batch-loss]')
 assert.match(state, /^\/tmp\/mf-thirty\.[a-zA-Z0-9]{8}$/)
 const ca = readFileSync(state + '/cert')
 const origin = 'https://127.0.0.1:38473'
@@ -166,7 +167,7 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
     criteria: [{ field: 'Учебный показатель', unit: 'шт', comparison: 'equal', value: '1', method: 'Учебный метод' }]
   }
   if (singleBatch) {
-    requirements.materials[0].preparationRequired = false
+    requirements.materials[0].preparationRequired = withLoss
     requirements.targets = [
       { mixingIndicator: 'viscosity', field: 'Вязкость', unit: 'Па·с', value: '1' },
       { mixingIndicator: 'density', field: 'Плотность', unit: 'г/см³', value: '1' },
@@ -237,8 +238,10 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
     const input = {
       versionId, reservationId: source.reservationId, positionId: source.positionId,
       handlingUnitId: pack, lotId: rawLot, physicalActionId: randomUUID(), unit,
-      expectedReservedRemaining: '18', quantity: singleBatch ? '18' : '3', remainingObserved: singleBatch ? '2' : '17',
-      lossObserved: '0', occurredAt: new Date().toISOString()
+      expectedReservedRemaining: '18', remainingObserved: singleBatch ? '2' : '17',
+      occurredAt: new Date().toISOString(),
+      ...(withLoss ? { quantity: '16', lossObserved: '2', lossReason: 'Потери при пересыпании' }
+        : { quantity: singleBatch ? '18' : '3', lossObserved: '0' })
     }
     const receipt = await send(a, path + '/consume', input)
     const { movementId, eventId, receivedAt } = receipt
@@ -252,6 +255,9 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
       const current = await get(chief, order)
       assert.deepEqual([current.orderId, current.currentVersionId, current.approvedVersionId, current.status],
         [orderId, baseVersionId, baseVersionId, 'approved'])
+      if (singleBatch) {
+        assert.deepEqual(current.versions[0].snapshot.plan.requirements.materials, requirements.materials)
+      }
       assert.deepEqual(current.routeConfirmation.mixingOperation, { operationId, workshopId })
       assert.deepEqual(current.versions.map(v => [v.versionId, v.cardVersionId]), [[baseVersionId, card.versionId]])
     },
@@ -277,7 +283,7 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
   if (singleBatch) {
     for (const read of readers) await read()
     await handoff(await consume(), requirements.targets, t.transferId,
-      (path, body) => send(a, op + path, body), () => get(master, op + '/measurements'))
+      (path, body, status) => send(a, op + path, body, status), () => get(master, op + '/measurements'))
     return
   }
   return { readers, inspect, consume }
@@ -307,7 +313,7 @@ async function handoff(draw, targets, transferId, post, readJournal) {
     parameter: field, unit, mixingIndicator, value: observed[mixingIndicator], measurementId: randomUUID()
   }))
   const mass = { parameter: 'Масса суспензии', measurementPurpose: 'suspension_mass',
-    unit: 'kg', value: '18.000', measurementId: randomUUID() }
+    unit: 'kg', value: withLoss ? '16.000' : '18.000', measurementId: randomUUID() }
   const facts = [...readings, mass]
   for (const fact of facts) {
     await post('/measurements', { ...context, ...fact, occurredAt: new Date().toISOString(), sampleContext: {} })
@@ -318,9 +324,9 @@ async function handoff(draw, targets, transferId, post, readJournal) {
   })
   assert.deepEqual([confirmation.authorId, confirmation.startAuthorizationId, confirmation.consumptionEventId],
     [authorId, startAuthorizationId, draw.eventId])
-  const receipt = await post('/mixing-submissions', context)
-  assert.deepEqual([receipt.operationId, receipt.versionId, receipt.startAuthorizationId, receipt.authorId],
-    [operationId, versionId, startAuthorizationId, authorId])
+  assert.deepEqual([confirmation.handlingUnitId, confirmation.actualRemaining, confirmation.remainingObserved,
+    confirmation.lossObserved, confirmation.remeasured], [pack, '2', '2', draw.lossObserved, false])
+  const receipt = await post('/mixing-submissions', context, withLoss ? 409 : 201)
   const journal = await readJournal()
   assert.deepEqual([journal.operationId, journal.versionId, journal.operationStatus],
     [operationId, versionId, 'Операция не закрыта'])
@@ -329,6 +335,27 @@ async function handoff(draw, targets, transferId, post, readJournal) {
   assert.equal(journal.measurements.length, 5)
   assert.deepEqual(new Set(journal.measurements.map(r => [r.measurementId, r.authorId, r.value, r.unit])),
     new Set(facts.map(r => [r.measurementId, authorId, r.value, r.unit])))
+  assert.deepEqual(journal.reviewGaps, [])
+  assert.equal(journal.hasMissingConsumptionFact, false)
+  assert.deepEqual(await stock(), before)
+  if (withLoss) {
+    // The current submission contract excludes recipes requiring preparation.
+    assert.equal(receipt.code, 'invalid_request')
+    assert.match(receipt.message, /без подготовки сырья/)
+    const events = await db.query(`
+      SELECT e.event_id, e.author_id, e.original::jsonb->'payload' AS payload
+      FROM server_events e JOIN event_processing ep USING(event_id)
+      JOIN physical_actions a USING(org_id,event_id)
+      WHERE e.kind='material_consumed' AND ep.status='applied' AND a.action_id=$1`, [debit.action_id])
+    const { eventId, authorId: actor, receivedAt, reservedRemaining, ...payload } = draw
+    assert.deepEqual(events.rows, [{ event_id: eventId, author_id: actor, payload }])
+    const submitted = await db.query("SELECT 1 FROM server_events WHERE kind='mixing_submitted'")
+    assert.equal(submitted.rowCount, 0)
+    console.log('Single batch: 16 kg consumed + 2 kg loss, one -18 kg debit, 2/0 kg left, five readings, preparation blocked submission (409), open')
+    return
+  }
+  assert.deepEqual([receipt.operationId, receipt.versionId, receipt.startAuthorizationId, receipt.authorId],
+    [operationId, versionId, startAuthorizationId, authorId])
   const submitted = await db.query(`
     SELECT event_id, author_id, original::jsonb AS original, status
     FROM server_events JOIN event_processing USING(event_id) WHERE kind='mixing_submitted'`)
@@ -337,7 +364,6 @@ async function handoff(draw, targets, transferId, post, readJournal) {
   assert.deepEqual([event.event_id, event.author_id, event.status, event.original.payload, event.original.latestDrawIds],
     [receipt.eventId, authorId, 'applied', context, [draw.eventId]])
   assert.deepEqual(event.original.readings.map(r => r.measurementId).sort(), facts.map(r => r.measurementId).sort())
-  assert.deepEqual(await stock(), before)
   console.log('Single batch: incoming QA through submission, one -18 kg debit, 2/0 kg left, five readings, one applied submission, open')
 }
 
