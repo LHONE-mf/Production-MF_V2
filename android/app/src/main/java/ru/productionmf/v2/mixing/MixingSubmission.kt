@@ -1,5 +1,9 @@
 package ru.productionmf.v2
 
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.Modifier
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -20,7 +24,24 @@ import org.json.JSONObject
 import java.time.Instant
 import java.util.UUID
 
-internal data class SubmissionView(val version: String, val start: String, val pending: String?, val event: String?)
+internal data class SubmissionView(
+    val version: String, val start: String, val pending: String?, val event: String?,
+    val rejected: List<RejectedCommand>,
+)
+
+// The Vault address already scopes the original to this device, author and operation.
+private fun JSONObject.rejectedSubmissions(version: String, start: String): List<RejectedCommand> {
+    val records = optJSONArray("rejected") ?: return emptyList()
+    return buildList {
+        for (index in records.length() - 1 downTo 0) {
+            val record = records.getJSONObject(index)
+            val raw = record.getString("body")
+            val body = JSONObject(raw)
+            if (body.getString("versionId") != version || body.getString("startAuthorizationId") != start) continue
+            add(RejectedCommand("Отклонённая передача", record.getString("reason"), record.getString("key"), raw))
+        }
+    }
+}
 
 internal suspend fun mixingSubmission(
     wifi: WifiApi, vault: Vault, settings: ServerSettings, session: String, author: String,
@@ -41,7 +62,8 @@ internal suspend fun mixingSubmission(
     val address = "submission:$operation:$version:$start"
     val saved = vault.criticalStart(settings, author, address) ?: JSONObject()
     val command = saved.optJSONObject("pending")
-    val view = SubmissionView(version, start, command?.getString("key"), saved.optJSONObject("receipt")?.getString("eventId"))
+    val view = SubmissionView(version, start, command?.getString("key"), saved.optJSONObject("receipt")?.getString("eventId"),
+        saved.rejectedSubmissions(version, start))
     if (confirmed == null || view.event != null) return view
     check(confirmed == view)
     fun store() {
@@ -112,11 +134,14 @@ internal fun SubmissionControls(operation: String, stage: String, run: suspend (
         onDismissRequest = { if (!busy) view = null },
         title = { Text("Передача замеса · $stage") },
         text = {
-            Text(when {
-                current.event != null -> "Замес передан на проверку. Квитанция ${current.event}"
-                current.pending != null -> "Ответ не получен. Повторить исходный запрос с тем же ключом?"
-                else -> "Проверьте, что все факты введены. Передача не закрывает операцию."
-            })
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(when {
+                    current.event != null -> "Замес передан на проверку. Квитанция ${current.event}"
+                    current.pending != null -> "Ответ не получен. Повторить исходный запрос с тем же ключом?"
+                    else -> "Проверьте, что все факты введены. Передача не закрывает операцию."
+                })
+                RejectedCommands(current.rejected)
+            }
         },
         confirmButton = {
             if (current.event == null) OutlinedButton(enabled = !busy, onClick = { request(current) }) {

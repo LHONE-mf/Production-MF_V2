@@ -86,10 +86,9 @@ internal sealed interface ConsumptionAction {
     data class Retry(val key: String) : ConsumptionAction
 }
 
-internal data class RejectedConsumption(val summary: String, val reason: String, val key: String, val body: String)
 
 internal sealed interface ConsumptionView {
-    data class History(val entries: List<RejectedConsumption>) : ConsumptionView
+    data class History(val entries: List<RejectedCommand>) : ConsumptionView
     data class Choose(val version: String, val sources: List<ReservedPackage>) : ConsumptionView
     data class Preview(val input: ConsumptionInput, val calculated: String, val difference: String) : ConsumptionView
     data class Pending(val key: String, val summary: String) : ConsumptionView
@@ -104,7 +103,7 @@ private fun rejectedConsumptions(saved: JSONObject, author: String, version: Str
             if (record.getString("authorId") != author || record.getString("versionId") != version) continue
             val body = record.getString("body")
             if (JSONObject(body).getString("versionId") != version) continue
-            add(RejectedConsumption(record.getString("summary"), record.getString("reason"),
+            add(RejectedCommand(record.getString("summary"), record.getString("reason"),
                 record.getString("key"), body))
         }
     })
@@ -253,19 +252,7 @@ internal fun ConsumptionControls(operation: String, stage: String, run: suspend 
                 when (current) {
                     is ConsumptionView.History -> {
                         if (current.entries.isEmpty()) Text("У вас нет отказов по этой версии ПЗ.")
-                        for (entry in current.entries) {
-                            var expanded by remember(entry) { mutableStateOf(false) }
-                            Text(entry.summary)
-                            Text("Причина отказа")
-                            Text(entry.reason)
-                            OutlinedButton(onClick = { expanded = !expanded }) {
-                                Text(if (expanded) "Скрыть оригинал" else "Показать оригинал")
-                            }
-                            if (expanded) {
-                                Text("Ключ команды ${entry.key}")
-                                Text(entry.body)
-                            }
-                        }
+                        RejectedCommands(current.entries)
                     }
                     is ConsumptionView.Choose -> {
                         Text("Выберите упаковку. Указан остаток резерва.")

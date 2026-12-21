@@ -35,7 +35,7 @@ internal fun QueueDeviceUi.checkRemaining(
     assertEquals(operation, receipt.getString("operationId"))
     if (phase == "submission") {
         switchTo("queue-a")
-        checkSubmission(app, fixture, receipt) { probe() }
+        checkSubmission(app, fixture, receipt, switchTo) { probe() }
         return
     }
     if (phase == "journal") {
@@ -239,14 +239,52 @@ private fun QueueDeviceUi.checkMasterJournal(
     journal(missing)
 }
 
-private fun QueueDeviceUi.checkSubmission(app: Application, fixture: JSONObject, draw: JSONObject, probe: () -> JSONObject) {
+private fun QueueDeviceUi.checkSubmission(
+    app: Application, fixture: JSONObject, draw: JSONObject, switchTo: (String) -> Unit, probe: () -> JSONObject,
+) {
     val operation = fixture.getString("criticalOperation")
     val origin = fixture.getString("origin")
     val author = fixture.getString("first")
-    val session = checkNotNull(Vault(app).session())
     val path = "/operations/$operation/measurements"
     val open = "На проверку · " + fixture.getString("criticalStage")
     fun posts() = probe().getJSONArray("submission")
+
+    val reason = "Запишите обязательные показатели и массу суспензии"
+    press(open)
+    await("Передать весь замес на проверку")
+    assertEquals(0, posts().length())
+    press("Передать весь замес на проверку")
+    await(reason)
+    val rejected = posts().getJSONObject(0)
+    assertEquals(409, rejected.getInt("status"))
+    assertEquals("invalid_request", JSONObject(rejected.getString("receipt")).getString("code"))
+    val key = rejected.getString("key")
+    fun readRejection() {
+        await("Отклонённая передача")
+        await(reason)
+        press("Показать оригинал")
+        await("Ключ команды $key")
+        await(rejected.getString("body"))
+        press("Скрыть оригинал")
+    }
+    press(open)
+    readRejection()
+    press("Закрыть")
+    assertEquals(1, posts().length())
+    press("На главный экран")
+    switchTo("queue-b")
+    assertMissing(open)
+    assertMissing(reason)
+    val address = "submission:$operation:" + draw.getString("versionId") + ":" + draw.getString("startAuthorizationId")
+    val vault = Vault(app)
+    assertNull(vault.criticalStart(checkNotNull(vault.settings()), fixture.getString("second"), address))
+    press("На главный экран")
+    switchTo("queue-a")
+    press(open)
+    readRejection()
+    press("Закрыть")
+    assertEquals(1, posts().length())
+    val session = checkNotNull(vault.session())
 
     // The journal phase already recorded viscosity and confirmed both package remainders.
     runBlocking {
@@ -267,14 +305,15 @@ private fun QueueDeviceUi.checkSubmission(app: Application, fixture: JSONObject,
     }
     press(open)
     await("Передать весь замес на проверку")
-    assertEquals(0, posts().length())
+    assertEquals(1, posts().length())
     press("Передать весь замес на проверку")
     await("Нет квитанции. Откройте передачу снова по Wi-Fi.")
     press(open)
     await("Повторить исходный запрос")
     val sent = posts()
-    assertEquals(1, sent.length())
-    val first = sent.getJSONObject(0)
+    assertEquals(2, sent.length())
+    val first = sent.getJSONObject(1)
+    assertTrue(key != first.getString("key"))
     assertEquals(201, first.getInt("status"))
     val receipt = JSONObject(first.getString("receipt"))
     assertEquals(author, receipt.getString("authorId"))
@@ -287,10 +326,11 @@ private fun QueueDeviceUi.checkSubmission(app: Application, fixture: JSONObject,
     press("Закрыть")
     press(open)
     await(message)
+    readRejection()
     press("Закрыть")
     val attempts = posts()
-    assertEquals(2, attempts.length())
-    val retry = attempts.getJSONObject(1)
+    assertEquals(3, attempts.length())
+    val retry = attempts.getJSONObject(2)
     assertEquals(201, retry.getInt("status"))
     for (field in listOf("path", "key", "body")) assertTrue(first.getString(field) == retry.getString(field))
     val replay = JSONObject(retry.getString("receipt"))

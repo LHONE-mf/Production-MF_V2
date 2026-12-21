@@ -97,7 +97,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
         outgoing.destroy()
         return
       }
-      if (((submission && tracked.length === 1) || (measurement && tracked.length === 2) || (consumption && !lostConsumption.has(mode))) && response.statusCode === 201) {
+      if (((submission && tracked.filter(entry => entry.status === 201).length === 1) || (measurement && tracked.length === 2) || (consumption && !lostConsumption.has(mode))) && response.statusCode === 201) {
         if (consumption) lostConsumption.add(mode)
         outgoing.destroy()
         return
