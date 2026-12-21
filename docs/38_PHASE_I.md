@@ -1,10 +1,20 @@
 # Phase I — состояние кандидата
 
+## C2.1.11 · Доступ до передачи замеса на общем Android
+
+[№118](https://github.com/LHONE-mf/Production-MF_V2/pull/118) после независимого APPROVE принят обычным FF от №117. GitHub подтвердил merged, кандидат `c742afb3228f1518905f9b8a12fb01b31fbd1b6c`, дерево `6f1bb8341e56073d710fb37b39a72ddd1e318e22`.
+
+[Тестовый draft №119](https://github.com/LHONE-mf/Production-MF_V2/pull/119) от №118, head `4b099c002d57fc9cf366924ed367e4953d4d7bb8`, дерево `ad3f8ab5d1365b1f2729b451944faf1687027fbd` совпадает с CI merge `b14fa4d78efeac8e653ec55855035ece56f87e17`. До отдельного ревью не интегрировать.
+
+- №75. [PATCH назначения](https://github.com/LHONE-mf/Production-MF_V2/blob/c742afb3228f1518905f9b8a12fb01b31fbd1b6c/docs/22_C0_OPENAPI.yaml#L1691-L1699) доступен до начала исполнения. [После старта](https://github.com/LHONE-mf/Production-MF_V2/blob/c742afb3228f1518905f9b8a12fb01b31fbd1b6c/server/src/orders/operation-assignments.ts#L141-L147) предусмотрен 409 version_stale, отказ уже проверен в T03. Здесь назначение остаётся за А. Проверено отдельное снятие закрепления участка до передачи.
+- A4.4–5, A5.3/17/18, T12. [Android API 35](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50764042969/job/156650241956), HTTPS, синтетическая PG с mf_android_app. После ввода фактов начальник через PATCH сотрудника снимает участок А. Подтверждение с прежним контекстом через FoundationModel.workshopSubmission получает 404 not_found на свежем чтении. Маркер submissionAccess подтверждает отсутствие нового POST и неизменность авторской истории. Через UI неназначенный Б не видит действия, причины или ключа, его Vault пуст по этому адресу. После возврата участка А снова видит исходный отказ и выполняет передачу. Проверка №118 прошла, PID 3284 → 3367, восстановление 1/1, одно событие, замес открыт, склад прежний.
+- [C1](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50764042969) 4/4 с первой попытки, [server-web](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50764042969/job/156650242209) 27/27. Общая группа Android 9 SKIPPED из 38. C0 GitHub отфильтрован, локальный пройден. Компиляция instrumentation и diff --check прошли, JVM UP-TO-DATE. Kotlin deslop красный, отчёт побайтно совпал с №118. Смена исполнителя начатой операции, права после передачи и физика не проверялись.
+
 ## C2.1.11 · Передача замеса и остановка процесса Android
 
 [№117](https://github.com/LHONE-mf/Production-MF_V2/pull/117) после независимого APPROVE принят обычным FF от №116. GitHub подтвердил merged, кандидат `b6d63cb5b9f5e6598417eeef959b79d0539bf714`, дерево `17dc5267b6bd2303cfecfa953bd578d112c630f9`. P2 истории отказа закрыт.
 
-[Тестовый draft №118](https://github.com/LHONE-mf/Production-MF_V2/pull/118) от №117, head `c742afb3228f1518905f9b8a12fb01b31fbd1b6c`, дерево `6f1bb8341e56073d710fb37b39a72ddd1e318e22` совпадает с CI merge `425ac3824f69de0fc9e7955adb0a2db78e6688fd`. Не интегрировать до отдельного независимого ревью.
+[Тестовый draft №118](https://github.com/LHONE-mf/Production-MF_V2/pull/118) от №117, head `c742afb3228f1518905f9b8a12fb01b31fbd1b6c`, дерево `6f1bb8341e56073d710fb37b39a72ddd1e318e22` совпадает с CI merge `425ac3824f69de0fc9e7955adb0a2db78e6688fd`. Независимое ревью и FF завершены.
 
 - A5.3, A6.2, A7.2, T02. [Android API 35](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50750467148/job/156605986426) через HTTPS и синтетическую PG с mf_android_app. Прокси удержал первый 201 до отправки заголовков. После сверки PID хост выполнил am force-stop. Строка Process crashed относится к этой намеренно прерванной фазе. Подтверждены исчезновение PID 3257 и одна применённая передача до запуска PID 3337.
 - Восстановление 1/1 без очистки данных. Тот же автор, pending с исходным ключом и телом без квитанции, история 409 сохранена. До ручного действия счётчик входящих POST остался 2 (отказ и принятая передача). Ответ первого ручного повтора потерян, второй ручной повтор вернул ту же квитанцию. Все три 201 идентичны по полям. Одна применённая передача, операция открыта, резервы, позиции и движения неизменны.
