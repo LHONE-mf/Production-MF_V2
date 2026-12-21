@@ -1202,8 +1202,8 @@ export async function verifyCriticalStart({
       handlingUnitId: source.handlingUnitId, lotId: fixture.lossLot, physicalActionId: randomUUID(), unit: 'kg',
       expectedReservedRemaining: '18.00', quantity: '16.000', remainingObserved: '2.00', lossObserved: '2.0',
       lossReason: 'Просеивание', occurredAt: lossStart.startedAt }
-    const submit = (change: object = {}, access = operator) =>
-      request('POST', lossPath + '/consume', { ...access, 'idempotency-key': lossKey }, { ...draw, ...change })
+    const submit = (change: object = {}, access = operator, key = lossKey) =>
+      request('POST', lossPath + '/consume', { ...access, 'idempotency-key': key }, { ...draw, ...change })
     const balance = async () => (await owner.query(`
       SELECT p.physical_quantity::text AS physical,r.remaining::text AS reserved,
         count(m.id)::int AS movements,trim_scale(sum(m.quantity))::text AS delta
@@ -1221,6 +1221,25 @@ export async function verifyCriticalStart({
     assert.deepEqual(await balance(), { physical: '20', reserved: '18', movements: 0, delta: null })
     const applied = expect(await submit(), 201)
     assert.deepEqual(expect(await submit(), 201), applied)
+    // T02: an equal stock debit does not identify the split between input and loss.
+    assert.deepEqual(expect(await submit({}, operator, randomUUID()), 201), applied)
+    const splitKey = randomUUID()
+    const changedSplit = { ...draw, quantity: '17.000', lossObserved: '1.0' }
+    const conflict = expect(await submit(changedSplit, operator, splitKey), 409, 'idempotency_mismatch')
+    assert.deepEqual(expect(await submit(changedSplit, operator, splitKey), 409), conflict)
+    const { rows: variants } = await owner.query(`
+      SELECT original,original_hash FROM event_variants WHERE event_id=$1`, [applied.eventId])
+    assert.equal(variants.length, 1)
+    assert.deepEqual(variants[0].original_hash, hashSecret(variants[0].original))
+    const variant = JSON.parse(variants[0].original)
+    assert.deepEqual([variant.requestId, variant.authorId, variant.operationId, variant.input],
+      [splitKey, receiver, preparation.operation, changedSplit])
+    const { rows: conflicts } = await owner.query(`
+      SELECT actor_id FROM security_audit WHERE org_id=$1 AND action='material_consumption_conflict'
+        AND detail->>'eventId'=$2`, [org, applied.eventId])
+    assert.deepEqual(conflicts, [{ actor_id: receiver }])
+    assert.deepEqual(await balance(), { physical: '2', reserved: '0', movements: 1, delta: '-18' })
+    console.log('T02: 16+2 replayed under a new key, 17+1 rejected twice, one variant, one audit, one debit.')
     expect(await submit({ lossReason: 'Сушка' }), 409, 'idempotency_mismatch')
     assert.deepEqual(expect(await submit(), 201), applied)
     await checkComponents(preparation, [])
