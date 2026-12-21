@@ -1,6 +1,7 @@
 package ru.productionmf.v2
 
 import android.app.Application
+import android.os.Bundle
 import android.util.Base64
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
@@ -62,14 +63,19 @@ class MixingConsumptionTest {
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 lateinit var model: FoundationModel
                 scenario.onActivity { model = ViewModelProvider(it)[FoundationModel::class.java] }
-                fun ready(page: Page) {
+                fun ready(page: Page): UiState {
                     val state = runBlocking {
                         withTimeout(40_000) {
                             model.state.first { !it.busy && (it.page == page || it.error != null) }
                         }
                     }
                     assertNull("Переход к $page с экрана ${state.page}", state.error)
+                    return state
                 }
+                fun UiState.queueSummary() =
+                    "page=$page busy=$busy profile=${profile != null} supervisor=${profile?.role == "supervisor"} " +
+                        "queueRole=${canReadWorkshopQueue(profile?.role)} error=${error != null} syncError=${syncError != null}"
+
                 fun signIn(login: String) {
                     await("Вход сотрудника")
                     type("Логин", login)
@@ -77,9 +83,18 @@ class MixingConsumptionTest {
                     type("Пароль", fixture.getString("password"))
                     instrumentation.uiAutomation.waitForIdle(100, 5_000)
                     press("Войти")
-                    ready(Page.Home)
-                    press("Очередь участка")
+                    val home = ready(Page.Home).queueSummary()
+                    try {
+                        press("Очередь участка")
+                    } catch (failure: AssertionError) {
+                        throw AssertionError("${failure.message}. home=[$home] atFailure=[${model.state.value.queueSummary()}]", failure)
+                    }
                     await(stage)
+                    if (login == "queue-master") {
+                        instrumentation.sendStatus(2, Bundle().apply {
+                            putString("masterQueue", "home=[$home] atStage=[${model.state.value.queueSummary()}]")
+                        })
+                    }
                 }
                 fun switchTo(login: String) {
                     press("Выйти")

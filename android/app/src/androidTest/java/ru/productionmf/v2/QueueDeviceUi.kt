@@ -105,7 +105,8 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
     private fun waitFor(text: String, condition: (AccessibilityNodeInfo) -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + 40_000
         val observed = mutableSetOf<String>()
-        val markers = listOf("Вход сотрудника", "Очередь участка", "На главный экран", "Загрузка очереди…",
+        val last = mutableListOf<String>()
+        val markers = listOf("Вход сотрудника", "Главный экран", "Очередь участка", "На главный экран", "Загрузка очереди…",
             "Запрос материалов для замеса", "Повторить отправку", "Отправка запроса…",
             "Не удалось получить ответ по Wi-Fi.", "Ожидание актуальной очереди участка…",
             "Не удалось прочитать квитанцию.", "Проверить квитанцию", "Закрыть",
@@ -118,7 +119,9 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
         do {
             val nodes = activeNodes()
             if (nodes.any(condition)) return
-            markers.filterTo(observed) { label -> nodes.any { it.matches(label) } }
+            last.clear()
+            markers.filterTo(last) { label -> nodes.any { it.matches(label) } }
+            observed.addAll(last)
             if (nodes.none { it.matches(text) }) {
                 val direction = if (forward) AccessibilityAction.ACTION_SCROLL_FORWARD
                     else AccessibilityAction.ACTION_SCROLL_BACKWARD
@@ -127,7 +130,7 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
             }
             SystemClock.sleep(100)
         } while (SystemClock.uptimeMillis() < deadline)
-        throw AssertionError("Элемент недоступен: $text. Видны при поиске: $observed")
+        throw AssertionError("Элемент недоступен: $text. Видны при поиске: $observed. Последний снимок: $last")
     }
 
     private fun scroll(nodes: List<AccessibilityNodeInfo>, direction: AccessibilityAction): Boolean {
