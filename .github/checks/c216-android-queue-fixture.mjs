@@ -84,11 +84,15 @@ try {
       if (critical) {
         if (!preparation) plan.requirements.targets = [
           { field: 'Вязкость', mixingIndicator: 'viscosity', unit: 'Па·с', value: '1' },
+          { field: 'Плотность', mixingIndicator: 'density', unit: 'г/см³', value: '1' },
+          { field: 'Помол', mixingIndicator: 'grind_fineness', unit: 'мкм', value: '1' },
+          { field: 'Сухой остаток', mixingIndicator: 'dry_solids_fraction', unit: '%', value: '1' },
         ]
         plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: preparation ? '18' : '1', unit: 'kg', count: 1 }] }
         plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
         plan.requirements.materials = preparation ? [{ itemId: item, quantityPerBatch: '1' }] : [
-          { itemId: item, quantityPerBatch: '0.4' }, { itemId: itemB, quantityPerBatch: '0.6' },
+          { itemId: item, quantityPerBatch: '0.4', preparationRequired: false },
+          { itemId: itemB, quantityPerBatch: '0.6', preparationRequired: false },
         ]
       }
       await tx.query(`INSERT INTO production_order_versions (org_id,order_id,id,version,proposal,author_id,reason,snapshot)

@@ -103,6 +103,7 @@ internal fun WorkshopQueueScreen(
     measure: (suspend (String, MeasurementInput?) -> MeasurementView)? = null,
     consume: (suspend (String, ConsumptionAction) -> ConsumptionView)? = null,
     remaining: (suspend (String, RemainingAction) -> RemainingView)? = null,
+    submit: (suspend (String, SubmissionView?) -> SubmissionView)? = null,
     readings: (suspend (String) -> JSONObject)? = null,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
@@ -342,6 +343,7 @@ internal fun WorkshopQueueScreen(
                         if (measure != null) MeasurementControls(operation.operationId, operation.stage, measure)
                         if (consume != null) ConsumptionControls(operation.operationId, operation.stage, consume)
                         if (remaining != null) RemainingControls(operation.operationId, operation.stage, refresh, remaining)
+                        if (submit != null) SubmissionControls(operation.operationId, operation.stage, submit)
                     }
                 }
             }

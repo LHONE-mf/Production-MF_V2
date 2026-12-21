@@ -262,6 +262,24 @@ check_web_journal partial
 check_remaining journal 2
 [[ "$before_journal" == "$(queue_stock_digest)" ]]
 echo "Android HTTPS: latest viscosity and history, missing remainder cleared by operator, two draws unchanged"
+batch_state() {
+  queue_database "SELECT to_jsonb(o) FROM operations o WHERE org_id='$queue_org' AND id='$critical_operation'"
+  queue_database "SELECT to_jsonb(r) FROM reservations r WHERE org_id='$queue_org' ORDER BY id"
+}
+before_submission=$(batch_state)
+check_remaining submission 2
+[[ "$before_submission" == "$(batch_state)" ]]
+[[ "$before_journal" == "$(queue_stock_digest)" ]]
+[[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='mixing_submitted'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM server_events e JOIN event_processing ep USING(event_id)
+  JOIN start_authorizations a ON a.org_id=e.org_id AND a.id::text=e.original::jsonb->>'startAuthorizationId'
+  JOIN security_audit s ON s.org_id=e.org_id AND s.detail->>'eventId'=e.event_id::text
+  WHERE e.org_id='$queue_org' AND e.author_id='$queue_operator' AND e.kind='mixing_submitted'
+    AND ep.status='applied' AND a.operation_id='$critical_operation' AND a.used_at IS NOT NULL
+    AND a.order_version_id::text=e.original::jsonb->>'versionId' AND s.action=e.kind AND s.actor_id=e.author_id
+    AND jsonb_array_length(e.original::jsonb->'readings')=5 AND jsonb_array_length(e.original::jsonb->'latestDrawIds')=2
+    AND e.original_hash=sha256(convert_to(e.original,'UTF8'))") == 1 ]]
+echo "Android HTTPS: explicit submission, lost receipt recovered manually, one applied event, open operation, stock unchanged"
 [[ $(queue_database "SELECT count(DISTINCT l.item_id)=2 AND sum(r.remaining)=0.474999999999999999
   FROM reservations r JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
   JOIN lots l ON (l.org_id,l.id)=(p.org_id,p.lot_id)

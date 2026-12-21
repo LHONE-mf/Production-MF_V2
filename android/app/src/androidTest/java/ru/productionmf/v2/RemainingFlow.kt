@@ -33,6 +33,11 @@ internal fun QueueDeviceUi.checkRemaining(
     }
     val receipt = JSONObject(draw.getString("receipt"))
     assertEquals(operation, receipt.getString("operationId"))
+    if (phase == "submission") {
+        switchTo("queue-a")
+        checkSubmission(app, fixture, receipt) { probe() }
+        return
+    }
     if (phase == "journal") {
         val first = JSONObject(draws.getJSONObject(0).getString("receipt"))
         assertEquals(operation, first.getString("operationId"))
@@ -232,4 +237,68 @@ private fun QueueDeviceUi.checkMasterJournal(
     await("Остаток подтверждён сервером")
     press("Закрыть")
     journal(missing)
+}
+
+private fun QueueDeviceUi.checkSubmission(app: Application, fixture: JSONObject, draw: JSONObject, probe: () -> JSONObject) {
+    val operation = fixture.getString("criticalOperation")
+    val origin = fixture.getString("origin")
+    val author = fixture.getString("first")
+    val session = checkNotNull(Vault(app).session())
+    val path = "/operations/$operation/measurements"
+    val open = "На проверку · " + fixture.getString("criticalStage")
+    fun posts() = probe().getJSONArray("submission")
+
+    // The journal phase already recorded viscosity and confirmed both package remainders.
+    runBlocking {
+        WifiApi(app).use { api ->
+            for ((code, unit) in listOf("density" to "г/см³", "grind_fineness" to "мкм",
+                    "dry_solids_fraction" to "%", "suspension_mass" to "kg")) {
+                val input = JSONObject().put("measurementId", UUID.randomUUID().toString())
+                    .put("versionId", draw.getString("versionId"))
+                    .put("startAuthorizationId", draw.getString("startAuthorizationId"))
+                    .put("parameter", "Проба").put("unit", unit).put("value", "1")
+                    .put(if (code == "suspension_mass") "measurementPurpose" else "mixingIndicator", code)
+                    .put("occurredAt", draw.getString("occurredAt")).put("sampleContext", JSONObject())
+                val result = api.request(origin, path, "POST", input, session, UUID.randomUUID().toString())
+                assertEquals(author, result.getString("authorId"))
+                assertEquals(input.getString("measurementId"), result.getString("measurementId"))
+            }
+        }
+    }
+    press(open)
+    await("Передать весь замес на проверку")
+    assertEquals(0, posts().length())
+    press("Передать весь замес на проверку")
+    await("Нет квитанции. Откройте передачу снова по Wi-Fi.")
+    press(open)
+    await("Повторить исходный запрос")
+    val sent = posts()
+    assertEquals(1, sent.length())
+    val first = sent.getJSONObject(0)
+    assertEquals(201, first.getInt("status"))
+    val receipt = JSONObject(first.getString("receipt"))
+    assertEquals(author, receipt.getString("authorId"))
+    for (field in listOf("operationId", "startAuthorizationId", "versionId")) {
+        assertEquals(draw.getString(field), receipt.getString(field))
+    }
+    val message = "Замес передан на проверку. Квитанция " + receipt.getString("eventId")
+    press("Повторить исходный запрос")
+    await(message)
+    press("Закрыть")
+    press(open)
+    await(message)
+    press("Закрыть")
+    val attempts = posts()
+    assertEquals(2, attempts.length())
+    val retry = attempts.getJSONObject(1)
+    assertEquals(201, retry.getInt("status"))
+    for (field in listOf("path", "key", "body")) assertTrue(first.getString(field) == retry.getString(field))
+    val replay = JSONObject(retry.getString("receipt"))
+    assertEquals(receipt.length(), replay.length())
+    for (field in receipt.keys()) assertEquals(receipt.getString(field), replay.getString(field))
+    runBlocking {
+        WifiApi(app).use { api ->
+            assertEquals("Операция не закрыта", api.request(origin, path, token = session).getString("operationStatus"))
+        }
+    }
 }
