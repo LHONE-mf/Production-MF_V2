@@ -1,0 +1,86 @@
+name: C2.1.11 isolated Compose lifecycle probe
+on:
+  push:
+    branches: [test/c2111-compose-dispose]
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    # Leave room for the server-backed instrumentation timeout and log collection.
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          c11_sdk="$RUNNER_TEMP/c11-android-sdk"
+          c11_tools="$RUNNER_TEMP/c11-android-tools.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o "$c11_tools"
+          printf '%s  %s\n' '2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258' "$c11_tools" | sha256sum --check
+          unzip -q "$c11_tools" -d "$RUNNER_TEMP/c11-tools"
+          mkdir -p "$c11_sdk/cmdline-tools"
+          mv "$RUNNER_TEMP/c11-tools/cmdline-tools" "$c11_sdk/cmdline-tools/latest"
+          "$c11_sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$c11_sdk" \
+            'platforms;android-35' 'build-tools;35.0.0' < <(yes)
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$c11_sdk" "$c11_sdk" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/c14-android-user"
+          printf 'ANDROID_USER_HOME=%s\n' "$RUNNER_TEMP/c14-android-user" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run Android instrumentation on the emulator when KVM is available
+        id: instrumentation
+        working-directory: android
+        shell: bash
+        run: |
+          test -c /dev/kvm
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          sdk_tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          # The server scenarios use Android framework APIs and need no Google apps.
+          system_image='system-images;android-35;default;x86_64'
+          "$sdk_tools/sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools emulator "$system_image" < <(yes)
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/c14-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'no\n' | "$sdk_tools/avdmanager" create avd --name c14-api35 --package "$system_image"
+          # This fresh test AVD only needs room for the APKs and synthetic data.
+          avd_config="$ANDROID_AVD_HOME/c14-api35.avd/config.ini"
+          sed -i '/^disk\.dataPartition\.size[[:space:]]*=/d' "$avd_config"
+          printf '%s\n' 'disk.dataPartition.size=2G' >> "$avd_config"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -qx c14-api35
+          "$ANDROID_HOME/emulator/emulator" -avd c14-api35 -no-window -no-audio -no-boot-anim \
+            -no-snapshot -partition-size 2048 -gpu swiftshader_indirect > "$RUNNER_TEMP/c14-emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          if ! timeout 240 bash -c '
+            until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do
+              kill -0 "$1" 2>/dev/null || exit 1
+              sleep 2
+            done' _ "$emulator_pid"; then
+            tail -80 "$RUNNER_TEMP/c14-emulator.log"
+            exit 1
+          fi
+          adb shell input keyevent 82
+          cd "$GITHUB_WORKSPACE"
+          # Temporary diagnostic only on the pinned candidate. Reuse enrollment, queue,
+          # recipe and receipt through the +60 SQL assertion. No changes to C1.
+          probe=.github/checks/dispose-probe.sh
+          sed -n '1,202p;270,333p' .github/checks/c14-android-server.sh > "$probe"
+          sed -i 's/:app:connectedDebugAndroidTest/:app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=ru.productionmf.v2.ServerFlowTest#enrollSignInAndRecoverOfflineDraftOnTestServer/' "$probe"
+          adb shell getprop ro.build.fingerprint
+          status=0
+          bash "$probe" || status=$?
+          adb logcat -d -v threadtime -s MFDispose:I '*:S' | tee "$RUNNER_TEMP/trace"
+          if (( status != 0 )); then exit "$status"; fi
+          grep -F 'order closed' "$RUNNER_TEMP/trace"
+          grep -F 'receipt closed' "$RUNNER_TEMP/trace"

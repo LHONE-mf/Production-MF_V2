@@ -1,6 +1,9 @@
 package ru.productionmf.v2
 
 import android.util.Base64
+import android.util.Log
+import androidx.compose.runtime.Recomposer
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
@@ -100,6 +103,17 @@ class LivePreparationCardTest {
     }
 }
 
+private fun traceDispose(screen: String, phase: String) {
+    val running = Recomposer.runningRecomposers.value
+    Log.i("MFDispose", "$screen $phase running=${running.size} pending=${running.count { it.hasPendingWork }} changes=${running.sumOf { it.changeCount }}")
+}
+
+private fun MainActivity.traceStops(screen: String) {
+    lifecycle.addObserver(LifecycleEventObserver { _, event ->
+        traceDispose(screen, event.name)
+    })
+}
+
 class LivePreparationOrderTest {
     @OptIn(ExperimentalTestApi::class)
     @get:Rule val compose = createEmptyComposeRule()
@@ -111,7 +125,10 @@ class LivePreparationOrderTest {
         // Restore the technologist session on the same approved device after LivePreparationCardTest.
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             lateinit var model: FoundationModel
-            scenario.onActivity { model = ViewModelProvider(it)[FoundationModel::class.java] }
+            scenario.onActivity {
+                it.traceStops("order")
+                model = ViewModelProvider(it)[FoundationModel::class.java]
+            }
             fun ready(page: Page): UiState = runBlocking {
                 val state = withTimeout(40_000) {
                     model.state.first { !it.busy && (it.error != null || it.page == page && it.catalog != null) }
@@ -236,7 +253,9 @@ class LivePreparationOrderTest {
             }
 
             requestApprovedMaterials(scenario, model, fixture, demand, expectedRows)
+            traceDispose("order", "beforeClose")
         }
+        traceDispose("order", "closed")
     }
 
     private fun requestApprovedMaterials(
@@ -315,6 +334,7 @@ class LiveTransferReceiptTest {
 
             await("Приёмка упаковок")
             scenario.onActivity {
+                it.traceStops("receipt")
                 val model = ViewModelProvider(it)[FoundationModel::class.java]
                 assertEquals("supervisor", model.state.value.profile?.role)
             }
@@ -334,7 +354,9 @@ class LiveTransferReceiptTest {
             await("R3-60 · Сырьё 3")
             await("Принять · Учебная упаковка B")
             assertEquals(0, compose.onAllNodesWithText("Принять · R3-60").fetchSemanticsNodes().size)
+            traceDispose("receipt", "beforeClose")
         }
+        traceDispose("receipt", "closed")
     }
 
     @Test fun receiveDispatchedPackage() {
