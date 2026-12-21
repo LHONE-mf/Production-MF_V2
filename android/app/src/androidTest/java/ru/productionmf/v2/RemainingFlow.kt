@@ -1,6 +1,9 @@
 package ru.productionmf.v2
 
 import android.app.Application
+import android.os.Bundle
+import android.os.Process
+import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -33,9 +36,23 @@ internal fun QueueDeviceUi.checkRemaining(
     }
     val receipt = JSONObject(draw.getString("receipt"))
     assertEquals(operation, receipt.getString("operationId"))
-    if (phase == "submission") {
+    if (phase == "submissionStop") {
         switchTo("queue-a")
-        checkSubmission(app, fixture, receipt, switchTo) { probe() }
+        beginSubmission(app, fixture, receipt, switchTo) { probe() }
+        assertTrue(probe("/__submission_committed").getBoolean("held"))
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+            putInt("submissionPid", Process.myPid())
+        })
+        await("Нет квитанции. Откройте передачу снова по Wi-Fi.")
+        error("The host did not interrupt the application while the response was held")
+    }
+    if (phase == "submission") {
+        val oldPid = checkNotNull(InstrumentationRegistry.getArguments().getString("stoppedPid")).toInt()
+        assertTrue(Process.myPid() != oldPid)
+        InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+            putInt("recoveryPid", Process.myPid())
+        })
+        recoverSubmission(app, fixture, receipt) { probe() }
         return
     }
     if (phase == "journal") {
@@ -239,7 +256,7 @@ private fun QueueDeviceUi.checkMasterJournal(
     journal(missing)
 }
 
-private fun QueueDeviceUi.checkSubmission(
+private fun QueueDeviceUi.beginSubmission(
     app: Application, fixture: JSONObject, draw: JSONObject, switchTo: (String) -> Unit, probe: () -> JSONObject,
 ) {
     val operation = fixture.getString("criticalOperation")
@@ -258,17 +275,8 @@ private fun QueueDeviceUi.checkSubmission(
     val rejected = posts().getJSONObject(0)
     assertEquals(409, rejected.getInt("status"))
     assertEquals("invalid_request", JSONObject(rejected.getString("receipt")).getString("code"))
-    val key = rejected.getString("key")
-    fun readRejection() {
-        await("Отклонённая передача")
-        await(reason)
-        press("Показать оригинал")
-        await("Ключ команды $key")
-        await(rejected.getString("body"))
-        press("Скрыть оригинал")
-    }
     press(open)
-    readRejection()
+    readSubmissionRejection(rejected)
     press("Закрыть")
     assertEquals(1, posts().length())
     press("На главный экран")
@@ -281,7 +289,7 @@ private fun QueueDeviceUi.checkSubmission(
     press("На главный экран")
     switchTo("queue-a")
     press(open)
-    readRejection()
+    readSubmissionRejection(rejected)
     press("Закрыть")
     assertEquals(1, posts().length())
     val session = checkNotNull(vault.session())
@@ -307,14 +315,47 @@ private fun QueueDeviceUi.checkSubmission(
     await("Передать весь замес на проверку")
     assertEquals(1, posts().length())
     press("Передать весь замес на проверку")
-    await("Нет квитанции. Откройте передачу снова по Wi-Fi.")
+}
+
+private fun QueueDeviceUi.readSubmissionRejection(rejected: JSONObject) {
+    await("Отклонённая передача")
+    await("Запишите обязательные показатели и массу суспензии")
+    press("Показать оригинал")
+    await("Ключ команды " + rejected.getString("key"))
+    await(rejected.getString("body"))
+    press("Скрыть оригинал")
+}
+
+private fun QueueDeviceUi.recoverSubmission(
+    app: Application, fixture: JSONObject, draw: JSONObject, probe: () -> JSONObject,
+) {
+    val operation = fixture.getString("criticalOperation")
+    val origin = fixture.getString("origin")
+    val author = fixture.getString("first")
+    val path = "/operations/$operation/measurements"
+    val open = "На проверку · " + fixture.getString("criticalStage")
+    val vault = Vault(app)
+    val settings = checkNotNull(vault.settings())
+    val session = checkNotNull(vault.session())
+    assertEquals(author, OfflinePermit.restore(settings, checkNotNull(vault.activePermit(session))).author)
+    val address = "submission:$operation:" + draw.getString("versionId") + ":" + draw.getString("startAuthorizationId")
+    val saved = checkNotNull(vault.criticalStart(settings, author, address))
+    assertFalse(saved.has("receipt"))
+    val pending = saved.getJSONObject("pending")
+    val rejected = probe().getJSONArray("submission").getJSONObject(0)
+    val key = rejected.getString("key")
+    fun posts() = probe().getJSONArray("submission")
+    press("Очередь участка")
     press(open)
     await("Повторить исходный запрос")
+    readSubmissionRejection(rejected)
+    assertEquals(2, probe().getInt("submissionPosts"))
     val sent = posts()
     assertEquals(2, sent.length())
     val first = sent.getJSONObject(1)
     assertTrue(key != first.getString("key"))
     assertEquals(201, first.getInt("status"))
+    for (field in listOf("key", "body")) assertTrue(first.getString(field) == pending.getString(field))
     val receipt = JSONObject(first.getString("receipt"))
     assertEquals(author, receipt.getString("authorId"))
     for (field in listOf("operationId", "startAuthorizationId", "versionId")) {
@@ -322,20 +363,28 @@ private fun QueueDeviceUi.checkSubmission(
     }
     val message = "Замес передан на проверку. Квитанция " + receipt.getString("eventId")
     press("Повторить исходный запрос")
+    await("Нет квитанции. Откройте передачу снова по Wi-Fi.")
+    press(open)
+    await("Повторить исходный запрос")
+    assertEquals(3, probe().getInt("submissionPosts"))
+    press("Повторить исходный запрос")
     await(message)
     press("Закрыть")
     press(open)
     await(message)
-    readRejection()
+    readSubmissionRejection(rejected)
     press("Закрыть")
     val attempts = posts()
-    assertEquals(3, attempts.length())
-    val retry = attempts.getJSONObject(2)
-    assertEquals(201, retry.getInt("status"))
-    for (field in listOf("path", "key", "body")) assertTrue(first.getString(field) == retry.getString(field))
-    val replay = JSONObject(retry.getString("receipt"))
-    assertEquals(receipt.length(), replay.length())
-    for (field in receipt.keys()) assertEquals(receipt.getString(field), replay.getString(field))
+    assertEquals(4, probe().getInt("submissionPosts"))
+    assertEquals(4, attempts.length())
+    for (index in 2..3) {
+        val retry = attempts.getJSONObject(index)
+        assertEquals(201, retry.getInt("status"))
+        for (field in listOf("path", "key", "body")) assertTrue(first.getString(field) == retry.getString(field))
+        val replay = JSONObject(retry.getString("receipt"))
+        assertEquals(receipt.length(), replay.length())
+        for (field in receipt.keys()) assertEquals(receipt.getString(field), replay.getString(field))
+    }
     runBlocking {
         WifiApi(app).use { api ->
             assertEquals("Операция не закрыта", api.request(origin, path, token = session).getString("operationStatus"))

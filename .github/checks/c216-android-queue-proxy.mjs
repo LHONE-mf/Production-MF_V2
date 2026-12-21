@@ -7,6 +7,8 @@ const ca = readFileSync(caFile)
 let materialPostsReceived = 0
 let queueReads = 0
 let measurementReads = 0
+let submissionPosts = 0
+const submissionCommitted = Promise.withResolvers()
 const committed = Promise.withResolvers()
 const leaveScreen = Promise.withResolvers()
 const lostConsumption = new Set()
@@ -14,6 +16,11 @@ const attempts = { 'Проверка порядка': [], 'Отзыв участ
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
+  if (incoming.url === '/api/v1/__submission_committed') {
+    const held = await submissionCommitted.promise
+    outgoing.end(JSON.stringify({ held: !held.destroyed && !held.headersSent }))
+    return
+  }
   if (incoming.url === '/api/v1/__remaining_committed') {
     await committed.promise
     outgoing.end('{}')
@@ -26,7 +33,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   }
   if (incoming.url === '/api/v1/__queue_probe') {
     outgoing.setHeader('Content-Type', 'application/json')
-    outgoing.end(JSON.stringify({ ...attempts, materialPostsReceived, queueReads, measurementReads }))
+    outgoing.end(JSON.stringify({ ...attempts, submissionPosts, materialPostsReceived, queueReads, measurementReads }))
     return
   }
   // Opening the form succeeds. Only the first pre-submit check is unavailable.
@@ -48,6 +55,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   const consumption = incoming.method === 'POST' && incoming.url.endsWith('/mixing-inputs/consume')
   const remaining = incoming.method === 'POST' && incoming.url.endsWith('/mixing-inputs/confirm-remaining')
   const submission = incoming.method === 'POST' && incoming.url.endsWith('/mixing-submissions')
+  if (submission) submissionPosts += 1
   if (materialRequest) materialPostsReceived += 1
   const capture = materialRequest || critical || measurement || consumption || remaining || submission
   const chunks = []
@@ -89,7 +97,20 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
         committed.resolve()
         await leaveScreen.promise
       }
-      // Drop the first committed reply for each mode, never the manual replay.
+      if (submission && response.statusCode === 201) {
+        const successes = tracked.filter(entry => entry.status === 201).length
+        if (successes === 1) {
+          // No headers or body reach the app before the host stops its process.
+          submissionCommitted.resolve(outgoing)
+          return
+        }
+        if (successes === 2) {
+          // Keep the original in-process loss and manual recovery check after restart.
+          outgoing.destroy()
+          return
+        }
+      }
+      // Drop the first committed reply for each consumption mode.
       const draw = consumption && JSON.parse(body)
       const mode = consumption && (draw.lossReason ? 'preparation' : Object.hasOwn(draw, 'expectedReservedRemaining') ? 'partial' : 'full')
       if (remaining && response.statusCode === 201 && JSON.parse(body).remeasured &&
@@ -97,7 +118,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
         outgoing.destroy()
         return
       }
-      if (((submission && tracked.filter(entry => entry.status === 201).length === 1) || (measurement && tracked.length === 2) || (consumption && !lostConsumption.has(mode))) && response.statusCode === 201) {
+      if (((measurement && tracked.length === 2) || (consumption && !lostConsumption.has(mode))) && response.statusCode === 201) {
         if (consumption) lostConsumption.add(mode)
         outgoing.destroy()
         return

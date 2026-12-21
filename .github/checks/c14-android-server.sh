@@ -226,8 +226,10 @@ check_consumption() {
 # A fresh instrumentation process keeps the synthetic profile and its Vault.
 check_remaining() {
   local phase=$1 expected=${2:-1} log="$state/remaining-$1.txt"
+  local extra=()
+  if [[ $phase == submission ]]; then extra=(-e stoppedPid "$(cat "$state/stopped-pid")"); fi
   timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
-    -e mfRemaining "$phase" -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
+    "${extra[@]}" -e mfRemaining "$phase" -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
     ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$log"
   grep -Fxq 'OK (1 test)' "$log"
   [[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='consumption'") == "$expected" ]]
@@ -267,6 +269,26 @@ batch_state() {
   queue_database "SELECT to_jsonb(r) FROM reservations r WHERE org_id='$queue_org' ORDER BY id"
 }
 before_submission=$(batch_state)
+# Only this phase must end mid-request. A normal test exit or an earlier crash cannot set the PID.
+timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
+  -e mfRemaining submissionStop -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
+  ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner |
+  while IFS= read -r line; do
+    line=${line%$'\r'}
+    echo "$line"
+    if [[ $line =~ ^INSTRUMENTATION_STATUS:\ submissionPid=([0-9]+)$ ]]; then
+      pid=${BASH_REMATCH[1]}
+      [[ $(adb shell -n pidof ru.productionmf.v2) == "$pid" ]]
+      adb shell -n am force-stop ru.productionmf.v2
+      echo "$pid" > "$state/stopped-pid"
+    fi
+  done
+[[ -s "$state/stopped-pid" ]]
+adb shell -n "test ! -d /proc/$(cat "$state/stopped-pid")"
+[[ $(queue_database "SELECT count(*) FROM server_events e JOIN event_processing ep USING(event_id)
+  WHERE e.org_id='$queue_org' AND e.author_id='$queue_operator' AND e.kind='mixing_submitted'
+    AND e.original::jsonb->>'operationId'='$critical_operation' AND ep.status='applied'") == 1 ]]
+echo "Android HTTPS: stopped PID $(cat "$state/stopped-pid") with first 201 withheld, submission already applied"
 check_remaining submission 2
 [[ "$before_submission" == "$(batch_state)" ]]
 [[ "$before_journal" == "$(queue_stock_digest)" ]]
