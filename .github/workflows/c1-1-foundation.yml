@@ -97,7 +97,9 @@ jobs:
           c13_backup_test=$(mktemp -d)
           mkdir -p "$c13_backup_test"/{bin,source,destination,restored}
           echo "C13_TEST_DIR=$c13_backup_test" >> "$GITHUB_ENV"
-          C13_TEST_DIR="$c13_backup_test" node --test server/dist/foundation.test.js server/dist/incoming-migration.test.js
+          openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=TEST' -addext 'subjectAltName=IP:127.0.0.1' \
+            -keyout "$c13_backup_test/key.pem" -out "$c13_backup_test/cert.pem"
+          C13_TEST_DIR="$c13_backup_test" C218_TEST_TLS_DIR="$c13_backup_test" node --test server/dist/foundation.test.js server/dist/incoming-migration.test.js
       - name: Verify the second-disk recovery procedure in temporary directories
         env:
           C11_POSTGRES: ${{ job.services.postgres.id }}
@@ -105,8 +107,6 @@ jobs:
         run: |
           c13_backup_test="$C13_TEST_DIR"
           export C218_TEST_TLS_DIR="$C13_TEST_DIR"
-          openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=TEST' -addext 'subjectAltName=IP:127.0.0.1' \
-            -keyout "$C13_TEST_DIR/key.pem" -out "$C13_TEST_DIR/cert.pem"
           node .github/checks/c13-supplier-restore.mjs source
           printf 'synthetic original file\n' > "$c13_backup_test/source/source.txt"
           cat > "$c13_backup_test/bin/pg_dump" <<'SH'

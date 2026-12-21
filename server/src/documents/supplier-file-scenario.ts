@@ -2,14 +2,13 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { LightMyRequestResponse } from 'fastify'
 import { hashSecret } from '../db.js'
 
 type Headers = Record<string, string>
 
-export async function checkSupplierFile(
-  request: (method: 'GET' | 'PUT' | 'POST', path: string, data: object | undefined, headers: Headers) => Promise<LightMyRequestResponse>,
-  expect: (response: LightMyRequestResponse, status: number, code?: string) => unknown,
+export async function checkSupplierFile<Response>(
+  request: (method: 'GET' | 'PUT' | 'POST', path: string, data: object | undefined, headers: Headers) => Promise<Response>,
+  expect: (response: Response, status: number, code?: string) => unknown,
   warehouse: Headers, qa: Headers, otherChief: Headers, whId: string, caseId: string,
 ) {
   const fileId = randomUUID()

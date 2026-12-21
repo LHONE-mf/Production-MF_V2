@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import type { PoolClient } from 'pg'
 import { buildApp } from './app.js'
-import { openWarehouseScenarioApp, verifyWarehouseMaterialRequests } from './orders/warehouse-request-scenario.js'
+import { openWarehouseScenarioApp, verifyWarehouseMaterialRequests, type Response as ScenarioResponse } from './orders/warehouse-request-scenario.js'
 import { verifyRawMaterialDemand } from './orders/raw-material-demand-scenario.js'
 import { verifyCrewAssignment } from './orders/operation-crew-scenario.js'
 import { verifyOperationReassignment } from './operation-reassignment-scenario.js'
@@ -20,7 +20,7 @@ const path = (segment: string) => '/api/v1' + segment
 const keys = () => generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
 const publicKey = (pair: ReturnType<typeof keys>) => pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
 
-function expect(response: LightMyRequestResponse, status: number, code?: string) {
+function expect(response: ScenarioResponse, status: number, code?: string) {
   assert.equal(response.statusCode, status, response.body)
   if (code) assert.equal(response.json().code, code)
   return response.body ? response.json() : undefined
@@ -880,7 +880,15 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const qaDetails = expect(await request('GET', queue + '/' + caseId, undefined, qa), 200)
     assert.equal(qaDetails.versionId, initial.versionId)
 
-    const { fileId, recordLink } = await checkSupplierFile(request, expect, warehouse, qa, otherChief, whId, caseId)
+    if (process.env.C13_TEST_DIR) assert.ok(process.env.C218_TEST_TLS_DIR, 'Recovery requires HTTPS upload')
+    const { fileId, recordLink } = await checkSupplierFile(
+      (method, path, body, headers) => warehouseScenarioRequest(method, path, headers, body),
+      expect, warehouse, qa, otherChief, whId, caseId,
+    )
+    if (process.env.C218_TEST_TLS_DIR) {
+      assert.match(app.listeningOrigin, /^https:\/\/127\.0\.0\.1:/)
+      t.diagnostic('Supplier HTTPS: manifest, part replay, verify, QA read and foreign 404')
+    }
 
     const reportPath = queue + '/' + caseId + '/reports'
     const report = { number: 'SYNTHETIC-NEGATIVE', inspectedOn: new Date().toISOString().slice(0, 10), expectedAttempt: 0,

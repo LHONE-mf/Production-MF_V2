@@ -9,7 +9,7 @@ import { hashPassword, hashSecret } from '../db.js'
 import { verifyCriticalStart } from './critical-start-scenario.js'
 
 type Headers = Record<string, string>
-type Response = Pick<LightMyRequestResponse, 'statusCode' | 'headers' | 'body' | 'json'>
+export type Response = Pick<LightMyRequestResponse, 'statusCode' | 'headers' | 'body' | 'json'>
 
 function expect(response: Response, status: number, code?: string) {
   assert.equal(response.statusCode, status, response.body)
@@ -26,8 +26,8 @@ export async function openWarehouseScenarioApp(build: (https?: { key: Buffer; ce
   let scenarioOrigin: Promise<string> | undefined
   const path = (segment: string) => '/api/v1' + segment
   const warehouseScenarioRequest = async (
-    method: 'GET' | 'POST' | 'PATCH', segment: string, headers?: Record<string, string>, body?: object,
-  ): Promise<Pick<LightMyRequestResponse, 'statusCode' | 'headers' | 'body' | 'json'>> => {
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH', segment: string, headers?: Record<string, string>, body?: object,
+  ): Promise<Response> => {
     if (!https) return app.inject({ method, url: path(segment), payload: body, headers, remoteAddress: '192.0.2.24' })
     const origin = await (scenarioOrigin ??= app.listen({ host: '127.0.0.1', port: 0 }))
     return new Promise((resolve, reject) => {
