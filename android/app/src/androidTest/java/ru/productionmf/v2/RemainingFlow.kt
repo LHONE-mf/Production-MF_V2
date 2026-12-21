@@ -399,6 +399,28 @@ private fun QueueDeviceUi.recoverSubmission(
     for (field in listOf("operationId", "startAuthorizationId", "versionId")) {
         assertEquals(draw.getString(field), receipt.getString(field))
     }
+    // The operator journal is read from the restored server. The proxy retained the original POSTs.
+    val originals = probe().getJSONArray("measurement").objects()
+        .filter { it.getInt("status") == 201 && it.getString("path") == "/api/v1$path" }
+        .map { JSONObject(it.getString("body")) }.associateBy { it.getString("measurementId") }
+    assertEquals(8, originals.size)
+    val journal = runBlocking {
+        WifiApi(app).use { it.request(origin, path, token = session) }
+    }
+    for (field in listOf("operationId", "startAuthorizationId", "versionId")) {
+        assertEquals(receipt.getString(field), journal.getString(field))
+    }
+    val readings = journal.getJSONArray("measurements").objects()
+    assertEquals(originals.size, readings.size)
+    assertEquals(originals.keys, readings.map { it.getString("measurementId") }.toSet())
+    for (reading in readings) {
+        val input = originals.getValue(reading.getString("measurementId"))
+        assertEquals(author, reading.getString("authorId"))
+        for (field in listOf("parameter", "unit", "value", "mixingIndicator", "measurementPurpose")) {
+            assertEquals(input.opt(field), reading.opt(field))
+        }
+    }
+    assertEquals(2, probe().getInt("submissionPosts"))
     val message = "Замес передан на проверку. Квитанция " + receipt.getString("eventId")
     press("Повторить исходный запрос")
     await("Нет квитанции. Откройте передачу снова по Wi-Fi.")

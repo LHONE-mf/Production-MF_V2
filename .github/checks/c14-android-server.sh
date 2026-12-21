@@ -20,20 +20,26 @@ cleanup() {
 }
 trap cleanup EXIT
 
-owner_password=$(openssl rand -hex 24)
-app_password=$(openssl rand -hex 24)
-docker run -d --name "$database" --mount "source=$database,target=/var/lib/postgresql/data" \
-  -p 127.0.0.1::5432 -e "POSTGRES_PASSWORD=$owner_password" -e POSTGRES_DB=mf_android postgres:15 >/dev/null
-for attempt in {1..30}; do
-  if docker exec "$database" pg_isready -h 127.0.0.1 -U postgres -d mf_android >/dev/null; then break; fi
-  sleep 1
-done
-printf "CREATE ROLE mf_android_app LOGIN PASSWORD '%s'\n" "$app_password" |
-  docker exec -i "$database" psql -X -U postgres -d mf_android -v ON_ERROR_STOP=1 >/dev/null
-endpoint=$(docker port "$database" 5432/tcp)
+# Fresh anonymous volume and credentials per disposable cluster. Only loopback is published.
+start_database() {
+  local owner_password app_password endpoint
+  owner_password=$(openssl rand -hex 24)
+  app_password=$(openssl rand -hex 24)
+  docker run --rm -d --name "$database" --mount type=volume,target=/var/lib/postgresql/data \
+    -p 127.0.0.1::5432 -e "POSTGRES_PASSWORD=$owner_password" -e POSTGRES_DB=mf_android postgres:15 >/dev/null
+  for attempt in {1..30}; do
+    if docker exec "$database" pg_isready -h 127.0.0.1 -U postgres -d mf_android >/dev/null; then break; fi
+    sleep 1
+  done
+  printf "CREATE ROLE mf_android_app LOGIN PASSWORD '%s'\n" "$app_password" |
+    docker exec -i "$database" psql -X -U postgres -d mf_android -v ON_ERROR_STOP=1 >/dev/null
+  endpoint=$(docker port "$database" 5432/tcp)
+  [[ $endpoint =~ ^127[.]0[.]0[.]1:[0-9]+$ ]]
+  export DATABASE_URL="postgres://mf_android_app:$app_password@$endpoint/mf_android"
+  export MIGRATION_DATABASE_URL="postgres://postgres:$owner_password@$endpoint/mf_android"
+}
 export APP_ENV=test APP_DB_ROLE=mf_android_app HOST=127.0.0.1 PORT=3443
-export DATABASE_URL="postgres://mf_android_app:$app_password@$endpoint/mf_android"
-export MIGRATION_DATABASE_URL="postgres://postgres:$owner_password@$endpoint/mf_android"
+start_database
 export APP_SECRET=$(openssl rand -base64 48)
 export WEB_ORIGIN="https://10.0.2.2:$PORT"
 export TLS_CERT_FILE="$state/server.pem" TLS_KEY_FILE="$state/server.key"
@@ -95,6 +101,16 @@ queue_operator=$(jq -er .first "$state/operator-queue.json")
 queue_db=mf_android
 queue_database() {
   docker exec "$database" psql -XAt -U postgres -d "$queue_db" -v ON_ERROR_STOP=1 -c "$1"
+}
+create_backup() {
+  snapshot=$(docker exec -i -e PGUSER=postgres -e PGDATABASE="$queue_db" "$database" \
+    bash -s -- create /tmp < scripts/c13-server-backup.sh)
+  docker exec -i "$database" bash -s -- verify "$snapshot" < scripts/c13-server-backup.sh
+}
+rotate_epoch() {
+  new_epoch=$(queue_database "WITH changed AS (UPDATE app_installation SET sync_epoch=gen_random_uuid()
+    WHERE environment='test' RETURNING sync_epoch) SELECT sync_epoch FROM changed")
+  [[ -n "$old_epoch" && -n "$new_epoch" && "$old_epoch" != "$new_epoch" ]]
 }
 queue_stock_digest() {
   # The receipt assertions below account for the expected new position and movement.
@@ -289,7 +305,49 @@ adb shell -n "test ! -d /proc/$(cat "$state/stopped-pid")"
   WHERE e.org_id='$queue_org' AND e.author_id='$queue_operator' AND e.kind='mixing_submitted'
     AND e.original::jsonb->>'operationId'='$critical_operation' AND ep.status='applied'") == 1 ]]
 echo "Android HTTPS: stopped PID $(cat "$state/stopped-pid") with first 201 withheld, submission already applied"
+# Restore the applied submission while the operator still has only the pending command.
+submission_digest() {
+  queue_database "SELECT encode(sha256(convert_to(jsonb_build_array(
+    (SELECT jsonb_agg(jsonb_build_array(e,ep) ORDER BY e.event_id)
+      FROM server_events e JOIN event_processing ep USING(event_id)
+      WHERE e.org_id='$queue_org' AND e.kind IN ('mixing_submitted','measurement_recorded',
+        'critical_start_authorized','material_consumed','remaining_confirmed')),
+    (SELECT jsonb_agg(c ORDER BY request_id) FROM command_idempotency c
+      WHERE org_id='$queue_org' AND operation='mixing_submitted'),
+    (SELECT jsonb_agg(s ORDER BY id) FROM security_audit s WHERE org_id='$queue_org' AND action='mixing_submitted'),
+    (SELECT jsonb_agg(m ORDER BY id) FROM stock_movements m WHERE org_id='$queue_org'),
+    (SELECT jsonb_agg(p ORDER BY id) FROM stock_positions p WHERE org_id='$queue_org'),
+    (SELECT jsonb_agg(r ORDER BY id) FROM reservations r WHERE org_id='$queue_org')
+  )::text,'UTF8')),'hex')"
+}
+kill "$server_pid"
+wait "$server_pid"
+server_pid=
+old_epoch=$(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'")
+installation=$(queue_database "SELECT id FROM app_installation WHERE environment='test'")
+source_cluster=$(queue_database "SELECT system_identifier FROM pg_control_system()")
+submitted=$(submission_digest)
+[[ $submitted =~ ^[0-9a-f]{64}$ ]]
+create_backup
+docker cp "$database:$snapshot" "$state/submission"
+docker stop "$database" >/dev/null
+database="$database-submission"
+start_database
+target_cluster=$(queue_database "SELECT system_identifier FROM pg_control_system()")
+[[ -n "$source_cluster" && -n "$target_cluster" && "$target_cluster" != "$source_cluster" ]]
+docker cp "$state/submission" "$database:/tmp/submission"
+docker exec -i "$database" bash -s -- verify /tmp/submission < scripts/c13-server-backup.sh
+docker exec "$database" pg_restore --exit-on-error --single-transaction -U postgres -d "$queue_db" /tmp/submission/database.dump
+node server/dist/admin.js migrate
+[[ $(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'") == "$old_epoch" ]]
+[[ -n "$installation" && $(queue_database "SELECT id FROM app_installation WHERE environment='test'") == "$installation" ]]
+[[ $(submission_digest) == "$submitted" ]]
+rotate_epoch
+start_server
+echo "T09 submission: source stopped, verified restore on a distinct cluster, original events and accounting preserved, new epoch"
 check_remaining submission 2
+[[ $(submission_digest) == "$submitted" ]]
+echo "T09 submission: original receipt recovered, same events, audit, stock and reservations"
 [[ "$before_submission" == "$(batch_state)" ]]
 [[ "$before_journal" == "$(queue_stock_digest)" ]]
 [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='mixing_submitted'") == 1 ]]
@@ -417,9 +475,7 @@ server_pid=
 old_epoch=$(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'")
 before_restore=$(preparation_digest)
 [[ $before_restore =~ ^[0-9a-f]{64}$ ]]
-snapshot=$(docker exec -i -e PGUSER=postgres -e PGDATABASE="$queue_db" "$database" \
-  bash -s -- create /tmp < scripts/c13-server-backup.sh)
-docker exec -i "$database" bash -s -- verify "$snapshot" < scripts/c13-server-backup.sh
+create_backup
 queue_db=mf_android_restored
 docker exec "$database" createdb -U postgres "$queue_db"
 docker exec "$database" pg_restore --exit-on-error --single-transaction -U postgres -d "$queue_db" "$snapshot/database.dump"
@@ -429,9 +485,7 @@ node server/dist/admin.js migrate
 [[ $(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'") == "$old_epoch" ]]
 [[ $(preparation_digest) == "$before_restore" ]]
 echo "T09 restore: verified backup, same committed consumption and receipt in fresh database before epoch change"
-new_epoch=$(queue_database "WITH changed AS (UPDATE app_installation SET sync_epoch=gen_random_uuid()
-  WHERE environment='test' RETURNING sync_epoch) SELECT sync_epoch FROM changed")
-[[ -n "$old_epoch" && -n "$new_epoch" && "$old_epoch" != "$new_epoch" ]]
+rotate_epoch
 start_server
 check_consumption afterEpoch 1 'Android mix' 18 18 0 2
 [[ $(grep '^T09 ' "$state/queue-proxy.log") == $'T09 regular 409\nT09 snapshot 200' ]]
