@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
+import { checkSupplierFile } from './documents/supplier-file-scenario.js'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
@@ -879,19 +880,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const qaDetails = expect(await request('GET', queue + '/' + caseId, undefined, qa), 200)
     assert.equal(qaDetails.versionId, initial.versionId)
 
-    const fileId = randomUUID()
-    const filePath = queue + '/' + caseId + '/files/' + fileId
-    const bytes = Buffer.from('синтетический документ')
-    const manifest = { name: 'test.txt', mediaType: 'text/plain', sizeBytes: bytes.length, sha256: hashSecret(bytes.toString()).toString('hex') }
-    expect(await request('PUT', filePath, manifest, warehouse), 200)
-    expect(await request('POST', filePath + '/verify', {}, warehouse), 409, 'file_required')
-    expect(await request('GET', filePath + '/parts/0', undefined, qa), 404)
-    const part = { base64: bytes.toString('base64') }
-    expect(await request('PUT', filePath + '/parts/0', part, warehouse), 200)
-    expect(await request('PUT', filePath + '/parts/0', part, warehouse), 200)
-    assert.ok(expect(await request('POST', filePath + '/verify', {}, warehouse), 200).verifiedAt)
-    assert.deepEqual(expect(await request('GET', filePath + '/parts/0', undefined, qa), 200), part)
-    expect(await request('GET', filePath + '/parts/0', undefined, otherChief), 404)
+    const { fileId, recordLink } = await checkSupplierFile(request, expect, warehouse, qa, otherChief, whId, caseId)
 
     const reportPath = queue + '/' + caseId + '/reports'
     const report = { number: 'SYNTHETIC-NEGATIVE', inspectedOn: new Date().toISOString().slice(0, 10), expectedAttempt: 0,
@@ -962,6 +951,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       ['SYNTHETIC-NEGATIVE', initial.versionId, 'negative'], ['SYNTHETIC-REPEAT', initial.versionId, 'positive'],
     ])
     assert.deepEqual(history.reports[0].fileIds, [fileId])
+    await recordLink(organizationId, otherOrg, history.reports[0].reportId)
     await assert.rejects(db.query('UPDATE incoming_quality_versions SET required=false'), { code: '42501' })
     await assert.rejects(db.query('DELETE FROM quality_decisions'), { code: '42501' })
 

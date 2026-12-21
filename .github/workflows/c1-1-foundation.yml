@@ -22,6 +22,7 @@ on:
       - 'package*.json'
       - 'docs/22_C0_OPENAPI.yaml'
       - 'docs/30_C1_4_TEST_READINESS.md'
+      - '.github/checks/c13-supplier-restore.mjs'
       - '.github/checks/c14-test.sh'
       - '.github/checks/c14-android-server.sh'
       - '.github/checks/c216-android-room-rollback.sh'
@@ -93,14 +94,20 @@ jobs:
         run: |
           docker exec "$C11_POSTGRES" psql -X -U postgres -d c11_specs -v ON_ERROR_STOP=1 -c "CREATE ROLE c11_app LOGIN PASSWORD 'c11_ci_app'"
           docker exec "$C11_POSTGRES" createdb -U postgres c213_upgrade
-          node --test server/dist/foundation.test.js server/dist/incoming-migration.test.js
+          c13_backup_test=$(mktemp -d)
+          mkdir -p "$c13_backup_test"/{bin,source,destination,restored}
+          echo "C13_TEST_DIR=$c13_backup_test" >> "$GITHUB_ENV"
+          C13_TEST_DIR="$c13_backup_test" node --test server/dist/foundation.test.js server/dist/incoming-migration.test.js
       - name: Verify the second-disk recovery procedure in temporary directories
         env:
           C11_POSTGRES: ${{ job.services.postgres.id }}
         shell: bash
         run: |
-          c13_backup_test=$(mktemp -d)
-          mkdir -p "$c13_backup_test"/{bin,source,destination,restored}
+          c13_backup_test="$C13_TEST_DIR"
+          export C218_TEST_TLS_DIR="$C13_TEST_DIR"
+          openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=TEST' -addext 'subjectAltName=IP:127.0.0.1' \
+            -keyout "$C13_TEST_DIR/key.pem" -out "$C13_TEST_DIR/cert.pem"
+          node .github/checks/c13-supplier-restore.mjs source
           printf 'synthetic original file\n' > "$c13_backup_test/source/source.txt"
           cat > "$c13_backup_test/bin/pg_dump" <<'SH'
           #!/usr/bin/env bash
@@ -116,11 +123,13 @@ jobs:
           scripts/c13-server-backup.sh verify "$c13_snapshot"
           tar -xf "$c13_snapshot/files.tar" -C "$c13_backup_test/restored"
           cmp "$c13_backup_test/source/source.txt" "$c13_backup_test/restored/source.txt"
+          cmp "$c13_backup_test/source/test.txt" "$c13_backup_test/restored/test.txt"
           docker exec "$C11_POSTGRES" createdb -U postgres c13_restored
           docker exec -i "$C11_POSTGRES" pg_restore --exit-on-error -U postgres -d c13_restored < "$c13_snapshot/database.dump"
           docker exec "$C11_POSTGRES" psql -X -U postgres -d c13_restored -At -c             "SELECT count(*) FROM private_device_backups WHERE status='verified'" | grep -Eq '^[1-9][0-9]*$'
           docker exec "$C11_POSTGRES" psql -X -U postgres -d c13_restored -At -v ON_ERROR_STOP=1 -c             "SELECT count(*) FROM file_attachments f JOIN file_chunks p ON (p.org_id,p.file_id)=(f.org_id,f.id) WHERE f.verified_at IS NOT NULL AND encode(sha256(p.contents),'hex')=f.sha256" | grep -qx '1'
           docker exec "$C11_POSTGRES" psql -X -U postgres -d c13_restored -At -v ON_ERROR_STOP=1 -c             'SELECT count(*) FROM quality_decisions' | grep -qx '4'
+          node .github/checks/c13-supplier-restore.mjs restored
           printf 'broken' >> "$c13_snapshot/files.tar"
           if scripts/c13-server-backup.sh verify "$c13_snapshot"; then exit 1; fi
 
