@@ -1,5 +1,29 @@
 # Phase I — состояние кандидата
 
+## C2.1.11 · Android · уничтожение Activity в двух сценариях №114
+
+Кандидат №113 `75c71807e65bc2b130fdfe7ef7ec0c57149e0260`, №114 остаётся на `8e06908f28334f5bf71befbf875a575b8d29562a`. Между №113, первым head №114 и правкой P2 нет дельты в android/ и .github/. C1 №114 не перезапускался.
+
+- [ПЗ, 156407892211](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50687833762/job/156407892211), 127ccd05. При уничтожении Activity в technologistRevisesWebOrder исключение ArrayIndexOutOfBoundsException, length=1280, index=-306. Путь от WrappedComposition.onStateChanged:165 через dispose:154 к CompositionImpl.dispose:840.
+- [Приёмка, 156440622040](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50696789652/job/156440622040), 8e06908f. На этом запуске ПЗ прошло. В receiveDispatchedPackage length=2820, index=-231. Дополнительный участок от CompositionImpl.dispose:843 через LayoutNodeSubcompositionsState.disposeCurrentNodes:638 к вложенной CompositionImpl.dispose:840.
+- Общий конец обоих стеков — ComposerKt.removeCurrentGroup:4337 → SlotWriter.removeGroup:2021 → removeSlots:2904 → moveSlotGapTo:4209. В [runtime 1.8.0](https://dl.google.com/dl/android/maven2/androidx/compose/runtime/runtime-android/1.8.0/runtime-android-1.8.0-sources.jar) SMAP локального classes.jar сопоставляет 4209 с 2706 и встроенным чтением dataAnchor:3777. Индексы соответствуют адресам групп −62 и −47 по формуле 5 × адрес + 4. Место чтения известно, происхождение некорректного индекса по этим логам не установлено.
+- Отдельно [156436331795](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50696789652/job/156436331795) — RemainingFlow.kt:214, поиск «Очередь участка» видел «Вход сотрудника». [156445964054](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50696789652/job/156445964054) — KSP 2.1.10-1.0.31 не разрешился до компиляции. Эти отказы не доказывают сбой dispose.
+
+[Одноразовый эксперимент](https://github.com/LHONE-mf/Production-MF_V2/commit/9af0fb2aed6e6a95c89508e490e7cee268ed234b) от №113, дерево `4ee5cd9feba4cd04750c576ae31bb9a2175e45fa`, [job 156458201668](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/50703695927/job/156458201668). Проверяем, оставляют ли оба сценария незавершённую работу Compose при выходе из ActivityScenario.use. В ПЗ последняя проверка читает ответ сервера после диалога, в приёмке последняя проверка читает semantics экрана. Маркеры MFDispose до выхода из блока, в lifecycle и после close отражают число работающих Recomposer процесса, число с hasPendingWork и сумму changeCount. ON_DESTROY у наблюдателя сам по себе не означает успешный dispose. Не добавлены ожидания или перехват исключений. Диагностическая ветка не для интеграции.
+
+Локально compileDebugAndroidTestKotlin и diff --check прошли. Kotlin deslop — те же 8 замечаний, общий результат не зелёный. Kotlin и Compose plugin 2.1.10, BOM 2025.04.01, локальный debugAndroidTestRuntimeClasspath — runtime/ui/ui-test-junit4 1.8.0, lifecycle-runtime 2.9.0, test core 1.6.1. Локальный KVM отсутствует.
+
+**Результат единственного запуска 50703695927, attempt 1.** Эмулятор API 35 x86_64 AE3A.240806.019/12368160, HTTPS, синтетическая PG под mf_android_app. Прошли подготовка через ServerFlowTest (один метод), очередь 4/4, редактор ТК 1/1, ПЗ 1/1, приёмка 1/1 и SQL по +60 г. Порядок фаз: beforeClose → ON_PAUSE → ON_STOP → ON_DESTROY → closed.
+
+| Тест | PID | running | pending по фазам | changeCount по фазам |
+| --- | --- | --- | --- | --- |
+| LivePreparationOrderTest | 2936 | 1 | 0 → 0 → 1 → 1 → 0 | 124 во всех пяти |
+| LiveTransferReceiptTest | 3015 | 1 | 0 → 0 → 1 → 1 → 0 | 12 во всех пяти |
+
+Устойчивого выхода из обоих блоков с pending не наблюдалось. Работа стала видна только после ON_PAUSE. Само наличие pending у наблюдателя ON_DESTROY недостаточно для падения. В этот флаг входят в том числе ожидания кадра, он не доказывает применение изменений. Счётчики относятся к процессу и не измеряют целостность SlotTable. В старых логах этих точек нет, добавление наблюдения и сокращённая подготовка могли изменить тайминг. Причина не доказана. Не добавлять ожидание перед close или подавление исключения. Продукт и обычный C1 без изменений.
+
+**Дальше.** При следующем обоснованном прогоне с этими маркерами сохранить трассу именно упавшего процесса, включая последнее завершённое утверждение, ON_STOP, ON_DESTROY и первую ошибку. Если при pending=0 перед close падение повторится, проверить на точном debug APK в отладчике размер корневой группы, groupsSize, groupGapLen и slotsGapOwner до removeGroup и перед чтением dataAnchor. Это отделит нарушение размеров до удаления от ошибки при сдвиге. Не засчитывать этот эксперимент как C1 №114, проверку перехода RemainingFlow к мастеру, повтор приёмки, полный Android-набор или физическую приёмку.
+
 ## №114 · C2.1.11 · Повтор подтверждения после нового расхода той же упаковки
 
 [Draft №114](https://github.com/LHONE-mf/Production-MF_V2/pull/114) от принятого №113. Head `8e06908f28334f5bf71befbf875a575b8d29562a`, дерево `ee2717eb3d220a1a38f306370533279f0efe9e67` совпадает с деревом CI `fc33e74cd6b3ffa3fdbc4764d1c84b716c0780f5`. Требуются зелёный C1 и повторное независимое ревью. Кандидат остаётся на №113.
