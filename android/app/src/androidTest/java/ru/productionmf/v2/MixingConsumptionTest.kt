@@ -90,7 +90,7 @@ class MixingConsumptionTest {
                 // Each phase runs in a new instrumentation process, with the previous Vault intact.
                 val remainingPhase = InstrumentationRegistry.getArguments().getString("mfRemaining")
                 if (remainingPhase != null) {
-                    checkRemaining(app, fixture, remainingPhase, ::switchTo) {
+                    checkRemaining(app, fixture, remainingPhase, ::switchTo, model::workshopSubmission) {
                         scenario.onActivity { model.openHome() }
                         ready(Page.Home)
                     }

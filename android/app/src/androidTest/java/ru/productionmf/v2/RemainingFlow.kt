@@ -5,6 +5,7 @@ import android.os.Bundle
 import android.os.Process
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -14,7 +15,8 @@ import java.time.Instant
 import java.util.UUID
 
 internal fun QueueDeviceUi.checkRemaining(
-    app: Application, fixture: JSONObject, phase: String, switchTo: (String) -> Unit, leaveQueue: () -> Unit,
+    app: Application, fixture: JSONObject, phase: String, switchTo: (String) -> Unit,
+    submit: suspend (String, SubmissionView?) -> SubmissionView, leaveQueue: () -> Unit,
 ) {
     val author = fixture.getString("first")
     val operation = fixture.getString("criticalOperation")
@@ -38,7 +40,7 @@ internal fun QueueDeviceUi.checkRemaining(
     assertEquals(operation, receipt.getString("operationId"))
     if (phase == "submissionStop") {
         switchTo("queue-a")
-        beginSubmission(app, fixture, receipt, switchTo) { probe() }
+        beginSubmission(app, fixture, receipt, switchTo, submit) { probe() }
         assertTrue(probe("/__submission_committed").getBoolean("held"))
         InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
             putInt("submissionPid", Process.myPid())
@@ -257,7 +259,8 @@ private fun QueueDeviceUi.checkMasterJournal(
 }
 
 private fun QueueDeviceUi.beginSubmission(
-    app: Application, fixture: JSONObject, draw: JSONObject, switchTo: (String) -> Unit, probe: () -> JSONObject,
+    app: Application, fixture: JSONObject, draw: JSONObject, switchTo: (String) -> Unit,
+    submit: suspend (String, SubmissionView?) -> SubmissionView, probe: () -> JSONObject,
 ) {
     val operation = fixture.getString("criticalOperation")
     val origin = fixture.getString("origin")
@@ -279,19 +282,7 @@ private fun QueueDeviceUi.beginSubmission(
     readSubmissionRejection(rejected)
     press("Закрыть")
     assertEquals(1, posts().length())
-    press("На главный экран")
-    switchTo("queue-b")
-    assertMissing(open)
-    assertMissing(reason)
-    val address = "submission:$operation:" + draw.getString("versionId") + ":" + draw.getString("startAuthorizationId")
     val vault = Vault(app)
-    assertNull(vault.criticalStart(checkNotNull(vault.settings()), fixture.getString("second"), address))
-    press("На главный экран")
-    switchTo("queue-a")
-    press(open)
-    readSubmissionRejection(rejected)
-    press("Закрыть")
-    assertEquals(1, posts().length())
     val session = checkNotNull(vault.session())
 
     // The journal phase already recorded viscosity and confirmed both package remainders.
@@ -311,6 +302,53 @@ private fun QueueDeviceUi.beginSubmission(
             }
         }
     }
+
+    // Reassignment is forbidden after start. Withdraw workshop access with the assignment intact.
+    val office = ServerFlowTest.Office(fixture.getString("officeOrigin"))
+    val source = fixture.getString("source")
+    val empty = fixture.getString("empty")
+    val address = "submission:$operation:" + draw.getString("versionId") + ":" + draw.getString("startAuthorizationId")
+    val settings = checkNotNull(vault.settings())
+    fun history() = checkNotNull(vault.criticalStart(settings, author, address)).toString()
+    val original = history()
+    fun scope(vararg ids: String) = runBlocking {
+        val employee = office.request("/employees/$author",
+            JSONObject().put("workshopIds", JSONArray(ids.toList())), method = "PATCH")
+        assertEquals(author, employee.getString("employeeId"))
+        assertEquals(JSONArray(ids.sorted()).toString(), employee.getJSONArray("workshopIds").toString())
+    }
+    val opened = runBlocking {
+        office.request("/auth/login", JSONObject().put("organizationId", fixture.getString("organizationId"))
+            .put("login", "queue-chief").put("password", fixture.getString("password")))
+        submit(operation, null)
+    }
+    assertEquals(draw.getString("startAuthorizationId"), opened.start)
+    assertEquals(rejected.getString("key"), opened.rejected.single().key)
+    assertNull(opened.pending)
+    assertNull(opened.event)
+    scope(empty)
+    val denial = runBlocking { runCatching { submit(operation, opened) }.exceptionOrNull() } as ApiRejected
+    assertEquals(404, denial.status)
+    assertEquals("not_found", denial.code)
+    assertEquals(1, probe().getInt("submissionPosts"))
+    assertTrue(original == history())
+    press("На главный экран")
+    switchTo("queue-b")
+    assertMissing(open)
+    assertMissing(reason)
+    assertMissing(rejected.getString("key"), substring = true)
+    assertNull(vault.criticalStart(settings, fixture.getString("second"), address))
+    scope(source, empty)
+    press("На главный экран")
+    switchTo("queue-a")
+    press(open)
+    readSubmissionRejection(rejected)
+    assertTrue(original == history())
+    assertEquals(1, probe().getInt("submissionPosts"))
+    press("Закрыть")
+    InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+        putString("submissionAccess", "workshop removed: 404, no new POST, isolated history restored")
+    })
     press(open)
     await("Передать весь замес на проверку")
     assertEquals(1, posts().length())
