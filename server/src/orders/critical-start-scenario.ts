@@ -1269,12 +1269,12 @@ export async function verifyCriticalStart({
     const lossPath = '/operations/' + preparation.operation + '/mixing-inputs'
     const [source] = expect(await request('GET', lossPath, operator), 200).sources
     assert.deepEqual([source.positionId, source.physicalQuantity, source.reservedRemaining], [lossPosition, '20', '18'])
-    const lossKey = randomUUID()
+    const deliveryKeys = [randomUUID(), randomUUID()]
     const draw = { versionId: preparation.version, reservationId: source.reservationId, positionId: lossPosition,
       handlingUnitId: source.handlingUnitId, lotId: fixture.lossLot, physicalActionId: randomUUID(), unit: 'kg',
       expectedReservedRemaining: '18.00', quantity: '16.000', remainingObserved: '2.00', lossObserved: '2.0',
       lossReason: 'Просеивание', occurredAt: lossStart.startedAt }
-    const submit = (change: object = {}, access = operator, key = lossKey) =>
+    const submit = (change: object = {}, access = operator, key = deliveryKeys[0]) =>
       request('POST', lossPath + '/consume', { ...access, 'idempotency-key': key }, { ...draw, ...change })
     const balance = async () => (await owner.query(`
       SELECT p.physical_quantity::text AS physical,r.remaining::text AS reserved,
@@ -1291,8 +1291,30 @@ export async function verifyCriticalStart({
     expect(await submit({ lossObserved: '2.000000000000000001', remainingObserved: '1.999999999999999999' }), 409)
     await checkComponents(preparation, [fixture.lossItem])
     assert.deepEqual(await balance(), { physical: '20', reserved: '18', movements: 0, delta: null })
-    const applied = expect(await submit(), 201)
-    assert.deepEqual(expect(await submit(), 201), applied)
+    // A6.6: two request keys for the same physical action, neither receipt known yet.
+    const [first, second] = await Promise.all(deliveryKeys.map(key => submit({}, operator, key)))
+    const applied = expect(first, 201)
+    assert.deepEqual(expect(second, 201), applied)
+    const { rows: originals } = await owner.query(`
+      SELECT e.event_id, e.original::jsonb->>'requestId' AS key, ep.status
+      FROM server_events e JOIN event_processing ep USING (event_id)
+      WHERE e.org_id=$1 AND e.kind='material_consumed' AND e.original::jsonb->>'physicalActionId'=$2`,
+    [org, draw.physicalActionId])
+    assert.equal(originals.length, 1)
+    const lossKey = originals[0].key
+    assert.ok(deliveryKeys.includes(lossKey))
+    assert.deepEqual([originals[0].event_id, originals[0].status], [applied.eventId, 'applied'])
+    const { rows: receipts } = await owner.query(`
+      SELECT request_id, status_code, response FROM command_idempotency
+      WHERE org_id=$1 AND operation='material_consumed' AND request_id=ANY($2::uuid[])`, [org, deliveryKeys])
+    assert.deepEqual(receipts.map(row => row.request_id).sort(), [...deliveryKeys].sort())
+    assert.deepEqual(await balance(), { physical: '2', reserved: '0', movements: 1, delta: '-18' })
+    for (const row of receipts) {
+      assert.equal(row.status_code, 201)
+      assert.deepEqual(row.response, applied)
+      assert.deepEqual(expect(await submit({}, operator, row.request_id), 201), applied)
+    }
+    console.log('T02 preparation: concurrent first deliveries, two keys, one applied 16+2 event and one -18 kg debit.')
     // T02: an equal stock debit does not identify the split between input and loss.
     assert.deepEqual(expect(await submit({}, operator, randomUUID()), 201), applied)
     const splitKey = randomUUID()
@@ -1312,8 +1334,8 @@ export async function verifyCriticalStart({
     assert.deepEqual(conflicts, [{ actor_id: receiver }])
     assert.deepEqual(await balance(), { physical: '2', reserved: '0', movements: 1, delta: '-18' })
     console.log('T02: 16+2 replayed under a new key, 17+1 rejected twice, one variant, one audit, one debit.')
-    expect(await submit({ lossReason: 'Сушка' }), 409, 'idempotency_mismatch')
-    assert.deepEqual(expect(await submit(), 201), applied)
+    expect(await submit({ lossReason: 'Сушка' }, operator, lossKey), 409, 'idempotency_mismatch')
+    assert.deepEqual(expect(await submit({}, operator, lossKey), 201), applied)
     await checkComponents(preparation, [])
     await checkComponents(preparation, [])
     await checkBases(lossPath, applied, [applied.handlingUnitId])
