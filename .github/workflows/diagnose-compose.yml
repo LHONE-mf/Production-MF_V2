@@ -72,12 +72,16 @@ jobs:
           fi
           adb shell input keyevent 82
           cd "$GITHUB_WORKSPACE"
-          # Temporary diagnostic only on the pinned candidate. Reuse enrollment, queue,
-          # recipe and receipt through the +60 SQL assertion. No changes to C1.
+          # Same Android sequence as C1 through the R3-60 SQL assertion, including
+          # both draws, the restored Vault and the journal before the editor.
           probe=.github/checks/dispose-probe.sh
-          sed -n '1,202p;270,333p' .github/checks/c14-android-server.sh > "$probe"
-          sed -i 's/:app:connectedDebugAndroidTest/:app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=ru.productionmf.v2.ServerFlowTest#enrollSignInAndRecoverOfflineDraftOnTestServer/' "$probe"
+          head -n 333 .github/checks/c14-android-server.sh > "$probe"
+          grep -Fq 'x.position_id=placed.id)") == 1 ]]' "$probe"
           adb shell getprop ro.build.fingerprint
+          # Stream only lifecycle markers and stack frames. Keep them in the job log
+          # even if the app dies before the instrumentation runner can return.
+          adb logcat -b main -b crash -b events -v threadtime -s MFDispose:I AndroidRuntime:E wm_on_destroy_called:I '*:S' |
+            grep --line-buffered -E 'MFDispose: (order|receipt) |wm_on_destroy_called.*ru.productionmf.v2.MainActivity|AndroidRuntime: .*([.]ArrayIndexOutOfBoundsException: length=[0-9]+; index=-?[0-9]+$|at (androidx[.](compose|lifecycle)|android[.]app[.]Activity))' &
           status=0
           bash "$probe" || status=$?
           adb logcat -d -v threadtime -s MFDispose:I '*:S' | tee "$RUNNER_TEMP/trace"
