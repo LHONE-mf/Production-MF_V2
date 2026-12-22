@@ -5,6 +5,8 @@ if (required('APP_ENV') !== 'test' || !/^https:\/\/10\.0\.2\.2:\d+$/.test(requir
   throw new Error('The queue fixture requires the isolated Android emulator server')
 }
 const preparation = process.argv[2] === '--preparation'
+const crew = preparation && process.argv[3] === 'preparationConflict'
+const twoItems = !preparation || crew
 const db = connect(required('MIGRATION_DATABASE_URL'))
 try {
   const password = randomUUID()
@@ -68,18 +70,18 @@ try {
           [org, location, source])
         await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
           VALUES ($1,$2,$3,'Android mix','Test',false,$4)`, [org, lot, item, event])
-        if (!preparation) {
+        if (twoItems) {
           await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
             VALUES ($1,$2,'android-mix-b','Учебное сырьё Б','raw','kg',$3)`, [org, itemB, chief])
           await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
             VALUES ($1,$2,$3,'Android mix B','Test',false,$4)`, [org, lotB, itemB, event])
         }
         await tx.query("INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,'Android mix','package'),($1,$4,$5,'Android mix B','package')",
-          [org, unit, lot, adjacentUnit, preparation ? lot : lotB])
+          [org, unit, lot, adjacentUnit, twoItems ? lotB : lot])
         await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
           VALUES ($1,$2,$3,$4,$5,$6)`, [org, position, lot, unit, location, preparation ? '20' : '0.4'])
-        if (!preparation) await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
-          VALUES ($1,$2,$3,$4,$5,1.6)`, [org, adjacent, lotB, adjacentUnit, location])
+        if (twoItems) await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
+          VALUES ($1,$2,$3,$4,$5,$6)`, [org, adjacent, lotB, adjacentUnit, location, crew ? '10' : '1.6'])
       }
       if (critical) {
         if (!preparation) plan.requirements.targets = [
@@ -90,7 +92,9 @@ try {
         ]
         plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: preparation ? '18' : '1', unit: 'kg', count: 1 }] }
         plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
-        plan.requirements.materials = preparation ? [{ itemId: item, quantityPerBatch: '1', preparationRequired: true }] : [
+        plan.requirements.materials = preparation ? (crew ? [item, itemB] : [item]).map(itemId => ({
+          itemId, quantityPerBatch: crew ? '0.5' : '1', preparationRequired: true,
+        })) : [
           { itemId: item, quantityPerBatch: '0.4', preparationRequired: false },
           { itemId: itemB, quantityPerBatch: '0.6', preparationRequired: false },
         ]
@@ -141,7 +145,7 @@ try {
     }
   })
   process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, second, operation, password, stage, supervisor, item,
-    criticalOperation: cases[2].operation, criticalStage: cases[2].stage }))
+    ...(crew && { itemB }), criticalOperation: cases[2].operation, criticalStage: cases[2].stage }))
 } finally {
   await db.end()
 }

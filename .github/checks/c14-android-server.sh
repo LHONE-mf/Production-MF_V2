@@ -459,7 +459,7 @@ receive_package replay -e mfReceiptKey "$receipt_key"
 echo "R3-60 Android: master accepted Chromium dispatch via UI, one +60 g credit, stock unchanged on same-key replay"
 # Separate organization and fresh emulator profile for the 20/18 kg preparation case.
 preparation_case() {
-  node .github/checks/c216-android-queue-fixture.mjs --preparation |
+  node .github/checks/c216-android-queue-fixture.mjs --preparation "$1" |
     jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' > "$state/proxy-queue.json"
   queue_org=$(jq -er .organizationId "$state/proxy-queue.json")
   critical_operation=$(jq -er .criticalOperation "$state/proxy-queue.json")
@@ -470,10 +470,23 @@ preparation_case() {
   before_preparation=$(order_stock)
   run_consumption_ui "$1"
   [[ "$(order_stock)" == "$before_preparation" ]]
-  [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='component_preparation_recorded'") == 1 ]]
+  local expected=1
+  if [[ $1 == preparationConflict ]]; then expected=2; fi
+  [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='component_preparation_recorded'") == "$expected" ]]
+  [[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='component_preparation_recorded'") == "$expected" ]]
+  local item
+  item=$(jq -er .item "$state/proxy-queue.json")
+  if [[ $1 == preparationConflict ]]; then
+    check_preparation_event "$(jq -er .second "$state/proxy-queue.json")" "$item"
+    item=$(jq -er .itemB "$state/proxy-queue.json")
+  fi
+  check_preparation_event "$queue_operator" "$item"
+}
+
+check_preparation_event() {
   [[ $(queue_database "SELECT count(*) FROM server_events e JOIN event_processing ep USING(event_id)
       JOIN security_audit s ON s.org_id=e.org_id AND s.detail->>'eventId'=e.event_id::text AND s.action=e.kind
-      WHERE e.org_id='$queue_org' AND e.author_id='$queue_operator' AND e.kind='component_preparation_recorded'
+      WHERE e.org_id='$queue_org' AND e.author_id='$1' AND e.original::jsonb->>'itemId'='$2' AND e.kind='component_preparation_recorded'
         AND s.actor_id=e.author_id AND ep.status='applied' AND e.original::jsonb->>'operationId'='$critical_operation'
         AND e.original_hash=sha256(convert_to(e.original,'UTF8'))") == 1 ]]
 }
@@ -554,6 +567,8 @@ echo "Preparation journal: operator observation read by supervisor, stock unchan
 # Keep the second employee's first login in this scenario independent of T09 cursors.
 preparation_case preparationPreflight
 echo "Preparation preflight: 503 before POST, isolated pending, one authorized POST and audit, stock unchanged"
+preparation_case preparationConflict
+echo "Preparation conflict: unsent original archived, two components by two assigned authors, stock unchanged"
 kill "$proxy_pid"
 wait "$proxy_pid" || true
 proxy_pid=

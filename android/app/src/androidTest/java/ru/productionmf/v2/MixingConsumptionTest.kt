@@ -10,6 +10,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -132,10 +133,10 @@ class MixingConsumptionTest {
                     await("Старт подтверждён")
                     return@use
                 }
-                if (mode == "preparationInput" || mode == "preparationPreflight") {
+                if (mode in listOf("preparationInput", "preparationPreflight", "preparationConflict")) {
                     press("Очередь участка")
-                    if (mode == "preparationPreflight") checkPreparationPreflight(app, fixture, ::switchTo)
-                    else checkPreparationInput(app, fixture, ::switchTo)
+                    if (mode == "preparationInput") checkPreparationInput(app, fixture, ::switchTo)
+                    else checkPreparationPreflight(app, fixture, ::switchTo)
                     return@use
                 }
                 val offset = when {
@@ -434,8 +435,11 @@ class MixingConsumptionTest {
                 .put("login", "queue-chief").put("password", fixture.getString("password")))
             office.request("/devices/$device/decision", JSONObject()
                 .put("status", "approved").put("reason", "Synthetic preparation"))
-            office.request("/operations/${fixture.getString("criticalOperation")}/assignment", JSONObject()
-                .put("employeeId", fixture.getString("first")).put("reason", "Учебная подготовка"))
+            val assignment = JSONObject().put("reason", "Учебная подготовка")
+            if (fixture.has("itemB")) {
+                assignment.put("employeeIds", JSONArray().put(fixture.getString("first")).put(fixture.getString("second")))
+            } else assignment.put("employeeId", fixture.getString("first"))
+            office.request("/operations/${fixture.getString("criticalOperation")}/assignment", assignment)
         }
         press("Проверить одобрение")
     }

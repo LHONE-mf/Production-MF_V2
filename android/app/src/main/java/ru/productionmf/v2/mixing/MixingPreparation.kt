@@ -15,7 +15,13 @@ internal data class PreparationInput(val before: String, val after: String, val 
         steps.isNotEmpty() && steps.all { it.type.validReason() && (it.mode.isEmpty() || it.mode.validReason()) }
 }
 
-internal data class PreparationItem(val id: String, val unit: String, val packages: List<String>)
+internal data class PreparationItem(val id: String, val unit: String, val packages: List<String>) {
+    fun conflict(recorded: Set<String>, available: List<PreparationItem>): String? = when {
+        id.lowercase() in recorded -> "Наблюдение по компоненту уже записано. Исходная команда не отправлена."
+        this !in available -> "Изменился резерв компонента. Исходная команда не отправлена."
+        else -> null
+    }
+}
 
 internal data class PreparationView(
     val scope: String, val version: String, val start: String, val items: List<PreparationItem>,
@@ -45,10 +51,13 @@ private fun PreparationAction.Record.original(): JSONObject {
 
 private fun candidates(data: JSONObject, operation: String, version: String, recorded: Set<String>): List<PreparationItem> {
     check(data.getString("operationId") == operation && data.getString("versionId") == version)
-    return data.getJSONArray("sources").objects().groupBy { it.getString("itemId") }.mapNotNull { (id, rows) ->
-        val unit = rows.map { it.getString("unit") }.distinct().singleOrNull() ?: return@mapNotNull null
+    val sources = data.getJSONArray("sources").objects()
+    check(sources.isNotEmpty())
+    return sources.groupBy { it.get("itemId") as String }.mapNotNull { (id, rows) ->
+        UUID.fromString(id)
+        val unit = rows.map { it.get("unit") as String }.distinct().single()
         if (unit !in massUnits || id.lowercase() in recorded) return@mapNotNull null
-        PreparationItem(id, unit, rows.map { it.getString("packageCode") }.sorted())
+        PreparationItem(id, unit, rows.map { it.get("packageCode") as String }.sorted())
     }
 }
 
@@ -97,29 +106,44 @@ internal suspend fun mixingPreparation(
         candidates(wifi.request(settings.origin, "/operations/$operation/mixing-inputs", token = session),
             operation, version, recorded)
     } catch (failure: ApiRejected) {
-        if (failure.status != 404) throw failure
+        if (awaitingCheck || failure.status != 404) throw failure
         emptyList()
     }
     checkSession()
     val confirmed = saved.optJSONArray("confirmed") ?: JSONArray()
     val rejected = saved.optJSONArray("rejected") ?: JSONArray()
-    val view = PreparationView(scope, version, start, items, awaitingCheck, pending?.getString("key"), pending?.getString("body"),
-        confirmed.objects().map { it.getJSONObject("receipt").getString("eventId") },
-        rejected.objects().map { RejectedCommand("Отклонённая подготовка", it.getString("reason"),
-            it.getString("key"), it.getString("body")) })
+    fun view(choices: List<PreparationItem>): PreparationView {
+        val active = saved.optJSONObject("pending")
+        return PreparationView(scope, version, start, choices, active?.has("checkPackages") == true,
+            active?.getString("key"), active?.getString("body"),
+            confirmed.objects().map { it.getJSONObject("receipt").getString("eventId") },
+            rejected.objects().map {
+                val title = if (it.optString("code") == "local_conflict") "Конфликт подготовки" else "Отклонённая подготовка"
+                RejectedCommand(title, it.getString("reason"), it.getString("key"), it.getString("body"))
+            })
+    }
     fun store() {
         checkSession()
         vault.saveCriticalStart(settings, session, author, address, saved)
     }
-    if (action == PreparationAction.Open) return view
+    if (action == PreparationAction.Open) return view(items)
     val command = checkNotNull(pending)
+    fun reject(code: String, reason: String?) {
+        saved.put("rejected", rejected.put(command.put("reason", reason).put("code", code)))
+        saved.remove("pending")
+        store()
+    }
     val raw = command.getString("body")
     val body = JSONObject(raw)
     val item = body.getString("itemId")
     if (awaitingCheck) {
         val packages = command.getJSONArray("checkPackages")
         val expected = PreparationItem(item, body.getString("unit"), List(packages.length(), packages::getString))
-        check(expected in items)
+        val conflict = expected.conflict(recorded, items)
+        if (conflict != null) {
+            reject("local_conflict", conflict)
+            return view(items)
+        }
     }
     currentCoroutineContext().ensureActive()
     return withContext(NonCancellable) {
@@ -133,9 +157,7 @@ internal suspend fun mixingPreparation(
                 idempotencyKey = command.getString("key"), rawBody = raw)
         } catch (failure: ApiRejected) {
             if (failure.status == 400 || failure.status == 409) {
-                saved.put("rejected", rejected.put(command.put("reason", failure.message).put("code", failure.code)))
-                saved.remove("pending")
-                store()
+                reject(failure.code, failure.message)
             }
             throw failure
         }
@@ -148,6 +170,6 @@ internal suspend fun mixingPreparation(
         saved.put("confirmed", confirmed.put(command.put("receipt", receipt)))
         saved.remove("pending")
         store()
-        view.copy(items = emptyList(), awaitingCheck = false, pending = null, original = null, receipts = view.receipts + event)
+        view(emptyList())
     }
 }

@@ -29,4 +29,14 @@ class PreparationInputTest {
         }
         assertTrue(source.copy(steps = listOf(PreparationStep("Сушка", "x".repeat(500)))).valid())
     }
+
+    @Test fun onlyTheSameUnrecordedComponentAndPackagesMatch() {
+        val item = PreparationItem("a", "kg", listOf("1", "2"))
+        val other = item.copy(id = "b")
+        assertTrue(item.conflict(emptySet(), listOf(other, item)) == null)
+        assertTrue(item.conflict(setOf("a"), listOf(other))!!.contains("уже записано"))
+        for (changed in listOf(other, item.copy(unit = "г"), item.copy(packages = listOf("1", "3")))) {
+            assertTrue(item.conflict(emptySet(), listOf(changed))!!.contains("резерв"))
+        }
+    }
 }

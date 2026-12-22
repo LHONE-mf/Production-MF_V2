@@ -461,16 +461,15 @@ private fun preparationPosts(app: Application, fixture: JSONObject) = runBlockin
     WifiApi(app).use { it.request(fixture.getString("origin"), "/__queue_probe").getJSONArray("preparation") }
 }
 
-private fun QueueDeviceUi.fillPreparation(open: String) {
-    press(open)
-    press("Упаковки: Android mix")
+private fun QueueDeviceUi.fillPreparation(pack: String, crew: Boolean) {
+    press("Упаковки: $pack")
     fun enter(label: String, value: String) {
         type(label, value)
         // ACTION_SET_TEXT alone does not confirm the value is rendered.
         awaitContaining(value)
     }
-    enter("До первого шага, kg", "18,000")
-    enter("После последнего шага, kg", "16.00")
+    enter("До первого шага, kg", if (crew) "9,000" else "18,000")
+    enter("После последнего шага, kg", if (crew) "8.00" else "16.00")
     enter("Тип обработки · 1", "Просеивание")
     enter("Режим · 1 (необязательно)", "Сито 1 мм")
     press("Добавить шаг")
@@ -490,7 +489,9 @@ internal fun QueueDeviceUi.checkPreparationPreflight(app: Application, fixture: 
         (0 until events.length()).map(events::getString)
     }
     val path = "/operations/$operation/mixing-preparations"
-    fillPreparation(open)
+    val crew = fixture.has("itemB")
+    press(open)
+    fillPreparation("Android mix", crew)
     val context = get(path, checkNotNull(vault.session()))
     val address = "preparation:$operation:" + context.getString("versionId") + ":" + context.getString("startAuthorizationId")
     fun stored() = checkNotNull(vault.criticalStart(settings, fixture.getString("first"), address))
@@ -500,8 +501,8 @@ internal fun QueueDeviceUi.checkPreparationPreflight(app: Application, fixture: 
     assertFalse(stored().has("confirmed"))
     val pending = stored().getJSONObject("pending")
     val input = JSONObject(pending.getString("body"))
-    assertEquals("18.000", input.getString("massBefore"))
-    assertEquals("16.00", input.getString("massAfter"))
+    assertEquals(if (crew) "9.000" else "18.000", input.getString("massBefore"))
+    assertEquals(if (crew) "8.00" else "16.00", input.getString("massAfter"))
     assertEquals(fixture.getString("item"), input.getString("itemId"))
     assertEquals("kg", input.getString("unit"))
     val steps = input.getJSONArray("steps").objects()
@@ -512,10 +513,19 @@ internal fun QueueDeviceUi.checkPreparationPreflight(app: Application, fixture: 
     assertEquals(listOf("batch 503"), trace())
     press("На главный экран")
     switchTo("queue-b")
-    assertMissing(open)
+    if (crew) {
+        press(open)
+        await("Упаковки: Android mix")
+    } else assertMissing(open)
     assertMissing(retry)
     assertMissing("Сито 1 мм", substring = true)
     assertNull(vault.criticalStart(settings, fixture.getString("second"), address))
+    if (crew) {
+        fillPreparation("Android mix", true)
+        press("Записать наблюдение онлайн")
+        awaitContaining("Квитанция подготовки ")
+        press("Закрыть")
+    }
     press("На главный экран")
     switchTo("queue-a")
     press(open)
@@ -523,6 +533,40 @@ internal fun QueueDeviceUi.checkPreparationPreflight(app: Application, fixture: 
     press("Показать исходную запись")
     await(pending.getString("body"))
     press("Скрыть исходную запись")
+    if (crew) {
+        val before = trace()
+        assertEquals(1, before.count { it == "POST" })
+        press(retry)
+        val reason = "Наблюдение по компоненту уже записано. Исходная команда не отправлена."
+        await(reason)
+        assertEquals(before + listOf("batch 200", "inputs 200"), trace())
+        assertFalse(stored().has("pending"))
+        assertFalse(stored().has("confirmed"))
+        assertMissing("Упаковки: Android mix")
+        fillPreparation("Android mix B", true)
+        press("Записать наблюдение онлайн")
+        awaitContaining("Квитанция подготовки ")
+        press("Закрыть")
+        press(open)
+        await(reason)
+        press("Показать оригинал")
+        await("Ключ команды " + pending.getString("key"))
+        await(pending.getString("body"))
+        val history = stored().getJSONArray("rejected").objects().single()
+        for (field in listOf("key", "body")) assertEquals(pending.getString(field), history.getString(field))
+        assertEquals(reason, history.getString("reason"))
+        assertEquals(2, trace().count { it == "POST" })
+        val sent = preparationPosts(app, fixture).objects().filter { it.getString("path") == "/api/v1$path" }
+        assertEquals(2, sent.size)
+        val receipts = sent.map {
+            assertEquals(201, it.getInt("status"))
+            assertFalse(it.getString("key") == pending.getString("key"))
+            JSONObject(it.getString("receipt"))
+        }
+        assertEquals(listOf("second", "first").map(fixture::getString), receipts.map { it.getString("authorId") })
+        assertEquals(listOf("item", "itemB").map(fixture::getString), receipts.map { it.getString("itemId") })
+        return
+    }
     assertEquals(listOf("batch 503", "batch 200"), trace())
     press(retry)
     awaitContaining("Квитанция подготовки ")
@@ -544,7 +588,8 @@ internal fun QueueDeviceUi.checkPreparationPreflight(app: Application, fixture: 
 internal fun QueueDeviceUi.checkPreparationInput(app: Application, fixture: JSONObject, switchTo: (String) -> Unit) {
     val open = "Подготовка · " + fixture.getString("criticalStage")
     val retry = "Повторить запись подготовки"
-    fillPreparation(open)
+    press(open)
+    fillPreparation("Android mix", false)
     assertEquals(0, preparationPosts(app, fixture).length())
     press("Записать наблюдение онлайн")
     await("Нет квитанции подготовки. Откройте подготовку снова по Wi-Fi.")

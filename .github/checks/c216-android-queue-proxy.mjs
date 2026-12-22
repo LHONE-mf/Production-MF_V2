@@ -32,7 +32,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     outgoing.end('{}')
     return
   }
-  if (incoming.url === '/api/v1/__preparation_preflight' && !preflight) {
+  if (incoming.url === '/api/v1/__preparation_preflight') {
     preflight = []
     outgoing.end('{}')
     return
