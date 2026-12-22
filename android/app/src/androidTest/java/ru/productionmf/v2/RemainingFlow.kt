@@ -461,7 +461,7 @@ private fun preparationPosts(app: Application, fixture: JSONObject) = runBlockin
     WifiApi(app).use { it.request(fixture.getString("origin"), "/__queue_probe").getJSONArray("preparation") }
 }
 
-private fun QueueDeviceUi.fillPreparation(pack: String, crew: Boolean) {
+private fun QueueDeviceUi.fillPreparation(pack: String, crew: Boolean, drying: String? = null) {
     press("Упаковки: $pack")
     fun enter(label: String, value: String) {
         type(label, value)
@@ -474,6 +474,7 @@ private fun QueueDeviceUi.fillPreparation(pack: String, crew: Boolean) {
     enter("Режим · 1 (необязательно)", "Сито 1 мм")
     press("Добавить шаг")
     enter("Тип обработки · 2", "Сушка")
+    if (drying != null) enter("Режим · 2 (необязательно)", drying)
 }
 
 internal fun QueueDeviceUi.checkPreparationPreflight(app: Application, fixture: JSONObject, switchTo: (String) -> Unit) {
@@ -679,6 +680,12 @@ private fun QueueDeviceUi.checkPreparationJournal(
     assertEquals(operation, receipt.getString("operationId"))
     assertEquals(item, receipt.getString("itemId"))
     switchTo("queue-master")
+    verifyPreparationDisplay(fixture, start, version, item, author, time, "Режим не указан")
+}
+
+private fun QueueDeviceUi.verifyPreparationDisplay(
+    fixture: JSONObject, start: String, version: String, item: String, author: String, time: String, drying: String,
+) {
     press("Журнал замеса · " + fixture.getString("criticalStage"))
     await("Операция не закрыта")
     await("Запуск $start")
@@ -686,5 +693,57 @@ private fun QueueDeviceUi.checkPreparationJournal(
     await("Компонент $item")
     await("Автор $author · $time")
     await("До первого шага: 18.000 kg\nПосле последнего: 16.00 kg")
-    await("1. Просеивание · Сито 1 мм\n2. Сушка · Режим не указан")
+    await("1. Просеивание · Сито 1 мм\n2. Сушка · $drying")
+}
+
+internal fun QueueDeviceUi.checkPreparationPackages(app: Application, fixture: JSONObject, switchTo: (String) -> Unit) {
+    val operation = fixture.getString("criticalOperation")
+    val path = "/operations/$operation/mixing-preparations"
+    val origin = fixture.getString("origin")
+    val vault = Vault(app)
+    val author = fixture.getString("first")
+    val item = fixture.getString("item")
+    val drying = "40 °C"
+    press("Подготовка · " + fixture.getString("criticalStage"))
+    await("Упаковки: Android mix, Android mix B")
+    assertMissing("Упаковки: Android mix")
+    assertMissing("Упаковки: Android mix B")
+    fillPreparation("Android mix, Android mix B", false, drying)
+    press("Записать наблюдение онлайн")
+    awaitContaining("Квитанция подготовки ")
+    fun posts() = preparationPosts(app, fixture).objects().filter { it.getString("path") == "/api/v1$path" }
+    val sent = posts().single()
+    assertEquals(201, sent.getInt("status"))
+    val receipt = JSONObject(sent.getString("receipt"))
+    val input = JSONObject(sent.getString("body"))
+    val steps = input.getJSONArray("steps").objects()
+    assertEquals(listOf("Просеивание", "Сушка"), steps.map { it.getString("type") })
+    assertEquals(listOf("Сито 1 мм", drying), steps.map { it.getString("mode") })
+    assertEquals(item, input.getString("itemId"))
+    assertEquals("18.000", input.getString("massBefore"))
+    assertEquals("16.00", input.getString("massAfter"))
+    assertEquals("kg", input.getString("unit"))
+    // Replay the UI command at the transport boundary, without creating another observation.
+    runBlocking {
+        WifiApi(app).use { api ->
+            val replay = api.request(origin, path, "POST", token = checkNotNull(vault.session()),
+                idempotencyKey = sent.getString("key"), rawBody = sent.getString("body"))
+            assertEquals(receipt.length(), replay.length())
+            receipt.keys().forEach { assertEquals(receipt.get(it), replay.get(it)) }
+        }
+    }
+    val attempts = posts()
+    assertEquals(listOf(201, 201), attempts.map { it.getInt("status") })
+    for (field in listOf("key", "body")) assertEquals(sent.getString(field), attempts.last().getString(field))
+    press("Закрыть")
+    press("На главный экран")
+    switchTo("queue-master")
+    val journal = runBlocking {
+        WifiApi(app).use { it.request(origin, path, token = checkNotNull(vault.session())) }
+    }
+    val row = journal.getJSONArray("observations").objects().single()
+    assertEquals(receipt.getString("eventId"), row.getString("eventId"))
+    assertEquals(author, row.getString("authorId"))
+    verifyPreparationDisplay(fixture, input.getString("startAuthorizationId"), input.getString("versionId"),
+        item, author, input.getString("occurredAt"), drying)
 }

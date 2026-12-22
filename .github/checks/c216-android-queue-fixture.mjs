@@ -6,6 +6,7 @@ if (required('APP_ENV') !== 'test' || !/^https:\/\/10\.0\.2\.2:\d+$/.test(requir
 }
 const preparation = process.argv[2] === '--preparation'
 const crew = preparation && process.argv[3] === 'preparationConflict'
+const split = preparation && process.argv[3] === 'preparationPackages'
 const twoItems = !preparation || crew
 const db = connect(required('MIGRATION_DATABASE_URL'))
 try {
@@ -79,9 +80,9 @@ try {
         await tx.query("INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,'Android mix','package'),($1,$4,$5,'Android mix B','package')",
           [org, unit, lot, adjacentUnit, twoItems ? lotB : lot])
         await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
-          VALUES ($1,$2,$3,$4,$5,$6)`, [org, position, lot, unit, location, preparation ? '20' : '0.4'])
-        if (twoItems) await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
-          VALUES ($1,$2,$3,$4,$5,$6)`, [org, adjacent, lotB, adjacentUnit, location, crew ? '10' : '1.6'])
+          VALUES ($1,$2,$3,$4,$5,$6)`, [org, position, lot, unit, location, split ? '9' : preparation ? '20' : '0.4'])
+        if (twoItems || split) await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
+          VALUES ($1,$2,$3,$4,$5,$6)`, [org, adjacent, split ? lot : lotB, adjacentUnit, location, split ? '9' : crew ? '10' : '1.6'])
       }
       if (critical) {
         if (!preparation) plan.requirements.targets = [

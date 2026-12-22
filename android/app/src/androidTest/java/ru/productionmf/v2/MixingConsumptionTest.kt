@@ -133,6 +133,11 @@ class MixingConsumptionTest {
                     await("Старт подтверждён")
                     return@use
                 }
+                if (mode == "preparationPackages") {
+                    press("Очередь участка")
+                    checkPreparationPackages(app, fixture, ::switchTo)
+                    return@use
+                }
                 if (mode in listOf("preparationInput", "preparationPreflight", "preparationConflict")) {
                     press("Очередь участка")
                     if (mode == "preparationInput") checkPreparationInput(app, fixture, ::switchTo)

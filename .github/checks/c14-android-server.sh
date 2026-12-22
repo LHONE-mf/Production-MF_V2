@@ -457,7 +457,7 @@ receive_package replay -e mfReceiptKey "$receipt_key"
   ON (h.org_id,h.id)=(p.org_id,p.handling_unit_id)
   WHERE m.org_id='$queue_org' AND h.code='R3-60' AND m.kind='warehouse_transfer_receipt'") == 1 ]]
 echo "R3-60 Android: master accepted Chromium dispatch via UI, one +60 g credit, stock unchanged on same-key replay"
-# Separate organization and fresh emulator profile for the 20/18 kg preparation case.
+# Each preparation case uses a separate organization and a fresh emulator profile.
 preparation_case() {
   node .github/checks/c216-android-queue-fixture.mjs --preparation "$1" |
     jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' > "$state/proxy-queue.json"
@@ -569,6 +569,23 @@ preparation_case preparationPreflight
 echo "Preparation preflight: 503 before POST, isolated pending, one authorized POST and audit, stock unchanged"
 preparation_case preparationConflict
 echo "Preparation conflict: unsent original archived, two components by two assigned authors, stock unchanged"
+preparation_case preparationPackages
+# order_stock already compared every position, reservation, movement and transfer with the pre-input snapshot.
+split_item=$(jq -er .item "$state/proxy-queue.json")
+[[ $(queue_database "SELECT array_agg(h.code ORDER BY h.code) = ARRAY['Android mix','Android mix B']
+    AND count(DISTINCT h.id)=2 AND count(DISTINCT a.id)=1
+    AND bool_and(r.quantity=9 AND r.remaining=9 AND p.physical_quantity=9 AND r.status='active')
+  FROM start_authorizations a
+  JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
+  JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
+  JOIN handling_units h ON (h.org_id,h.lot_id,h.id)=(p.org_id,p.lot_id,p.handling_unit_id)
+  JOIN lots l ON (l.org_id,l.id)=(h.org_id,h.lot_id)
+  JOIN server_events e ON e.org_id=a.org_id AND e.kind='component_preparation_recorded'
+    AND e.original::jsonb->>'startAuthorizationId'=a.id::text
+    AND e.original::jsonb->>'versionId'=a.order_version_id::text
+  WHERE a.org_id='$queue_org' AND a.operation_id='$critical_operation' AND a.used_at IS NOT NULL
+    AND a.max_quantity=18 AND a.unit='kg' AND l.item_id='$split_item'") == t ]]
+echo "Preparation packages: 2 x 9 kg reserved and unchanged, one component, replay, one event and audit, supervisor readback"
 kill "$proxy_pid"
 wait "$proxy_pid" || true
 proxy_pid=
