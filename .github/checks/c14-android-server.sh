@@ -494,6 +494,18 @@ preparation_case preparationInput
 echo "Preparation input: same request after lost 201, one applied observation and audit, stock unchanged"
 check_consumption preparation 1 'Android mix' 18 18 0 2
 
+# Separate from the consumption digest below. Compare only this synthetic organization's observation.
+observation_digest() {
+  queue_database "SELECT encode(sha256(convert_to(jsonb_build_array(e,ep,c,s)::text,'UTF8')),'hex')
+    FROM server_events e JOIN event_processing ep USING(event_id)
+    JOIN command_idempotency c ON c.org_id=e.org_id AND c.operation=e.kind
+      AND c.actor_scope=e.author_id::text||':'||e.device_id::text AND c.request_id::text=e.original::jsonb->>'requestId'
+    JOIN security_audit s ON s.org_id=e.org_id AND s.action=e.kind AND s.detail->>'eventId'=e.event_id::text
+    WHERE e.org_id='$queue_org' AND e.kind='component_preparation_recorded' AND e.author_id='$queue_operator'
+      AND e.original::jsonb->>'operationId'='$critical_operation' AND ep.status='applied'
+      AND e.original_hash=sha256(convert_to(e.original,'UTF8')) AND s.actor_id=e.author_id
+      AND c.status_code=201 AND c.response->>'eventId'=e.event_id::text"
+}
 # The proxy dropped the committed 201. Keep its probe and the emulator's pending Vault intact.
 preparation_digest() {
   queue_database "SELECT encode(sha256(convert_to(jsonb_build_array(
@@ -515,6 +527,9 @@ kill "$server_pid"
 wait "$server_pid"
 server_pid=
 old_epoch=$(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'")
+observation=$(observation_digest)
+stock_at_backup=$(order_stock)
+[[ $observation =~ ^[0-9a-f]{64}$ ]]
 before_restore=$(preparation_digest)
 [[ $before_restore =~ ^[0-9a-f]{64}$ ]]
 create_backup
@@ -529,6 +544,8 @@ export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
 node server/dist/admin.js migrate
 [[ $(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'") == "$old_epoch" ]]
 [[ $(preparation_digest) == "$before_restore" ]]
+[[ $(observation_digest) == "$observation" ]]
+[[ $(order_stock) == "$stock_at_backup" ]]
 [[ $(request_snapshot) == "$saved_requests" ]]
 echo "Material requests: identical stored receipts including six lines across second restore"
 echo "T09 restore: verified backup, same committed consumption and receipt in fresh database before epoch change"
@@ -563,6 +580,11 @@ echo "Remaining SQL: one confirmation after lost reply and manual retry, origina
 before_journal=$(order_stock)
 check_remaining preparationJournal
 [[ "$(order_stock)" == "$before_journal" ]]
+[[ $(observation_digest) == "$observation" ]]
+[[ $(order_stock) == "$stock_at_backup" ]]
+[[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='component_preparation_recorded'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='component_preparation_recorded'") == 1 ]]
+echo "T09 preparation: restored original, status, receipt and audit identical after Vault replay, one event and audit"
 echo "Preparation journal: operator observation read by supervisor, stock unchanged"
 # Keep the second employee's first login in this scenario independent of T09 cursors.
 preparation_case preparationPreflight

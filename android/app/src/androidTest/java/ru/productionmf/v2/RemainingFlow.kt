@@ -659,6 +659,17 @@ internal fun QueueDeviceUi.checkPreparationIsolation(app: Application, fixture: 
     }
 }
 
+private fun replayPreparation(app: Application, origin: String, path: String, sent: JSONObject, receipt: JSONObject) {
+    runBlocking {
+        WifiApi(app).use { api ->
+            val replay = api.request(origin, path, "POST", token = checkNotNull(Vault(app).session()),
+                idempotencyKey = sent.getString("key"), rawBody = sent.getString("body"))
+            assertEquals(receipt.length(), replay.length())
+            receipt.keys().forEach { assertEquals(receipt.get(it), replay.get(it)) }
+        }
+    }
+}
+
 private fun QueueDeviceUi.checkPreparationJournal(
     app: Application, fixture: JSONObject, draw: JSONObject, switchTo: (String) -> Unit,
 ) {
@@ -679,6 +690,19 @@ private fun QueueDeviceUi.checkPreparationJournal(
     assertEquals(author, receipt.getString("authorId"))
     assertEquals(operation, receipt.getString("operationId"))
     assertEquals(item, receipt.getString("itemId"))
+    // After restore and both ACKs, replay the author's actual Vault original in the renewed session.
+    val vault = Vault(app)
+    val address = "preparation:$operation:$version:$start"
+    val local = checkNotNull(vault.criticalStart(checkNotNull(vault.settings()), author, address))
+    val original = local.getJSONArray("confirmed").objects().single()
+    for (field in listOf("key", "body")) assertEquals(first.getString(field), original.getString(field))
+    assertEquals(receipt.getString("eventId"), original.getJSONObject("receipt").getString("eventId"))
+    replayPreparation(app, fixture.getString("origin"), "/operations/$operation/mixing-preparations", original, receipt)
+    val afterRestore = preparationPosts(app, fixture)
+    assertEquals(3, afterRestore.length())
+    val replay = afterRestore.getJSONObject(2)
+    assertEquals(201, replay.getInt("status"))
+    for (field in listOf("key", "body", "path")) assertEquals(first.getString(field), replay.getString(field))
     switchTo("queue-master")
     verifyPreparationDisplay(fixture, start, version, item, author, time, "Режим не указан")
 }
@@ -723,15 +747,7 @@ internal fun QueueDeviceUi.checkPreparationPackages(app: Application, fixture: J
     assertEquals("18.000", input.getString("massBefore"))
     assertEquals("16.00", input.getString("massAfter"))
     assertEquals("kg", input.getString("unit"))
-    // Replay the UI command at the transport boundary, without creating another observation.
-    runBlocking {
-        WifiApi(app).use { api ->
-            val replay = api.request(origin, path, "POST", token = checkNotNull(vault.session()),
-                idempotencyKey = sent.getString("key"), rawBody = sent.getString("body"))
-            assertEquals(receipt.length(), replay.length())
-            receipt.keys().forEach { assertEquals(receipt.get(it), replay.get(it)) }
-        }
-    }
+    replayPreparation(app, origin, path, sent, receipt)
     val attempts = posts()
     assertEquals(listOf(201, 201), attempts.map { it.getInt("status") })
     for (field in listOf("key", "body")) assertEquals(sent.getString(field), attempts.last().getString(field))
