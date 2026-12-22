@@ -8,8 +8,9 @@ import { connect, hashPassword, migrate, transaction } from '../server/dist/db.j
 
 const state = process.argv[2]
 const withLoss = process.argv[3] === '--single-batch-loss'
-const singleBatch = withLoss || process.argv[3] === '--single-batch'
-assert.equal(process.argv.length, singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--single-batch|--single-batch-loss]')
+const preparationRequired = withLoss || process.argv[3] === '--single-batch-preparation'
+const singleBatch = preparationRequired || process.argv[3] === '--single-batch'
+assert.equal(process.argv.length, singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--single-batch|--single-batch-preparation|--single-batch-loss]')
 assert.match(state, /^\/tmp\/mf-thirty\.[a-zA-Z0-9]{8}$/)
 const ca = readFileSync(state + '/cert')
 const origin = 'https://127.0.0.1:38473'
@@ -167,7 +168,7 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
     criteria: [{ field: 'Учебный показатель', unit: 'шт', comparison: 'equal', value: '1', method: 'Учебный метод' }]
   }
   if (singleBatch) {
-    requirements.materials[0].preparationRequired = withLoss
+    requirements.materials[0].preparationRequired = preparationRequired
     requirements.targets = [
       { mixingIndicator: 'viscosity', field: 'Вязкость', unit: 'Па·с', value: '1' },
       { mixingIndicator: 'density', field: 'Плотность', unit: 'г/см³', value: '1' },
@@ -326,7 +327,7 @@ async function handoff(draw, targets, transferId, post, readJournal) {
     [authorId, startAuthorizationId, draw.eventId])
   assert.deepEqual([confirmation.handlingUnitId, confirmation.actualRemaining, confirmation.remainingObserved,
     confirmation.lossObserved, confirmation.remeasured], [pack, '2', '2', draw.lossObserved, false])
-  const receipt = await post('/mixing-submissions', context, withLoss ? 409 : 201)
+  const receipt = await post('/mixing-submissions', context, preparationRequired ? 409 : 201)
   const journal = await readJournal()
   assert.deepEqual([journal.operationId, journal.versionId, journal.operationStatus],
     [operationId, versionId, 'Операция не закрыта'])
@@ -338,7 +339,7 @@ async function handoff(draw, targets, transferId, post, readJournal) {
   assert.deepEqual(journal.reviewGaps, [])
   assert.equal(journal.hasMissingConsumptionFact, false)
   assert.deepEqual(await stock(), before)
-  if (withLoss) {
+  if (preparationRequired) {
     // The current submission contract excludes recipes requiring preparation.
     assert.equal(receipt.code, 'invalid_request')
     assert.match(receipt.message, /без подготовки сырья/)
@@ -351,7 +352,7 @@ async function handoff(draw, targets, transferId, post, readJournal) {
     assert.deepEqual(events.rows, [{ event_id: eventId, author_id: actor, payload }])
     const submitted = await db.query("SELECT 1 FROM server_events WHERE kind='mixing_submitted'")
     assert.equal(submitted.rowCount, 0)
-    console.log('Single batch: 16 kg consumed + 2 kg loss, one -18 kg debit, 2/0 kg left, five readings, preparation blocked submission (409), open')
+    console.log(`Single batch: ${draw.quantity} kg consumed + ${draw.lossObserved} kg loss, one -18 kg debit, 2/0 kg left, five readings, preparation blocked submission (409), open`)
     return
   }
   assert.deepEqual([receipt.operationId, receipt.versionId, receipt.startAuthorizationId, receipt.authorId],
