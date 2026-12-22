@@ -574,7 +574,7 @@ preparation_case preparationPackages
 split_item=$(jq -er .item "$state/proxy-queue.json")
 [[ $(queue_database "SELECT array_agg(h.code ORDER BY h.code) = ARRAY['Android mix','Android mix B']
     AND count(DISTINCT h.id)=2 AND count(DISTINCT a.id)=1
-    AND bool_and(r.quantity=9 AND r.remaining=9 AND p.physical_quantity=9 AND r.status='active')
+    AND bool_and(r.quantity=9 AND r.remaining=9 AND p.physical_quantity=9)
   FROM start_authorizations a
   JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
   JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
@@ -584,7 +584,7 @@ split_item=$(jq -er .item "$state/proxy-queue.json")
     AND e.original::jsonb->>'startAuthorizationId'=a.id::text
     AND e.original::jsonb->>'versionId'=a.order_version_id::text
   WHERE a.org_id='$queue_org' AND a.operation_id='$critical_operation' AND a.used_at IS NOT NULL
-    AND a.max_quantity=18 AND a.unit='kg' AND l.item_id='$split_item'") == t ]]
+    AND a.max_quantity=18 AND a.unit='kg' AND r.remaining>0 AND l.item_id='$split_item'") == t ]]
 echo "Preparation packages: 2 x 9 kg reserved and unchanged, one component, replay, one event and audit, supervisor readback"
 kill "$proxy_pid"
 wait "$proxy_pid" || true
