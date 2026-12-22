@@ -464,12 +464,17 @@ private fun preparationPosts(app: Application, fixture: JSONObject) = runBlockin
 private fun QueueDeviceUi.fillPreparation(open: String) {
     press(open)
     press("Упаковки: Android mix")
-    type("До первого шага, kg", "18,000")
-    type("После последнего шага, kg", "16.00")
-    type("Тип обработки · 1", "Просеивание")
-    type("Режим · 1 (необязательно)", "Сито 1 мм")
+    fun enter(label: String, value: String) {
+        type(label, value)
+        // ACTION_SET_TEXT alone does not confirm the value is rendered.
+        awaitContaining(value)
+    }
+    enter("До первого шага, kg", "18,000")
+    enter("После последнего шага, kg", "16.00")
+    enter("Тип обработки · 1", "Просеивание")
+    enter("Режим · 1 (необязательно)", "Сито 1 мм")
     press("Добавить шаг")
-    type("Тип обработки · 2", "Сушка")
+    enter("Тип обработки · 2", "Сушка")
 }
 
 internal fun QueueDeviceUi.checkPreparationPreflight(app: Application, fixture: JSONObject, switchTo: (String) -> Unit) {
