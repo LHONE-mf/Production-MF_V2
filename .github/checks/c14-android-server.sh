@@ -525,6 +525,10 @@ check_remaining difference
 check_remaining recover
 [[ $(preparation_digest) == "$before_restore" ]]
 echo "Remaining SQL: one confirmation after lost reply and manual retry, original movement and balances unchanged"
+before_journal=$(order_stock)
+check_remaining preparationJournal
+[[ "$(order_stock)" == "$before_journal" ]]
+echo "Preparation journal: operator observation read by supervisor, stock unchanged"
 kill "$proxy_pid"
 wait "$proxy_pid" || true
 proxy_pid=

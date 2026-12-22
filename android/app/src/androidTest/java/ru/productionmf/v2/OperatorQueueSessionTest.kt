@@ -57,7 +57,10 @@ class OperatorQueueSessionTest {
             scenario.onActivity { activity ->
                 activity.setContent {
                     key(session.value) {
-                        SupervisorMeasurements(operation.value, "v", operation.value) { id ->
+                        SupervisorMeasurements(operation.value, "v", operation.value, readPreparations = { id ->
+                            JSONObject().put("operationId", id).put("versionId", "v")
+                                .put("startAuthorizationId", "start").put("observations", JSONArray())
+                        }) { id ->
                             if (id == "B") withContext(NonCancellable) {
                                 waiting.complete(Unit)
                                 release.await()
@@ -82,6 +85,7 @@ class OperatorQueueSessionTest {
                 contains("Тонкость помола, Доля сухого остатка").assertExists()
                 await("Сводка проверки недоступна.")
                 await(consumptionFactText(null))
+                await("Записей нет. Применимость подготовки не определена по этому ответу.")
                 compose.runOnIdle { operation.value = "B" }
                 await("Журнал замеса · B")
                 contains("Исправление").assertDoesNotExist()
@@ -124,7 +128,14 @@ class OperatorQueueSessionTest {
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 activity.setContent {
-                    SupervisorMeasurements("A", "v", "A") {
+                    SupervisorMeasurements("A", "v", "A", readPreparations = {
+                        val foreign = JSONObject().put("versionId", "v").put("startAuthorizationId", "other")
+                            .put("itemId", "foreign").put("occurredAt", "2026-12-14T08:00:00Z")
+                            .put("massBefore", "2").put("massAfter", "1").put("unit", "kg")
+                            .put("steps", JSONArray().put(JSONObject().put("type", "Сушка")))
+                        JSONObject().put("operationId", "A").put("versionId", "v").put("startAuthorizationId", "current")
+                            .put("observations", JSONArray().put(JSONObject().put("authorId", "a").put("observation", foreign)))
+                    }) {
                         when (++request) {
                             1 -> JSONObject(data.toString()).put("hasMissingConsumptionFact", false)
                             2 -> {
@@ -144,6 +155,9 @@ class OperatorQueueSessionTest {
             await("Журнал замеса · A")
             compose.onNodeWithText("Журнал замеса · A").performClick()
             await(reviewGapText(emptyList()))
+            await("Наблюдения подготовки недоступны.")
+            compose.onNodeWithText("Компонент foreign").assertDoesNotExist()
+            compose.onNodeWithText("История измерений").assertExists()
             val recorded = compose.onNodeWithText(consumptionFactText(false))
             recorded.assertExists()
             fun refresh() = compose.onNodeWithText("Обновить измерения").performClick()

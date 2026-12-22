@@ -104,7 +104,7 @@ internal fun WorkshopQueueScreen(
     consume: (suspend (String, ConsumptionAction) -> ConsumptionView)? = null,
     remaining: (suspend (String, RemainingAction) -> RemainingView)? = null,
     submit: (suspend (String, SubmissionView?) -> SubmissionView)? = null,
-    readings: (suspend (String) -> JSONObject)? = null,
+    readings: (suspend (String, JournalSection) -> JSONObject)? = null,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
     // Keep only the explicit selection while this session refreshes its access.
@@ -333,7 +333,9 @@ internal fun WorkshopQueueScreen(
                 }
                 if (profile.role == "supervisor" && readings != null && materialVersion != null && workshopContext != null) {
                     key(viewer, workshopContext, operation.operationId, materialVersion, network) {
-                        SupervisorMeasurements(operation.operationId, materialVersion, operation.stage, readings)
+                        SupervisorMeasurements(operation.operationId, materialVersion, operation.stage,
+                            readPreparations = { readings(it, JournalSection.Preparations) },
+                            read = { readings(it, JournalSection.Measurements) })
                     }
                 }
                 if (operation.assignedToMe) {

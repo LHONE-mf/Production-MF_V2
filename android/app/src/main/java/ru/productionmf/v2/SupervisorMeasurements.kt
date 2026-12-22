@@ -111,8 +111,16 @@ private fun journal(data: JSONObject, operation: String, version: String): Journ
     return Journal(reviewGapText(review), consumptionFactText(data.opt("hasMissingConsumptionFact")), summary, history)
 }
 
+internal enum class JournalSection(val path: String) {
+    Measurements("measurements"), Preparations("mixing-preparations")
+}
+
 @Composable
-internal fun SupervisorMeasurements(operation: String, version: String, stage: String, read: suspend (String) -> JSONObject) {
+internal fun SupervisorMeasurements(
+    operation: String, version: String, stage: String,
+    readPreparations: (suspend (String) -> JSONObject)? = null,
+    read: suspend (String) -> JSONObject,
+) {
     var attempt by remember(operation, version) { mutableStateOf(0) }
     OutlinedButton(onClick = { attempt++ }) { Text("Журнал замеса · $stage") }
     if (attempt == 0) return
@@ -155,6 +163,7 @@ internal fun SupervisorMeasurements(operation: String, version: String, stage: S
                     Text("История измерений", style = MaterialTheme.typography.titleMedium)
                     if (data.history.isEmpty()) Text("Подтверждённых измерений пока нет.")
                     data.history.forEach { Text(it); HorizontalDivider() }
+                    if (readPreparations != null) PreparationJournal(operation, version, readPreparations)
                 }
             }
         },

@@ -272,14 +272,14 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         return result
     }
 
-    internal suspend fun supervisorReadings(operationId: String): JSONObject {
+    internal suspend fun supervisorReadings(operationId: String, section: JournalSection): JSONObject {
         val secret = checkNotNull(token)
         val identity = session.identity
         val network = wifi.networkChanges.value
         val settings = checkNotNull(ui.value.settings)
         check(ui.value.profile?.role == "supervisor" && ui.value.page == Page.WorkshopQueue)
         wifi.confirm(settings)
-        val response = wifi.request(settings.origin, "/operations/$operationId/measurements", token = secret)
+        val response = wifi.request(settings.origin, "/operations/$operationId/${section.path}", token = secret)
         if (session.identity !== identity || token != secret || ui.value.profile?.role != "supervisor" ||
             ui.value.page != Page.WorkshopQueue || wifi.networkChanges.value != network) throw CancellationException()
         return response

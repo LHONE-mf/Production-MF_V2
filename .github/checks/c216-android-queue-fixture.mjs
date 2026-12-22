@@ -90,7 +90,7 @@ try {
         ]
         plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: preparation ? '18' : '1', unit: 'kg', count: 1 }] }
         plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
-        plan.requirements.materials = preparation ? [{ itemId: item, quantityPerBatch: '1' }] : [
+        plan.requirements.materials = preparation ? [{ itemId: item, quantityPerBatch: '1', preparationRequired: true }] : [
           { itemId: item, quantityPerBatch: '0.4', preparationRequired: false },
           { itemId: itemB, quantityPerBatch: '0.6', preparationRequired: false },
         ]

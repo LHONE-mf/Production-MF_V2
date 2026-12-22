@@ -38,6 +38,10 @@ internal fun QueueDeviceUi.checkRemaining(
     }
     val receipt = JSONObject(draw.getString("receipt"))
     assertEquals(operation, receipt.getString("operationId"))
+    if (phase == "preparationJournal") {
+        checkPreparationJournal(app, fixture, receipt, switchTo)
+        return
+    }
     if (phase == "submissionStop") {
         switchTo("queue-a")
         beginSubmission(app, fixture, receipt, switchTo, submit) { probe() }
@@ -450,4 +454,38 @@ private fun QueueDeviceUi.recoverSubmission(
             assertEquals("Операция не закрыта", api.request(origin, path, token = session).getString("operationStatus"))
         }
     }
+}
+
+private fun QueueDeviceUi.checkPreparationJournal(
+    app: Application, fixture: JSONObject, draw: JSONObject, switchTo: (String) -> Unit,
+) {
+    val operation = fixture.getString("criticalOperation")
+    val start = draw.getString("startAuthorizationId")
+    val version = draw.getString("versionId")
+    val item = fixture.getString("item")
+    val author = fixture.getString("first")
+    val time = draw.getString("occurredAt")
+    val input = JSONObject().put("startAuthorizationId", start).put("versionId", version)
+        .put("itemId", item).put("occurredAt", time)
+        .put("massBefore", "18.000").put("massAfter", "16.00").put("unit", "kg")
+        .put("steps", JSONArray().put(JSONObject().put("type", "Просеивание").put("mode", "Сито 1 мм"))
+            .put(JSONObject().put("type", "Сушка")))
+    val receipt = runBlocking {
+        WifiApi(app).use { api ->
+            api.request(fixture.getString("origin"), "/operations/$operation/mixing-preparations",
+                "POST", input, checkNotNull(Vault(app).session()), UUID.randomUUID().toString())
+        }
+    }
+    assertEquals(author, receipt.getString("authorId"))
+    assertEquals(operation, receipt.getString("operationId"))
+    assertEquals(item, receipt.getString("itemId"))
+    switchTo("queue-master")
+    press("Журнал замеса · " + fixture.getString("criticalStage"))
+    await("Операция не закрыта")
+    await("Запуск $start")
+    await("Версия ПЗ $version")
+    await("Компонент $item")
+    await("Автор $author · $time")
+    await("До первого шага: 18.000 kg\nПосле последнего: 16.00 kg")
+    await("1. Просеивание · Сито 1 мм\n2. Сушка · Режим не указан")
 }
