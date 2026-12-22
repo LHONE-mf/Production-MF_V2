@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
-import { audit, canonicalJson, hashSecret, uuidPattern } from '../db.js'
-import { massInMilligrams, mixingIndicator, type MixingIndicator, type Requirements } from '../documents/order-planning.js'
+import { audit, canonicalJson, hashSecret, uuidPattern } from '../../db.js'
+import { massInMilligrams, mixingIndicator, type MixingIndicator, type Requirements } from '../../documents/order-planning.js'
 import type { PoolClient } from 'pg'
-import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
-import { missingComponentFacts, remainingCoverage, submissionDraws } from './mixing-consumption.js'
-import { assignedOperator } from './operation-assignments.js'
+import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
+import { missingComponentFacts, remainingCoverage, submissionDraws } from '../mixing-consumption.js'
+import { checkJournalAccess, currentBatch } from './mixing-batch.js'
+import { assignedOperator } from '../operation-assignments.js'
 
 type Reading = {
   measurementId: string; versionId: string; startAuthorizationId: string; lotId?: string;
@@ -26,18 +27,7 @@ function matchesIndicator(requirements: Requirements | null, code: MixingIndicat
 
 async function readBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
   const org = actor.org_id
-  const { rows: [batch] } = await tx.query<{ id: string; version: string; requirements: Requirements | null }>(`
-    SELECT a.id, a.order_version_id AS version, v.snapshot #> '{plan,requirements}' AS requirements
-    FROM start_authorizations a
-    JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(a.org_id,a.order_id,a.order_version_id)
-    JOIN operations o ON (o.org_id,o.id)=(a.org_id,a.operation_id)
-    JOIN production_orders p ON (p.org_id,p.id,p.current_version_id,p.approved_version_id)=
-      (a.org_id,a.order_id,a.order_version_id,a.order_version_id)
-    WHERE (a.org_id,a.operation_id)=($1,$2) AND a.used_at IS NOT NULL AND p.status='approved'
-      AND ($3 OR EXISTS (SELECT 1 FROM employee_workshops ew
-        WHERE (ew.org_id,ew.workshop_id,ew.employee_id)=(o.org_id,o.workshop_id,$4)))`,
-  [org, operationId, actor.role === 'chief', actor.employee_id])
-  if (!batch) return fail(404, 'not_found', 'Начатый замес не найден')
+  const batch = await currentBatch(tx, actor, operationId, fail)
   const { rows: measurements } = await tx.query(`
     SELECT m.id AS "measurementId", m.parameter, COALESCE(history.entries->-1->>'newValue',m.original_value) AS value, m.unit,
       COALESCE(history.entries,'[]'::jsonb) AS corrections,
@@ -85,13 +75,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
     request => withAccess(request, 'read', 'active', async (tx, actor) => {
       const org = actor.org_id
       const operationId = request.params.operationId.toLowerCase()
-      const missing = () => fail(404, 'not_found', 'Начатый замес не найден')
-      if (actor.role === 'operator') {
-        if (!await assignedOperator(tx, actor, operationId)) return missing()
-      } else if (actor.role !== 'chief' && actor.role !== 'supervisor') {
-        return fail(403, 'permission_denied', 'Недостаточно полномочий для просмотра измерений')
-      }
-
+      await checkJournalAccess(tx, actor, operationId, fail)
       const { journal, batch } = await readBatch(tx, actor, operationId, fail)
       const { missingMixingIndicators, suspensionMassMeasurementId } = journal
       if (actor.role === 'operator') return { ...journal, startAuthorizationId: batch.id }

@@ -5341,6 +5341,101 @@ paths:
         schema:
           type: string
           format: uuid
+  /operations/{operationId}/mixing-preparations:
+    get:
+      operationId: listMixingPreparations
+      tags: [operations]
+      description: >-
+        Только применённые исходные наблюдения текущего подтверждённого запуска по утверждённой версии.
+        Доступ как к журналу измерений у действующего исполнителя, мастера участка и начальника организации.
+        Наличие или отсутствие записей не определяет готовность.
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Наблюдения по времени регистрации и eventId, включая пустой список.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [operationId, versionId, startAuthorizationId, observations]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  startAuthorizationId: { type: string, format: uuid }
+                  observations:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [eventId, authorId, receivedAt, observation]
+                      properties:
+                        eventId: { type: string, format: uuid }
+                        authorId: { type: string, format: uuid }
+                        receivedAt: { type: string, format: date-time }
+                        observation: { $ref: '#/components/schemas/PreparationObservation' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '503': { $ref: '#/components/responses/E503' }
+    post:
+      operationId: recordMixingPreparation
+      tags: [operations]
+      description: >-
+        Назначенный оператор с одобренного устройства онлайн записывает одно исходное наблюдение
+        на компонент запуска независимо от числа упаковок. Время факта от старта до регистрации.
+        Автор и время регистрации определяются сервером. В этом срезе доступно только для строки
+        с явным preparationRequired=true. Нет проверки нормативной полноты, складских действий,
+        завершения подготовки или разрешения передачи. Повтор ключа с тем же телом возвращает квитанцию.
+        Смена тела даёт 409 idempotency_mismatch. Занятый компонент при новом ключе или устаревшие
+        запуск и версия дают 409 version_stale. Нет однозначной применимой строки — 409 invalid_request.
+      security:
+      - bearerSession: []
+      parameters:
+      - name: operationId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PreparationObservation' }
+      responses:
+        '201':
+          description: Исходная квитанция наблюдения.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [operationId, versionId, startAuthorizationId, itemId, authorId, eventId, receivedAt]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  startAuthorizationId: { type: string, format: uuid }
+                  itemId: { type: string, format: uuid }
+                  authorId: { type: string, format: uuid }
+                  eventId: { type: string, format: uuid }
+                  receivedAt: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '503': { $ref: '#/components/responses/E503' }
 components:
   securitySchemes:
     bearerSession:
@@ -6831,6 +6926,29 @@ components:
         actualRemaining: { type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
         remeasured: { type: boolean }
         occurredAt: { type: string, format: date-time, maxLength: 35 }
+    PreparationObservation:
+      type: object
+      additionalProperties: false
+      required: [startAuthorizationId, versionId, itemId, occurredAt, massBefore, massAfter, unit, steps]
+      properties:
+        startAuthorizationId: { type: string, format: uuid }
+        versionId: { type: string, format: uuid }
+        itemId: { type: string, format: uuid }
+        occurredAt: { type: string, format: date-time }
+        massBefore: { type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$', description: Общая масса до первого шага }
+        massAfter: { type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$', description: Общая масса после последнего шага }
+        unit: { enum: [mg, g, kg, t, мг, г, кг, т] }
+        steps:
+          type: array
+          minItems: 1
+          description: В порядке обработки. Отсутствие описания режима означает, что оно не введено.
+          items:
+            type: object
+            additionalProperties: false
+            required: [type]
+            properties:
+              type: { type: string, maxLength: 500, pattern: '^(?=[\s\S]*\S)[^\u0000\uD800-\uDFFF]+$' }
+              mode: { type: string, maxLength: 500, pattern: '^(?=[\s\S]*\S)[^\u0000\uD800-\uDFFF]+$' }
     MixingConsumption:
       type: object
       required: [versionId, reservationId, unit, quantity, remainingObserved, lossObserved, physicalActionId, positionId, lotId, handlingUnitId, occurredAt]

@@ -16,8 +16,9 @@ import {
   confirmRemaining, consumeMixingInput, missingComponentFacts, remainingBases, type Consumption, type RemainingConfirmation,
 } from './mixing-consumption.js'
 import { registerMeasurementCorrections } from './measurement-corrections.js'
-import { registerMixingMeasurements } from './mixing-measurements.js'
+import { registerMixingMeasurements } from './mixing/mixing-measurements.js'
 import { registerCriticalStart } from './critical-start.js'
+import { registerMixingPreparations } from './mixing/mixing-preparations.js'
 import { assignedOperator, registerOperationAssignments } from './operation-assignments.js'
 import { reservedMixingInputs, workshopMaterialShortfall } from '../inventory.js'
 import { issuedMixingOperations, registerMaterialRequests } from './material-requests.js'
@@ -486,6 +487,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     return reply.code(result.status).send(result.body)
   })
 
+  registerMixingPreparations(api, { withAccess, command, fail })
   registerMixingMeasurements(api, { withAccess, command, fail })
   registerMeasurementCorrections(api, { withAccess, command, fail })
   registerCriticalStart(api, { withAccess, command, fail }, async (tx, org, orderId, operationId, versionId) => {

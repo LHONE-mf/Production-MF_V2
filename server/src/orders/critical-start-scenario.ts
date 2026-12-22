@@ -237,6 +237,9 @@ export async function verifyCriticalStart({
     { ...operator, 'idempotency-key': randomUUID() },
     { versionId: winner.version, startAuthorizationId: started.startAuthorizationId }), 409, 'invalid_request')
   assert.match(unknown.message, /подготовки/)
+  expect(await request('POST', '/operations/' + winner.operation + '/mixing-preparations',
+    { ...operator, 'idempotency-key': randomUUID() }, preparationInput(winner.version, started, fixture.item)),
+  409, 'invalid_request')
   assert.equal(started.replayed, false)
   assert.equal(started.startAuthorizationId, authorization)
   assert.deepEqual(expect(await confirm(winner, freshKey, fresh, confirmationKey, true), 200), { ...started, replayed: true })
@@ -1122,6 +1125,10 @@ export async function verifyCriticalStart({
     const key = randomUUID()
     const start = expect(await confirm(twoInputs, key, expect(await send(twoInputs, key), 200)), 200)
     const context = { versionId: twoInputs.version, startAuthorizationId: start.startAuthorizationId }
+    const prepPath = '/operations/' + twoInputs.operation + '/mixing-preparations'
+    expect(await request('POST', prepPath, { ...operator, 'idempotency-key': randomUUID() },
+      preparationInput(twoInputs.version, start, fixture.lossItem)), 409, 'invalid_request')
+    assert.deepEqual(expect(await request('GET', prepPath, readers.master), 200).observations, [])
     const submitBatch = (id = randomUUID(), access = operator, change = {}) =>
       request('POST', '/operations/' + twoInputs.operation + '/mixing-submissions',
         { ...access, 'idempotency-key': id }, { ...context, ...change })
@@ -1280,12 +1287,73 @@ export async function verifyCriticalStart({
     return readings
   }
 
+  function preparationInput(versionId: string, start: { startAuthorizationId: string; startedAt: string }, itemId: string) {
+    return {
+      versionId, startAuthorizationId: start.startAuthorizationId, itemId,
+      occurredAt: start.startedAt, massBefore: '20.000', massAfter: '18.00', unit: 'kg',
+      steps: [{ type: 'Сушка', mode: 'Учебный режим 1' }, { type: 'Просеивание' }],
+    }
+  }
+
+  async function checkPreparation(start: { startAuthorizationId: string; startedAt: string }) {
+    const operationId = preparation.operation
+    const path = '/operations/' + operationId + '/mixing-preparations'
+    const context = { operationId, versionId: preparation.version, startAuthorizationId: start.startAuthorizationId }
+    const input = preparationInput(preparation.version, start, fixture.lossItem)
+    const post = (key = randomUUID(), change = {}, access = operator) =>
+      request('POST', path, { ...access, 'idempotency-key': key }, { ...input, ...change })
+    const before = await effects()
+    expect(await post(randomUUID(), { versionId: randomUUID() }), 409, 'version_stale')
+    expect(await post(randomUUID(), { startAuthorizationId: randomUUID() }), 409, 'version_stale')
+    expect(await post(randomUUID(), { itemId: fixture.itemB }), 409, 'invalid_request')
+    expect(await post(randomUUID(), { occurredAt: oneMicrosecondBefore(start.startedAt) }), 400, 'invalid_request')
+    expect(await post(randomUUID(), { steps: [] }), 400, 'invalid_request')
+    assert.deepEqual(expect(await request('GET', path, operator), 200), { ...context, observations: [] })
+
+    const keys = [randomUUID(), randomUUID()]
+    const pair = await Promise.all(keys.map(key => post(key)))
+    assert.deepEqual(pair.map(r => r.statusCode).sort(), [201, 409])
+    const winner = pair.findIndex(r => r.statusCode === 201)
+    expect(pair[1 - winner], 409, 'version_stale')
+    const receipt = expect(pair[winner], 201)
+    const { eventId, receivedAt } = receipt
+    const key = keys[winner]
+    assert.deepEqual(receipt, { ...context, itemId: input.itemId, authorId: receiver, eventId, receivedAt })
+    assert.deepEqual(expect(await post(key), 201), receipt)
+    expect(await post(key, { massAfter: '17' }), 409, 'idempotency_mismatch')
+    for (const access of [otherOperator, readers.teammate, readers.master]) {
+      expect(await post(key, {}, access), 403, 'permission_denied')
+    }
+    for (const access of [otherOperator, readers.teammate, readers.outsideMaster, readers.foreignChief]) {
+      expect(await request('GET', path, access), 404, 'not_found')
+    }
+    for (const access of [operator, readers.master, chief]) {
+      assert.deepEqual(expect(await request('GET', path, access), 200), {
+        ...context, observations: [{ eventId, receivedAt, authorId: receiver, observation: input }],
+      })
+    }
+    const kind = 'component_preparation_recorded'
+    const { rows } = await owner.query(`
+      SELECT e.event_id, e.author_id, e.original, e.original_hash, p.status,
+        (SELECT count(*)::int FROM security_audit WHERE org_id=$1 AND action=$2) AS audits
+      FROM server_events e LEFT JOIN event_processing p USING(event_id) WHERE e.org_id=$1 AND e.kind=$2`, [org, kind])
+    assert.equal(rows.length, 1)
+    const [saved] = rows
+    assert.deepEqual([saved.event_id, saved.author_id, saved.status, saved.audits], [eventId, receiver, 'applied', 1])
+    assert.deepEqual(saved.original_hash, hashSecret(saved.original))
+    const original = JSON.parse(saved.original)
+    assert.deepEqual([original.requestId, original.authorId, original.operationId, original.payload], [key, receiver, operationId, input])
+    assert.deepEqual(await effects(), before)
+    console.log('§10 preparation: one original, partial steps, access, concurrent keys, replay and unchanged stock.')
+  }
+
   async function verifyPreparationLoss() {
     // §30.7: the same reserved line covers both the input to the mix and preparation loss.
     const lossPosition = await inboundPosition(fixture.lossLot, 'T02-loss', 20)
     const lossStartKey = randomUUID()
     const lossGrant = expect(await send(preparation, lossStartKey, undefined, operator, preparation.version, '18'), 200)
     const lossStart = expect(await confirm(preparation, lossStartKey, lossGrant), 200)
+    await checkPreparation(lossStart)
     const lossPath = '/operations/' + preparation.operation + '/mixing-inputs'
     const [source] = expect(await request('GET', lossPath, operator), 200).sources
     assert.deepEqual([source.positionId, source.physicalQuantity, source.reservedRemaining], [lossPosition, '20', '18'])
@@ -1368,9 +1436,12 @@ export async function verifyCriticalStart({
     assert.deepEqual(expect(await recordRemaining(lossPath, check, key), 201), result)
     await checkBases(lossPath, applied, [])
     const beforeReview = await effects()
-    expect(await request('POST', '/operations/' + preparation.operation + '/mixing-submissions',
+    const blocked = expect(await request('POST', '/operations/' + preparation.operation + '/mixing-submissions',
       { ...operator, 'idempotency-key': randomUUID() },
       { versionId: preparation.version, startAuthorizationId: lossStart.startAuthorizationId }), 409, 'invalid_request')
+    assert.match(blocked.message, /без подготовки сырья/)
+    assert.equal((await owner.query(`SELECT 1 FROM server_events WHERE org_id=$1 AND kind='mixing_submitted'
+      AND original::jsonb->>'startAuthorizationId'=$2`, [org, lossStart.startAuthorizationId])).rowCount, 0)
     await checkReview(preparation.operation, [])
     await checkReview(winner.operation, ['mixing_indicators'])
     assert.equal(expect(await read(operator, preparation.operation), 200).reviewGaps, undefined)
