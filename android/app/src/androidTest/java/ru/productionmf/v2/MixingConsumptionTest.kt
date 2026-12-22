@@ -216,7 +216,10 @@ class MixingConsumptionTest {
                 assertMissing(open)
                 assertMissing(retry)
                 assertMissing(body.getString("occurredAt"), substring = true)
-                if (preparation) assertMissing("Просеивание", substring = true)
+                if (preparation) {
+                    assertMissing("Просеивание", substring = true)
+                    checkPreparationIsolation(app, fixture)
+                }
                 assertNull(Vault(app).criticalStart(settings, fixture.getString("second"), address))
                 press("На главный экран")
                 switchTo("queue-a")

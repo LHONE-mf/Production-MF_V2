@@ -486,23 +486,8 @@ internal fun QueueDeviceUi.checkPreparationInput(app: Application, fixture: JSON
     fun stored() = checkNotNull(vault.criticalStart(settings, fixture.getString("first"), address))
     val original = stored().getJSONObject("pending")
     for (field in listOf("key", "body")) assertEquals(first.getString(field), original.getString(field))
-    press("На главный экран")
-    switchTo("queue-b")
-    assertMissing(open)
-    assertMissing(retry)
-    assertMissing(label)
     assertNull(vault.criticalStart(settings, fixture.getString("second"), address))
-    runBlocking {
-        WifiApi(app).use { api ->
-            try {
-                api.request(fixture.getString("origin"), "/operations/$operation/mixing-preparations",
-                    token = checkNotNull(vault.session()))
-                error("Unexpected preparation access")
-            } catch (failure: ApiRejected) {
-                assertEquals(404, failure.status)
-            }
-        }
-    }
+    // Renew the author's session. Keep the second operator's first sync after the T09 restore.
     press("На главный экран")
     switchTo("queue-a")
     press(open)
@@ -529,6 +514,30 @@ internal fun QueueDeviceUi.checkPreparationInput(app: Application, fixture: JSON
     val recovered = JSONObject(replay.getString("receipt"))
     assertEquals(receipt.length(), recovered.length())
     receipt.keys().forEach { assertEquals(receipt.get(it), recovered.get(it)) }
+}
+
+internal fun QueueDeviceUi.checkPreparationIsolation(app: Application, fixture: JSONObject) {
+    val operation = fixture.getString("criticalOperation")
+    val vault = Vault(app)
+    val posts = preparationPosts(app, fixture)
+    assertEquals(2, posts.length())
+    val receipt = JSONObject(posts.getJSONObject(0).getString("receipt"))
+    val address = "preparation:$operation:" + receipt.getString("versionId") + ":" + receipt.getString("startAuthorizationId")
+    assertMissing("Подготовка · " + fixture.getString("criticalStage"))
+    assertMissing("Повторить запись подготовки")
+    assertMissing("Квитанция подготовки " + receipt.getString("eventId"))
+    assertNull(vault.criticalStart(checkNotNull(vault.settings()), fixture.getString("second"), address))
+    runBlocking {
+        WifiApi(app).use { api ->
+            try {
+                api.request(fixture.getString("origin"), "/operations/$operation/mixing-preparations",
+                    token = checkNotNull(vault.session()))
+                error("Unexpected preparation access")
+            } catch (failure: ApiRejected) {
+                assertEquals(404, failure.status)
+            }
+        }
+    }
 }
 
 private fun QueueDeviceUi.checkPreparationJournal(

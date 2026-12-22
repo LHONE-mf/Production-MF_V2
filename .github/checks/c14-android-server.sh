@@ -519,7 +519,10 @@ echo "T09 restore: verified backup, same committed consumption and receipt in fr
 rotate_epoch
 start_server
 check_consumption afterEpoch 1 'Android mix' 18 18 0 2
+echo "T09: consumption SQL verified after replay"
+grep '^T09 ' "$state/queue-proxy.log"
 [[ $(grep '^T09 ' "$state/queue-proxy.log") == $'T09 regular 409\nT09 snapshot 200' ]]
+echo "T09: exact regular and snapshot sequence verified"
 [[ $(queue_database "SELECT count(DISTINCT stream) FROM device_sync_state WHERE org_id='$queue_org'
   AND owner_id='$queue_operator' AND split_part(scope,':',1)='$new_epoch'") == 2 ]]
 [[ $(preparation_digest) == "$before_restore" ]]
