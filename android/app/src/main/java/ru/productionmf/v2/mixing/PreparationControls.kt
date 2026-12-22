@@ -60,7 +60,8 @@ internal fun PreparationControls(
                 val item = selected
                 when {
                     current.pending != null -> {
-                        Text("Ответ не получен. Повтор доступен только для исходной команды.")
+                        Text(if (current.awaitingCheck) "Сохранено на устройстве. Проверка не завершена, запись не отправлена."
+                            else "Ответ не получен. Повтор доступен только для исходной команды.")
                         var expanded by remember { mutableStateOf(false) }
                         OutlinedButton(onClick = { expanded = !expanded }) {
                             Text(if (expanded) "Скрыть исходную запись" else "Показать исходную запись")

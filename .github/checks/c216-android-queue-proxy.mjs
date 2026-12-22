@@ -8,6 +8,7 @@ let materialPostsReceived = 0
 let queueReads = 0
 let measurementReads = 0
 let submissionPosts = 0
+let preflight = null
 const submissionCommitted = Promise.withResolvers()
 const committed = Promise.withResolvers()
 const leaveScreen = Promise.withResolvers()
@@ -31,9 +32,14 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     outgoing.end('{}')
     return
   }
+  if (incoming.url === '/api/v1/__preparation_preflight' && !preflight) {
+    preflight = []
+    outgoing.end('{}')
+    return
+  }
   if (incoming.url === '/api/v1/__queue_probe') {
     outgoing.setHeader('Content-Type', 'application/json')
-    outgoing.end(JSON.stringify({ ...attempts, submissionPosts, materialPostsReceived, queueReads, measurementReads }))
+    outgoing.end(JSON.stringify({ ...attempts, preflight, submissionPosts, materialPostsReceived, queueReads, measurementReads }))
     return
   }
   // Opening the form succeeds. Only the first pre-submit check is unavailable.
@@ -55,6 +61,14 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   const consumption = incoming.method === 'POST' && incoming.url.endsWith('/mixing-inputs/consume')
   const remaining = incoming.method === 'POST' && incoming.url.endsWith('/mixing-inputs/confirm-remaining')
   const preparation = incoming.method === 'POST' && incoming.url.endsWith('/mixing-preparations')
+  if (preparation) preflight?.push('POST')
+  const batchRead = incoming.method === 'GET' && incoming.url.endsWith('/mixing-preparations')
+  if (batchRead && preflight?.length === 0) {
+    preflight.push('batch 503')
+    outgoing.writeHead(503, { 'Content-Type': 'application/json' })
+    outgoing.end(JSON.stringify({ code: 'storage_unavailable', message: 'Проверка подготовки временно недоступна' }))
+    return
+  }
   const submission = incoming.method === 'POST' && incoming.url.endsWith('/mixing-submissions')
   if (submission) submissionPosts += 1
   if (materialRequest) materialPostsReceived += 1
@@ -68,6 +82,8 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   const upstream = request({ host: '127.0.0.1', port: Number(process.env.PORT), method: incoming.method,
     path: incoming.url, headers: incoming.headers, ca,
     checkServerIdentity: (_, cert) => checkServerIdentity('10.0.2.2', cert) }, response => {
+    if (batchRead) preflight?.push(`batch ${response.statusCode}`)
+    if (incoming.method === 'GET' && incoming.url.endsWith('/mixing-inputs')) preflight?.push(`inputs ${response.statusCode}`)
     if (incoming.method === 'GET' && incoming.url.startsWith('/api/v1/operations?workshopId=') && response.statusCode === 200) {
       queueReads += 1
     }

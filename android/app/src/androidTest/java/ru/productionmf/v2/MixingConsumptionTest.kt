@@ -121,9 +121,10 @@ class MixingConsumptionTest {
                     await("Старт подтверждён")
                     return@use
                 }
-                if (mode == "preparationInput") {
+                if (mode == "preparationInput" || mode == "preparationPreflight") {
                     press("Очередь участка")
-                    checkPreparationInput(app, fixture, ::switchTo)
+                    if (mode == "preparationPreflight") checkPreparationPreflight(app, fixture, ::switchTo)
+                    else checkPreparationInput(app, fixture, ::switchTo)
                     return@use
                 }
                 val offset = when {

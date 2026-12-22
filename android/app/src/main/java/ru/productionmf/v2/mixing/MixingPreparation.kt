@@ -18,7 +18,8 @@ internal data class PreparationInput(val before: String, val after: String, val 
 internal data class PreparationItem(val id: String, val unit: String, val packages: List<String>)
 
 internal data class PreparationView(
-    val version: String, val start: String, val items: List<PreparationItem>,
+    val scope: String, val version: String, val start: String, val items: List<PreparationItem>,
+    val awaitingCheck: Boolean,
     val pending: String?, val original: String?, val receipts: List<String>, val rejected: List<RejectedCommand>,
 )
 
@@ -59,6 +60,18 @@ internal suspend fun mixingPreparation(
         check(vault.session() == session && vault.settings() == settings)
         check(OfflinePermit.restore(settings, checkNotNull(vault.activePermit(session))).author == author)
     }
+    val scope = "${settings.scope}:${settings.deviceId}:$author:$operation"
+    fun addressFor(version: String, start: String) = "preparation:$operation:$version:$start"
+    checkSession()
+    // The operator lock serializes this read/write. Persist the original before any network call.
+    if (action is PreparationAction.Record) {
+        check(action.view.scope == scope)
+        val target = addressFor(action.view.version, action.view.start)
+        val local = vault.criticalStart(settings, author, target) ?: JSONObject()
+        check(!local.has("pending"))
+        local.put("pending", action.original().put("checkPackages", JSONArray(action.item.packages)))
+        vault.saveCriticalStart(settings, session, author, target, local)
+    }
     wifi.confirm(settings)
     checkSession()
     val path = "/operations/$operation/mixing-preparations"
@@ -67,13 +80,20 @@ internal suspend fun mixingPreparation(
     check(batch.getString("operationId") == operation)
     val version = batch.getString("versionId")
     val start = batch.getString("startAuthorizationId")
-    val address = "preparation:$operation:$version:$start"
+    val address = addressFor(version, start)
     val saved = vault.criticalStart(settings, author, address) ?: JSONObject()
     val pending = saved.optJSONObject("pending")
+    when (action) {
+        PreparationAction.Open -> Unit
+        is PreparationAction.Record -> check(action.view.start == start && action.view.version == version)
+        is PreparationAction.Retry -> check(action.start == start && action.version == version &&
+            pending?.getString("key") == action.key)
+    }
     val observations = batch.getJSONArray("observations").objects()
     val recorded = observations.map { it.getJSONObject("observation").getString("itemId").lowercase() }.toSet()
-    // Recovery must not depend on a positive reserve or on the absence of the committed observation.
-    val items = if (pending != null) emptyList() else try {
+    // Older pending commands may already have reached the server. Only a first send needs the reserve.
+    val awaitingCheck = pending?.has("checkPackages") == true
+    val items = if (pending != null && (!awaitingCheck || action == PreparationAction.Open)) emptyList() else try {
         candidates(wifi.request(settings.origin, "/operations/$operation/mixing-inputs", token = session),
             operation, version, recorded)
     } catch (failure: ApiRejected) {
@@ -83,7 +103,7 @@ internal suspend fun mixingPreparation(
     checkSession()
     val confirmed = saved.optJSONArray("confirmed") ?: JSONArray()
     val rejected = saved.optJSONArray("rejected") ?: JSONArray()
-    val view = PreparationView(version, start, items, pending?.getString("key"), pending?.getString("body"),
+    val view = PreparationView(scope, version, start, items, awaitingCheck, pending?.getString("key"), pending?.getString("body"),
         confirmed.objects().map { it.getJSONObject("receipt").getString("eventId") },
         rejected.objects().map { RejectedCommand("Отклонённая подготовка", it.getString("reason"),
             it.getString("key"), it.getString("body")) })
@@ -91,22 +111,23 @@ internal suspend fun mixingPreparation(
         checkSession()
         vault.saveCriticalStart(settings, session, author, address, saved)
     }
-    val command = when (action) {
-        PreparationAction.Open -> return view
-        is PreparationAction.Record -> {
-            check(pending == null && action.view.start == start && action.view.version == version && action.item in items)
-            action.original().also { saved.put("pending", it); store() }
-        }
-        is PreparationAction.Retry -> {
-            check(action.start == start && action.version == version && action.key == view.pending)
-            checkNotNull(pending)
-        }
+    if (action == PreparationAction.Open) return view
+    val command = checkNotNull(pending)
+    val raw = command.getString("body")
+    val body = JSONObject(raw)
+    val item = body.getString("itemId")
+    if (awaitingCheck) {
+        val packages = command.getJSONArray("checkPackages")
+        val expected = PreparationItem(item, body.getString("unit"), List(packages.length(), packages::getString))
+        check(expected in items)
     }
     currentCoroutineContext().ensureActive()
     return withContext(NonCancellable) {
         checkSession()
-        val raw = command.getString("body")
-        val item = JSONObject(raw).getString("itemId")
+        if (awaitingCheck) {
+            command.remove("checkPackages")
+            store()
+        }
         val receipt = try {
             wifi.request(settings.origin, path, "POST", token = session,
                 idempotencyKey = command.getString("key"), rawBody = raw)
@@ -127,6 +148,6 @@ internal suspend fun mixingPreparation(
         saved.put("confirmed", confirmed.put(command.put("receipt", receipt)))
         saved.remove("pending")
         store()
-        view.copy(items = emptyList(), pending = null, original = null, receipts = view.receipts + event)
+        view.copy(items = emptyList(), awaitingCheck = false, pending = null, original = null, receipts = view.receipts + event)
     }
 }

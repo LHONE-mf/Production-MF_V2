@@ -458,23 +458,26 @@ receive_package replay -e mfReceiptKey "$receipt_key"
   WHERE m.org_id='$queue_org' AND h.code='R3-60' AND m.kind='warehouse_transfer_receipt'") == 1 ]]
 echo "R3-60 Android: master accepted Chromium dispatch via UI, one +60 g credit, stock unchanged on same-key replay"
 # Separate organization and fresh emulator profile for the 20/18 kg preparation case.
-node .github/checks/c216-android-queue-fixture.mjs --preparation |
-  jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' > "$state/proxy-queue.json"
-queue_org=$(jq -er .organizationId "$state/proxy-queue.json")
-critical_operation=$(jq -er .criticalOperation "$state/proxy-queue.json")
-queue_operator=$(jq -er .first "$state/proxy-queue.json")
-[[ $(adb get-serialno) == emulator-* ]]
-adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
-run_consumption_ui preparationStart
-before_preparation=$(order_stock)
-run_consumption_ui preparationInput
-[[ "$(order_stock)" == "$before_preparation" ]]
-[[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='component_preparation_recorded'") == 1 ]]
-[[ $(queue_database "SELECT count(*) FROM server_events e JOIN event_processing ep USING(event_id)
-    JOIN security_audit s ON s.org_id=e.org_id AND s.detail->>'eventId'=e.event_id::text AND s.action=e.kind
-    WHERE e.org_id='$queue_org' AND e.author_id='$queue_operator' AND e.kind='component_preparation_recorded'
-      AND s.actor_id=e.author_id AND ep.status='applied' AND e.original::jsonb->>'operationId'='$critical_operation'
-      AND e.original_hash=sha256(convert_to(e.original,'UTF8'))") == 1 ]]
+preparation_case() {
+  node .github/checks/c216-android-queue-fixture.mjs --preparation |
+    jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' > "$state/proxy-queue.json"
+  queue_org=$(jq -er .organizationId "$state/proxy-queue.json")
+  critical_operation=$(jq -er .criticalOperation "$state/proxy-queue.json")
+  queue_operator=$(jq -er .first "$state/proxy-queue.json")
+  [[ $(adb get-serialno) == emulator-* ]]
+  adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
+  run_consumption_ui preparationStart
+  before_preparation=$(order_stock)
+  run_consumption_ui "$1"
+  [[ "$(order_stock)" == "$before_preparation" ]]
+  [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='component_preparation_recorded'") == 1 ]]
+  [[ $(queue_database "SELECT count(*) FROM server_events e JOIN event_processing ep USING(event_id)
+      JOIN security_audit s ON s.org_id=e.org_id AND s.detail->>'eventId'=e.event_id::text AND s.action=e.kind
+      WHERE e.org_id='$queue_org' AND e.author_id='$queue_operator' AND e.kind='component_preparation_recorded'
+        AND s.actor_id=e.author_id AND ep.status='applied' AND e.original::jsonb->>'operationId'='$critical_operation'
+        AND e.original_hash=sha256(convert_to(e.original,'UTF8'))") == 1 ]]
+}
+preparation_case preparationInput
 echo "Preparation input: same request after lost 201, one applied observation and audit, stock unchanged"
 check_consumption preparation 1 'Android mix' 18 18 0 2
 
@@ -548,6 +551,9 @@ before_journal=$(order_stock)
 check_remaining preparationJournal
 [[ "$(order_stock)" == "$before_journal" ]]
 echo "Preparation journal: operator observation read by supervisor, stock unchanged"
+# Keep the second employee's first login in this scenario independent of T09 cursors.
+preparation_case preparationPreflight
+echo "Preparation preflight: 503 before POST, isolated pending, one authorized POST and audit, stock unchanged"
 kill "$proxy_pid"
 wait "$proxy_pid" || true
 proxy_pid=
