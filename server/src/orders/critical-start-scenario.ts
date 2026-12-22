@@ -1196,6 +1196,9 @@ export async function verifyCriticalStart({
     } finally {
       await owner.query('ALTER TABLE command_idempotency DROP CONSTRAINT test_submission_failure')
     }
+    const review = async (access = readers.master) =>
+      expect(await read(access, twoInputs.operation), 200).submissionReview
+    assert.equal(await review(), undefined)
     const race = await Promise.all(keys.map(id => submitBatch(id)))
     const won = race.findIndex(r => r.statusCode === 201)
     assert.ok(won >= 0, race.map(r => r.body).join())
@@ -1222,6 +1225,13 @@ export async function verifyCriticalStart({
     assert.deepEqual(saved.readings.map((row: { measurementId: string }) => row.measurementId).sort(),
       [newer, density, grind, solids, mass].map(row => row.measurementId).sort())
     await checkMaster(newer.measurementId, false, [])
+    const initial = { eventId: receipt.eventId, matchesSubmittedReadings: true, currentReadings: saved.readings }
+    assert.deepEqual(await review(), initial)
+    assert.deepEqual(await review(chief), initial)
+    assert.equal(await review(operator), undefined)
+    for (const access of [readers.outsideMaster, readers.foreignChief]) {
+      expect(await read(access, twoInputs.operation), 404, 'not_found')
+    }
     assert.deepEqual(await effects(), beforeSubmission)
     console.log('§10 submission: assigned operator, two inputs, partial draw, one event and audit, replay, open and unchanged stock.')
 
@@ -1234,6 +1244,32 @@ export async function verifyCriticalStart({
     assert.deepEqual(await submissions(), rows)
     assert.deepEqual(await effects(), afterExtraDraw)
     console.log('§10 submitted batch: new draw pending confirmation, new key stale, original receipt and effects unchanged.')
+
+    // Stock coverage changed independently. Only the five effective readings are compared.
+    assert.deepEqual(await review(), initial)
+    const path = '/operations/' + twoInputs.operation + '/measurements'
+    const record = (suffix: string, body: object) =>
+      request('POST', path + suffix, { ...operator, 'idempotency-key': randomUUID() }, body)
+    const same = { ...newer, measurementId: randomUUID(), occurredAt: new Date().toISOString() }
+    expect(await record('', same), 201)
+    const unchanged = saved.readings.filter((r: { measurementId: string }) => r.measurementId !== newer.measurementId)
+    const changed = (correctionId: string | null) => ({
+      eventId: receipt.eventId, matchesSubmittedReadings: false,
+      currentReadings: [...unchanged, { measurementId: same.measurementId, correctionId }],
+    })
+    assert.deepEqual(await review(), changed(null))
+    const edit = { measurementId: same.measurementId, oldValue: same.value, newValue: '1.26',
+      reason: 'Исправлена опечатка', occurredAt: same.occurredAt }
+    const first = expect(await record('/corrections', edit), 201)
+    assert.deepEqual(await review(), changed(first.correctionId))
+    const restored = expect(await record('/corrections', { ...edit, previousCorrectionId: first.correctionId,
+      oldValue: edit.newValue, newValue: same.value, reason: 'Сверено с исходной записью' }), 201)
+    assert.notEqual(restored.correctionId, first.correctionId)
+    assert.deepEqual(await review(chief), changed(restored.correctionId))
+    assert.deepEqual(expect(await submitBatch(keys[won]), 201), receipt)
+    assert.deepEqual(await submissions(), rows)
+    assert.deepEqual(await effects(), afterExtraDraw)
+    console.log('§10 submitted readings: same number, distinct observation and correction IDs, original preserved.')
 
     async function checkMaster(latestViscosity: string, missingFact: boolean, gaps: string[]) {
       const journal = expect(await read(readers.master, twoInputs.operation), 200)

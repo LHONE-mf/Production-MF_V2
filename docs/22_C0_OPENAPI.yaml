@@ -2316,6 +2316,35 @@ paths:
                       на компонент, в том числе частичного. Это не проверка итоговых количеств,
                       исчерпания резерва или права закрытия. Отсутствие поля означает, что результат
                       неизвестен (в том числе на старом сервере). Состав reviewGaps не меняется.
+                  submissionReview:
+                    type: object
+                    additionalProperties: false
+                    required: [eventId, currentReadings, matchesSubmittedReadings]
+                    description: >-
+                      Только начальнику и мастеру участка при наличии применённой передачи
+                      этого запуска и версии ПЗ. eventId идентифицирует передачу всего замеса.
+                      Отсутствие поля (включая старый сервер) не подтверждает совпадение.
+                      Сравнение не охватывает расход, остатки и подготовку, не разрешает закрытие.
+                    properties:
+                      eventId: { type: string, format: uuid }
+                      currentReadings:
+                        type: array
+                        description: >-
+                          Последние замеры по latestMeasurementIds и suspensionMassMeasurementId
+                          в порядке журнала. correctionId — последняя применённая правка или null.
+                        items:
+                          type: object
+                          additionalProperties: false
+                          required: [measurementId, correctionId]
+                          properties:
+                            measurementId: { type: string, format: uuid }
+                            correctionId: { type: [string, 'null'], format: uuid }
+                      matchesSubmittedReadings:
+                        type: boolean
+                        description: >-
+                          Пары идентификаторов на момент GET совпадают с оригиналом передачи.
+                          При новом замере или новой правке итогового замера даже с тем же
+                          числовым результатом возвращается false.
                   reviewGaps:
                     type: array
                     uniqueItems: true

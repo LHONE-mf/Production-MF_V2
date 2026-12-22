@@ -340,6 +340,7 @@ async function handoff(draw, targets, transferId, post, readJournal) {
   assert.equal(journal.hasMissingConsumptionFact, false)
   assert.deepEqual(await stock(), before)
   if (preparationRequired) {
+    assert.equal(journal.submissionReview, undefined)
     // The current submission contract excludes recipes requiring preparation.
     assert.equal(receipt.code, 'invalid_request')
     assert.match(receipt.message, /без подготовки сырья/)
@@ -365,6 +366,20 @@ async function handoff(draw, targets, transferId, post, readJournal) {
   assert.deepEqual([event.event_id, event.author_id, event.status, event.original.payload, event.original.latestDrawIds],
     [receipt.eventId, authorId, 'applied', context, [draw.eventId]])
   assert.deepEqual(event.original.readings.map(r => r.measurementId).sort(), facts.map(r => r.measurementId).sort())
+  assert.deepEqual(journal.submissionReview, {
+    eventId: receipt.eventId, currentReadings: event.original.readings, matchesSubmittedReadings: true
+  })
+  const correction = await post('/measurements/corrections', {
+    measurementId: mass.measurementId, oldValue: mass.value, newValue: '17.999',
+    reason: 'Уточнена масса', occurredAt: new Date().toISOString()
+  })
+  const revised = await readJournal()
+  assert.deepEqual(revised.submissionReview, {
+    eventId: receipt.eventId, matchesSubmittedReadings: false,
+    currentReadings: event.original.readings.map(r => r.measurementId === mass.measurementId
+      ? { ...r, correctionId: correction.correctionId } : r)
+  })
+  assert.deepEqual(await stock(), before)
   console.log('Single batch: incoming QA through submission, one -18 kg debit, 2/0 kg left, five readings, one applied submission, open')
 }
 

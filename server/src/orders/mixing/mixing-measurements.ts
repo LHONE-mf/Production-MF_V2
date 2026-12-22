@@ -64,7 +64,11 @@ async function readBatch(tx: PoolClient, actor: AuthorizedActor, operationId: st
   const missingMixingIndicators = mixingIndicator.enum.filter(code => !latestMeasurementIds[code])
   const journal = { suspensionMassMeasurementId, latestMeasurementIds, missingMixingIndicators,
     operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements }
-  return { journal, batch }
+  const ids = new Set([...Object.values(journal.latestMeasurementIds), journal.suspensionMassMeasurementId])
+  const readings = journal.measurements.filter(row => ids.has(row.measurementId)).map(row => ({
+    measurementId: row.measurementId, correctionId: row.corrections.at(-1)?.correctionId ?? null,
+  }))
+  return { journal, batch, readings }
 }
 
 export function registerMixingMeasurements(api: FastifyInstance, { withAccess, fail, command }: RouteAccess) {
@@ -76,7 +80,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       const org = actor.org_id
       const operationId = request.params.operationId.toLowerCase()
       await checkJournalAccess(tx, actor, operationId, fail)
-      const { journal, batch } = await readBatch(tx, actor, operationId, fail)
+      const { journal, batch, readings } = await readBatch(tx, actor, operationId, fail)
       const { missingMixingIndicators, suspensionMassMeasurementId } = journal
       if (actor.role === 'operator') return { ...journal, startAuthorizationId: batch.id }
 
@@ -89,7 +93,15 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       else if (coverage.missingConfirmationHandlingUnitIds.length) reviewGaps.push('remaining_confirmations')
       if (!batch.requirements?.materials?.length) return { ...journal, reviewGaps }
       const components = await missingComponentFacts(tx, actor, operationId, fail)
-      return { ...journal, reviewGaps, hasMissingConsumptionFact: components.missingConsumptionItemIds.length > 0 }
+      const { rows: [submission] } = await tx.query(`
+        SELECT e.event_id AS "eventId", (e.original::jsonb->'readings')=$5::jsonb AS "matchesSubmittedReadings"
+        FROM server_events e JOIN event_processing p USING(event_id)
+        WHERE e.org_id=$1 AND e.kind='mixing_submitted' AND p.status='applied'
+          AND (e.original::jsonb->>'startAuthorizationId')::uuid=$2
+          AND e.original::jsonb->>'operationId'=$3 AND e.original::jsonb->>'versionId'=$4`,
+      [org, batch.id, operationId, batch.version, JSON.stringify(readings)])
+      const submissionReview = submission && { ...submission, currentReadings: readings }
+      return { ...journal, submissionReview, reviewGaps, hasMissingConsumptionFact: components.missingConsumptionItemIds.length > 0 }
     }))
 
   api.post<{ Params: { operationId: string }; Body: { versionId: string; startAuthorizationId: string } }>(
@@ -106,7 +118,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         }
         // The organization write lock covers assignment, observations, consumption and this event.
         return command(tx, request, org, authorId + ':' + deviceId, kind, [operationId, canonicalJson(request.body)], async () => {
-          const { batch, journal } = await readBatch(tx, actor, operationId, fail)
+          const { batch, journal, readings } = await readBatch(tx, actor, operationId, fail)
           if (batch.id !== request.body.startAuthorizationId.toLowerCase() || batch.version !== request.body.versionId.toLowerCase()) {
             return fail(409, 'version_stale', 'Проверьте запуск и утверждённую версию ПЗ')
           }
@@ -123,10 +135,6 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
             return fail(409, 'invalid_request', 'Запишите обязательные показатели и массу суспензии')
           }
           const latestDrawIds = await submissionDraws(tx, actor, operationId, fail)
-          const ids = new Set([...Object.values(journal.latestMeasurementIds), journal.suspensionMassMeasurementId])
-          const readings = journal.measurements.filter(row => ids.has(row.measurementId)).map(row => ({
-            measurementId: row.measurementId, correctionId: row.corrections.at(-1)?.correctionId ?? null,
-          }))
           const eventId = randomUUID()
           const context = { operationId, versionId: batch.version, startAuthorizationId: batch.id, eventId, authorId }
           const original = canonicalJson({ ...context, type: kind, deviceId, requestId: request.headers['idempotency-key'],
