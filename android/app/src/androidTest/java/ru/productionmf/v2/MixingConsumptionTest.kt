@@ -87,7 +87,18 @@ class MixingConsumptionTest {
                     try {
                         press("Очередь участка")
                     } catch (failure: AssertionError) {
-                        throw AssertionError("${failure.message}. home=[$home] atFailure=[${model.state.value.queueSummary()}]", failure)
+                        val failed = model.state.value
+                        // Only a fixed category, never log server messages or session data.
+                        val sync = when (failed.syncError) {
+                            null -> "none"
+                            "Подключитесь к доступной сети Wi-Fi" -> "wifi"
+                            "Не удалось подтвердить подлинность HTTPS-сервера" -> "tls"
+                            "Сервер недоступен по Wi-Fi" -> "io"
+                            "Слишком много запросов, повторите позже" -> "rate-limit"
+                            "Не удалось завершить действие. Проверьте подключение и защищённое хранилище." -> "generic"
+                            else -> "other"
+                        }
+                        throw AssertionError("${failure.message}. home=[$home] atFailure=[${failed.queueSummary()} sync=$sync]", failure)
                     }
                     await(stage)
                     if (login == "queue-master") {
