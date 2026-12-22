@@ -225,13 +225,18 @@ echo "Critical start SQL: one confirmation, 1 kg reserved, 2 kg physically prese
     AND m.quantity=2 AND m.arrived_at IS NOT NULL AND receiver.login='queue-a' AND u.code='Учебная упаковка A'") == 1 ]]
 echo "Transfer receipt SQL: one accepted package and one credit of 2 kg, with the other package still waiting"
 # Keep the no-consumption checks above independent of this explicit posting phase.
-check_consumption() {
-  local mode=$1 count=$2 package=$3 initial=$4 draw=$5 reserved=$6 physical=$7
+run_consumption_ui() {
+  local mode=$1
   local log="$state/consumption-$mode.txt"
   timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
     -e mfPartial "$mode" -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
     ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$log"
   grep -Fxq 'OK (1 test)' "$log"
+}
+
+check_consumption() {
+  local mode=$1 count=$2 package=$3 initial=$4 draw=$5 reserved=$6 physical=$7
+  run_consumption_ui "$mode"
   [[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='consumption'") == "$count" ]]
   [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='material_consumed'") == "$count" ]]
   [[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='material_consumed'") == "$count" ]]
@@ -460,6 +465,17 @@ critical_operation=$(jq -er .criticalOperation "$state/proxy-queue.json")
 queue_operator=$(jq -er .first "$state/proxy-queue.json")
 [[ $(adb get-serialno) == emulator-* ]]
 adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
+run_consumption_ui preparationStart
+before_preparation=$(order_stock)
+run_consumption_ui preparationInput
+[[ "$(order_stock)" == "$before_preparation" ]]
+[[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='component_preparation_recorded'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM server_events e JOIN event_processing ep USING(event_id)
+    JOIN security_audit s ON s.org_id=e.org_id AND s.detail->>'eventId'=e.event_id::text AND s.action=e.kind
+    WHERE e.org_id='$queue_org' AND e.author_id='$queue_operator' AND e.kind='component_preparation_recorded'
+      AND s.actor_id=e.author_id AND ep.status='applied' AND e.original::jsonb->>'operationId'='$critical_operation'
+      AND e.original_hash=sha256(convert_to(e.original,'UTF8'))") == 1 ]]
+echo "Preparation input: same request after lost 201, one applied observation and audit, stock unchanged"
 check_consumption preparation 1 'Android mix' 18 18 0 2
 
 # The proxy dropped the committed 201. Keep its probe and the emulator's pending Vault intact.

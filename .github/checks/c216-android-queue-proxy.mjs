@@ -12,7 +12,7 @@ const submissionCommitted = Promise.withResolvers()
 const committed = Promise.withResolvers()
 const leaveScreen = Promise.withResolvers()
 const lostConsumption = new Set()
-const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [], criticalContext: [], criticalCheck: [], criticalConfirm: [], measurement: [], consumption: [], remaining: [], submission: [] }
+const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [], criticalContext: [], criticalCheck: [], criticalConfirm: [], measurement: [], consumption: [], remaining: [], preparation: [], submission: [] }
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
@@ -54,14 +54,15 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   const measurement = incoming.method === 'POST' && incoming.url.endsWith('/measurements')
   const consumption = incoming.method === 'POST' && incoming.url.endsWith('/mixing-inputs/consume')
   const remaining = incoming.method === 'POST' && incoming.url.endsWith('/mixing-inputs/confirm-remaining')
+  const preparation = incoming.method === 'POST' && incoming.url.endsWith('/mixing-preparations')
   const submission = incoming.method === 'POST' && incoming.url.endsWith('/mixing-submissions')
   if (submission) submissionPosts += 1
   if (materialRequest) materialPostsReceived += 1
-  const capture = materialRequest || critical || measurement || consumption || remaining || submission
+  const capture = materialRequest || critical || measurement || consumption || remaining || preparation || submission
   const chunks = []
   if (queueMove || capture) for await (const chunk of incoming) chunks.push(chunk)
   const body = queueMove || capture ? Buffer.concat(chunks) : null
-  const reason = submission ? 'submission' : remaining ? 'remaining' : consumption ? 'consumption' : measurement ? 'measurement' : critical ? (critical[1] ? "criticalConfirm" : "criticalCheck") : materialRequest ? "Запрос материалов" : queueMove ? JSON.parse(body).reason : null
+  const reason = preparation ? 'preparation' : submission ? 'submission' : remaining ? 'remaining' : consumption ? 'consumption' : measurement ? 'measurement' : critical ? (critical[1] ? "criticalConfirm" : "criticalCheck") : materialRequest ? "Запрос материалов" : queueMove ? JSON.parse(body).reason : null
   const tracked = Object.hasOwn(attempts, reason) ? attempts[reason] : null
   if (queueMove) process.stdout.write(`Queue request: ${JSON.stringify(reason)}\n`)
   const upstream = request({ host: '127.0.0.1', port: Number(process.env.PORT), method: incoming.method,
@@ -109,6 +110,10 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
           outgoing.destroy()
           return
         }
+      }
+      if (preparation && tracked.length === 1 && response.statusCode === 201) {
+        outgoing.destroy()
+        return
       }
       // Drop the first committed reply for each consumption mode.
       const draw = consumption && JSON.parse(body)

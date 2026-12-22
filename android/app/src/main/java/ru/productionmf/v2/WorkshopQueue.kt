@@ -105,6 +105,7 @@ internal fun WorkshopQueueScreen(
     remaining: (suspend (String, RemainingAction) -> RemainingView)? = null,
     submit: (suspend (String, SubmissionView?) -> SubmissionView)? = null,
     readings: (suspend (String, JournalSection) -> JSONObject)? = null,
+    prepare: (suspend (String, PreparationAction) -> PreparationView)? = null,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
     // Keep only the explicit selection while this session refreshes its access.
@@ -343,6 +344,9 @@ internal fun WorkshopQueueScreen(
                     if (start != null) key(operation.operationId, network) {
                         CriticalStartControls(operation.operationId, operation.stage, start)
                         if (measure != null) MeasurementControls(operation.operationId, operation.stage, measure)
+                        if (prepare != null) key(viewer, workshopContext, materialVersion) {
+                            PreparationControls(operation.operationId, operation.stage, prepare)
+                        }
                         if (consume != null) ConsumptionControls(operation.operationId, operation.stage, consume)
                         if (remaining != null) RemainingControls(operation.operationId, operation.stage, refresh, remaining)
                         if (submit != null) SubmissionControls(operation.operationId, operation.stage, submit)

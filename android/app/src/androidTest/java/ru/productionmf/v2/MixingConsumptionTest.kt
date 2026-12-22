@@ -111,6 +111,21 @@ class MixingConsumptionTest {
                     }
                     return@use
                 }
+                if (mode == "preparationStart") {
+                    enrollForPreparation(app, fixture)
+                    signIn("queue-a")
+                    press("Параметры запуска · $stage")
+                    await("Партия: 18 kg")
+                    press("Проверить допуск онлайн")
+                    press("Подтвердить старт онлайн")
+                    await("Старт подтверждён")
+                    return@use
+                }
+                if (mode == "preparationInput") {
+                    press("Очередь участка")
+                    checkPreparationInput(app, fixture, ::switchTo)
+                    return@use
+                }
                 val offset = when {
                     saved != null -> {
                         press("Очередь участка")
@@ -118,13 +133,8 @@ class MixingConsumptionTest {
                         saved.getInt("offset")
                     }
                     preparation -> {
-                        enrollForPreparation(app, fixture)
-                        signIn("queue-a")
-                        press("Параметры запуска · $stage")
-                        await("Партия: 18 kg")
-                        press("Проверить допуск онлайн")
-                        press("Подтвердить старт онлайн")
-                        await("Старт подтверждён")
+                        press("Очередь участка")
+                        await(open)
                         val before = posts().length()
                         checkRefusals(app, origin, operation)
                         before + 4

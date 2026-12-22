@@ -456,6 +456,81 @@ private fun QueueDeviceUi.recoverSubmission(
     }
 }
 
+
+private fun preparationPosts(app: Application, fixture: JSONObject) = runBlocking {
+    WifiApi(app).use { it.request(fixture.getString("origin"), "/__queue_probe").getJSONArray("preparation") }
+}
+
+internal fun QueueDeviceUi.checkPreparationInput(app: Application, fixture: JSONObject, switchTo: (String) -> Unit) {
+    val open = "Подготовка · " + fixture.getString("criticalStage")
+    val retry = "Повторить запись подготовки"
+    press(open)
+    press("Упаковки: Android mix")
+    type("До первого шага, kg", "18,000")
+    type("После последнего шага, kg", "16.00")
+    type("Тип обработки · 1", "Просеивание")
+    type("Режим · 1 (необязательно)", "Сито 1 мм")
+    press("Добавить шаг")
+    type("Тип обработки · 2", "Сушка")
+    assertEquals(0, preparationPosts(app, fixture).length())
+    press("Записать наблюдение онлайн")
+    await("Нет квитанции подготовки. Откройте подготовку снова по Wi-Fi.")
+    val first = preparationPosts(app, fixture).getJSONObject(0)
+    assertEquals(201, first.getInt("status"))
+    val receipt = JSONObject(first.getString("receipt"))
+    val label = "Квитанция подготовки " + receipt.getString("eventId")
+    val operation = fixture.getString("criticalOperation")
+    val address = "preparation:$operation:" + receipt.getString("versionId") + ":" + receipt.getString("startAuthorizationId")
+    val vault = Vault(app)
+    val settings = checkNotNull(vault.settings())
+    fun stored() = checkNotNull(vault.criticalStart(settings, fixture.getString("first"), address))
+    val original = stored().getJSONObject("pending")
+    for (field in listOf("key", "body")) assertEquals(first.getString(field), original.getString(field))
+    press("На главный экран")
+    switchTo("queue-b")
+    assertMissing(open)
+    assertMissing(retry)
+    assertMissing(label)
+    assertNull(vault.criticalStart(settings, fixture.getString("second"), address))
+    runBlocking {
+        WifiApi(app).use { api ->
+            try {
+                api.request(fixture.getString("origin"), "/operations/$operation/mixing-preparations",
+                    token = checkNotNull(vault.session()))
+                error("Unexpected preparation access")
+            } catch (failure: ApiRejected) {
+                assertEquals(404, failure.status)
+            }
+        }
+    }
+    press("На главный экран")
+    switchTo("queue-a")
+    press(open)
+    await(retry)
+    assertMissing(label)
+    assertEquals(1, preparationPosts(app, fixture).length())
+    press(retry)
+    await(label)
+    press("Закрыть")
+    press(open)
+    await(label)
+    assertMissing(retry)
+    assertMissing("Упаковки: Android mix")
+    val posts = preparationPosts(app, fixture)
+    assertEquals(2, posts.length())
+    val saved = stored()
+    assertFalse(saved.has("pending"))
+    val confirmed = saved.getJSONArray("confirmed").objects().single()
+    for (field in listOf("key", "body")) assertEquals(original.getString(field), confirmed.getString(field))
+    assertEquals(receipt.getString("eventId"), confirmed.getJSONObject("receipt").getString("eventId"))
+    val replay = posts.getJSONObject(1)
+    assertEquals(201, replay.getInt("status"))
+    for (field in listOf("key", "body", "path")) assertEquals(first.getString(field), replay.getString(field))
+    val recovered = JSONObject(replay.getString("receipt"))
+    assertEquals(receipt.length(), recovered.length())
+    receipt.keys().forEach { assertEquals(receipt.get(it), recovered.get(it)) }
+}
+
 private fun QueueDeviceUi.checkPreparationJournal(
     app: Application, fixture: JSONObject, draw: JSONObject, switchTo: (String) -> Unit,
 ) {
@@ -464,18 +539,15 @@ private fun QueueDeviceUi.checkPreparationJournal(
     val version = draw.getString("versionId")
     val item = fixture.getString("item")
     val author = fixture.getString("first")
-    val time = draw.getString("occurredAt")
-    val input = JSONObject().put("startAuthorizationId", start).put("versionId", version)
-        .put("itemId", item).put("occurredAt", time)
-        .put("massBefore", "18.000").put("massAfter", "16.00").put("unit", "kg")
-        .put("steps", JSONArray().put(JSONObject().put("type", "Просеивание").put("mode", "Сито 1 мм"))
-            .put(JSONObject().put("type", "Сушка")))
-    val receipt = runBlocking {
-        WifiApi(app).use { api ->
-            api.request(fixture.getString("origin"), "/operations/$operation/mixing-preparations",
-                "POST", input, checkNotNull(Vault(app).session()), UUID.randomUUID().toString())
-        }
-    }
+    val posts = preparationPosts(app, fixture)
+    assertEquals(2, posts.length())
+    val first = posts.getJSONObject(0)
+    val input = JSONObject(first.getString("body"))
+    val time = input.getString("occurredAt")
+    assertFalse(input.getJSONArray("steps").getJSONObject(1).has("mode"))
+    val receipt = JSONObject(first.getString("receipt"))
+    assertEquals(start, receipt.getString("startAuthorizationId"))
+    assertEquals(version, receipt.getString("versionId"))
     assertEquals(author, receipt.getString("authorId"))
     assertEquals(operation, receipt.getString("operationId"))
     assertEquals(item, receipt.getString("itemId"))

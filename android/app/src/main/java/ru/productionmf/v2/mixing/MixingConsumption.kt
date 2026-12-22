@@ -32,14 +32,14 @@ internal data class ReservedPackage(
     }
 }
 
-private val massUnits = setOf("mg", "g", "kg", "t", "мг", "г", "кг", "т")
+internal val massUnits = setOf("mg", "g", "kg", "t", "мг", "г", "кг", "т")
 private val decimal = Regex("(0|[1-9][0-9]*)([.][0-9]+)?")
 internal fun String.validObservation() = length <= 36 && matches(decimal)
 
 private fun reserveAfter(reserved: String, quantity: String, loss: String) =
     (reserved.toBigDecimal() - quantity.toBigDecimal() - loss.toBigDecimal()).stripTrailingZeros().toPlainString()
 
-private fun String.validReason() = codePointCount(0, length) <= 500 && '\u0000' !in this &&
+internal fun String.validReason() = codePointCount(0, length) <= 500 && '\u0000' !in this &&
     any { !it.isWhitespace() && it != '\uFEFF' }
 
 internal class ConsumptionInput private constructor(
