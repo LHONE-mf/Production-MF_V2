@@ -1,0 +1,152 @@
+name: C2.1.11 paired API35 lifecycle 133 vs 134
+on:
+  push:
+    branches: [test/c2111-pair-134]
+permissions:
+  contents: read
+jobs:
+  android:
+    if: github.event.created && github.run_attempt == 1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - side: base133
+            sha: '6c73d7ab966db8623ada15b11dafe4fbbceb7b4d'
+            tree: 'c4d5a649b0ae2e2232d5502e0d97904debac0483'
+          - side: head134
+            sha: '60b25399b58e98bf734853cfcb0423bcc713125b'
+            tree: '7bea333b4645ed581b1e9c7aa7ed4539ceafd224'
+    name: api35-${{ matrix.side }}
+    env:
+      SUBJECT: ${{ matrix.sha }}
+      TREE: ${{ matrix.tree }}
+    runs-on: ubuntu-24.04
+    # Leave room for the server-backed instrumentation timeout and log collection.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.sha }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          c11_sdk="$RUNNER_TEMP/c11-android-sdk"
+          c11_tools="$RUNNER_TEMP/c11-android-tools.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o "$c11_tools"
+          printf '%s  %s\n' '2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258' "$c11_tools" | sha256sum --check
+          unzip -q "$c11_tools" -d "$RUNNER_TEMP/c11-tools"
+          mkdir -p "$c11_sdk/cmdline-tools"
+          mv "$RUNNER_TEMP/c11-tools/cmdline-tools" "$c11_sdk/cmdline-tools/latest"
+          "$c11_sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$c11_sdk" \
+            'platforms;android-35' 'build-tools;35.0.0' < <(yes)
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$c11_sdk" "$c11_sdk" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/c14-android-user"
+          printf 'ANDROID_USER_HOME=%s\n' "$RUNNER_TEMP/c14-android-user" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run Android instrumentation on the emulator when KVM is available
+        id: instrumentation
+        working-directory: android
+        shell: bash
+        run: |
+          test -c /dev/kvm
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          sdk_tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          # The server scenarios use Android framework APIs and need no Google apps.
+          system_image='system-images;android-35;default;x86_64'
+          "$sdk_tools/sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools emulator "$system_image" < <(yes)
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/c14-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'no\n' | "$sdk_tools/avdmanager" create avd --name c14-api35 --package "$system_image"
+          # This fresh test AVD only needs room for the APKs and synthetic data.
+          avd_config="$ANDROID_AVD_HOME/c14-api35.avd/config.ini"
+          sed -i '/^disk\.dataPartition\.size[[:space:]]*=/d' "$avd_config"
+          printf '%s\n' 'disk.dataPartition.size=2G' >> "$avd_config"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -qx c14-api35
+          "$ANDROID_HOME/emulator/emulator" -avd c14-api35 -no-window -no-audio -no-boot-anim \
+            -no-snapshot -partition-size 2048 -gpu swiftshader_indirect > "$RUNNER_TEMP/c14-emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          if ! timeout 240 bash -c '
+            until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do
+              kill -0 "$1" 2>/dev/null || exit 1
+              sleep 2
+            done' _ "$emulator_pid"; then
+            tail -80 "$RUNNER_TEMP/c14-emulator.log"
+            exit 1
+          fi
+          adb shell input keyevent 82
+          cd "$GITHUB_WORKSPACE"
+          test "$(git rev-parse HEAD)" = "$SUBJECT"
+          test "$(git rev-parse HEAD^{tree})" = "$TREE"
+          src=.github/checks/c14-android-server.sh
+          test "$(git hash-object "$src")" = 07f416cd6ae145532f239ee18059e59349bcad64
+          echo "PAIR subject=$SUBJECT tree=$TREE"
+          adb shell getprop ro.build.fingerprint
+
+          # Pinned C1 prefix, through the order stock assertion. Observe the restored
+          # database before the editors and at exit, including instrumentation failure.
+          probe=.github/checks/pair-probe.sh
+          {
+            head -n 377 "$src"
+            cat <<'OBSERVE'
+          counts() {
+            local totals
+            totals=$(queue_database "SELECT
+              (SELECT count(*) FROM production_order_versions WHERE org_id='$queue_org'),
+              (SELECT count(*) FROM order_decisions WHERE org_id='$queue_org'),
+              (SELECT count(*) FROM operation_issues WHERE org_id='$queue_org'),
+              (SELECT count(*) FROM material_requests WHERE org_id='$queue_org')") || return 1
+            echo "PAIR $1 versions|decisions|issues|requests=$totals"
+          }
+          finish_pair() {
+            local rc=$?
+            trap - EXIT
+            counts after || { echo 'PAIR counters unavailable'; if (( rc == 0 )); then rc=1; fi; }
+            cleanup
+            exit "$rc"
+          }
+          trap finish_pair EXIT
+          counts before
+          OBSERVE
+            sed -n '378,390p' "$src"
+            echo 'echo "PAIR card OK, order starting"'
+            sed -n '391,396p' "$src"
+          } > "$probe"
+
+          # Emit only device time, PID and known milestones. Never forward raw logcat,
+          # fixture arguments, server logs, UI labels or instrumentation bundles.
+          adb logcat -T 1 -b events -b main -b crash -v threadtime -s TestRunner:I AndroidRuntime:E \
+            wm_on_create_called:I wm_on_resume_called:I wm_on_paused_called:I wm_on_stop_called:I wm_on_destroy_called:I '*:S' |
+            mawk -W interactive '
+              function mark(tag) { print "DEVICE", $2, "pid=" $3, tag; fflush() }
+              $3 !~ /^[0-9]+$/ || $2 !~ /^[0-9:.]+$/ {next}
+              /ru[.]productionmf[.]v2[.]MainActivity/ && match($0,/wm_on_(create|resume|paused|stop|destroy)_called/) {mark(substr($0,RSTART,RLENGTH))}
+              /TestRunner/ && match($0,/(started|finished|failed): (technologistRevisesWebOrder|publishedRecipeSurvivesAndroidRevision)/) {mark(substr($0,RSTART,RLENGTH))}
+              /AndroidRuntime/ && match($0,/SlotWriter[.]moveSlotGapTo|CompositionImpl[.]dispose|onActivityPreDestroyed/) {mark(substr($0,RSTART,RLENGTH))}
+            ' &
+          trace=$!
+          rc=0
+          bash "$probe" 2>&1 | awk '
+            /^PAIR ((before|after) versions[|]decisions[|]issues[|]requests=[0-9]+[|][0-9]+[|][0-9]+[|][0-9]+|card OK, order starting|counters unavailable)$/ {print; fflush()}
+            /Plugin .*com.google.devtools.ksp.*was not found/ {print "KSP resolution failed"}
+            /stopped PID/ {print "STOP confirmed"}
+            /^T09 submission: source stopped/ {print "T09 restored"}
+            /^T09 submission: original receipt recovered/ {print "T09 recovered"; fflush()}
+            /^Android order: stale demand refused/ {print "ORDER OK including stock"}
+            /^INSTRUMENTATION_STATUS: materialRows=/ && match($0,/(UI|POST|GET) count=[0-9]+/) {print "ROWS",substr($0,RSTART,RLENGTH)}
+            match($0,/ArrayIndexOutOfBoundsException: length=[0-9]+; index=-?[0-9]+|SlotWriter[.]moveSlotGapTo|CompositionImpl[.]dispose|onActivityPreDestroyed/) {print "STACK",substr($0,RSTART,RLENGTH)}
+          ' || rc=$?
+          kill "$trace" 2>/dev/null || true
+          echo "PAIR exit=$rc"
+          exit "$rc"
