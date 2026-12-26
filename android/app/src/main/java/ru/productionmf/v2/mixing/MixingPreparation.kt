@@ -25,7 +25,7 @@ internal data class PreparationItem(val id: String, val unit: String, val packag
 
 internal data class PreparationView(
     val scope: String, val version: String, val start: String, val items: List<PreparationItem>,
-    val awaitingCheck: Boolean,
+    val gaps: List<ModeGap>, val awaitingCheck: Boolean,
     val pending: String?, val original: String?, val receipts: List<String>, val rejected: List<RejectedCommand>,
 )
 
@@ -33,6 +33,8 @@ internal sealed interface PreparationAction {
     data object Open : PreparationAction
     data class Record(val view: PreparationView, val item: PreparationItem, val input: PreparationInput,
                       val time: Instant = Instant.now()) : PreparationAction
+    data class AddMode(val view: PreparationView, val gap: ModeGap, val mode: String,
+                       val time: Instant = Instant.now()) : PreparationAction
     data class Retry(val start: String, val version: String, val key: String) : PreparationAction
 }
 
@@ -46,6 +48,14 @@ private fun PreparationAction.Record.original(): JSONObject {
         .put("itemId", item.id).put("occurredAt", time.toString()).put("unit", item.unit)
         .put("massBefore", input.before.replace(',', '.')).put("massAfter", input.after.replace(',', '.'))
         .put("steps", steps)
+    return JSONObject().put("key", UUID.randomUUID().toString()).put("body", body.toString())
+}
+
+private fun PreparationAction.AddMode.original(): JSONObject {
+    require(gap in view.gaps && mode.validReason())
+    val body = JSONObject().put("versionId", view.version).put("startAuthorizationId", view.start)
+        .put("itemId", gap.item).put("occurredAt", time.toString()).put("observationEventId", gap.event)
+        .put("stepNumber", gap.number).put("mode", mode)
     return JSONObject().put("key", UUID.randomUUID().toString()).put("body", body.toString())
 }
 
@@ -73,13 +83,18 @@ internal suspend fun mixingPreparation(
     fun addressFor(version: String, start: String) = "preparation:$operation:$version:$start"
     checkSession()
     // The operator lock serializes this read/write. Persist the original before any network call.
-    if (action is PreparationAction.Record) {
-        check(action.view.scope == scope)
-        val target = addressFor(action.view.version, action.view.start)
+    fun persist(view: PreparationView, command: JSONObject) {
+        check(view.scope == scope)
+        val target = addressFor(view.version, view.start)
         val local = vault.criticalStart(settings, author, target) ?: JSONObject()
         check(!local.has("pending"))
-        local.put("pending", action.original().put("checkPackages", JSONArray(action.item.packages)))
+        local.put("pending", command)
         vault.saveCriticalStart(settings, session, author, target, local)
+    }
+    when (action) {
+        is PreparationAction.Record -> persist(action.view, action.original().put("checkPackages", JSONArray(action.item.packages)))
+        is PreparationAction.AddMode -> persist(action.view, action.original())
+        else -> Unit
     }
     wifi.confirm(settings)
     checkSession()
@@ -94,6 +109,7 @@ internal suspend fun mixingPreparation(
     val pending = saved.optJSONObject("pending")
     when (action) {
         PreparationAction.Open -> Unit
+        is PreparationAction.AddMode -> check(action.view.start == start && action.view.version == version)
         is PreparationAction.Record -> check(action.view.start == start && action.view.version == version)
         is PreparationAction.Retry -> check(action.start == start && action.version == version &&
             pending?.getString("key") == action.key)
@@ -114,7 +130,9 @@ internal suspend fun mixingPreparation(
     val rejected = saved.optJSONArray("rejected") ?: JSONArray()
     fun view(choices: List<PreparationItem>): PreparationView {
         val active = saved.optJSONObject("pending")
-        return PreparationView(scope, version, start, choices, active?.has("checkPackages") == true,
+        val gaps = if (action == PreparationAction.Open && active == null)
+            observations.flatMap { it.modeGaps(author, version, start) } else emptyList()
+        return PreparationView(scope, version, start, choices, gaps, active?.has("checkPackages") == true,
             active?.getString("key"), active?.getString("body"),
             confirmed.objects().map { it.getJSONObject("receipt").getString("eventId") },
             rejected.objects().map {
@@ -156,7 +174,8 @@ internal suspend fun mixingPreparation(
             wifi.request(settings.origin, path, "POST", token = session,
                 idempotencyKey = command.getString("key"), rawBody = raw)
         } catch (failure: ApiRejected) {
-            if (failure.status == 400 || failure.status == 409) {
+            if (failure.status == 400 || failure.status == 409 ||
+                (failure.status == 404 && body.has("observationEventId"))) {
                 reject(failure.code, failure.message)
             }
             throw failure
@@ -164,6 +183,10 @@ internal suspend fun mixingPreparation(
         check(receipt.getString("operationId") == operation && receipt.getString("authorId") == author &&
             receipt.getString("versionId") == version && receipt.getString("startAuthorizationId") == start &&
             receipt.getString("itemId") == item)
+        if (body.has("observationEventId")) {
+            check(receipt.getString("observationEventId") == body.getString("observationEventId") &&
+                receipt.getInt("stepNumber") == body.getInt("stepNumber"))
+        }
         val event = receipt.getString("eventId")
         UUID.fromString(event)
         Instant.parse(receipt.getString("receivedAt"))

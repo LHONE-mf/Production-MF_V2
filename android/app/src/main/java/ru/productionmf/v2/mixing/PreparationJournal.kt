@@ -33,6 +33,32 @@ internal fun preparationMasses(before: String, after: String, unit: String): Str
     return "До первого шага: $before $unit\nПосле последнего: $after $unit"
 }
 
+internal data class ModeGap(val event: String, val item: String, val number: Int, val type: String)
+
+internal fun JSONObject.additions(): List<JSONObject> {
+    if (!has("modeAdditions")) return emptyList()
+    val steps = getJSONObject("observation").getJSONArray("steps")
+    val seen = mutableSetOf<Int>()
+    return getJSONArray("modeAdditions").objects().onEach {
+        val n = it.get("stepNumber") as? Int ?: throw JSONException("stepNumber")
+        require(n in 1..steps.length() && seen.add(n) && !steps.getJSONObject(n - 1).has("mode"))
+        require(it.field("authorId") == field("authorId"))
+        it.field("mode")
+        it.field("occurredAt")
+    }
+}
+
+internal fun JSONObject.modeGaps(author: String, version: String, start: String): List<ModeGap> {
+    if (field("authorId") != author) return emptyList()
+    val fact = getJSONObject("observation")
+    require(fact.field("versionId").equals(version, true) && fact.field("startAuthorizationId").equals(start, true))
+    val added = additions().map { it.getInt("stepNumber") }.toSet()
+    return fact.getJSONArray("steps").objects().mapIndexedNotNull { i, step ->
+        if (step.has("mode") || i + 1 in added) null
+        else ModeGap(field("eventId"), fact.field("itemId").lowercase(), i + 1, step.field("type"))
+    }
+}
+
 private fun preparationLines(data: JSONObject, operation: String, version: String): List<String> {
     require(data.field("operationId") == operation && data.field("versionId") == version)
     val start = data.field("startAuthorizationId")
@@ -51,6 +77,10 @@ private fun preparationLines(data: JSONObject, operation: String, version: Strin
             add(preparationSteps(fact.getJSONArray("steps").objects().map {
                 it.field("type") to if (it.has("mode")) it.field("mode") else null
             }))
+            for (addition in row.additions()) {
+                add("Дополнение шага ${addition.getInt("stepNumber")} · ${addition.field("mode")}")
+                add("Внёс ${addition.field("authorId")} · ${addition.field("occurredAt")}")
+            }
         }
     }
 }

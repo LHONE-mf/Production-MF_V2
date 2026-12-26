@@ -589,6 +589,9 @@ echo "Preparation journal: operator observation read by supervisor, stock unchan
 # Keep the second employee's first login in this scenario independent of T09 cursors.
 preparation_case preparationPreflight
 echo "Preparation preflight: 503 before POST, isolated pending, one authorized POST and audit, stock unchanged"
+[[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='preparation_mode_added'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='preparation_mode_added' AND actor_id='$queue_operator'") == 1 ]]
+echo "Preparation mode: original step 2 supplemented after preflight recovery, one event and audit, master readback, stock unchanged"
 preparation_case preparationConflict
 echo "Preparation conflict: unsent original archived, two components by two assigned authors, stock unchanged"
 preparation_case preparationPackages

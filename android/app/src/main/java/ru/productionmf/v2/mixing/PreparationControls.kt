@@ -51,6 +51,7 @@ internal fun PreparationControls(
     OutlinedButton(enabled = !busy, onClick = { request(PreparationAction.Open) }) { Text("Подготовка · $stage") }
     error?.let { Text(it) }
     val current = view ?: return
+    var gap by remember(current) { mutableStateOf<ModeGap?>(null) }
     fun close() { if (!busy) { selected = null; view = null } }
     AlertDialog(
         onDismissRequest = ::close,
@@ -58,6 +59,7 @@ internal fun PreparationControls(
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 val item = selected
+                val step = gap
                 when {
                     current.pending != null -> {
                         Text(if (current.awaitingCheck) "Сохранено на устройстве. Проверка не завершена, запись не отправлена."
@@ -71,11 +73,27 @@ internal fun PreparationControls(
                             request(PreparationAction.Retry(current.start, current.version, current.pending))
                         }) { Text("Повторить запись подготовки") }
                     }
+                    step != null -> {
+                        var mode by remember(step) { mutableStateOf("") }
+                        Text("Компонент ${step.item}")
+                        Text("Шаг ${step.number} · ${step.type}")
+                        Text("Сохранённый режим нельзя заменить этим действием.")
+                        OutlinedTextField(mode, { mode = it }, enabled = !busy, label = { Text("Фактический режим") })
+                        OutlinedButton(enabled = !busy && mode.validReason(), onClick = {
+                            request(PreparationAction.AddMode(current, step, mode))
+                        }) { Text("Сохранить режим онлайн") }
+                    }
                     item != null -> PreparationForm(item, busy) {
                         request(PreparationAction.Record(current, item, it))
                     }
                     else -> {
                         current.receipts.forEach { Text("Квитанция подготовки $it") }
+                        current.gaps.forEach { choice ->
+                            Text("Компонент ${choice.item}")
+                            OutlinedButton(enabled = !busy, onClick = { gap = choice }) {
+                                Text("Дополнить режим · ${choice.number}. ${choice.type}")
+                            }
+                        }
                         if (current.items.isNotEmpty()) {
                             Text("Выберите компонент из резерва. Это не означает, что подготовка обязательна.")
                             current.items.forEach { choice ->
@@ -83,7 +101,7 @@ internal fun PreparationControls(
                                     Text("Упаковки: " + choice.packages.joinToString())
                                 }
                             }
-                        } else if (current.receipts.isEmpty()) Text("Нет доступных компонентов для ввода.")
+                        } else if (current.receipts.isEmpty() && current.gaps.isEmpty()) Text("Нет доступных компонентов для ввода.")
                         RejectedCommands(current.rejected)
                     }
                 }
@@ -107,7 +125,7 @@ private fun PreparationForm(item: PreparationItem, busy: Boolean, record: (Prepa
         OutlinedTextField(step.type, { update(step.copy(type = it)) }, enabled = !busy,
             label = { Text("Тип обработки · ${index + 1}") })
         OutlinedTextField(step.mode, { update(step.copy(mode = it)) }, enabled = !busy,
-            label = { Text("Режим · ${index + 1} (необязательно)") })
+            label = { Text("Режим · ${index + 1} (можно заполнить позже)") })
     }
     OutlinedButton(enabled = !busy, onClick = { steps = steps + PreparationStep() }) { Text("Добавить шаг") }
     if (steps.size > 1) OutlinedButton(enabled = !busy, onClick = { steps = steps.dropLast(1) }) {

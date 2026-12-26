@@ -471,10 +471,10 @@ private fun QueueDeviceUi.fillPreparation(pack: String, crew: Boolean, drying: S
     enter("До первого шага, kg", if (crew) "9,000" else "18,000")
     enter("После последнего шага, kg", if (crew) "8.00" else "16.00")
     enter("Тип обработки · 1", "Просеивание")
-    enter("Режим · 1 (необязательно)", "Сито 1 мм")
+    enter("Режим · 1 (можно заполнить позже)", "Сито 1 мм")
     press("Добавить шаг")
     enter("Тип обработки · 2", "Сушка")
-    if (drying != null) enter("Режим · 2 (необязательно)", drying)
+    if (drying != null) enter("Режим · 2 (можно заполнить позже)", drying)
 }
 
 internal fun QueueDeviceUi.checkPreparationPreflight(app: Application, fixture: JSONObject, switchTo: (String) -> Unit) {
@@ -584,6 +584,40 @@ internal fun QueueDeviceUi.checkPreparationPreflight(app: Application, fixture: 
         assertEquals(pending.getString(field), confirmed.getString(field))
     }
     assertEquals(receipt.getString("eventId"), confirmed.getJSONObject("receipt").getString("eventId"))
+
+    press("Закрыть")
+    press(open)
+    press("Дополнить режим · 2. Сушка")
+    type("Фактический режим", "42 °C")
+    awaitContaining("42 °C")
+    get("/__preparation_preflight")
+    press("Сохранить режим онлайн")
+    await("Проверка подготовки временно недоступна")
+    assertEquals(listOf("batch 503"), trace())
+    val addition = stored().getJSONObject("pending")
+    val body = JSONObject(addition.getString("body"))
+    assertEquals(receipt.getString("eventId"), body.getString("observationEventId"))
+    assertEquals(2, body.getInt("stepNumber"))
+    assertEquals("42 °C", body.getString("mode"))
+    press(open)
+    press(retry)
+    await("Квитанция подготовки " + receipt.getString("eventId"))
+    val applied = stored().getJSONArray("confirmed").objects().last()
+    val requests = preparationPosts(app, fixture).objects().filter { it.getString("path") == "/api/v1$path" }
+    assertEquals(2, requests.size)
+    for (field in listOf("key", "body")) {
+        assertEquals(addition.getString(field), requests.last().getString(field))
+        assertEquals(addition.getString(field), applied.getString(field))
+    }
+    await("Квитанция подготовки " + applied.getJSONObject("receipt").getString("eventId"))
+    press("Закрыть")
+    press("На главный экран")
+    switchTo("queue-master")
+    val author = fixture.getString("first")
+    verifyPreparationDisplay(fixture, receipt.getString("startAuthorizationId"), receipt.getString("versionId"),
+        input.getString("itemId"), author, input.getString("occurredAt"), "Режим не указан")
+    await("Дополнение шага 2 · 42 °C")
+    await("Внёс $author · ${body.getString("occurredAt")}")
 }
 
 internal fun QueueDeviceUi.checkPreparationInput(app: Application, fixture: JSONObject, switchTo: (String) -> Unit) {
