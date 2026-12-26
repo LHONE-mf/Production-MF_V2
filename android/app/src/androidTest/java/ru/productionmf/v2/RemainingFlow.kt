@@ -29,8 +29,8 @@ internal fun QueueDeviceUi.checkRemaining(
         WifiApi(app).use { it.request(fixture.getString("origin"), path) }
     }
     fun posts() = probe().getJSONArray("remaining")
-    // The proxy spans both organizations. The first sends exactly one confirmation each for A and B.
-    val priorPosts = 2
+    // The proxy spans both organizations. The first confirms A once and B twice.
+    val priorPosts = 3
     val draws = probe().getJSONArray("consumption")
     val draw = draws.let { rows ->
         (rows.length() - 1 downTo 0).map { rows.getJSONObject(it) }
@@ -38,6 +38,31 @@ internal fun QueueDeviceUi.checkRemaining(
     }
     val receipt = JSONObject(draw.getString("receipt"))
     assertEquals(operation, receipt.getString("operationId"))
+    if (phase.startsWith("post:")) {
+        val submission = JSONObject(probe().getJSONArray("submission").objects().last().getString("receipt"))
+        postAfterSubmission(app, fixture, phase.substringAfter(":"), draw, receipt, submission)
+        return
+    }
+    if (phase in listOf("extraDraw", "reconfirm", "newReading")) {
+        val latest = receipt.getString("eventId")
+        switchTo("queue-master")
+        press("Журнал замеса · " + fixture.getString("criticalStage"))
+        await("Операция не закрыта")
+        press("Обновить измерения")
+        val pending = phase == "extraDraw"
+        if (pending) await("Подтверждены не все остатки.")
+        else awaitContaining("По данным сервера нет пропусков только в трёх группах")
+        val status = if (pending) "Остаток не подтверждён" else "Остаток подтверждён"
+        await("$status · расход $latest")
+        await(if (phase == "newReading") "Замеры изменились." else "Замеры совпадают.")
+        await("Расход изменился после передачи.")
+        val viscosity = if (phase == "newReading") "1.3500" else "1.2500"
+        awaitContaining("Вязкость · Проба — $viscosity Па·с")
+        press("Скрыть журнал")
+        press("На главный экран")
+        switchTo("queue-a")
+        return
+    }
     if (phase == "preparationJournal") {
         checkPreparationJournal(app, fixture, receipt, switchTo)
         return
@@ -79,7 +104,7 @@ internal fun QueueDeviceUi.checkRemaining(
         assertEquals(1, posts().length())
         checkMasterJournal(app, fixture, first, receipt, switchTo)
         val sent = posts()
-        assertEquals(priorPosts, sent.length())
+        assertEquals(2, sent.length())
         val command = JSONObject(sent.getJSONObject(1).getString("body"))
         assertEquals(receipt.getString("eventId"), command.getString("consumptionEventId"))
         assertEquals(receipt.getString("remainingObserved"), command.getString("actualRemaining"))
@@ -213,6 +238,56 @@ internal fun QueueDeviceUi.checkRemaining(
         assertMissing(success)
         assertTrue(post.getString("body") == pending().getString("body"))
         assertTrue(post.getString("key") == pending().getString("key"))
+    }
+}
+
+private fun postAfterSubmission(
+    app: Application, fixture: JSONObject, phase: String, draw: JSONObject, receipt: JSONObject, submission: JSONObject,
+) = runBlocking {
+    val operation = fixture.getString("criticalOperation")
+    for (field in listOf("operationId", "startAuthorizationId", "versionId", "authorId")) {
+        assertEquals(submission.getString(field), receipt.getString(field))
+    }
+    val session = checkNotNull(Vault(app).session())
+    WifiApi(app).use { api ->
+        suspend fun post(path: String, body: JSONObject): JSONObject {
+            val result = api.request(fixture.getString("origin"), "/operations/$operation/$path",
+                "POST", body, session, UUID.randomUUID().toString())
+            assertEquals(fixture.getString("first"), result.getString("authorId"))
+            return result
+        }
+        // Use server receipt times from this start for the synthetic observations.
+        val version = receipt.getString("versionId")
+        val time = receipt.getString("receivedAt")
+        val event = receipt.getString("eventId")
+        when (phase) {
+            "extraDraw" -> {
+                val input = JSONObject(draw.getString("body"))
+                    .put("physicalActionId", UUID.randomUUID().toString())
+                    .put("expectedReservedRemaining", receipt.getString("reservedRemaining"))
+                    .put("quantity", "0.1").put("remainingObserved", "1.374999999999999999")
+                    .put("occurredAt", submission.getString("receivedAt"))
+                val extra = post("mixing-inputs/consume", input)
+                assertEquals("0.374999999999999999", extra.getString("reservedRemaining"))
+                assertFalse(event == extra.getString("eventId"))
+            }
+            "reconfirm" -> {
+                val input = JSONObject().put("versionId", version).put("consumptionEventId", event)
+                    .put("handlingUnitId", receipt.getString("handlingUnitId")).put("unit", "kg")
+                    .put("actualRemaining", receipt.getString("remainingObserved")).put("remeasured", false)
+                    .put("occurredAt", time)
+                assertEquals(event, post("mixing-inputs/confirm-remaining", input).getString("consumptionEventId"))
+            }
+            "newReading" -> {
+                val input = JSONObject().put("versionId", version).put("measurementId", UUID.randomUUID().toString())
+                    .put("startAuthorizationId", receipt.getString("startAuthorizationId"))
+                    .put("parameter", "Проба").put("mixingIndicator", "viscosity")
+                    .put("value", "1.3500").put("unit", "Па·с").put("sampleContext", JSONObject())
+                    .put("occurredAt", time)
+                assertEquals(input.getString("measurementId"), post("measurements", input).getString("measurementId"))
+            }
+            else -> error(phase)
+        }
     }
 }
 

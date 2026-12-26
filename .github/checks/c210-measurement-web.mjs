@@ -71,6 +71,45 @@ async function checkJournal() {
     const status = remainingConfirmed ? 'Остаток подтверждён' : 'Остаток не подтверждён'
     await panel.getByText(status + ' · расход ' + consumptionEventId).waitFor()
   }
+  if (['extraDraw', 'reconfirm', 'newReading'].includes(process.argv[4])) {
+    const [phase, file, previous, extra] = process.argv.slice(4)
+    const submitted = JSON.parse(readFileSync(file, 'utf8'))
+    const pending = phase === 'extraDraw'
+    const changed = phase === 'newReading'
+    const refreshed = page.waitForResponse(endpoint)
+    await refresh()
+    const result = await refreshed
+    assert.equal(result.status(), 200)
+    const journal = await result.json()
+    assert.deepEqual(journal, data)
+    assert.deepEqual(journal.reviewGaps, pending ? ['remaining_confirmations'] : [])
+    assert.ok(submitted.latestDrawIds.includes(previous))
+    assert.ok(!submitted.latestDrawIds.includes(extra))
+    assert.deepEqual(journal.consumptionReview, { missingConsumptionItemIds: [],
+      latestDraws: submitted.latestDrawIds.map(id => id === previous
+        ? { consumptionEventId: extra, remainingConfirmed: !pending }
+        : { consumptionEventId: id, remainingConfirmed: true }) })
+    const { eventId, currentReadings, matchesSubmittedReadings, matchesSubmittedDraws } = journal.submissionReview
+    assert.equal(eventId, submitted.eventId)
+    assert.equal(matchesSubmittedReadings, !changed)
+    assert.equal(matchesSubmittedDraws, false)
+    assert.equal(currentReadings.length, 5)
+    if (changed) {
+      const viscosity = value => journal.measurements.find(m => m.mixingIndicator === 'viscosity' && m.value === value).measurementId
+      assert.equal(journal.latestMeasurementIds.viscosity, viscosity('1.3500'))
+      const other = submitted.readings.filter(r => r.measurementId !== viscosity('1.2500'))
+      assert.deepEqual(currentReadings, [...other, { measurementId: viscosity('1.3500'), correctionId: null }])
+    } else assert.deepEqual(currentReadings, submitted.readings)
+    await panel.getByText('Расход изменился после передачи.').waitFor()
+    await panel.getByText(changed ? 'Замеры изменились.' : 'Замеры совпадают.').waitFor()
+    await panel.locator('dd').filter({ hasText: changed ? '1.3500 Па·с' : '1.2500 Па·с' }).waitFor()
+    const status = pending ? 'Остаток не подтверждён' : 'Остаток подтверждён'
+    await panel.getByText(status + ' · расход ' + extra).waitFor()
+    assert.equal(await panel.getByText('Расход совпадает.').count(), 0)
+    assert.equal(await panel.getByText('Остаток подтверждён · расход ' + previous).count(), 0)
+    console.log('Chromium HTTPS', phase, { matchesSubmittedReadings, matchesSubmittedDraws, remainingConfirmed: !pending })
+    return
+  }
   if (process.argv[4] === 'submitted') {
     assert.equal(latestDraws.length, 2)
     assert.equal(data.submissionReview.matchesSubmittedReadings, true)

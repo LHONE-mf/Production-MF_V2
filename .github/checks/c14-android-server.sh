@@ -253,15 +253,19 @@ check_consumption() {
 }
 
 # A fresh instrumentation process keeps the synthetic profile and its Vault.
-check_remaining() {
-  local phase=$1 expected=${2:-1} log="$state/remaining-$1.txt"
+run_remaining_ui() {
+  local phase=$1 log="$state/remaining-$1.txt"
   local extra=()
   if [[ $phase == submission ]]; then extra=(-e stoppedPid "$(cat "$state/stopped-pid")"); fi
   timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
     "${extra[@]}" -e mfRemaining "$phase" -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
     ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$log"
   grep -Fxq 'OK (1 test)' "$log"
-  [[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='consumption'") == "$expected" ]]
+}
+check_remaining() {
+  local expected=${2:-1} movements=${3:-${2:-1}}
+  run_remaining_ui "$1"
+  [[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='consumption'") == "$movements" ]]
   [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='remaining_confirmed'") == "$expected" ]]
   [[ $(queue_database "SELECT count(*) FROM server_events e JOIN event_processing ep USING(event_id)
     JOIN command_idempotency c ON c.org_id=e.org_id AND c.request_id::text=e.original::jsonb->>'requestId'
@@ -381,6 +385,50 @@ echo "Android HTTPS: explicit submission, lost receipt recovered manually, one a
   JOIN lots l ON (l.org_id,l.id)=(p.org_id,p.lot_id)
   WHERE r.org_id='$queue_org'") == t ]]
 echo "Partial SQL: one additional movement -0.125000000000000001 kg, 0.474999999999999999 reserved, 1 kg available"
+# Only B changes. Project the expected debit onto the pre-command rows, preserving every other field.
+journal_state() {
+  local debit=$1
+  queue_database "SELECT to_jsonb(o) FROM operations o WHERE org_id='$queue_org' AND id='$critical_operation';
+    SELECT to_jsonb(e),to_jsonb(ep) FROM server_events e JOIN event_processing ep USING(event_id)
+      WHERE e.org_id='$queue_org' AND kind='mixing_submitted';
+    SELECT to_jsonb(c) FROM command_idempotency c WHERE org_id='$queue_org' AND operation='mixing_submitted';
+    SELECT to_jsonb(s) FROM security_audit s WHERE org_id='$queue_org' AND action='mixing_submitted';
+    SELECT to_jsonb(p) || jsonb_build_object('physical_quantity',trim_scale(p.physical_quantity-
+      CASE WHEN p.id='$position_b' THEN $debit ELSE 0 END))
+      FROM stock_positions p WHERE p.org_id='$queue_org' ORDER BY p.id;
+    SELECT to_jsonb(r) || jsonb_build_object('remaining',trim_scale(r.remaining-
+      CASE WHEN r.position_id='$position_b' THEN $debit ELSE 0 END))
+      FROM reservations r WHERE r.org_id='$queue_org' ORDER BY r.id;
+    SELECT to_jsonb(m) FROM stock_movements m WHERE org_id='$queue_org'
+      AND NOT (position_id='$position_b' AND kind='consumption' AND quantity=-0.1) ORDER BY id"
+}
+position_b=$(queue_database "SELECT p.id FROM stock_positions p JOIN handling_units u ON (u.org_id,u.id)=(p.org_id,p.handling_unit_id)
+  WHERE p.org_id='$queue_org' AND u.code='Android mix B'")
+queue_database "SELECT original FROM server_events WHERE org_id='$queue_org' AND kind='mixing_submitted'" > "$state/submitted.json"
+previous_b=$(queue_database "SELECT a.event_id FROM stock_movements m JOIN physical_actions a USING(org_id,action_id)
+  WHERE m.org_id='$queue_org' AND m.position_id='$position_b' AND m.kind='consumption'")
+expected_journal=$(journal_state 0.1)
+run_remaining_ui post:extraDraw
+extra_draw=$(queue_database "SELECT e.event_id FROM stock_movements m JOIN physical_actions a USING(org_id,action_id)
+  JOIN server_events e USING(org_id,event_id) JOIN event_processing ep USING(event_id)
+  JOIN reservations r ON (r.org_id,r.id,r.position_id)=(m.org_id,m.reservation_id,m.position_id)
+  JOIN security_audit s ON s.org_id=e.org_id AND s.detail->>'eventId'=e.event_id::text
+  WHERE m.org_id='$queue_org' AND m.position_id='$position_b' AND m.kind='consumption' AND m.quantity=-0.1
+    AND r.remaining=0.374999999999999999 AND e.kind='material_consumed' AND ep.status='applied'
+    AND e.author_id='$queue_operator' AND s.actor_id=e.author_id AND s.action=e.kind")
+[[ $extra_draw =~ ^[0-9a-f-]{36}$ ]]
+after_draw=$(batch_state)
+stock_after_draw=$(queue_stock_digest)
+for phase in extraDraw reconfirm newReading; do
+  confirmations=3
+  if [[ $phase == extraDraw ]]; then confirmations=2; else run_remaining_ui "post:$phase"; fi
+  before_reads=$(submission_digest)
+  check_remaining "$phase" "$confirmations" 3
+  check_web_journal "$phase" "$state/submitted.json" "$previous_b" "$extra_draw"
+  [[ $(submission_digest) == "$before_reads" && $(journal_state 0) == "$expected_journal" ]]
+  [[ $(batch_state) == "$after_draw" && $(queue_stock_digest) == "$stock_after_draw" ]]
+  echo "T09 HTTPS $phase: API 35 + Chromium refreshed, original submission/receipt/audit, one B debit -0.1 kg, physical 1.374999999999999999, reserved 0.374999999999999999"
+done
 # Reuse the approved device and the published card + draft saved by Chromium.
 timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.LivePreparationCardTest \
   -e mfRecipeFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
