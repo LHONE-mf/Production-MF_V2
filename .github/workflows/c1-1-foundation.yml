@@ -135,8 +135,8 @@ jobs:
 
   android:
     runs-on: ubuntu-24.04
-    # Leave room for the server-backed instrumentation timeout and log collection.
-    timeout-minutes: 25
+    # #145 took 24m14s on one emulator. Keep the per-invocation watchdogs in c14-android-server.sh.
+    timeout-minutes: 32
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
