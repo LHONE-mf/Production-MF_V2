@@ -1368,6 +1368,41 @@ export async function verifyCriticalStart({
         ...context, observations: [{ eventId, receivedAt, authorId: receiver, observation: input }],
       })
     }
+    const mode = { versionId: input.versionId, startAuthorizationId: input.startAuthorizationId,
+      itemId: input.itemId, occurredAt: input.occurredAt, observationEventId: eventId, stepNumber: 2, mode: 'Учебный режим 2' }
+    const add = (id = randomUUID(), change = {}, access = operator) =>
+      request('POST', path, { ...access, 'idempotency-key': id }, { ...mode, ...change })
+    for (const access of [otherOperator, readers.teammate, readers.master, chief]) {
+      expect(await add(randomUUID(), {}, access), 403, 'permission_denied')
+    }
+    expect(await add(key), 409, 'idempotency_mismatch')
+    expect(await add(randomUUID(), { observationEventId: randomUUID() }), 404, 'not_found')
+    expect(await add(randomUUID(), { startAuthorizationId: randomUUID() }), 409, 'version_stale')
+    expect(await add(randomUUID(), { versionId: randomUUID() }), 409, 'version_stale')
+    expect(await add(randomUUID(), { mode: '  ' }), 400, 'invalid_request')
+    expect(await add(randomUUID(), { stepNumber: 0 }), 400, 'invalid_request')
+    for (const stepNumber of [1, 3]) expect(await add(randomUUID(), { stepNumber }), 409, 'version_stale')
+    const ids = [randomUUID(), randomUUID()]
+    const race = await Promise.all(ids.map(id => add(id)))
+    assert.deepEqual(race.map(r => r.statusCode).sort(), [201, 409])
+    const won = race.findIndex(r => r.statusCode === 201)
+    const added = expect(race[won], 201)
+    expect(race[1 - won], 409, 'version_stale')
+    assert.deepEqual(expect(await add(ids[won]), 201), added)
+    expect(await add(ids[won], { mode: 'Иной режим' }), 409, 'idempotency_mismatch')
+    assert.deepEqual(expect(await post(key), 201), receipt)
+    assert.deepEqual(expect(await request('GET', path, readers.master), 200), {
+      ...context, observations: [{ eventId, receivedAt, authorId: receiver, observation: input,
+        modeAdditions: [{ eventId: added.eventId, authorId: receiver, receivedAt: added.receivedAt,
+          stepNumber: 2, mode: mode.mode, occurredAt: mode.occurredAt }] }],
+    })
+    const additions = await owner.query(`
+      SELECT e.event_id, e.author_id, e.original::jsonb->'payload' AS input, p.status,
+        (SELECT count(*)::int FROM security_audit WHERE org_id=$1 AND action=e.kind) AS audits
+      FROM server_events e JOIN event_processing p USING(event_id)
+      WHERE e.org_id=$1 AND e.kind='preparation_mode_added'`, [org])
+    assert.deepEqual(additions.rows, [{ event_id: added.eventId, author_id: receiver, input: mode, status: 'applied', audits: 1 }])
+    console.log('§10 preparation mode: one supplement, own missing step only, original receipt and observation preserved.')
     const kind = 'component_preparation_recorded'
     const { rows } = await owner.query(`
       SELECT e.event_id, e.author_id, e.original, e.original_hash, p.status,

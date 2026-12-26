@@ -8,9 +8,10 @@ import { connect, hashPassword, migrate, transaction } from '../server/dist/db.j
 
 const state = process.argv[2]
 const withLoss = process.argv[3] === '--single-batch-loss'
-const preparationRequired = withLoss || process.argv[3] === '--single-batch-preparation'
+const fillMode = process.argv[3] === '--single-batch-mode'
+const preparationRequired = fillMode || withLoss || process.argv[3] === '--single-batch-preparation'
 const singleBatch = preparationRequired || process.argv[3] === '--single-batch'
-assert.equal(process.argv.length, singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--single-batch|--single-batch-preparation|--single-batch-loss]')
+assert.equal(process.argv.length, singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--single-batch|--single-batch-preparation|--single-batch-loss|--single-batch-mode]')
 assert.match(state, /^\/tmp\/mf-thirty\.[a-zA-Z0-9]{8}$/)
 const ca = readFileSync(state + '/cert')
 const origin = 'https://127.0.0.1:38473'
@@ -24,9 +25,12 @@ async function seed(db) {
     await tx.query("insert into organizations(id,name) values($1,'Synthetic route')", [org])
     await tx.query("insert into workshops(org_id,id,code) values($1,$2,'Замес'),($1,$3,'Склад')", [org, source, empty])
     await tx.query("insert into locations(org_id,id,workshop_id,code) values($1,$2,$3,'Склад'),($1,$4,$5,'Замес')", [org, locationId, empty, dest, source])
-    for (const role of ['chief', 'operator', 'technologist', 'warehouse', 'qa', 'supervisor']) {
+    const accounts = ['chief', 'operator', 'technologist', 'warehouse', 'qa', 'supervisor']
+    if (fillMode) accounts.push('teammate')
+    for (const account of accounts) {
+      const role = account === 'teammate' ? 'operator' : account
       const id = randomUUID()
-      await tx.query('insert into employees(org_id,id,name,login,role,password_hash,must_change_password) values($1,$2,$3,$3,$4,$5,false)', [org, id, 'test-' + role, role, passwordHash])
+      await tx.query('insert into employees(org_id,id,name,login,role,password_hash,must_change_password) values($1,$2,$3,$3,$4,$5,false)', [org, id, 'test-' + account, role, passwordHash])
       if (['operator', 'supervisor', 'warehouse', 'qa'].includes(role)) await tx.query('insert into employee_workshops(org_id,employee_id,workshop_id) values($1,$2,$3)', [org, id, ['warehouse', 'qa'].includes(role) ? empty : source])
       if (role === 'chief') await tx.query("insert into items(org_id,id,sku,name,kind,unit,created_by) values ($1,$2,'TEST-RAW','Сырьё','raw','kg',$4),($1,$3,'TEST-FIN','Изделие','finished','шт',$4)", [org, itemId, finished, id])
     }
@@ -117,10 +121,11 @@ async function secondShift(fixture) {
   const tech = await webLogin(fixture, 'test-technologist')
   const a = await login('test-operator')
   const master = await login('test-supervisor')
-  return { ...fixture, tech, a, master }
+  const teammate = fillMode ? await login('test-teammate') : undefined
+  return { ...fixture, tech, a, master, teammate }
 }
 
-async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, tech, a, master, chief }) {
+async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, tech, a, master, chief, teammate }) {
   const get = async (h, path) => (await rest('GET', path, 200, h)).body
   const send = async (h, path, data, status = 201, method = 'POST', key = randomUUID()) => (await rest(method, path, status, { ...h, 'Idempotency-Key': key }, data)).body
   chief['X-MF-Draft-Plan'] = '3'
@@ -204,7 +209,10 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
   await send(chief, order + '/operations/' + operationId + '/issue', { baseVersionId }, 200, 'PUT')
   const op = '/operations/' + operationId
   const me = await get(a, "/me")
-  await send(chief, op + '/assignment', { employeeId: me.employee.employeeId, reason }, 200)
+  const assignment = teammate
+    ? { employeeIds: [me.employee.employeeId, (await get(teammate, '/me')).employee.employeeId] }
+    : { employeeId: me.employee.employeeId }
+  await send(chief, op + '/assignment', { ...assignment, reason }, 200)
   const demand = await send(master, order + '/material-request', { baseVersionId })
   assert.deepEqual([demand.orderId, demand.versionId, demand.operationId, demand.workshopId],
     [orderId, baseVersionId, operationId, workshopId])
@@ -235,6 +243,31 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
   const source = sources[0]
   assert.deepEqual([source.handlingUnitId, source.lotId, source.physicalQuantity, source.reservedRemaining,
     source.unit, source.eligible], [pack, rawLot, '20', '18', 'kg', true])
+  if (fillMode) {
+    const journal = op + '/mixing-preparations'
+    const context = { startAuthorizationId, versionId, itemId, occurredAt: startedAt }
+    const observation = { ...context, massBefore: '18', massAfter: '18', unit: 'kg',
+      steps: [{ type: 'Просеивание', mode: 'Первый проход' }, { type: 'Просеивание' }] }
+    const first = await send(a, journal, observation)
+    const addition = { ...context, observationEventId: first.eventId, stepNumber: 2, mode: 'Второй проход' }
+    assert.equal((await get(teammate, journal)).observations[0].eventId, first.eventId)
+    await send(teammate, journal, addition, 404)
+    await send(master, journal, addition, 403)
+    await send(a, journal, { ...addition, mode: ' ' }, 400)
+    await send(a, journal, { ...addition, stepNumber: 1 }, 409)
+    const key = randomUUID()
+    const fill = () => send(a, journal, addition, 201, 'POST', key)
+    const result = await fill()
+    assert.deepEqual(await fill(), result)
+    await send(a, journal, addition, 409)
+    assert.deepEqual((await get(master, journal)).observations, [{
+      eventId: first.eventId, receivedAt: first.receivedAt, authorId: first.authorId, observation,
+      modeAdditions: [{ eventId: result.eventId, authorId: first.authorId, receivedAt: result.receivedAt,
+        stepNumber: 2, mode: addition.mode, occurredAt: startedAt }]
+    }])
+    assert.deepEqual((await get(a, path)).sources, sources)
+    console.log('Preparation mode HTTPS: second step filled once, original and reserve preserved')
+  }
   const consume = async () => {
     const input = {
       versionId, reservationId: source.reservationId, positionId: source.positionId,

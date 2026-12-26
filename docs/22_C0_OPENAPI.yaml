@@ -5409,6 +5409,22 @@ paths:
                         eventId: { type: string, format: uuid }
                         authorId: { type: string, format: uuid }
                         receivedAt: { type: string, format: date-time }
+                        modeAdditions:
+                          type: array
+                          description: >-
+                            Применённые дополнения в порядке номеров шагов. Исходное observation
+                            не меняется. Старые серверы не сообщают о дополнениях.
+                          items:
+                            type: object
+                            additionalProperties: false
+                            required: [eventId, authorId, receivedAt, occurredAt, stepNumber, mode]
+                            properties:
+                              eventId: { type: string, format: uuid }
+                              authorId: { type: string, format: uuid }
+                              receivedAt: { type: string, format: date-time }
+                              occurredAt: { type: string, format: date-time }
+                              stepNumber: { type: integer, minimum: 1 }
+                              mode: { type: string, maxLength: 500 }
                         observation: { $ref: '#/components/schemas/PreparationObservation' }
         '400': { $ref: '#/components/responses/E400' }
         '401': { $ref: '#/components/responses/E401' }
@@ -5426,6 +5442,11 @@ paths:
         завершения подготовки или разрешения передачи. Повтор ключа с тем же телом возвращает квитанцию.
         Смена тела даёт 409 idempotency_mismatch. Занятый компонент при новом ключе или устаревшие
         запуск и версия дают 409 version_stale. Нет однозначной применимой строки — 409 invalid_request.
+        Автор может дополнить только отсутствующий режим существующего шага своей применённой
+        записи по observationEventId, с теми же ограничениями доступа, запуска, версии и компонента.
+        Шаги нумеруются с единицы в исходном порядке. Нет своей записи в этом контексте — 404.
+        Нет шага или режим уже указан — 409 version_stale. У дополнения свой ключ и квитанция.
+        Заполнение текста само по себе не доказывает полноту обязательных режимов.
       security:
       - bearerSession: []
       parameters:
@@ -5441,10 +5462,13 @@ paths:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/PreparationObservation' }
+            schema:
+              oneOf:
+              - { $ref: '#/components/schemas/PreparationObservation' }
+              - { $ref: '#/components/schemas/PreparationModeAddition' }
       responses:
         '201':
-          description: Исходная квитанция наблюдения.
+          description: Квитанция события. У дополнения также возвращаются observationEventId и stepNumber.
           content:
             application/json:
               schema:
@@ -5456,6 +5480,8 @@ paths:
                   versionId: { type: string, format: uuid }
                   startAuthorizationId: { type: string, format: uuid }
                   itemId: { type: string, format: uuid }
+                  observationEventId: { type: string, format: uuid }
+                  stepNumber: { type: integer, minimum: 1 }
                   authorId: { type: string, format: uuid }
                   eventId: { type: string, format: uuid }
                   receivedAt: { type: string, format: date-time }
@@ -6955,6 +6981,18 @@ components:
         actualRemaining: { type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
         remeasured: { type: boolean }
         occurredAt: { type: string, format: date-time, maxLength: 35 }
+    PreparationModeAddition:
+      type: object
+      additionalProperties: false
+      required: [startAuthorizationId, versionId, itemId, occurredAt, observationEventId, stepNumber, mode]
+      properties:
+        startAuthorizationId: { type: string, format: uuid }
+        versionId: { type: string, format: uuid }
+        itemId: { type: string, format: uuid }
+        occurredAt: { type: string, format: date-time }
+        observationEventId: { type: string, format: uuid }
+        stepNumber: { type: integer, minimum: 1, maximum: 2147483647 }
+        mode: { type: string, maxLength: 500, pattern: '^(?=[\s\S]*\S)[^\u0000\uD800-\uDFFF]+$' }
     PreparationObservation:
       type: object
       additionalProperties: false
