@@ -14,6 +14,7 @@ on:
       - 'server/**'
       - 'scripts/c13-server-backup.sh'
       - 'scripts/c211-thirty.*'
+      - 'scripts/c211-t11.*'
       - 'test-install/**'
       - 'compose.test.yml'
       - '.dockerignore'
@@ -95,6 +96,8 @@ jobs:
           postgres --version
           scripts/c211-thirty.sh --shared-reserve
           scripts/c211-thirty.sh --t02
+      - name: T11 synthetic Test and Production profiles over HTTPS
+        run: PATH="/usr/lib/postgresql/16/bin:$PATH" scripts/c211-t11.sh
       - name: Test using restricted PostgreSQL role
         env:
           C11_POSTGRES: ${{ job.services.postgres.id }}
