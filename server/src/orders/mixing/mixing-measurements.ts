@@ -92,16 +92,24 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       if (typeof coverage === 'string') reviewGaps.push(coverage)
       else if (coverage.missingConfirmationHandlingUnitIds.length) reviewGaps.push('remaining_confirmations')
       if (!batch.requirements?.materials?.length) return { ...journal, reviewGaps }
-      const components = await missingComponentFacts(tx, actor, operationId, fail)
+      const { missingConsumptionItemIds } = await missingComponentFacts(tx, actor, operationId, fail)
+      const unconfirmed = new Set(typeof coverage === 'string' ? [] : coverage.missingConfirmationHandlingUnitIds)
+      const latestDraws = typeof coverage === 'string' ? undefined : coverage.sources.map(source => ({
+        consumptionEventId: source.eventId, remainingConfirmed: !unconfirmed.has(source.handlingUnitId),
+      }))
+      // remainingCoverage orders by package, exactly as in the immutable submission.
+      const drawIds = latestDraws?.map(draw => draw.consumptionEventId)
       const { rows: [submission] } = await tx.query(`
-        SELECT e.event_id AS "eventId", (e.original::jsonb->'readings')=$5::jsonb AS "matchesSubmittedReadings"
+        SELECT e.event_id AS "eventId", (e.original::jsonb->'readings')=$5::jsonb AS "matchesSubmittedReadings",
+          (e.original::jsonb->'latestDrawIds')=$6::jsonb AS "matchesSubmittedDraws"
         FROM server_events e JOIN event_processing p USING(event_id)
         WHERE e.org_id=$1 AND e.kind='mixing_submitted' AND p.status='applied'
           AND (e.original::jsonb->>'startAuthorizationId')::uuid=$2
           AND e.original::jsonb->>'operationId'=$3 AND e.original::jsonb->>'versionId'=$4`,
-      [org, batch.id, operationId, batch.version, JSON.stringify(readings)])
+      [org, batch.id, operationId, batch.version, JSON.stringify(readings), JSON.stringify(drawIds)])
       const submissionReview = submission && { ...submission, currentReadings: readings }
-      return { ...journal, submissionReview, reviewGaps, hasMissingConsumptionFact: components.missingConsumptionItemIds.length > 0 }
+      return { ...journal, submissionReview, reviewGaps, hasMissingConsumptionFact: missingConsumptionItemIds.length > 0,
+        consumptionReview: { missingConsumptionItemIds, latestDraws } }
     }))
 
   api.post<{ Params: { operationId: string }; Body: { versionId: string; startAuthorizationId: string } }>(

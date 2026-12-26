@@ -287,7 +287,8 @@ export async function verifyCriticalStart({
   assert.deepEqual(await totals(), unchanged)
   console.log('Mixing balance preview: exact package discrepancy, no consumption or reserve change.')
   const absentReadings = ['mixing_indicators', 'suspension_mass']
-  const emptyReview = { hasMissingConsumptionFact: true, reviewGaps: [...absentReadings, 'no_consumption'] }
+  const emptyReview = { hasMissingConsumptionFact: true, reviewGaps: [...absentReadings, 'no_consumption'],
+    consumptionReview: { missingConsumptionItemIds: [fixture.item] } }
   async function checkReview(operation: typeof winner.operation, gaps: string[]) {
     for (const access of [chief, readers.master]) {
       const response = await read(access, operation)
@@ -295,6 +296,7 @@ export async function verifyCriticalStart({
       const journal = expect(response, 200)
       assert.equal(journal.operationStatus, 'Операция не закрыта')
       assert.deepEqual(journal.reviewGaps, gaps)
+      if (gaps.includes('ambiguous_consumption')) assert.equal(journal.consumptionReview.latestDraws, undefined)
       assert.equal(journal.startAuthorizationId, undefined)
       assert.equal(journal.missingConfirmationHandlingUnitIds, undefined)
     }
@@ -679,6 +681,7 @@ export async function verifyCriticalStart({
   const prior = await legacySnapshot()
   assert.equal(prior.plan.requirements.targets[0].mixingIndicator, undefined)
   assert.deepEqual(expect(await read(chief, multiMaterial.operation), 200), { ...open, ...emptyReview,
+    consumptionReview: { missingConsumptionItemIds: [fixture.item, fixture.itemB].sort() },
     operationId: multiMaterial.operation, versionId: multiMaterial.version, measurements: [] })
   assert.deepEqual(await legacySnapshot(), prior)
   assert.deepEqual(await effects(), beforeReplacement)
@@ -1225,7 +1228,7 @@ export async function verifyCriticalStart({
     assert.deepEqual(saved.readings.map((row: { measurementId: string }) => row.measurementId).sort(),
       [newer, density, grind, solids, mass].map(row => row.measurementId).sort())
     await checkMaster(newer.measurementId, false, [])
-    const initial = { eventId: receipt.eventId, matchesSubmittedReadings: true, currentReadings: saved.readings }
+    const initial = { eventId: receipt.eventId, matchesSubmittedReadings: true, matchesSubmittedDraws: true, currentReadings: saved.readings }
     assert.deepEqual(await review(), initial)
     assert.deepEqual(await review(chief), initial)
     assert.equal(await review(operator), undefined)
@@ -1245,8 +1248,25 @@ export async function verifyCriticalStart({
     assert.deepEqual(await effects(), afterExtraDraw)
     console.log('§10 submitted batch: new draw pending confirmation, new key stale, original receipt and effects unchanged.')
 
-    // Stock coverage changed independently. Only the five effective readings are compared.
-    assert.deepEqual(await review(), initial)
+    const stale = { ...initial, matchesSubmittedDraws: false }
+    assert.deepEqual(await review(), stale)
+    await checkDraws(false)
+    expect(await recordRemaining(inputs, confirmation(extra, '4')), 201)
+    await checkMaster(newer.measurementId, false, [])
+    await checkDraws(true)
+    assert.deepEqual(await review(chief), stale)
+    assert.deepEqual(await effects(), afterExtraDraw)
+    console.log('§10 draw review: only the new draw needs confirmation, submitted draws still stale after confirmation.')
+
+    async function checkDraws(confirmed: boolean) {
+      const journal = expect(await read(readers.master, twoInputs.operation), 200)
+      const expected = [firstDraw, extra].sort((a, b) => a.handlingUnitId.localeCompare(b.handlingUnitId))
+      assert.deepEqual(journal.consumptionReview, { missingConsumptionItemIds: [],
+        latestDraws: expected.map(draw => ({
+          consumptionEventId: draw.eventId, remainingConfirmed: draw === firstDraw || confirmed,
+        })) })
+    }
+
     const path = '/operations/' + twoInputs.operation + '/measurements'
     const record = (suffix: string, body: object) =>
       request('POST', path + suffix, { ...operator, 'idempotency-key': randomUUID() }, body)
@@ -1254,7 +1274,7 @@ export async function verifyCriticalStart({
     expect(await record('', same), 201)
     const unchanged = saved.readings.filter((r: { measurementId: string }) => r.measurementId !== newer.measurementId)
     const changed = (correctionId: string | null) => ({
-      eventId: receipt.eventId, matchesSubmittedReadings: false,
+      ...stale, matchesSubmittedReadings: false,
       currentReadings: [...unchanged, { measurementId: same.measurementId, correctionId }],
     })
     assert.deepEqual(await review(), changed(null))
@@ -1300,8 +1320,11 @@ export async function verifyCriticalStart({
         assert.equal(journal.operationStatus, 'Операция не закрыта')
         assert.equal(journal.hasMissingConsumptionFact, missing.length > 0)
         assert.equal(journal.missingConsumptionItemIds, undefined)
+        assert.deepEqual(journal.consumptionReview.missingConsumptionItemIds, missing)
       }
-      assert.equal(expect(await read(operator, twoInputs.operation), 200).hasMissingConsumptionFact, undefined)
+      const own = expect(await read(operator, twoInputs.operation), 200)
+      assert.equal(own.hasMissingConsumptionFact, undefined)
+      assert.equal(own.consumptionReview, undefined)
       assert.deepEqual(await effects(), before)
     }
   }
