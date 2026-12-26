@@ -124,6 +124,17 @@ class OperatorQueueSessionTest {
             .put("latestMeasurementIds", latest).put("missingMixingIndicators", JSONArray())
             .put("measurements", rows).put("suspensionMassMeasurementId", "mass").put("reviewGaps", JSONArray())
         val release = CompletableDeferred<Unit>()
+        val extra = "00000000-0000-4000-8000-000000000002"
+        fun submitted(confirmed: Boolean, comparison: Any): JSONObject {
+            val draw = JSONObject().put("consumptionEventId", extra).put("remainingConfirmed", confirmed)
+            val snapshot = JSONObject(data.toString()).put("hasMissingConsumptionFact", false)
+                .put("consumptionReview", JSONObject().put("missingConsumptionItemIds", JSONArray())
+                    .put("latestDraws", JSONArray().put(draw)))
+                .put("submissionReview", JSONObject().put("matchesSubmittedReadings", true)
+                    .put("matchesSubmittedDraws", comparison))
+            if (!confirmed) snapshot.put("reviewGaps", JSONArray().put("remaining_confirmations"))
+            return snapshot
+        }
         var request = 0
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
@@ -147,7 +158,14 @@ class OperatorQueueSessionTest {
                                 .put("hasMissingConsumptionFact", true)
                             5 -> JSONObject(data.toString()).put("hasMissingConsumptionFact", JSONObject.NULL)
                             6 -> JSONObject(data.toString()).put("hasMissingConsumptionFact", true)
-                            else -> JSONObject(data.toString()).put("hasMissingConsumptionFact", "false")
+                            7 -> JSONObject(data.toString()).put("hasMissingConsumptionFact", "false")
+                            8 -> submitted(false, false)
+                            9 -> submitted(true, false)
+                            10 -> submitted(true, JSONObject.NULL).apply {
+                                getJSONObject("consumptionReview").remove("latestDraws")
+                                put("reviewGaps", JSONArray().put("ambiguous_consumption"))
+                            }
+                            else -> submitted(true, "false")
                         }
                     }
                 }
@@ -184,6 +202,21 @@ class OperatorQueueSessionTest {
                 compose.onNodeWithText(reviewGapText(emptyList())).assertExists()
                 compose.onNodeWithText("История измерений").assertExists()
             }
+            await("Нет сведений о сверке расхода.")
+            refresh()
+            await("Остаток не подтверждён · расход $extra")
+            await("Замеры совпадают.")
+            await("Расход изменился после передачи.")
+            compose.onNodeWithText("Скрыть журнал").performClick()
+            compose.onNodeWithText("Журнал замеса · A").performClick()
+            await("Остаток подтверждён · расход $extra")
+            await("Замеры совпадают.")
+            await("Расход изменился после передачи.")
+            refresh()
+            await("Нельзя однозначно сравнить расход.")
+            compose.onNodeWithText("Остаток подтверждён · расход $extra").assertDoesNotExist()
+            refresh()
+            await("Нет сведений о сверке расхода.")
         }
     }
 

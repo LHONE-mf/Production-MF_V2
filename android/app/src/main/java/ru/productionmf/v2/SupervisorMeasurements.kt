@@ -60,7 +60,59 @@ internal fun consumptionFactText(value: Any?) = when (value as? Boolean) {
     null -> "Наличие записей о расходе по компонентам неизвестно."
 }
 
-private data class Journal(val review: String, val consumption: String, val summary: List<String>, val history: List<String>)
+private val journalId = Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
+
+private fun consumptionDetails(data: JSONObject, gaps: List<Any?>?) = buildList<String> {
+    val review = data.optJSONObject("consumptionReview")
+    val missing = data.opt("hasMissingConsumptionFact") as? Boolean
+    val items = review?.optJSONArray("missingConsumptionItemIds")?.let { List(it.length(), it::opt) }
+        ?.takeIf { ids ->
+            ids.all { it is String && journalId.matches(it) } && ids.distinct().size == ids.size &&
+                ids.isNotEmpty() == missing
+        }
+    val inconsistent = (items == null && data.has("consumptionReview")) ||
+        (missing == false && gaps?.contains("no_consumption") == true)
+    add(consumptionFactText(if (inconsistent) null else missing))
+    if (items == null) add("Список пропусков недоступен.")
+    else items.forEach { add("Нет расхода по компоненту $it") }
+
+    val draws = review?.optJSONArray("latestDraws")?.let { array ->
+        List(array.length()) { index ->
+            val row = array.optJSONObject(index) ?: return@let null
+            val id = row.opt("consumptionEventId") as? String ?: return@let null
+            if (!journalId.matches(id)) return@let null
+            val confirmed = row.opt("remainingConfirmed") as? Boolean ?: return@let null
+            id to confirmed
+        }
+    }?.takeIf { rows ->
+        rows.isNotEmpty() && rows.distinctBy { it.first }.size == rows.size &&
+            gaps != null && "no_consumption" !in gaps && "ambiguous_consumption" !in gaps &&
+            rows.any { !it.second } == ("remaining_confirmations" in gaps)
+    }
+    add("Остатки по последним расходам")
+    if (draws == null) add("Нет сведений по отдельным расходам.")
+    else draws.forEach { (id, confirmed) ->
+        val status = if (confirmed) "Остаток подтверждён" else "Остаток не подтверждён"
+        add("$status · расход $id")
+    }
+
+    val submitted = data.optJSONObject("submissionReview")
+    add("Сверка с переданным замесом")
+    add(when (submitted?.opt("matchesSubmittedReadings") as? Boolean) {
+        true -> "Замеры совпадают."
+        false -> "Замеры изменились."
+        null -> "Нет сведений о сверке замеров."
+    })
+    val comparison = submitted?.opt("matchesSubmittedDraws")
+    add(when {
+        comparison === JSONObject.NULL -> "Нельзя однозначно сравнить расход."
+        draws != null && comparison == true -> "Расход совпадает."
+        draws != null && comparison == false -> "Расход изменился после передачи."
+        else -> "Нет сведений о сверке расхода."
+    })
+}
+
+private data class Journal(val review: String, val consumption: List<String>, val summary: List<String>, val history: List<String>)
 
 private fun journal(data: JSONObject, operation: String, version: String): Journal {
     check(data.getString("operationId") == operation && data.getString("versionId") == version &&
@@ -108,7 +160,7 @@ private fun journal(data: JSONObject, operation: String, version: String): Journ
                 row.optString("measurementId") == mass && row.optString("measurementPurpose") == "suspension_mass"
             }
     }
-    return Journal(reviewGapText(review), consumptionFactText(data.opt("hasMissingConsumptionFact")), summary, history)
+    return Journal(reviewGapText(review), consumptionDetails(data, gaps), summary, history)
 }
 
 internal enum class JournalSection(val path: String) {
@@ -155,7 +207,7 @@ internal fun SupervisorMeasurements(
                     Text(data.review)
                     HorizontalDivider()
                     Text("Расход по компонентам", style = MaterialTheme.typography.titleMedium)
-                    Text(data.consumption)
+                    data.consumption.forEach { Text(it) }
                     HorizontalDivider()
                     Text("Последние замеры на момент запроса")
                     data.summary.forEach { Text(it) }

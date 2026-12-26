@@ -14,6 +14,8 @@ type Reading = {
   sampleContext: Record<string, string>; authorId: string; lotId: string | null
 }
 type Result = {
+  consumptionReview?: { missingConsumptionItemIds?: unknown; latestDraws?: unknown }
+  submissionReview?: { matchesSubmittedDraws?: unknown; matchesSubmittedReadings?: unknown }
   reviewGaps?: unknown
   hasMissingConsumptionFact?: unknown
   suspensionMassMeasurementId?: string
@@ -83,12 +85,45 @@ function ReviewSummary({ result }: { result: Result }) {
   </>
 }
 
-function consumptionText({ hasMissingConsumptionFact, reviewGaps }: Result) {
+function consumptionText(hasMissingConsumptionFact: unknown, reviewGaps: unknown) {
   if (hasMissingConsumptionFact === true) return 'По одному или нескольким компонентам нет записи о расходе.'
   if (hasMissingConsumptionFact === false && !(Array.isArray(reviewGaps) && reviewGaps.includes('no_consumption'))) {
     return 'По каждому компоненту есть запись о расходе. Она может быть частичной.'
   }
   return 'Наличие записей о расходе по компонентам неизвестно.'
+}
+
+const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
+
+function ConsumptionDetails({ result }: { result: Result }) {
+  const { consumptionReview: review, submissionReview: submitted, hasMissingConsumptionFact: missing, reviewGaps } = result
+  const gaps = Array.isArray(reviewGaps) ? reviewGaps : undefined
+  const items = review?.missingConsumptionItemIds
+  const known = Array.isArray(items) && items.every(id => typeof id === 'string' && uuid.test(id)) &&
+    new Set(items).size === items.length && !!items.length === missing
+  const draws = review?.latestDraws
+  const available = Array.isArray(draws) && draws.length > 0 && gaps &&
+    !gaps.includes('no_consumption') && !gaps.includes('ambiguous_consumption') &&
+    draws.every(row => typeof row?.consumptionEventId === 'string' && uuid.test(row.consumptionEventId) &&
+      typeof row.remainingConfirmed === 'boolean') &&
+    new Set(draws.map(row => row.consumptionEventId)).size === draws.length &&
+    draws.some(row => !row.remainingConfirmed) === gaps.includes('remaining_confirmations')
+  const comparison = submitted?.matchesSubmittedDraws
+  const readings = submitted?.matchesSubmittedReadings
+  return <>
+    <p>{consumptionText(review === undefined || known ? missing : undefined, reviewGaps)}</p>
+    {!known ? <p>Список пропусков недоступен.</p> :
+      items.map(id => <p key={id}>Нет расхода по компоненту {id}</p>)}
+    <h4>Остатки по последним расходам</h4>
+    {available ? draws.map(row => <p key={row.consumptionEventId}>
+      {row.remainingConfirmed ? 'Остаток подтверждён' : 'Остаток не подтверждён'} · расход {row.consumptionEventId}
+    </p>) : <p>Нет сведений по отдельным расходам.</p>}
+    <h4>Сверка с переданным замесом</h4>
+    <p>{readings === true ? 'Замеры совпадают.' : readings === false ? 'Замеры изменились.' : 'Нет сведений о сверке замеров.'}</p>
+    <p>{comparison === null ? 'Нельзя однозначно сравнить расход.' :
+      available && comparison === true ? 'Расход совпадает.' :
+      available && comparison === false ? 'Расход изменился после передачи.' : 'Нет сведений о сверке расхода.'}</p>
+  </>
 }
 
 function IndicatorSummary({ result }: { result: Result }) {
@@ -181,7 +216,7 @@ export function MixingMeasurements({ csrf, operationId, versionId }: {
         <p role="status"><strong>{result.operationStatus}</strong></p>
         <ReviewSummary result={result} />
         <h4>Расход по компонентам</h4>
-        <p>{consumptionText(result)}</p>
+        <div style={{ overflowWrap: 'anywhere' }}><ConsumptionDetails result={result} /></div>
         <IndicatorSummary result={result} />
         {!result.measurements.length ? <p>Подтверждённых измерений пока нет.</p> : <>
           <h4>История подтверждённых измерений</h4>

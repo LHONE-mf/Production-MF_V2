@@ -58,10 +58,59 @@ async function checkJournal() {
   assert.equal(await row.locator('strong').innerText(), 'Проба — 0.0100 test')
   console.log('Chromium HTTPS: chief sees Android 0.0100 test and the assigned author on the same open operation')
   await row.getByText('Без привязки к показателю', { exact: true }).waitFor()
+  const endpoint = (await response).url()
+  const refresh = () => button('Обновить измерения').click()
+  async function showResponse(json) {
+    await page.route(endpoint, route => route.fulfill({ json }), { times: 1 })
+    await refresh()
+  }
+  const data = await (await response).json()
+  const { missingConsumptionItemIds, latestDraws } = data.consumptionReview
+  for (const id of missingConsumptionItemIds) await panel.getByText('Нет расхода по компоненту ' + id).waitFor()
+  for (const { consumptionEventId, remainingConfirmed } of latestDraws ?? []) {
+    const status = remainingConfirmed ? 'Остаток подтверждён' : 'Остаток не подтверждён'
+    await panel.getByText(status + ' · расход ' + consumptionEventId).waitFor()
+  }
+  if (process.argv[4] === 'submitted') {
+    assert.equal(latestDraws.length, 2)
+    assert.equal(data.submissionReview.matchesSubmittedReadings, true)
+    assert.equal(data.submissionReview.matchesSubmittedDraws, true)
+    await panel.getByText('Замеры совпадают.').waitFor()
+    await panel.getByText('Расход совпадает.').waitFor()
+    console.log('Chromium HTTPS: restored submission matches both readings and draws')
+
+    // Keep the five readings from the real response. Only replace draw facts in the browser.
+    const extra = randomUUID()
+    for (const confirmed of [false, true]) {
+      await showResponse({ ...data, reviewGaps: confirmed ? [] : ['remaining_confirmations'],
+        consumptionReview: { missingConsumptionItemIds: [], latestDraws: [
+          latestDraws[0], { consumptionEventId: extra, remainingConfirmed: confirmed },
+        ] },
+        submissionReview: { ...data.submissionReview, matchesSubmittedDraws: false } })
+      const status = confirmed ? 'Остаток подтверждён' : 'Остаток не подтверждён'
+      await panel.getByText(status + ' · расход ' + extra).waitFor()
+      await panel.getByText('Расход изменился после передачи.').waitFor()
+      assert.equal(await panel.getByText('Замеры совпадают.').count(), 1)
+      assert.equal(await panel.getByText('Расход совпадает.').count(), 0)
+    }
+    await showResponse({ ...data, consumptionReview: { missingConsumptionItemIds: [] },
+      reviewGaps: ['ambiguous_consumption'], submissionReview: { ...data.submissionReview, matchesSubmittedDraws: null } })
+    await panel.getByText('Нельзя однозначно сравнить расход.').waitFor()
+    for (const value of [undefined, 'false']) {
+      await showResponse({ ...data, consumptionReview: undefined,
+        submissionReview: { ...data.submissionReview, matchesSubmittedDraws: value } })
+      await panel.getByText('Нет сведений о сверке расхода.').waitFor()
+      await panel.getByText('Нет сведений по отдельным расходам.').waitFor()
+    }
+    await panel.getByRole('button', { name: 'Скрыть', exact: true }).click()
+    await button('Показать измерения').click()
+    await panel.getByText('Расход совпадает.').waitFor()
+    console.log('Chromium projections: same readings, changed draw before and after confirmation, null, legacy and reopen')
+    return
+  }
   await panel.getByText('Вязкость, Плотность, Тонкость помола, Доля сухого остатка', { exact: false }).waitFor()
   assert.equal(await panel.locator('dd').count(), 0)
 
-  const data = await (await response).json()
   const missingFact = panel.getByText('По одному или нескольким компонентам нет записи о расходе.', { exact: true })
   const recorded = panel.getByText('По каждому компоненту есть запись о расходе. Она может быть частичной.', { exact: true })
   const unknown = panel.getByText('Наличие записей о расходе по компонентам неизвестно.', { exact: true })
@@ -69,6 +118,8 @@ async function checkJournal() {
   if (phase) {
     assert.ok(phase === 'first' || phase === 'partial')
     const partial = phase === 'partial'
+    assert.equal(missingConsumptionItemIds.length, partial ? 0 : 1)
+    assert.equal(latestDraws.length, partial ? 2 : 1)
     assert.equal(data.hasMissingConsumptionFact, !partial)
     await (partial ? recorded : missingFact).waitFor()
     assert.equal(await (partial ? missingFact : recorded).count(), 0)
@@ -97,15 +148,9 @@ async function checkJournal() {
   const renamed = { ...viscosity, measurementId: randomUUID(), parameter: 'Проба Б', value: '0.0120',
     corrections: [{ correctionId: randomUUID(), oldValue: '0.0110', newValue: '0.0120',
       reason: 'Опечатка', authorId: original.authorId, occurredAt: original.occurredAt }] }
-  const projected = { ...data, measurements: [original, viscosity, density, renamed],
+  const projected = { ...data, consumptionReview: undefined, measurements: [original, viscosity, density, renamed],
     latestMeasurementIds: { viscosity: renamed.measurementId, density: density.measurementId },
     missingMixingIndicators: ['grind_fineness', 'dry_solids_fraction'] }
-  const endpoint = (await response).url()
-  const refresh = () => button('Обновить измерения').click()
-  async function showResponse(json) {
-    await page.route(endpoint, route => route.fulfill({ json }), { times: 1 })
-    await refresh()
-  }
   await showResponse({ ...data, hasMissingConsumptionFact: false })
   await unknown.waitFor()
   await panel.getByText('Нет проведённого расхода.', { exact: true }).waitFor()

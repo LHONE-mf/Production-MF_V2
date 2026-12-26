@@ -59,6 +59,17 @@ internal fun QueueDeviceUi.checkRemaining(
             putInt("recoveryPid", Process.myPid())
         })
         recoverSubmission(app, fixture, receipt) { probe() }
+        press("На главный экран")
+        switchTo("queue-master")
+        val journal = "Журнал замеса · " + fixture.getString("criticalStage")
+        press(journal)
+        await("Замеры совпадают.")
+        await("Расход совпадает.")
+        press("Скрыть журнал")
+        press("На главный экран")
+        switchTo("queue-a")
+        assertMissing(journal)
+        assertMissing("Расход совпадает.")
         return
     }
     if (phase == "journal") {
@@ -249,6 +260,7 @@ private fun QueueDeviceUi.checkMasterJournal(
     }
     val missing = "Не хватает обязательных замеров.\nНет замера массы суспензии."
     journal("$missing\nПодтверждены не все остатки.")
+    await("Остаток не подтверждён · расход " + draw.getString("eventId"))
     press("Скрыть журнал")
     press("На главный экран")
     switchTo("queue-a")
@@ -260,6 +272,7 @@ private fun QueueDeviceUi.checkMasterJournal(
     await("Остаток подтверждён сервером")
     press("Закрыть")
     journal(missing)
+    await("Остаток подтверждён · расход " + draw.getString("eventId"))
 }
 
 private fun QueueDeviceUi.beginSubmission(
@@ -414,6 +427,8 @@ private fun QueueDeviceUi.recoverSubmission(
     for (field in listOf("operationId", "startAuthorizationId", "versionId")) {
         assertEquals(receipt.getString(field), journal.getString(field))
     }
+    assertFalse(journal.has("consumptionReview"))
+    assertFalse(journal.has("submissionReview"))
     val readings = journal.getJSONArray("measurements").objects()
     assertEquals(originals.size, readings.size)
     assertEquals(originals.keys, readings.map { it.getString("measurementId") }.toSet())

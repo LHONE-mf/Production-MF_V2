@@ -361,6 +361,7 @@ rotate_epoch
 start_server
 echo "T09 submission: source stopped, verified restore on a distinct cluster, original events and accounting preserved, new epoch"
 check_remaining submission 2
+check_web_journal submitted
 [[ $(submission_digest) == "$submitted" ]]
 echo "T09 submission: original receipt recovered, same events, audit, stock and reservations"
 [[ "$before_submission" == "$(batch_state)" ]]
