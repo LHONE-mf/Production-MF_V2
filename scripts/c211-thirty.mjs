@@ -7,11 +7,13 @@ import { buildApp } from '../server/dist/app.js'
 import { connect, hashPassword, migrate, transaction } from '../server/dist/db.js'
 
 const state = process.argv[2]
+const shared = process.argv[3] === '--shared-reserve'
+const extraOperators = shared ? Array.from({ length: 24 }, () => 'operator-' + randomUUID()) : []
 const withLoss = process.argv[3] === '--single-batch-loss'
 const fillMode = process.argv[3] === '--single-batch-mode'
 const preparationRequired = fillMode || withLoss || process.argv[3] === '--single-batch-preparation'
 const singleBatch = preparationRequired || process.argv[3] === '--single-batch'
-assert.equal(process.argv.length, singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--single-batch|--single-batch-preparation|--single-batch-loss|--single-batch-mode]')
+assert.equal(process.argv.length, shared || singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--shared-reserve|--single-batch|--single-batch-preparation|--single-batch-loss|--single-batch-mode]')
 assert.match(state, /^\/tmp\/mf-thirty\.[a-zA-Z0-9]{8}$/)
 const ca = readFileSync(state + '/cert')
 const origin = 'https://127.0.0.1:38473'
@@ -26,9 +28,10 @@ async function seed(db) {
     await tx.query("insert into workshops(org_id,id,code) values($1,$2,'Замес'),($1,$3,'Склад')", [org, source, empty])
     await tx.query("insert into locations(org_id,id,workshop_id,code) values($1,$2,$3,'Склад'),($1,$4,$5,'Замес')", [org, locationId, empty, dest, source])
     const accounts = ['chief', 'operator', 'technologist', 'warehouse', 'qa', 'supervisor']
+    accounts.push(...extraOperators)
     if (fillMode) accounts.push('teammate')
     for (const account of accounts) {
-      const role = account === 'teammate' ? 'operator' : account
+      const role = account === 'teammate' || extraOperators.includes(account) ? 'operator' : account
       const id = randomUUID()
       await tx.query('insert into employees(org_id,id,name,login,role,password_hash,must_change_password) values($1,$2,$3,$3,$4,$5,false)', [org, id, 'test-' + account, role, passwordHash])
       if (['operator', 'supervisor', 'warehouse', 'qa'].includes(role)) await tx.query('insert into employee_workshops(org_id,employee_id,workshop_id) values($1,$2,$3)', [org, id, ['warehouse', 'qa'].includes(role) ? empty : source])
@@ -62,8 +65,8 @@ async function rest(method, path, status, headers = {}, payload) {
       req.end(payload && JSON.stringify(payload))
     })
     code = response.status
-    assert.equal(code, status, method + ' ' + path.split('?')[0] + ' HTTP ' + code)
-    return { headers: response.headers, body: response.raw && JSON.parse(response.raw) }
+    assert.ok([status].flat().includes(code), method + ' ' + path.split('?')[0] + ' HTTP ' + code)
+    return { status: code, headers: response.headers, body: response.raw && JSON.parse(response.raw) }
   } finally {
     active--
     codes.set(code, (codes.get(code) ?? 0) + 1)
@@ -122,10 +125,20 @@ async function secondShift(fixture) {
   const a = await login('test-operator')
   const master = await login('test-supervisor')
   const teammate = fillMode ? await login('test-teammate') : undefined
-  return { ...fixture, tech, a, master, teammate }
+  const session = { ...fixture, tech, a, master, teammate }
+  if (shared) {
+    // Six route accounts + nine operators, then fifteen more within the login limit.
+    const crew = [a]
+    for (const account of extraOperators) {
+      if (crew.length === 10) await delay(60_000)
+      crew.push(await login('test-' + account))
+    }
+    session.crew = await checkStaff(session, crew)
+  }
+  return session
 }
 
-async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, tech, a, master, chief, teammate }) {
+async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, tech, a, master, chief, teammate, crew }) {
   const get = async (h, path) => (await rest('GET', path, 200, h)).body
   const send = async (h, path, data, status = 201, method = 'POST', key = randomUUID()) => (await rest(method, path, status, { ...h, 'Idempotency-Key': key }, data)).body
   chief['X-MF-Draft-Plan'] = '3'
@@ -209,7 +222,7 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
   await send(chief, order + '/operations/' + operationId + '/issue', { baseVersionId }, 200, 'PUT')
   const op = '/operations/' + operationId
   const me = await get(a, "/me")
-  const assignment = teammate
+  const assignment = crew ? { employeeIds: crew.map(member => member.employeeId) } : teammate
     ? { employeeIds: [me.employee.employeeId, (await get(teammate, '/me')).employee.employeeId] }
     : { employeeId: me.employee.employeeId }
   await send(chief, op + '/assignment', { ...assignment, reason }, 200)
@@ -314,6 +327,7 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
     }
   ]
   const inspect = async () => assert.deepEqual((await get(a, path)).sources, sources)
+  if (crew) return sharedReserve({ crew, readers, master, path, source, versionId, operationId, get })
   if (singleBatch) {
     for (const read of readers) await read()
     await handoff(await consume(), requirements.targets, t.transferId,
@@ -442,7 +456,7 @@ async function verify(db) {
 const pool = user => connect('postgres://' + user + '@localhost/postgres?host=' + state)
 const owner = pool('fixture')
 const db = pool('mf_thirty')
-let app
+let app, rendezvous
 try {
   await owner.query('CREATE ROLE mf_thirty LOGIN')
   await migrate(owner, 'test', 'mf_thirty')
@@ -450,13 +464,113 @@ try {
     db, environment: 'test', webOrigin: origin, signingSecret: randomBytes(48),
     https: { key: readFileSync(state + '/key'), cert: ca, minVersion: 'TLSv1.2' }
   })
+  if (shared) app.addHook('preHandler', async request => rendezvous?.(request.headers))
   await app.listen({ host: '127.0.0.1', port: 38473 })
-  if (singleBatch) await route(await secondShift(await firstShift(await seed(owner))))
+  if (singleBatch || shared) await route(await secondShift(await firstShift(await seed(owner))))
   else await runThirty()
 } finally {
   await app?.close()
   await db.end()
   await owner.end()
+}
+
+async function checkStaff({ chief, tech, wh, qa, master, workshopId, organizationId }, crew) {
+  const staff = await db.query(`
+    SELECT e.role, count(DISTINCT employee_id)::int AS n
+    FROM sessions s JOIN employees e ON (s.org_id,s.employee_id)=(e.org_id,e.id)
+    WHERE s.org_id=$1 AND s.revoked_at IS NULL AND s.expires_at>now() GROUP BY e.role`, [organizationId])
+  assert.deepEqual(Object.fromEntries(staff.rows.map(r => [r.role, r.n])),
+    { chief: 1, technologist: 1, qa: 1, warehouse: 1, supervisor: 1, operator: 25 })
+  for (const [role, headers] of Object.entries({ chief, technologist: tech, qa, warehouse: wh })) {
+    const { body } = await rest('GET', '/auth/session', 200, headers)
+    assert.deepEqual([body.role, body.status], [role, 'active'])
+  }
+  const ids = new Set()
+  async function check(headers, role) {
+    const { body: { employee } } = await rest('GET', '/me', 200, headers)
+    assert.equal(employee.role, role)
+    assert.deepEqual(employee.workshopIds, [workshopId])
+    ids.add(employee.employeeId)
+    return { headers, employeeId: employee.employeeId }
+  }
+  await check(master, 'supervisor')
+  const members = await Promise.all(crew.map(headers => check(headers, 'operator')))
+  assert.equal(ids.size, 26)
+  return members
+}
+
+async function sharedReserve({ crew, readers, master, path, source, versionId, operationId, get }) {
+  const { reservationId, positionId, handlingUnitId, lotId, unit } = source
+  const commands = crew.slice(0, 2).map(({ headers, employeeId }) => {
+    const input = { versionId, reservationId, positionId, handlingUnitId, lotId, unit,
+      expectedReservedRemaining: '18', quantity: '3', remainingObserved: '17', lossObserved: '0',
+      physicalActionId: randomUUID(), occurredAt: new Date().toISOString() }
+    const write = (auth, status) => rest('POST', path + '/consume', status, auth, input)
+    const keyed = headersWithKey(headers)
+    return { employeeId, input, run: () => write(keyed, [201, 409]), retry: () => write(headersWithKey(headers), 201) }
+  })
+  const denied = await rest('POST', path + '/consume', 403, headersWithKey(master),
+    { ...commands[0].input, physicalActionId: randomUUID() })
+  assert.equal(denied.body.code, 'permission_denied')
+  const observe = async ({ headers }) => {
+    const { sources } = await get(headers, path)
+    assert.equal(sources.length, 1)
+    const [row] = sources
+    assert.deepEqual([row.positionId, row.reservationId, row.handlingUnitId, row.lotId], [positionId, reservationId, handlingUnitId, lotId])
+    assert.deepEqual([row.physicalQuantity, row.reservedRemaining], row.physicalQuantity === '20' ? ['20', '18'] : ['17', '15'])
+  }
+
+  // Hold validated requests at Fastify until all distinct sessions reach the server.
+  const sessions = new Set()
+  const gate = Promise.withResolvers()
+  rendezvous = ({ authorization, cookie }) => {
+    sessions.add(authorization ?? cookie)
+    if (sessions.size === 30) gate.resolve()
+    return gate.promise
+  }
+  let results
+  try {
+    results = await wave('shared reserve', [
+      ...commands.map(c => c.run), ...crew.slice(2).map(member => () => observe(member)), ...readers
+    ])
+  } finally {
+    rendezvous = undefined
+    gate.resolve()
+  }
+  console.log('Concurrent HTTPS sessions:', sessions.size)
+  assert.equal(sessions.size, 30)
+  const writes = results.slice(0, 2)
+  assert.deepEqual(writes.map(r => r.status).sort(), [201, 409])
+  const winner = writes.findIndex(r => r.status === 201)
+  const { employeeId, input, retry } = commands[winner]
+  const receipt = writes[winner].body
+  assert.equal(writes[1 - winner].body.code, 'invalid_request')
+  assert.deepEqual([receipt.authorId, receipt.physicalActionId, receipt.reservedRemaining], [employeeId, input.physicalActionId, '15'])
+  for (const [i, command] of commands.entries()) {
+    const replay = await command.run()
+    assert.equal(replay.status, writes[i].status)
+    assert.deepEqual(replay.body, writes[i].body)
+  }
+  assert.deepEqual((await retry()).body, receipt)
+  const counts = await db.query(`
+    SELECT (SELECT count(*)::int FROM stock_movements WHERE kind='consumption') AS debits,
+      (SELECT count(*)::int FROM server_events WHERE kind='material_consumed') AS events`)
+  assert.deepEqual(counts.rows, [{ debits: 1, events: 1 }])
+  // Only the isolated fixture owner can read the append-only audit.
+  const audit = await owner.query(`
+    SELECT actor_id, detail->>'eventId' AS event FROM security_audit WHERE action='material_consumed'`)
+  assert.deepEqual(audit.rows, [{ actor_id: employeeId, event: receipt.eventId }])
+  const effects = await db.query(`
+    SELECT m.id, m.quantity::text, m.position_id, m.reservation_id, a.action_id, e.event_id, e.author_id,
+      e.original::jsonb->'payload'->>'operationId' AS operation, ep.status, p.physical_quantity::text, r.remaining::text
+    FROM stock_movements m JOIN physical_actions a USING(org_id, action_id)
+    JOIN server_events e USING(org_id, event_id) JOIN event_processing ep USING(event_id)
+    JOIN reservations r ON (r.org_id,r.id,r.position_id)=(m.org_id,m.reservation_id,m.position_id)
+    JOIN stock_positions p ON (p.org_id,p.id)=(m.org_id,m.position_id)
+    WHERE m.kind='consumption' AND e.kind='material_consumed'`)
+  assert.deepEqual(effects.rows, [{ id: receipt.movementId, quantity: '-3', position_id: positionId,
+    reservation_id: reservationId, action_id: input.physicalActionId, event_id: receipt.eventId,
+    author_id: employeeId, operation: operationId, status: 'applied', physical_quantity: '17', remaining: '15' }])
 }
 
 async function runThirty() {

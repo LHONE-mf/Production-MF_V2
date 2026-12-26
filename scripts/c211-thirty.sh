@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Manual only. Build server first. Requires PostgreSQL 15 tools on PATH and OpenSSL 3.
+# Build server first. Requires PostgreSQL server tools on PATH and OpenSSL 3.
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
