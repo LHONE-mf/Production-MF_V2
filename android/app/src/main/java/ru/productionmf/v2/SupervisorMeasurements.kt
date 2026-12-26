@@ -22,12 +22,7 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 
-private val indicatorNames = mapOf(
-    "viscosity" to "Вязкость",
-    "density" to "Плотность",
-    "grind_fineness" to "Тонкость помола",
-    "dry_solids_fraction" to "Доля сухого остатка"
-)
+private val indicatorNames = MixingIndicator.entries.associate { it.code to it.label }
 
 private fun indicatorName(code: String) = indicatorNames[code] ?: throw JSONException("Неизвестный показатель")
 

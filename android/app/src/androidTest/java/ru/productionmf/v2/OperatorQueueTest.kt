@@ -444,6 +444,7 @@ class OperatorQueueTest {
                     assertEquals("Проба", body.getString("parameter"))
                     assertEquals(value, body.getString("value"))
                     assertEquals("test", body.getString("unit"))
+                    assertTrue(!body.has("mixingIndicator"))
                     assertEquals("synthetic", body.getJSONObject("sampleContext").getString("context"))
                     assertEquals(unpack(attempt).getString("occurredAt"), body.getString("occurredAt"))
                     assertTrue(!body.has("authorId"))

@@ -303,7 +303,8 @@ export async function verifyCriticalStart({
   }
   const noIndicators = { latestMeasurementIds: {}, missingMixingIndicators: ['viscosity', 'density', 'grind_fineness', 'dry_solids_fraction'] }
   const open = { ...noIndicators, operationId: winner.operation, versionId: winner.version, operationStatus: 'Операция не закрыта' }
-  assert.deepEqual(expect(await read(operator), 200), { ...open, startAuthorizationId: authorization, measurements: [] })
+  const operatorFields = { startAuthorizationId: authorization, indicatorUnits: { viscosity: 'Па·с', density: 'г/см³' } }
+  assert.deepEqual(expect(await read(operator), 200), { ...open, ...operatorFields, measurements: [] })
   reading.occurredAt = started.startedAt
   const measurementKey = randomUUID()
   expect(await record(reading, measurementKey, chief), 403, 'permission_denied')
@@ -443,7 +444,7 @@ export async function verifyCriticalStart({
     assert.equal(result.measurements.length, 1)
     result.measurements[0].occurredAt = new Date(result.measurements[0].occurredAt).toISOString()
     assert.deepEqual(result, access === operator || access === readers.teammate
-      ? { ...expected, startAuthorizationId: authorization } : { ...expected, ...emptyReview })
+      ? { ...expected, ...operatorFields } : { ...expected, ...emptyReview })
   }
   expect(await read(), 401)
   for (const access of [operator, chief, readers.master]) await checkRead(access)
@@ -680,6 +681,7 @@ export async function verifyCriticalStart({
     [multiMaterial.version])).rows[0].snapshot
   const prior = await legacySnapshot()
   assert.equal(prior.plan.requirements.targets[0].mixingIndicator, undefined)
+  assert.deepEqual(expect(await read(operator, multiMaterial.operation), 200).indicatorUnits, {})
   assert.deepEqual(expect(await read(chief, multiMaterial.operation), 200), { ...open, ...emptyReview,
     consumptionReview: { missingConsumptionItemIds: [fixture.item, fixture.itemB].sort() },
     operationId: multiMaterial.operation, versionId: multiMaterial.version, measurements: [] })
@@ -1323,6 +1325,7 @@ export async function verifyCriticalStart({
         assert.deepEqual(journal.consumptionReview.missingConsumptionItemIds, missing)
       }
       const own = expect(await read(operator, twoInputs.operation), 200)
+      assert.deepEqual(own.indicatorUnits, { viscosity: 'Па·с', density: 'г/см³', grind_fineness: 'мкм', dry_solids_fraction: '%' })
       assert.equal(own.hasMissingConsumptionFact, undefined)
       assert.equal(own.consumptionReview, undefined)
       assert.deepEqual(await effects(), before)

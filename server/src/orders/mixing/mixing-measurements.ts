@@ -19,10 +19,15 @@ const text = (maxLength: number) => ({
   type: 'string', maxLength, pattern: '^(?=[\\s\\S]*\\S)[^\\u0000\\uD800-\\uDFFF]+$',
 })
 
-function matchesIndicator(requirements: Requirements | null, code: MixingIndicator, unit: string) {
+function indicatorUnits(requirements: Requirements | null) {
   const { targets = [], criteria = [] } = requirements ?? {}
-  const matches = [...targets, ...criteria].filter(row => row.mixingIndicator === code)
-  return matches.length > 0 && matches.every(row => row.unit === unit)
+  const units: Partial<Record<MixingIndicator, string>> = {}
+  const rows = [...targets, ...criteria]
+  for (const code of mixingIndicator.enum) {
+    const matches = rows.filter(row => row.mixingIndicator === code)
+    if (matches.length && matches.every(row => row.unit === matches[0].unit)) units[code] = matches[0].unit
+  }
+  return units
 }
 
 async function readBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
@@ -52,13 +57,14 @@ async function readBatch(tx: PoolClient, actor: AuthorizedActor, operationId: st
     WHERE (m.org_id,m.authorization_id)=($1,$2) AND e.kind='measurement_recorded' AND p.status='applied'
     ORDER BY m.occurred_at,m.id`, [org, batch.id])
   // The journal is already ordered by observation time and ID. Corrections never reorder it.
+  const units = indicatorUnits(batch.requirements)
   const latestMeasurementIds: Partial<Record<MixingIndicator, string>> = {}
   let suspensionMassMeasurementId: string | undefined
   for (const row of measurements) {
     if (row.measurementPurpose === 'suspension_mass') suspensionMassMeasurementId = row.measurementId
     else delete row.measurementPurpose
     const code: MixingIndicator | null = row.mixingIndicator
-    if (code && matchesIndicator(batch.requirements, code, row.unit)) latestMeasurementIds[code] = row.measurementId
+    if (code && units[code] === row.unit) latestMeasurementIds[code] = row.measurementId
     if (row.mixingIndicator === null) delete row.mixingIndicator
   }
   const missingMixingIndicators = mixingIndicator.enum.filter(code => !latestMeasurementIds[code])
@@ -68,7 +74,7 @@ async function readBatch(tx: PoolClient, actor: AuthorizedActor, operationId: st
   const readings = journal.measurements.filter(row => ids.has(row.measurementId)).map(row => ({
     measurementId: row.measurementId, correctionId: row.corrections.at(-1)?.correctionId ?? null,
   }))
-  return { journal, batch, readings }
+  return { journal, batch, readings, units }
 }
 
 export function registerMixingMeasurements(api: FastifyInstance, { withAccess, fail, command }: RouteAccess) {
@@ -80,9 +86,9 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       const org = actor.org_id
       const operationId = request.params.operationId.toLowerCase()
       await checkJournalAccess(tx, actor, operationId, fail)
-      const { journal, batch, readings } = await readBatch(tx, actor, operationId, fail)
+      const { journal, batch, readings, units } = await readBatch(tx, actor, operationId, fail)
       const { missingMixingIndicators, suspensionMassMeasurementId } = journal
-      if (actor.role === 'operator') return { ...journal, startAuthorizationId: batch.id }
+      if (actor.role === 'operator') return { ...journal, startAuthorizationId: batch.id, indicatorUnits: units }
 
       // Same read-only snapshot as the journal. Never expose package data or infer permission to close.
       const reviewGaps = []
@@ -208,7 +214,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
             const { rows: [version] } = await tx.query<{ requirements: Requirements | null }>(`
               SELECT snapshot #> '{plan,requirements}' AS requirements FROM production_order_versions
               WHERE (org_id,id)=($1,$2)`, [org, versionId])
-            if (!matchesIndicator(version.requirements, input.mixingIndicator, unit)) {
+            if (indicatorUnits(version.requirements)[input.mixingIndicator] !== unit) {
               return fail(400, 'invalid_request', 'Проверьте показатель и единицу по версии ПЗ запуска')
             }
           }

@@ -22,10 +22,17 @@ import java.io.IOException
 import java.time.Instant
 import java.util.UUID
 
+internal enum class MixingIndicator(val code: String, val label: String) {
+    Viscosity("viscosity", "Вязкость"),
+    Density("density", "Плотность"),
+    GrindFineness("grind_fineness", "Тонкость помола"),
+    DrySolidsFraction("dry_solids_fraction", "Доля сухого остатка"),
+}
+
 internal data class MeasurementInput(
     val version: String, val authorization: String, val pendingId: String? = null,
     val parameter: String = "", val value: String = "", val unit: String = "", val context: String = "",
-    val originalTime: String? = null,
+    val originalTime: String? = null, val mixingIndicator: MixingIndicator? = null,
 ) {
     fun valid() = parameter.isNotBlank() && parameter.length <= 160 && unit.isNotBlank() &&
         unit.length <= 32 && context.length <= 400 && value.length <= 36 &&
@@ -38,6 +45,7 @@ internal data class MeasurementInput(
         return JSONObject().put("versionId", version).put("startAuthorizationId", authorization)
             .put("measurementId", id).put("parameter", parameter).put("unit", unit)
             .put("value", value.replace(',', '.')).put("sampleContext", sample)
+            .put("mixingIndicator", mixingIndicator?.code)
             .put("occurredAt", Instant.now().toString()).toString()
     }
 }
@@ -45,13 +53,15 @@ internal data class MeasurementInput(
 internal data class MeasurementView(
     val input: MeasurementInput, val confirmedAt: String? = null,
     val checking: Boolean = false, val rejections: List<String> = emptyList(),
+    val units: Map<MixingIndicator, String> = emptyMap(),
 )
 
 private fun JSONObject.observation(): MeasurementInput {
     val body = JSONObject(getString("body"))
     return MeasurementInput(body.getString("versionId"), body.getString("startAuthorizationId"), getString("id"),
         body.getString("parameter"), body.getString("value"), body.getString("unit"),
-        body.getJSONObject("sampleContext").optString("context"), body.getString("occurredAt"))
+        body.getJSONObject("sampleContext").optString("context"), body.getString("occurredAt"),
+        if (body.has("mixingIndicator")) MixingIndicator.entries.single { it.code == body.getString("mixingIndicator") } else null)
 }
 
 private fun rejectedHistory(saved: JSONObject, author: String, batch: MeasurementInput): List<String> {
@@ -62,7 +72,7 @@ private fun rejectedHistory(saved: JSONObject, author: String, batch: Measuremen
             val item = record.observation()
             if (record.getString("authorId") != author || item.version != batch.version ||
                 item.authorization != batch.authorization) continue
-            add(listOf(item.originalTime, "${item.parameter} · ${item.value} ${item.unit}",
+            add(listOf(item.originalTime, item.mixingIndicator?.label, "${item.parameter} · ${item.value} ${item.unit}",
                 item.context.takeIf { it.isNotBlank() }, record.getString("reason")).filterNotNull().joinToString("\n"))
         }
     }
@@ -101,7 +111,15 @@ internal suspend fun mixingMeasurement(
     val version = batch.getString("versionId")
     val authorization = batch.getString("startAuthorizationId")
     val blank = MeasurementInput(version, authorization)
-    if (pending == null) return MeasurementView(blank, rejections = rejectedHistory(saved, author, blank))
+    fun fresh(): MeasurementView {
+        val units = batch.optJSONObject("indicatorUnits")
+        val choices = MixingIndicator.entries.mapNotNull { indicator ->
+            val unit = units?.opt(indicator.code) as? String
+            if (unit.isNullOrBlank()) null else indicator to unit
+        }.toMap()
+        return MeasurementView(blank, rejections = rejectedHistory(saved, author, blank), units = choices)
+    }
+    if (pending == null) return fresh()
     val original = pending.observation()
     check(original.version == version && original.authorization == authorization)
     if (input == null) return MeasurementView(original, checking = pending.optBoolean("checking"))
@@ -120,7 +138,7 @@ internal suspend fun mixingMeasurement(
             saved.put("rejected", history)
             saved.remove("pending")
             store()
-            return MeasurementView(blank, rejections = rejectedHistory(saved, author, blank))
+            return fresh()
         }
         throw failure
     }
@@ -129,6 +147,7 @@ internal suspend fun mixingMeasurement(
         receipt.getString("startAuthorizationId") == authorization && receipt.getString("measurementId") == key &&
         receipt.getString("authorId") == author && receipt.getString("occurredAt") == occurredAt &&
         receipt.getString("eventId").isNotBlank() && receipt.getString("receivedAt").isNotBlank())
+    check(vault.session() == session)
     saved.remove("pending")
     store()
     return MeasurementView(original, occurredAt)
@@ -174,6 +193,8 @@ internal fun MeasurementControls(
     }
     val current = view ?: return
     val input = current.input
+    var choosing by remember(current.input.authorization) { mutableStateOf(false) }
+    var freeUnit by remember(current.input.authorization) { mutableStateOf("") }
     val editable = !busy && input.pendingId == null && current.confirmedAt == null
     AlertDialog(
         onDismissRequest = { if (!busy) view = null },
@@ -195,12 +216,30 @@ internal fun MeasurementControls(
                     if (!current.checking) Text("Нет квитанции. Повтор сохранит исходные данные и время.")
                     input.originalTime?.let { Text(it) }
                 } else Text("Укажите параметр, число и единицу. Время фиксируется при отправке.")
+                if (editable && current.units.isNotEmpty()) {
+                    OutlinedButton(onClick = { choosing = !choosing }) {
+                        Text(input.mixingIndicator?.label ?: "Без привязки к показателю")
+                    }
+                    if (choosing) {
+                        current.units.forEach { (indicator, unit) ->
+                            OutlinedButton(onClick = {
+                                if (input.mixingIndicator == null) freeUnit = input.unit
+                                edit { copy(mixingIndicator = indicator, unit = unit) }
+                                choosing = false
+                            }) { Text("${indicator.label} · $unit") }
+                        }
+                        if (input.mixingIndicator != null) OutlinedButton(onClick = {
+                            edit { copy(mixingIndicator = null, unit = freeUnit) }
+                            choosing = false
+                        }) { Text("Без привязки к показателю") }
+                    }
+                } else input.mixingIndicator?.let { Text(it.label) }
                 OutlinedTextField(input.parameter, { text -> edit { copy(parameter = text) } },
                     enabled = editable, label = { Text("Параметр") })
                 OutlinedTextField(input.value, { text -> edit { copy(value = text) } },
                     enabled = editable, label = { Text("Числовое значение") })
                 OutlinedTextField(input.unit, { text -> edit { copy(unit = text) } },
-                    enabled = editable, label = { Text("Единица") })
+                    enabled = editable && input.mixingIndicator == null, label = { Text("Единица") })
                 OutlinedTextField(input.context, { text -> edit { copy(context = text) } },
                     enabled = editable, label = { Text("Контекст пробы") })
             }

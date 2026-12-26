@@ -95,10 +95,15 @@ async function checkJournal() {
     assert.equal(matchesSubmittedDraws, false)
     assert.equal(currentReadings.length, 5)
     if (changed) {
-      const viscosity = value => journal.measurements.find(m => m.mixingIndicator === 'viscosity' && m.value === value).measurementId
-      assert.equal(journal.latestMeasurementIds.viscosity, viscosity('1.3500'))
-      const other = submitted.readings.filter(r => r.measurementId !== viscosity('1.2500'))
-      assert.deepEqual(currentReadings, [...other, { measurementId: viscosity('1.3500'), correctionId: null }])
+      const history = journal.measurements.filter(m => m.mixingIndicator === 'viscosity')
+      assert.deepEqual(history.map(m => [m.value, m.unit, m.parameter, m.authorId, m.corrections]),
+        ['1.1000', '1.2500', '1.3500'].map(value => [value, 'Па·с', 'Проба', fixture.first, []]))
+      const ids = history.map(m => m.measurementId)
+      assert.equal(new Set(ids).size, 3)
+      assert.equal(journal.latestMeasurementIds.viscosity, ids[2])
+      const other = submitted.readings.filter(r => r.measurementId !== ids[1])
+      assert.equal(other.length, 4)
+      assert.deepEqual(currentReadings, [...other, { measurementId: ids[2], correctionId: null }])
     } else assert.deepEqual(currentReadings, submitted.readings)
     await panel.getByText('Расход изменился после передачи.').waitFor()
     await panel.getByText(changed ? 'Замеры изменились.' : 'Замеры совпадают.').waitFor()

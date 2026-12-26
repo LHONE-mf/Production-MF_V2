@@ -2405,6 +2405,14 @@ paths:
                       Последний по времени наблюдения и measurementId явный замер массы суспензии
                       этого запуска. Значение с правками, единица и автор доступны в measurements
                       по этому ID. Без такого замера поле отсутствует. Не входит в четыре показателя.
+                  indicatorUnits:
+                    type: object
+                    propertyNames: { $ref: '#/components/schemas/MixingIndicator' }
+                    additionalProperties: { type: string, minLength: 1, maxLength: 32 }
+                    description: >-
+                      Только оператору. Точные единицы для явных кодов целей и критериев версии ПЗ
+                      данного запуска. При разных единицах одного кода он не предлагается.
+                      Без этого поля доступен свободный ввод без привязки.
                   latestMeasurementIds:
                     type: object
                     propertyNames: { $ref: '#/components/schemas/MixingIndicator' }

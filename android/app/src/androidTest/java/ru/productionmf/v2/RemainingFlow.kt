@@ -57,7 +57,12 @@ internal fun QueueDeviceUi.checkRemaining(
         await(if (phase == "newReading") "Замеры изменились." else "Замеры совпадают.")
         await("Расход изменился после передачи.")
         val viscosity = if (phase == "newReading") "1.3500" else "1.2500"
-        awaitContaining("Вязкость · Проба — $viscosity Па·с")
+        awaitContaining("Вязкость · Проба — $viscosity Па·с\nАвтор $author")
+        if (phase == "newReading") {
+            for (value in listOf("1.1000", "1.2500", "1.3500")) {
+                awaitContaining("Вязкость\nПроба — $value Па·с\nАвтор $author")
+            }
+        }
         press("Скрыть журнал")
         press("На главный экран")
         switchTo("queue-a")
@@ -102,7 +107,7 @@ internal fun QueueDeviceUi.checkRemaining(
         assertEquals(operation, first.getString("operationId"))
         assertEquals(first.getString("startAuthorizationId"), receipt.getString("startAuthorizationId"))
         assertEquals(1, posts().length())
-        checkMasterJournal(app, fixture, first, receipt, switchTo)
+        checkMasterJournal(app, fixture, receipt, switchTo) { probe() }
         val sent = posts()
         assertEquals(2, sent.length())
         val command = JSONObject(sent.getJSONObject(1).getString("body"))
@@ -301,10 +306,9 @@ private fun QueueDeviceUi.postAfterSubmission(
             assertEquals(amount, receipt.getString("actualRemaining"))
             assertFalse(receipt.getBoolean("remeasured"))
         }
-        // MeasurementControls has no indicator selector. Free text must stay unbound.
         "newReading" -> {
-            recordViscosity(app, fixture, draw, "1.3500", draw.getString("receivedAt"))
-            received("measurement")
+            press("Очередь участка")
+            recordViscosity(app, fixture, draw, "1.3500", probe, retry = true)
         }
         else -> error(phase)
     }
@@ -314,22 +318,77 @@ private fun QueueDeviceUi.postAfterSubmission(
     for (field in submission.keys()) assertEquals(submission.getString(field), saved.getString(field))
 }
 
-private fun recordViscosity(app: Application, fixture: JSONObject, draw: JSONObject, value: String, time: String) {
+private fun QueueDeviceUi.recordViscosity(
+    app: Application, fixture: JSONObject, draw: JSONObject, value: String, probe: () -> JSONObject, retry: Boolean = false,
+): Instant {
     val operation = fixture.getString("criticalOperation")
-    val input = JSONObject().put("measurementId", UUID.randomUUID().toString())
-        .put("versionId", draw.getString("versionId"))
-        .put("startAuthorizationId", draw.getString("startAuthorizationId"))
-        .put("parameter", "Проба").put("mixingIndicator", "viscosity")
-        .put("value", value).put("unit", "Па·с").put("sampleContext", JSONObject())
-        .put("occurredAt", time)
-    val saved = runBlocking {
-        WifiApi(app).use { api ->
-            api.request(fixture.getString("origin"), "/operations/$operation/measurements",
-                "POST", input, checkNotNull(Vault(app).session()), UUID.randomUUID().toString())
-        }
+    val vault = Vault(app)
+    val settings = checkNotNull(vault.settings())
+    val session = checkNotNull(vault.session())
+    val author = fixture.getString("first")
+    assertEquals(author, OfflinePermit.restore(settings, checkNotNull(vault.activePermit(session))).author)
+    val count = probe().getJSONArray("measurement").length()
+    val open = "Измерение · " + fixture.getString("criticalStage")
+    press(open)
+    await("Отклонено сервером. Оригиналы сохранены.")
+    press("Новое измерение")
+    press("Без привязки к показателю")
+    press("Вязкость · Па·с")
+    type("Параметр", "Проба")
+    type("Числовое значение", value.replace('.', ','))
+    press("Отправить измерение")
+    if (retry) {
+        await("Нет подтверждения. Откройте измерение снова по Wi-Fi для проверки и повтора.")
+        val pending = checkNotNull(vault.criticalStart(settings, author, "measurement:$operation")).getJSONObject("pending")
+        val lost = probe().getJSONArray("measurement").getJSONObject(count)
+        assertEquals(pending.getString("body"), lost.getString("body"))
+        assertEquals(pending.getString("id"), lost.getString("key"))
+        press(open)
+        await("Вязкость")
+        press("Повторить измерение")
     }
-    assertEquals(fixture.getString("first"), saved.getString("authorId"))
-    assertEquals(input.getString("measurementId"), saved.getString("measurementId"))
+    await("Измерение подтверждено сервером")
+    val attempts = probe().getJSONArray("measurement")
+    assertEquals(count + (if (retry) 2 else 1), attempts.length())
+    val sent = attempts.getJSONObject(count)
+    if (retry) {
+        val replay = attempts.getJSONObject(count + 1)
+        for (field in listOf("key", "body", "path", "status")) assertEquals(sent.get(field), replay.get(field))
+        val expected = JSONObject(sent.getString("receipt")).put("replayed", true)
+        val actual = JSONObject(replay.getString("receipt"))
+        assertEquals(expected.length(), actual.length())
+        for (field in expected.keys()) assertEquals(expected.get(field), actual.get(field))
+    }
+    assertEquals("/api/v1/operations/$operation/measurements", sent.getString("path"))
+    assertEquals(201, sent.getInt("status"))
+    val body = JSONObject(sent.getString("body"))
+    val receipt = JSONObject(sent.getString("receipt"))
+    val id = UUID.fromString(sent.getString("key")).toString()
+    assertEquals(id, body.getString("measurementId"))
+    assertEquals(id, receipt.getString("measurementId"))
+    assertEquals(operation, receipt.getString("operationId"))
+    assertEquals(author, receipt.getString("authorId"))
+    assertEquals(author, draw.getString("authorId"))
+    for (field in listOf("versionId", "startAuthorizationId")) {
+        assertEquals(draw.getString(field), body.getString(field))
+        assertEquals(draw.getString(field), receipt.getString(field))
+    }
+    assertEquals(9, body.length())
+    assertEquals("viscosity", body.getString("mixingIndicator"))
+    assertEquals("Проба", body.getString("parameter"))
+    assertEquals("Па·с", body.getString("unit"))
+    assertEquals(value, body.getString("value"))
+    assertEquals(0, body.getJSONObject("sampleContext").length())
+    assertFalse(receipt.getBoolean("replayed"))
+    UUID.fromString(receipt.getString("eventId"))
+    Instant.parse(receipt.getString("receivedAt"))
+    val time = body.getString("occurredAt")
+    assertEquals(time, receipt.getString("occurredAt"))
+    await(time)
+    assertTrue(session == vault.session())
+    assertFalse(checkNotNull(vault.criticalStart(settings, author, "measurement:$operation")).has("pending"))
+    press("Закрыть")
+    return Instant.parse(time)
 }
 
 private fun QueueDeviceUi.confirmPackage(stage: String, pack: String, amount: String) {
@@ -343,7 +402,7 @@ private fun QueueDeviceUi.confirmPackage(stage: String, pack: String, amount: St
 }
 
 private fun QueueDeviceUi.checkMasterJournal(
-    app: Application, fixture: JSONObject, first: JSONObject, draw: JSONObject, switchTo: (String) -> Unit,
+    app: Application, fixture: JSONObject, draw: JSONObject, switchTo: (String) -> Unit, probe: () -> JSONObject,
 ) {
     val author = fixture.getString("first")
     val stage = fixture.getString("criticalStage")
@@ -351,11 +410,9 @@ private fun QueueDeviceUi.checkMasterJournal(
     val amount = "1.474999999999999999"
     assertEquals(amount, draw.getString("remainingObserved"))
     switchTo("queue-a")
-    val earlier = first.getString("occurredAt")
-    val later = draw.getString("occurredAt")
-    assertTrue(Instant.parse(earlier).isBefore(Instant.parse(later)))
-    recordViscosity(app, fixture, draw, "1.1000", earlier)
-    recordViscosity(app, fixture, draw, "1.2500", later)
+    val earlier = recordViscosity(app, fixture, draw, "1.1000", probe)
+    val later = recordViscosity(app, fixture, draw, "1.2500", probe)
+    assertTrue(earlier.isBefore(later))
 
     fun journal(gaps: String) {
         press("На главный экран")

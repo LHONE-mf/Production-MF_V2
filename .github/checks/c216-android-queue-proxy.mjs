@@ -139,7 +139,9 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
         outgoing.destroy()
         return
       }
-      if (((measurement && tracked.length === 2) || (consumption && !lostConsumption.has(mode))) && response.statusCode === 201) {
+      const lostReading = measurement && (tracked.length === 2 ||
+        (JSON.parse(body).mixingIndicator === 'viscosity' && submissionPosts > 0 && !JSON.parse(receipt).replayed))
+      if ((lostReading || (consumption && !lostConsumption.has(mode))) && response.statusCode === 201) {
         if (consumption) lostConsumption.add(mode)
         outgoing.destroy()
         return
