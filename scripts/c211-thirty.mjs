@@ -414,7 +414,7 @@ async function handoff(draw, targets, transferId, post, readJournal) {
     [receipt.eventId, authorId, 'applied', context, [draw.eventId]])
   assert.deepEqual(event.original.readings.map(r => r.measurementId).sort(), facts.map(r => r.measurementId).sort())
   assert.deepEqual(journal.submissionReview, {
-    eventId: receipt.eventId, currentReadings: event.original.readings, matchesSubmittedReadings: true
+    eventId: receipt.eventId, currentReadings: event.original.readings, matchesSubmittedReadings: true, matchesSubmittedDraws: true
   })
   const correction = await post('/measurements/corrections', {
     measurementId: mass.measurementId, oldValue: mass.value, newValue: '17.999',
@@ -422,7 +422,7 @@ async function handoff(draw, targets, transferId, post, readJournal) {
   })
   const revised = await readJournal()
   assert.deepEqual(revised.submissionReview, {
-    eventId: receipt.eventId, matchesSubmittedReadings: false,
+    eventId: receipt.eventId, matchesSubmittedReadings: false, matchesSubmittedDraws: true,
     currentReadings: event.original.readings.map(r => r.measurementId === mass.measurementId
       ? { ...r, correctionId: correction.correctionId } : r)
   })
