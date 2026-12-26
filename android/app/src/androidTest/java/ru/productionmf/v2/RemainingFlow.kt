@@ -477,6 +477,12 @@ private fun QueueDeviceUi.fillPreparation(pack: String, crew: Boolean, drying: S
     if (drying != null) enter("Режим · 2 (можно заполнить позже)", drying)
 }
 
+private fun QueueDeviceUi.enterDryingMode() {
+    press("Дополнить режим · 2. Сушка")
+    type("Фактический режим", "42 °C")
+    awaitContaining("42 °C")
+}
+
 internal fun QueueDeviceUi.checkPreparationPreflight(app: Application, fixture: JSONObject, switchTo: (String) -> Unit) {
     val operation = fixture.getString("criticalOperation")
     val open = "Подготовка · " + fixture.getString("criticalStage")
@@ -587,9 +593,7 @@ internal fun QueueDeviceUi.checkPreparationPreflight(app: Application, fixture: 
 
     press("Закрыть")
     press(open)
-    press("Дополнить режим · 2. Сушка")
-    type("Фактический режим", "42 °C")
-    awaitContaining("42 °C")
+    enterDryingMode()
     get("/__preparation_preflight")
     press("Сохранить режим онлайн")
     await("Проверка подготовки временно недоступна")
@@ -667,13 +671,28 @@ internal fun QueueDeviceUi.checkPreparationInput(app: Application, fixture: JSON
     val recovered = JSONObject(replay.getString("receipt"))
     assertEquals(receipt.length(), recovered.length())
     receipt.keys().forEach { assertEquals(receipt.get(it), recovered.get(it)) }
+
+    // This same author must have both receipts in Vault before the host takes the backup.
+    enterDryingMode()
+    press("Сохранить режим онлайн")
+    await(label)
+    val requests = preparationPosts(app, fixture)
+    assertEquals(3, requests.length())
+    val mode = requests.getJSONObject(2)
+    assertEquals(201, mode.getInt("status"))
+    val addition = JSONObject(mode.getString("receipt"))
+    await("Квитанция подготовки " + addition.getString("eventId"))
+    assertFalse(mode.getString("key") == first.getString("key"))
+    checkModeCommand(stored(), mode, receipt)
 }
 
 internal fun QueueDeviceUi.checkPreparationIsolation(app: Application, fixture: JSONObject) {
     val operation = fixture.getString("criticalOperation")
     val vault = Vault(app)
     val posts = preparationPosts(app, fixture)
-    assertEquals(2, posts.length())
+    assertEquals(3, posts.length())
+    val addition = JSONObject(posts.getJSONObject(2).getString("receipt"))
+    assertMissing("Квитанция подготовки " + addition.getString("eventId"))
     val receipt = JSONObject(posts.getJSONObject(0).getString("receipt"))
     val address = "preparation:$operation:" + receipt.getString("versionId") + ":" + receipt.getString("startAuthorizationId")
     assertMissing("Подготовка · " + fixture.getString("criticalStage"))
@@ -691,6 +710,31 @@ internal fun QueueDeviceUi.checkPreparationIsolation(app: Application, fixture: 
             }
         }
     }
+}
+
+private fun checkModeCommand(local: JSONObject, sent: JSONObject, source: JSONObject): JSONObject {
+    assertFalse(local.has("pending"))
+    val entries = local.getJSONArray("confirmed").objects()
+    assertEquals(2, entries.size)
+    val command = entries.single { it.getString("key") == sent.getString("key") }
+    assertEquals(sent.getString("body"), command.getString("body"))
+    val body = JSONObject(command.getString("body"))
+    val receipt = command.getJSONObject("receipt")
+    val expected = JSONObject(sent.getString("receipt"))
+    assertEquals(expected.length(), receipt.length())
+    expected.keys().forEach { assertEquals(expected.get(it), receipt.get(it)) }
+    for (field in listOf("versionId", "startAuthorizationId", "itemId")) {
+        assertEquals(source.getString(field), body.getString(field))
+        assertEquals(source.getString(field), receipt.getString(field))
+    }
+    for (value in listOf(body, receipt)) {
+        assertEquals(source.getString("eventId"), value.getString("observationEventId"))
+        assertEquals(2, value.getInt("stepNumber"))
+    }
+    assertEquals(source.getString("authorId"), receipt.getString("authorId"))
+    assertEquals(source.getString("operationId"), receipt.getString("operationId"))
+    assertEquals("42 °C", body.getString("mode"))
+    return command
 }
 
 private fun replayPreparation(app: Application, origin: String, path: String, sent: JSONObject, receipt: JSONObject) {
@@ -713,7 +757,7 @@ private fun QueueDeviceUi.checkPreparationJournal(
     val item = fixture.getString("item")
     val author = fixture.getString("first")
     val posts = preparationPosts(app, fixture)
-    assertEquals(2, posts.length())
+    assertEquals(3, posts.length())
     val first = posts.getJSONObject(0)
     val input = JSONObject(first.getString("body"))
     val time = input.getString("occurredAt")
@@ -728,17 +772,27 @@ private fun QueueDeviceUi.checkPreparationJournal(
     val vault = Vault(app)
     val address = "preparation:$operation:$version:$start"
     val local = checkNotNull(vault.criticalStart(checkNotNull(vault.settings()), author, address))
-    val original = local.getJSONArray("confirmed").objects().single()
-    for (field in listOf("key", "body")) assertEquals(first.getString(field), original.getString(field))
+    val mode = posts.getJSONObject(2)
+    val addition = checkModeCommand(local, mode, receipt)
+    val original = local.getJSONArray("confirmed").objects().single { it.getString("key") == first.getString("key") }
     assertEquals(receipt.getString("eventId"), original.getJSONObject("receipt").getString("eventId"))
-    replayPreparation(app, fixture.getString("origin"), "/operations/$operation/mixing-preparations", original, receipt)
+    val path = "/operations/$operation/mixing-preparations"
+    for ((sent, saved) in listOf(first to original, mode to addition)) {
+        assertEquals("/api/v1$path", sent.getString("path"))
+        for (field in listOf("key", "body")) assertEquals(sent.getString(field), saved.getString(field))
+        replayPreparation(app, fixture.getString("origin"), path, saved, JSONObject(sent.getString("receipt")))
+    }
     val afterRestore = preparationPosts(app, fixture)
-    assertEquals(3, afterRestore.length())
-    val replay = afterRestore.getJSONObject(2)
-    assertEquals(201, replay.getInt("status"))
-    for (field in listOf("key", "body", "path")) assertEquals(first.getString(field), replay.getString(field))
+    assertEquals(5, afterRestore.length())
+    for ((index, sent) in listOf(first, mode).withIndex()) {
+        val replay = afterRestore.getJSONObject(3 + index)
+        assertEquals(201, replay.getInt("status"))
+        for (field in listOf("key", "body", "path")) assertEquals(sent.getString(field), replay.getString(field))
+    }
     switchTo("queue-master")
     verifyPreparationDisplay(fixture, start, version, item, author, time, "Режим не указан")
+    await("Дополнение шага 2 · 42 °C")
+    await("Внёс $author · " + JSONObject(addition.getString("body")).getString("occurredAt"))
 }
 
 private fun QueueDeviceUi.verifyPreparationDisplay(

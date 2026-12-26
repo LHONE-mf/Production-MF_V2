@@ -494,17 +494,35 @@ preparation_case preparationInput
 echo "Preparation input: same request after lost 201, one applied observation and audit, stock unchanged"
 check_consumption preparation 1 'Android mix' 18 18 0 2
 
-# Separate from the consumption digest below. Compare only this synthetic organization's observation.
+# Both POST variants use the original command namespace. Match each event to its own key.
+# Require one applied source and one supplement before comparing their full rows.
 observation_digest() {
-  queue_database "SELECT encode(sha256(convert_to(jsonb_build_array(e,ep,c,s)::text,'UTF8')),'hex')
+  queue_database "SELECT encode(sha256(convert_to(
+    jsonb_agg(jsonb_build_array(e,ep,c,s) ORDER BY e.event_id)::text,'UTF8')),'hex')
     FROM server_events e JOIN event_processing ep USING(event_id)
-    JOIN command_idempotency c ON c.org_id=e.org_id AND c.operation=e.kind
+    JOIN command_idempotency c ON c.org_id=e.org_id AND c.operation='component_preparation_recorded'
       AND c.actor_scope=e.author_id::text||':'||e.device_id::text AND c.request_id::text=e.original::jsonb->>'requestId'
     JOIN security_audit s ON s.org_id=e.org_id AND s.action=e.kind AND s.detail->>'eventId'=e.event_id::text
-    WHERE e.org_id='$queue_org' AND e.kind='component_preparation_recorded' AND e.author_id='$queue_operator'
+    WHERE e.org_id='$queue_org' AND e.kind IN ('component_preparation_recorded','preparation_mode_added') AND e.author_id='$queue_operator'
       AND e.original::jsonb->>'operationId'='$critical_operation' AND ep.status='applied'
       AND e.original_hash=sha256(convert_to(e.original,'UTF8')) AND s.actor_id=e.author_id
-      AND c.status_code=201 AND c.response->>'eventId'=e.event_id::text"
+      AND c.status_code=201 AND c.response->>'eventId'=e.event_id::text
+      AND c.response->>'authorId'=e.author_id::text AND c.response->>'operationId'='$critical_operation'
+      AND (c.response-'receivedAt')=s.detail AND e.original::jsonb @> s.detail
+      AND s.device_id=e.device_id AND e.original::jsonb->>'deviceId'=e.device_id::text
+    HAVING count(*)=2 AND count(DISTINCT e.kind)=2
+      AND count(*) FILTER (WHERE e.kind='preparation_mode_added'
+        AND e.original::jsonb#>>'{payload,mode}'='42 °C'
+        AND e.original::jsonb#>>'{payload,stepNumber}'='2'
+        AND c.response->>'stepNumber'='2'
+        AND EXISTS (SELECT 1 FROM server_events src WHERE src.org_id=e.org_id
+          AND src.kind='component_preparation_recorded' AND src.author_id=e.author_id
+          AND src.event_id::text=c.response->>'observationEventId'
+          AND src.event_id::text=e.original::jsonb#>>'{payload,observationEventId}'
+          AND src.original::jsonb->>'itemId'=c.response->>'itemId'
+          AND src.original::jsonb->>'startAuthorizationId'=c.response->>'startAuthorizationId'
+          AND src.original::jsonb->>'versionId'=c.response->>'versionId'
+          AND src.original::jsonb#>'{payload,steps,1}'='{\"type\":\"Сушка\"}'::jsonb))=1"
 }
 # The proxy dropped the committed 201. Keep its probe and the emulator's pending Vault intact.
 preparation_digest() {
@@ -584,6 +602,9 @@ check_remaining preparationJournal
 [[ $(order_stock) == "$stock_at_backup" ]]
 [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='component_preparation_recorded'") == 1 ]]
 [[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='component_preparation_recorded'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='preparation_mode_added'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='preparation_mode_added'") == 1 ]]
+echo "T09 mode: step 2, original, author, receipt and audit preserved after authenticated Vault replay, stock unchanged"
 echo "T09 preparation: restored original, status, receipt and audit identical after Vault replay, one event and audit"
 echo "Preparation journal: operator observation read by supervisor, stock unchanged"
 # Keep the second employee's first login in this scenario independent of T09 cursors.
