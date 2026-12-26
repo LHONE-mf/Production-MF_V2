@@ -94,6 +94,7 @@ jobs:
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
           postgres --version
           scripts/c211-thirty.sh --shared-reserve
+          scripts/c211-thirty.sh --t02
       - name: Test using restricted PostgreSQL role
         env:
           C11_POSTGRES: ${{ job.services.postgres.id }}

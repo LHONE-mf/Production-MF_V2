@@ -161,4 +161,4 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   })
   if (body) upstream.end(body)
   else incoming.pipe(upstream)
-}).listen(Number(port), '127.0.0.1')
+}).listen(Number(port), '127.0.0.1', function () { process.send?.(this.address().port) })

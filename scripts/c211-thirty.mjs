@@ -1,19 +1,22 @@
+import { fork } from 'node:child_process'
+import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { request } from 'node:https'
 import { buildApp } from '../server/dist/app.js'
-import { connect, hashPassword, migrate, transaction } from '../server/dist/db.js'
+import { connect, hashSecret, hashPassword, migrate, transaction } from '../server/dist/db.js'
 
 const state = process.argv[2]
+const t02 = process.argv[3] === '--t02'
 const shared = process.argv[3] === '--shared-reserve'
 const extraOperators = shared ? Array.from({ length: 24 }, () => 'operator-' + randomUUID()) : []
 const withLoss = process.argv[3] === '--single-batch-loss'
 const fillMode = process.argv[3] === '--single-batch-mode'
 const preparationRequired = fillMode || withLoss || process.argv[3] === '--single-batch-preparation'
 const singleBatch = preparationRequired || process.argv[3] === '--single-batch'
-assert.equal(process.argv.length, shared || singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--shared-reserve|--single-batch|--single-batch-preparation|--single-batch-loss|--single-batch-mode]')
+assert.equal(process.argv.length, t02 || shared || singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--t02|--shared-reserve|--single-batch|--single-batch-preparation|--single-batch-loss|--single-batch-mode]')
 assert.match(state, /^\/tmp\/mf-thirty\.[a-zA-Z0-9]{8}$/)
 const ca = readFileSync(state + '/cert')
 const origin = 'https://127.0.0.1:38473'
@@ -29,7 +32,7 @@ async function seed(db) {
     await tx.query("insert into locations(org_id,id,workshop_id,code) values($1,$2,$3,'Склад'),($1,$4,$5,'Замес')", [org, locationId, empty, dest, source])
     const accounts = ['chief', 'operator', 'technologist', 'warehouse', 'qa', 'supervisor']
     accounts.push(...extraOperators)
-    if (fillMode) accounts.push('teammate')
+    if (t02 || fillMode) accounts.push('teammate')
     for (const account of accounts) {
       const role = account === 'teammate' || extraOperators.includes(account) ? 'operator' : account
       const id = randomUUID()
@@ -44,13 +47,13 @@ async function seed(db) {
 let active = 0, peak = 0
 const codes = new Map()
 const durations = []
-async function rest(method, path, status, headers = {}, payload) {
+async function rest(method, path, status, headers = {}, payload, endpoint = origin) {
   const start = performance.now()
   peak = Math.max(peak, ++active)
   let code = 'transport'
   try {
     const response = await new Promise((resolve, reject) => {
-      const req = request(origin + '/api/v1' + path, {
+      const req = request(endpoint + '/api/v1' + path, {
         method, ca, rejectUnauthorized: true,
         headers: { Origin: origin, ...(payload && { 'Content-Type': 'application/json' }), ...headers },
       }, res => {
@@ -124,7 +127,7 @@ async function secondShift(fixture) {
   const tech = await webLogin(fixture, 'test-technologist')
   const a = await login('test-operator')
   const master = await login('test-supervisor')
-  const teammate = fillMode ? await login('test-teammate') : undefined
+  const teammate = t02 || fillMode ? await login('test-teammate') : undefined
   const session = { ...fixture, tech, a, master, teammate }
   if (shared) {
     // Six route accounts + nine operators, then fifteen more within the login limit.
@@ -290,7 +293,9 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
       ...(withLoss ? { quantity: '16', lossObserved: '2', lossReason: 'Потери при пересыпании' }
         : { quantity: singleBatch ? '18' : '3', lossObserved: '0' })
     }
-    const receipt = await send(a, path + '/consume', input)
+    const receipt = t02
+      ? await lostConsumptionAck(path + '/consume', input, a, teammate, operationId)
+      : await send(a, path + '/consume', input)
     const { movementId, eventId, receivedAt } = receipt
     const authorId = me.employee.employeeId
     assert.deepEqual(receipt, { ...input, operationId, orderId, itemId, startAuthorizationId,
@@ -327,6 +332,7 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
     }
   ]
   const inspect = async () => assert.deepEqual((await get(a, path)).sources, sources)
+  if (t02) return consume()
   if (crew) return sharedReserve({ crew, readers, master, path, source, versionId, operationId, get })
   if (singleBatch) {
     for (const read of readers) await read()
@@ -466,7 +472,7 @@ try {
   })
   if (shared) app.addHook('preHandler', async request => rendezvous?.(request.headers))
   await app.listen({ host: '127.0.0.1', port: 38473 })
-  if (singleBatch || shared) await route(await secondShift(await firstShift(await seed(owner))))
+  if (t02 || singleBatch || shared) await route(await secondShift(await firstShift(await seed(owner))))
   else await runThirty()
 } finally {
   await app?.close()
@@ -552,6 +558,11 @@ async function sharedReserve({ crew, readers, master, path, source, versionId, o
     assert.deepEqual(replay.body, writes[i].body)
   }
   assert.deepEqual((await retry()).body, receipt)
+  await checkDebit(receipt, input, employeeId, operationId)
+}
+
+async function checkDebit(receipt, input, employeeId, operationId) {
+  const { positionId, reservationId } = input
   const counts = await db.query(`
     SELECT (SELECT count(*)::int FROM stock_movements WHERE kind='consumption') AS debits,
       (SELECT count(*)::int FROM server_events WHERE kind='material_consumed') AS events`)
@@ -605,4 +616,80 @@ async function runThirty() {
     ({ movementId, eventId, authorId, positionId, reservationId }))
   assert.deepEqual(new Set(debits.rows), new Set(receipts))
   console.log('Mixed: 30 employees, six roles in five organizations, five applied -3 kg, each 17 physical / 15 reserved')
+}
+
+async function lostConsumptionAck(path, input, operator, teammate, operationId) {
+  const proxy = fork('.github/checks/c216-android-queue-proxy.mjs', [state + '/cert', '0'], {
+    env: { PORT: '38473', TLS_KEY_FILE: state + '/key', TLS_CERT_FILE: state + '/cert' }
+  })
+  try {
+    const [port] = await once(proxy, 'message', { signal: AbortSignal.timeout(5000) })
+    const endpoint = 'https://127.0.0.1:' + port
+    const post = async (headers, body, status) => (await rest('POST', path, status, headers, body, endpoint)).body
+    const first = headersWithKey(operator)
+    await assert.rejects(post(first, input, 201), { code: 'ECONNRESET' })
+    const { body: { consumption } } = await rest('GET', '/__queue_probe', 200, {}, undefined, endpoint)
+    assert.equal(consumption.length, 1)
+    const [lost] = consumption
+    assert.deepEqual([lost.status, lost.waiting, lost.key, JSON.parse(lost.body)], [201, true, first['Idempotency-Key'], input])
+    const receipt = JSON.parse(lost.receipt)
+    const { eventId, authorId, receivedAt, reservedRemaining, ...payload } = receipt
+    const identity = async headers => {
+      const { rows } = await db.query(`
+        SELECT employee_id AS "authorId", device_id AS "deviceId" FROM sessions
+        WHERE token_hash=$1 AND revoked_at IS NULL`, [hashSecret(headers.authorization.slice('Bearer '.length))])
+      assert.equal(rows.length, 1)
+      return rows[0]
+    }
+    const writer = await identity(operator)
+    const other = await identity(teammate)
+    assert.equal(authorId, writer.authorId)
+    assert.notEqual(authorId, other.authorId)
+    const original = async () => {
+      const { rows: [event] } = await db.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [eventId])
+      assert.deepEqual(event.original_hash, hashSecret(event.original))
+      return event.original
+    }
+    // A separate connection must see the committed debit before any retry.
+    await checkDebit(receipt, input, authorId, operationId)
+    const saved = await original()
+    assert.deepEqual(JSON.parse(saved), { type: 'material_consumed', eventId, ...writer, requestId: lost.key,
+      physicalActionId: input.physicalActionId, versionId: input.versionId, occurredAt: input.occurredAt, payload })
+    assert.deepEqual(await post(first, input, 201), receipt)
+    assert.deepEqual(await post(headersWithKey(operator), input, 201), receipt)
+
+    const rejected = headersWithKey(teammate)
+    const conflict = { ...input, quantity: '4', remainingObserved: '16' }
+    const changed = { ...input, physicalActionId: randomUUID(), quantity: '5', remainingObserved: '15' }
+    const expected = []
+    async function checkConflicts() {
+      const variants = await db.query(`
+        SELECT event_id, original, original_hash FROM event_variants ORDER BY original::jsonb#>>'{input,quantity}'`)
+      for (const row of variants.rows) assert.deepEqual(row.original_hash, hashSecret(row.original))
+      assert.deepEqual(variants.rows.map(row => ({ eventId: row.event_id, variant: JSON.parse(row.original) })),
+        expected.map(input => ({ eventId, variant: { type: 'material_consumed', operationId,
+          requestId: rejected['Idempotency-Key'], ...other, input } })))
+      const audit = await owner.query(`
+        SELECT actor_id, device_id, detail FROM security_audit WHERE action='material_consumption_conflict'
+        ORDER BY detail->>'physicalActionId'`)
+      assert.deepEqual(audit.rows, expected.map(body => body.physicalActionId).sort().map(physicalActionId => ({
+        actor_id: other.authorId, device_id: other.deviceId, detail: { eventId, operationId, physicalActionId }
+      })))
+    }
+    await checkConflicts()
+    for (const body of [conflict, changed]) {
+      const denial = await post(rejected, body, 409)
+      assert.equal(denial.code, 'idempotency_mismatch')
+      expected.push(body)
+      await checkConflicts()
+      assert.deepEqual(await post(rejected, body, 409), denial)
+      await checkConflicts()
+    }
+    assert.equal(await original(), saved)
+    await checkDebit(receipt, input, authorId, operationId)
+    console.log('T02 HTTPS: lost 201, two replays, two authors, two variants and conflict audits, one debit, 17/15 kg')
+    return receipt
+  } finally {
+    proxy.kill()
+  }
 }
