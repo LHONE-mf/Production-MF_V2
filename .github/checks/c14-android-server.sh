@@ -302,6 +302,8 @@ batch_state() {
   queue_database "SELECT to_jsonb(r) FROM reservations r WHERE org_id='$queue_org' ORDER BY id"
 }
 before_submission=$(batch_state)
+# Report both pipeline statuses even when pipefail stops the script before the PID check.
+trap 'echo "submissionStop failed rc=$? instrument/reader=${PIPESTATUS[*]}" >&2' ERR
 # Only this phase must end mid-request. A normal test exit or an earlier crash cannot set the PID.
 timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
   -e mfRemaining submissionStop -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
@@ -311,17 +313,41 @@ timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.Mix
     echo "$line"
     if [[ $line =~ ^INSTRUMENTATION_STATUS:\ submissionPid=([0-9]+)$ ]]; then
       pid=${BASH_REMATCH[1]}
-      [[ $(adb shell -n pidof ru.productionmf.v2) == "$pid" ]]
+      live_pid=$(adb shell -n pidof ru.productionmf.v2)
+      echo "submissionStop held=201 reported=$pid live=$live_pid"
+      [[ $live_pid == "$pid" ]]
+      adb shell -n "test -d /proc/$pid"
+      echo "submissionStop live PID visible, issuing force-stop"
       adb shell -n am force-stop ru.productionmf.v2
       echo "$pid" > "$state/stopped-pid"
+      echo "submissionStop force-stop returned for $pid"
     fi
   done
+echo "submissionStop instrument/reader=${PIPESTATUS[*]}"
+trap 'echo "submissionStop failed line=$LINENO rc=$?" >&2' ERR
 [[ -s "$state/stopped-pid" ]]
-adb shell -n "test ! -d /proc/$(cat "$state/stopped-pid")"
-[[ $(queue_database "SELECT count(*) FROM server_events e JOIN event_processing ep USING(event_id)
+stopped_pid=$(cat "$state/stopped-pid")
+# am can return before the kernel removes the process. Only wait on the observed PID.
+timeout -k 1s 5s adb shell -n "
+  if test -d /proc/$stopped_pid; then
+    echo 'submissionStop old PID still present after instrumentation'
+    while test -d /proc/$stopped_pid; do sleep 0.02 || exit 1; done
+  fi
+  test ! -d /proc/$stopped_pid"
+echo "submissionStop /proc/$stopped_pid absent, checking SQL"
+submission_counts=$(queue_database "SELECT count(*), count(c.request_id)
+  FROM server_events e JOIN event_processing ep USING(event_id)
+  LEFT JOIN command_idempotency c ON c.org_id=e.org_id AND c.operation=e.kind
+    AND c.actor_scope=(e.author_id::text || ':' || e.device_id::text)
+    AND c.request_id::text=e.original::jsonb->>'requestId' AND c.status_code=201
+    AND c.response->>'eventId'=e.event_id::text AND c.response->>'authorId'=e.author_id::text
+    AND c.response->>'operationId'='$critical_operation'
   WHERE e.org_id='$queue_org' AND e.author_id='$queue_operator' AND e.kind='mixing_submitted'
-    AND e.original::jsonb->>'operationId'='$critical_operation' AND ep.status='applied'") == 1 ]]
-echo "Android HTTPS: stopped PID $(cat "$state/stopped-pid") with first 201 withheld, submission already applied"
+    AND e.original::jsonb->>'operationId'='$critical_operation' AND ep.status='applied'")
+echo "submissionStop SQL applied|matched receipts $submission_counts"
+[[ $submission_counts == '1|1' ]]
+trap - ERR
+echo "Android HTTPS: stopped PID $stopped_pid with first 201 withheld, submission already applied"
 # Restore the applied submission while the operator still has only the pending command.
 submission_digest() {
   queue_database "SELECT encode(sha256(convert_to(jsonb_build_array(
