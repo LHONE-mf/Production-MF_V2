@@ -8,6 +8,7 @@ import androidx.activity.result.ActivityResultRegistry
 import androidx.activity.result.ActivityResultRegistryOwner
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -101,7 +102,7 @@ class OriginalControlsTest {
         try {
             compose.setContent {
                 CompositionLocalProvider(LocalActivityResultRegistryOwner provides picker) {
-                    OriginalControls("test", false, false, run = { actions.add(it) })
+                    Column { OriginalControls("test", false, false, run = { actions.add(it) }) }
                 }
             }
             execute("")
