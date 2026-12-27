@@ -99,16 +99,25 @@ class Vault(context: Context) {
         }
     }
 
-    private fun seal(name: String, bytes: ByteArray, key: String = "settings"): String {
+    private fun seal(name: String, bytes: ByteArray, key: String = "settings") =
+        b64(encrypt(name, bytes, key))
+
+    private fun encrypt(name: String, bytes: ByteArray, key: String): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, aes(key))
         cipher.updateAAD(name.toByteArray())
-        return b64(cipher.iv + cipher.doFinal(bytes))
+        return cipher.iv + cipher.doFinal(bytes)
     }
 
     private fun read(name: String, key: String = "settings"): ByteArray? {
         val stored = preferences.getString(name, null) ?: return null
-        val bytes = Base64.decode(stored, Base64.NO_WRAP)
+        return decrypt(name, Base64.decode(stored, Base64.NO_WRAP), key)
+    }
+
+    internal fun sealDownloadPart(id: String, bytes: ByteArray) = encrypt(id, bytes, "download")
+    internal fun openDownloadPart(id: String, bytes: ByteArray) = decrypt(id, bytes, "download")
+
+    private fun decrypt(name: String, bytes: ByteArray, key: String): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, aes(key), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
         cipher.updateAAD(name.toByteArray())

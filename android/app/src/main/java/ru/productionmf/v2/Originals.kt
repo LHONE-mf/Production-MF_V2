@@ -1,6 +1,7 @@
 package ru.productionmf.v2
 
 import android.content.ContentResolver
+import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
@@ -18,7 +19,9 @@ import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -59,11 +62,48 @@ private fun ContentResolver.manifest(uri: Uri): OriginalManifest {
     return OriginalManifest(name, mediaType, size, hash.hex())
 }
 
+internal suspend fun downloadOriginal(context: Context, api: QualityRequest, path: String, file: JSONObject, uri: Uri) =
+    withContext(Dispatchers.IO) {
+        require(!file.isNull("verifiedAt"))
+        val parts = "$path/${file.getString("fileId")}/parts/"
+        val size = file.whole("sizeBytes")
+        require(size > 0)
+        val count = (size - 1) / partSize + 1
+        val hash = MessageDigest.getInstance("SHA-256")
+        val vault = Vault(context)
+        val transfer = UUID.randomUUID()
+        val temp = File.createTempFile("original-", ".part", context.cacheDir)
+        RandomAccessFile(temp, "rw").use { staged ->
+            // Keep only the open descriptor, even if Android kills the process mid-transfer.
+            check(temp.delete())
+            for (part in 0 until count) {
+                val bytes = Base64.decode(api(parts + part).getString("base64"), Base64.DEFAULT)
+                require(bytes.size.toLong() == minOf(partSize.toLong(), size - part * partSize)) {
+                    "Неполная часть оригинала"
+                }
+                hash.update(bytes)
+                val sealed = vault.sealDownloadPart("$transfer/$part", bytes)
+                staged.writeInt(sealed.size)
+                staged.write(sealed)
+            }
+            require(hash.hex() == file.getString("sha256")) { "Проверка целостности оригинала не пройдена" }
+            staged.seek(0)
+            requireNotNull(context.contentResolver.openOutputStream(uri, "wt")) { "Не удалось открыть файл для записи" }.use { output ->
+                for (part in 0 until count) {
+                    val sealed = ByteArray(staged.readInt())
+                    staged.readFully(sealed)
+                    output.write(vault.openDownloadPart("$transfer/$part", sealed))
+                }
+            }
+        }
+    }
+
 @Composable
 internal fun OriginalControls(caseId: String, canUpload: Boolean, busy: Boolean,
     run: (suspend (QualityRequest) -> Unit) -> Unit, changed: (List<JSONObject>) -> Unit = {},
 ) {
-    val content = LocalContext.current.contentResolver
+    val context = LocalContext.current
+    val content = context.contentResolver
     val path = "/incoming-quality/cases/$caseId/files"
     var files by remember { mutableStateOf(emptyList<JSONObject>()) }
     var chosen by remember { mutableStateOf<Uri?>(null) }
@@ -72,21 +112,7 @@ internal fun OriginalControls(caseId: String, canUpload: Boolean, busy: Boolean,
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val file = target
         if (uri != null && file != null) run { api ->
-            withContext(Dispatchers.IO) {
-                val filePath = "$path/${file.getString("fileId")}/parts/"
-                val size = file.whole("sizeBytes")
-                val hash = MessageDigest.getInstance("SHA-256")
-                var received = 0L
-                requireNotNull(content.openOutputStream(uri, "w")) { "Не удалось открыть файл для записи" }.use { output ->
-                    for (part in 0 until (size + partSize - 1) / partSize) {
-                        val bytes = Base64.decode(api(filePath + part).getString("base64"), Base64.DEFAULT)
-                        received += bytes.size
-                        hash.update(bytes)
-                        output.write(bytes)
-                    }
-                }
-                require(received == size && hash.hex() == file.getString("sha256")) { "Проверка целостности оригинала не пройдена" }
-            }
+            downloadOriginal(context, api, path, file, uri)
             target = null
         }
     }

@@ -1,0 +1,117 @@
+package ru.productionmf.v2
+
+import android.net.Uri
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.ActivityResultRegistryOwner
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.core.app.ActivityOptionsCompat
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+class MaterialRetryTest {
+    @get:Rule val compose = createComposeRule()
+
+    @Test fun repeatedCapabilitiesBetweenCommitAndDisplayKeepTheReceipt() {
+        val routes = NetworkRoutes()
+        val revision = routes.changes
+        routes.wifiReady(1)
+        val posts = mutableListOf<String>()
+        val reply = CompletableDeferred<MaterialRequestReceipt>()
+        val target = MaterialRequestTarget("order", "version", "operation", "workshop")
+        compose.setContent {
+            val network by revision.collectAsState()
+            var key by remember { mutableStateOf<String?>("original") }
+            MaterialRequestDialog(target, revision, network, available = true,
+                request = { _, retry ->
+                    if (retry == null) null else {
+                        posts += retry
+                        reply.await()
+                    }
+                },
+                unresolvedKey = key, updateKey = { key = it }, close = {})
+        }
+        compose.onNodeWithText("Повторить отправку").performClick()
+        compose.runOnIdle { assertEquals(listOf("original"), posts) }
+        routes.wifiReady(1)
+        compose.waitForIdle()
+        reply.complete(MaterialRequestReceipt("test", listOf(RequestedMaterial("item", "8", "kg"))))
+        compose.onNodeWithText("item · 8 kg").assertIsDisplayed()
+        routes.wifiLost(1)
+        compose.onNodeWithText("item · 8 kg").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(listOf("original"), posts) }
+    }
+}
+
+class OriginalControlsTest {
+    @get:Rule val compose = createComposeRule()
+
+    @Test fun downloadButtonOnlyExportsVerifiedBytesOnRetry() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val document = File.createTempFile("picked-", ".txt", context.cacheDir)
+        val picker = object : ActivityResultRegistryOwner {
+            override val activityResultRegistry = object : ActivityResultRegistry() {
+                override fun <I, O> onLaunch(requestCode: Int, contract: ActivityResultContract<I, O>,
+                    input: I, options: ActivityOptionsCompat?) {
+                    assertTrue(contract is ActivityResultContracts.CreateDocument)
+                    assertEquals("ready.txt", input)
+                    dispatchResult(requestCode, Uri.fromFile(document))
+                }
+            }
+        }
+        val files = JSONArray().put(JSONObject().put("name", "pending.txt"))
+            .put(JSONObject().put("name", "ready.txt").put("fileId", "ready").put("verifiedAt", "verified")
+                .put("sizeBytes", 1).put("sha256", sourceChecksum("b")))
+        val actions = mutableListOf<suspend (QualityRequest) -> Unit>()
+        fun execute(encoded: String) {
+            val action = compose.runOnIdle { actions.single().also { actions.clear() } }
+            runBlocking {
+                action(QualityRequest { path, _, _, method ->
+                    assertEquals("GET", method)
+                    when (path) {
+                        "/incoming-quality/cases/test/files" -> JSONObject().put("files", files)
+                        "/incoming-quality/cases/test/files/ready/parts/0" -> JSONObject().put("base64", encoded)
+                        else -> error(path)
+                    }
+                })
+            }
+        }
+        try {
+            compose.setContent {
+                CompositionLocalProvider(LocalActivityResultRegistryOwner provides picker) {
+                    OriginalControls("test", false, false, run = { actions.add(it) })
+                }
+            }
+            execute("")
+            compose.onNodeWithText("Скачать pending.txt").assertDoesNotExist()
+            val download = compose.onNodeWithText("Скачать ready.txt")
+            download.performClick()
+            assertTrue(runCatching { execute("eA==") }.exceptionOrNull() is IllegalArgumentException)
+            assertEquals(0L, document.length())
+            download.performClick()
+            execute("Yg==")
+            assertEquals("b", document.readText())
+        } finally {
+            document.delete()
+        }
+    }
+}

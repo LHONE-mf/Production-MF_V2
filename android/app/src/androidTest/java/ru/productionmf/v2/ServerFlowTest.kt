@@ -3,6 +3,7 @@ package ru.productionmf.v2
 import android.app.Application
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Base64
@@ -32,6 +33,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 import java.io.IOException
 import java.net.URI
 import java.time.Instant
@@ -489,9 +491,47 @@ class ServerFlowTest {
         assertEquals(id, listed.getString("fileId"))
         assertEquals(author, listed.getString("authorId"))
         assertEquals(sha, listed.getString("sha256"))
-        for ((index, bytes) in listOf(first, "b").withIndex()) {
-            val encoded = api("$file/parts/$index").getString("base64")
-            assertTrue(Base64.decode(encoded, Base64.DEFAULT).contentEquals(bytes.toByteArray()))
+        assertEquals("qa", listed.getString("source"))
+        val destination = File.createTempFile("export-", ".txt", application.cacheDir)
+        try {
+            val uri = Uri.fromFile(destination)
+            destination.writeText("untouched")
+            suspend fun interrupted(corrupt: Boolean) {
+                val requests = mutableListOf<String>()
+                val connection = QualityRequest { route, body, requestKey, method ->
+                    assertEquals("GET", method)
+                    requests.add(route)
+                    val response = api.request(route, body, requestKey, method)
+                    if (route.endsWith("/1")) {
+                        assertEquals("untouched", destination.readText())
+                        if (!corrupt) throw IOException("lost last part")
+                        response.put("base64", "eA==") // x instead of b, same length
+                    }
+                    response
+                }
+                val failure = runCatching { downloadOriginal(application, connection, "$path/files", listed, uri) }.exceptionOrNull()
+                assertEquals(listOf("$file/parts/0", "$file/parts/1"), requests)
+                if (corrupt) {
+                    assertTrue(failure is IllegalArgumentException)
+                    assertEquals("Проверка целостности оригинала не пройдена", failure?.message)
+                } else {
+                    assertTrue(failure is IOException)
+                    assertEquals("lost last part", failure?.message)
+                }
+                assertEquals("untouched", destination.readText())
+            }
+            interrupted(false)
+            interrupted(true)
+            val retry = api("$path/files").getJSONArray("files").objects().single()
+            for (field in listOf("fileId", "source", "authorId", "sha256", "sizeBytes", "verifiedAt")) {
+                assertEquals(field, listed.get(field), retry.get(field))
+            }
+            downloadOriginal(application, api, "$path/files", retry, uri)
+            assertTrue(destination.readBytes().contentEquals((first + "b").toByteArray()))
+            assertEquals(sha, sourceChecksum(destination.readText()))
+            Log.i("MFInboundTrace", "inbound T13 GET loss and corruption withheld, retry qa file=$id author=$author sha256=$sha")
+        } finally {
+            destination.delete()
         }
         Log.i("MFInboundTrace", "inbound T13 missing and unverified rejected, corrupt replay refused, verified SHA-256")
     }
