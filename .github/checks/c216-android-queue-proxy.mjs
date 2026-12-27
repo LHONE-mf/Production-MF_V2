@@ -34,6 +34,7 @@ async function sendRegular(response, outgoing, path) {
 // Only armed by the isolated supplier upload. Record successful critical replies and request arrivals.
 let priority
 const heldPart = Promise.withResolvers()
+let partReply
 
 let materialPostsReceived = 0
 let queueReads = 0
@@ -56,13 +57,6 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   if (incoming.url === '/api/v1/__priority/held') {
     await heldPart.promise
     outgoing.end('{}')
-    return
-  }
-  if (incoming.url === '/api/v1/__priority/drop') {
-    const held = await heldPart.promise
-    outgoing.end(JSON.stringify({ held: !held.destroyed && !held.headersSent }))
-    priority.push('drop')
-    held.destroy()
     return
   }
   if (incoming.url === '/api/v1/__priority/end') {
@@ -171,9 +165,16 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     if (priority && incoming.url === '/api/v1/sync/critical' && response.statusCode === 200) {
       priority.push('critical')
     }
+    // Check overlap at the committed event response, before Room writes and regular pull.
+    if (partReply && incoming.url === '/api/v1/sync/events' && response.statusCode === 200) {
+      priority.push(!partReply.destroyed && !partReply.headersSent ? 'drop' : 'expired')
+      partReply.destroy()
+      partReply = undefined
+    }
     if (file?.[1] === '0' && response.statusCode === 200) {
       response.resume()
-      heldPart.resolve(outgoing)
+      partReply = outgoing
+      heldPart.resolve()
       return
     }
     if (t13 && incoming.method === 'GET' && incoming.url.startsWith('/api/v1/sync/regular') && response.statusCode === 200) {
