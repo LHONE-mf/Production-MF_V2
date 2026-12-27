@@ -41,14 +41,19 @@ private fun InputStream.part(buffer: ByteArray): Int {
     return count
 }
 
-private data class OriginalManifest(val name: String, val mediaType: String, val size: Long, val sha256: String) {
+internal data class OriginalManifest(val name: String, val mediaType: String, val size: Long, val sha256: String) {
     fun json() = JSONObject().put("name", name).put("mediaType", mediaType).put("sizeBytes", size).put("sha256", sha256)
 }
 
 private fun ContentResolver.manifest(uri: Uri): OriginalManifest {
-    val name = query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { rows ->
-        if (rows.moveToFirst()) rows.getString(0) else null
+    var declared: Long? = null
+    val name = query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { rows ->
+        if (!rows.moveToFirst()) return@use null
+        val sizeColumn = rows.getColumnIndex(OpenableColumns.SIZE)
+        if (sizeColumn >= 0 && !rows.isNull(sizeColumn)) declared = rows.getLong(sizeColumn).takeIf { it >= 0 }
+        rows.getColumnIndex(OpenableColumns.DISPLAY_NAME).takeIf { it >= 0 }?.let(rows::getString)
     }?.takeIf { it.isNotBlank() } ?: "original"
+    require(name.length <= 255) { "Слишком длинное имя оригинала" }
     val mediaType = getType(uri)?.takeIf(mediaTypePattern::matches) ?: "application/octet-stream"
     val hash = MessageDigest.getInstance("SHA-256")
     val buffer = ByteArray(partSize)
@@ -61,6 +66,7 @@ private fun ContentResolver.manifest(uri: Uri): OriginalManifest {
             size += length
         }
     }
+    require(declared == null || declared == size) { "Неполный оригинал" }
     require(size > 0) { "Выберите непустой оригинал" }
     return OriginalManifest(name, mediaType, size, hash.hex())
 }
@@ -88,16 +94,28 @@ internal class OriginalUploads(
         checkNotNull(directory.listFiles()).filter { it.name.startsWith("$scope-") && it.extension == "upload" }
             .map { UUID.fromString(it.nameWithoutExtension.removePrefix("$scope-")) }
             .filterNot { it.toString() in verified }
-            .associateWith { id -> RandomAccessFile(file(id), "r").use { it.header(id).getString("name") } }
+            .associateWith { id ->
+                try {
+                    RandomAccessFile(file(id), "r").use { input ->
+                        val header = input.header(id)
+                        OriginalManifest(header.getString("name"), header.getString("mediaType"),
+                            header.whole("sizeBytes"), header.getString("sha256"))
+                    }
+                } catch (_: Exception) {
+                    // Keep unreadable originals and allow other transfers to recover independently.
+                    null
+                }
+            }
     }
 
-    suspend fun stage(uri: Uri): UUID = withContext(Dispatchers.IO) {
+    suspend fun stage(uri: Uri, files: List<JSONObject>): UUID = withContext(Dispatchers.IO) {
         val content = context.contentResolver
         val manifest = try {
             content.manifest(uri)
         } catch (failure: IOException) {
             throw IllegalArgumentException("Не удалось прочитать оригинал", failure)
         }
+        pending(files).entries.firstOrNull { it.value == manifest }?.let { return@withContext it.key }
         val count = (manifest.size - 1) / partSize + 1
         require(directory.usableSpace >= manifest.size + count * 32 + 8192) {
             "Недостаточно места для полного оригинала"
@@ -125,7 +143,7 @@ internal class OriginalUploads(
                 output.fd.sync()
             }
             require(temp.renameTo(file(id))) { "Не удалось сохранить оригинал" }
-            val fd = Os.open(directory.path, OsConstants.O_RDONLY or OsConstants.O_DIRECTORY, 0)
+            val fd = Os.open(directory.path, OsConstants.O_RDONLY, 0)
             try {
                 Os.fsync(fd)
             } finally {
@@ -174,7 +192,8 @@ internal suspend fun downloadOriginal(context: Context, api: QualityRequest, pat
         require(!file.isNull("verifiedAt"))
         val parts = "$path/${file.getString("fileId")}/parts/"
         val size = file.whole("sizeBytes")
-        require(size > 0)
+        require(declared == null || declared == size) { "Неполный оригинал" }
+    require(size > 0)
         val count = (size - 1) / partSize + 1
         val hash = MessageDigest.getInstance("SHA-256")
         val vault = Vault(context)
@@ -210,7 +229,7 @@ internal fun OriginalControls(caseId: String, canUpload: Boolean, busy: Boolean,
     run: (suspend (QualityRequest) -> Unit) -> Unit, changed: (List<JSONObject>) -> Unit = {},
 ) {
     val context = LocalContext.current
-    var pending by remember(caseId) { mutableStateOf(emptyMap<UUID, String>()) }
+    var pending by remember(caseId) { mutableStateOf(emptyMap<UUID, OriginalManifest?>()) }
     val path = "/incoming-quality/cases/$caseId/files"
     var files by remember { mutableStateOf(emptyList<JSONObject>()) }
     var chosen by remember { mutableStateOf<Uri?>(null) }
@@ -246,16 +265,20 @@ internal fun OriginalControls(caseId: String, canUpload: Boolean, busy: Boolean,
     OutlinedButton(enabled = !busy, onClick = { run { load(it) } }) { Text("Обновить документы") }
     if (canUpload) {
         OutlinedButton(enabled = !busy, onClick = { picker.launch(arrayOf("*/*")) }) { Text("Выбрать оригинал") }
-        pending.forEach { (id, name) ->
+        pending.forEach { (id, manifest) ->
+            if (manifest == null) {
+                Text("Не удалось открыть сохранённый оригинал")
+                return@forEach
+            }
             OutlinedButton(enabled = !busy, onClick = { run { api ->
                 api.uploads(caseId).resume(id, api)
                 load(api)
-            } }) { Text("Продолжить передачу $name") }
+            } }) { Text("Продолжить передачу ${manifest.name}") }
         }
         chosen?.let { uri ->
             OutlinedButton(enabled = !busy, onClick = { run { api ->
                 val uploads = api.uploads(caseId)
-                val id = uploads.stage(uri)
+                val id = uploads.stage(uri, files)
                 chosen = null
                 pending = uploads.pending(files)
                 uploads.resume(id, api)

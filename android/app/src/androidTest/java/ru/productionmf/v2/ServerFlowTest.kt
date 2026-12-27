@@ -363,7 +363,7 @@ class ServerFlowTest {
                         .put("value", "Synthetic value").put("observedAt", Instant.now().toString()))))
                     .put("results", JSONArray(listOf(JSONObject().put("field", "Synthetic observation").put("result", "conforms"))))
                 val author = qaEmployee.getString("employeeId")
-                checkQualityFile(api, qaPath, author, payload, office)
+                checkQualityFile(api, qaPath, author, warehouseAuthor, payload, office)
                 verifySnapshot(office.request("/inventory/snapshot"), "physicalQuantity")
                 val key = UUID.randomUUID().toString()
                 val report = api("$qaPath/reports", payload, key)
@@ -384,6 +384,9 @@ class ServerFlowTest {
             assertEquals(0, warehouseOffice.request("$qaPath/files").getJSONArray("files").length())
             val hidden = warehouseOffice.request("$qaPath/files/$qaFile/parts/0", expected = 404)
             assertEquals("not_found", hidden.getString("code"))
+            val denied = warehouseOffice.request("$qaPath/files/$qaFile/parts/1",
+                JSONObject().put("base64", "Yg=="), expected = 404, method = "PUT")
+            assertEquals("not_found", denied.getString("code"))
             assertTrue(signedOriginal == warehouseStore.use { it.drafts().original(received.eventId)?.original })
             val after = office.request("/inventory/snapshot")
             verifySnapshot(after, "availableQuantity")
@@ -451,13 +454,15 @@ class ServerFlowTest {
         Log.i("MFInboundTrace", "inbound T13 regular rollback=1 retry=2 replay=2")
     }
 
-    private suspend fun checkQualityFile(api: QualityRequest, path: String, author: String, report: JSONObject, chief: Office) {
+    private suspend fun checkQualityFile(api: QualityRequest, path: String, author: String, warehouseAuthor: String,
+        report: JSONObject, chief: Office) {
         val caseId = path.substringAfterLast('/')
         val first = "a".repeat(262_144)
         val sha = sourceChecksum(first + "b")
         val picked = File.createTempFile("upload-", ".txt", application.cacheDir)
         picked.writeText(first + "b")
-        val id = api.uploads(caseId).stage(Uri.fromFile(picked))
+        val id = api.uploads(caseId).stage(Uri.fromFile(picked), emptyList())
+        assertEquals(id, api.uploads(caseId).stage(Uri.fromFile(picked), emptyList()))
         check(picked.delete())
         val file = "$path/files/$id"
         val settings = checkNotNull(Vault(application).settings())
@@ -478,7 +483,7 @@ class ServerFlowTest {
             else assertEquals("lost $lose", failure?.message)
         }
         for (wrong in listOf(
-            OriginalUploads(application, settings, UUID.randomUUID().toString(), "qa", caseId),
+            OriginalUploads(application, settings, warehouseAuthor, "qa", caseId),
             OriginalUploads(application, settings.copy(deviceId = "other"), author, "qa", caseId),
             OriginalUploads(application, settings.copy(environment = "other"), author, "qa", caseId),
             OriginalUploads(application, settings, author, "supplier", caseId),

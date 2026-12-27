@@ -56,9 +56,11 @@ export function fileRecovery(app, caseId, orgId) {
     const end = control.subarray(partSize)
     const damaged = Buffer.from(correct)
     damaged[0] ^= 1
-    await api('PUT', bad, 200, warehouse, { ...manifest, name: 'damaged.bin', sha256: controlHash })
-    await api('PUT', bad + '/parts/0', 200, warehouse, encode(damaged))
+    const badManifest = { ...manifest, name: 'damaged.bin', sha256: controlHash }
+    await api('PUT', bad, 200, warehouse, badManifest)
     await api('PUT', bad + '/parts/1', 200, warehouse, encode(end))
+    assert.equal((await api('PUT', bad, 200, warehouse, badManifest)).data.nextPart, 0)
+    await api('PUT', bad + '/parts/0', 200, warehouse, encode(damaged))
     await api('POST', bad + '/verify', 409, warehouse, {}, 'checksum_mismatch')
     await api('PUT', bad + '/parts/0', 409, warehouse, encode(correct), 'checksum_mismatch')
     await api('GET', bad + '/parts/0', 404, warehouse, undefined, 'not_found')
@@ -72,7 +74,7 @@ export function fileRecovery(app, caseId, orgId) {
     await api('PUT', file + '/parts/1', 403, qa, encode(tail), 'permission_denied')
     const listed = (await api('GET', files, 200, warehouse)).data.files
     assert.deepEqual(listed.filter(row => row.name === manifest.name), [pending])
-    assert.deepEqual((await api('PUT', file, 200, warehouse, manifest)).data, pending)
+    assert.deepEqual((await api('PUT', file, 200, warehouse, manifest)).data, { ...pending, nextPart: 1 })
     assert.deepEqual((await api('PUT', first, 200, warehouse, encode(head))).data, { part: 0, stored: true })
     await checkRows(fileId, [head])
     await api('PUT', file + '/parts/1', 200, warehouse, encode(tail))

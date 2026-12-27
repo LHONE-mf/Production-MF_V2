@@ -71,9 +71,17 @@ class OriginalControlsTest {
         val settings = ServerSettings("https://test.invalid", "Test", "instance", "org", "device")
         val case = java.util.UUID.randomUUID().toString()
         val picked = File.createTempFile("upload-", ".txt", context.cacheDir)
+        picked.writeText("synthetic original to corrupt")
+        val damaged = runBlocking {
+            OriginalUploads(context, settings, "author", "qa", case).stage(Uri.fromFile(picked), emptyList())
+        }
+        val record = checkNotNull(context.noBackupFilesDir.listFiles()).single { it.name.endsWith("-$damaged.upload") }
+        val encrypted = record.readBytes().decodeToString()
+        assertTrue("synthetic original to corrupt" !in encrypted && "original" !in encrypted)
+        record.writeBytes(byteArrayOf(0))
         picked.writeText("b")
         val id = runBlocking {
-            OriginalUploads(context, settings, "author", "qa", case).stage(Uri.fromFile(picked))
+            OriginalUploads(context, settings, "author", "qa", case).stage(Uri.fromFile(picked), emptyList())
         }
         check(picked.delete())
         val files = JSONArray()
@@ -107,6 +115,8 @@ class OriginalControlsTest {
         execute()
         compose.onNodeWithText("Продолжить передачу original").assertDoesNotExist()
         compose.onNodeWithText("Скачать original").assertIsDisplayed()
+        compose.onNodeWithText("Не удалось открыть сохранённый оригинал").assertIsDisplayed()
+        assertEquals(1L, record.length())
     }
 
     @get:Rule val compose = createComposeRule()
