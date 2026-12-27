@@ -4,6 +4,32 @@ import { checkServerIdentity } from 'node:tls'
 
 const [caFile, port, receiptKeys] = process.argv.slice(2)
 const ca = readFileSync(caFile)
+// Separate listener lifetime for the two-draft API 35 test. Never log cursors or envelopes.
+const t13 = process.env.MF_T13 === '1'
+const pulls = []
+const regularAcks = []
+const ackArrived = Promise.withResolvers()
+const forwardAck = Promise.withResolvers()
+
+async function sendRegular(response, outgoing, path) {
+  const chunks = []
+  for await (const chunk of response) chunks.push(chunk)
+  const bytes = Buffer.concat(chunks)
+  const packet = JSON.parse(bytes)
+  pulls.push({ path, packet })
+  outgoing.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': bytes.length, Connection: 'close' })
+  if (pulls.length === 1) {
+    // Flush one entire change and part of the second, retaining the actual full Content-Length.
+    const second = bytes.indexOf(JSON.stringify(packet.changes[1]))
+    if (second <= 0 || !bytes.subarray(0, second).includes(JSON.stringify(packet.changes[0]))) {
+      throw new Error('Expected two ordered changes')
+    }
+    outgoing.write(bytes.subarray(0, second + 8), () => outgoing.socket.end())
+    return
+  }
+  outgoing.end(bytes)
+}
+
 let materialPostsReceived = 0
 let queueReads = 0
 let measurementReads = 0
@@ -17,6 +43,16 @@ const attempts = { 'Проверка порядка': [], 'Отзыв участ
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
+  if (t13 && incoming.url === '/api/v1/__pull_ack') {
+    await ackArrived.promise
+    outgoing.end('{}')
+    return
+  }
+  if (t13 && incoming.url === '/api/v1/__pull_probe') {
+    if (incoming.method === 'POST') forwardAck.resolve()
+    outgoing.end(JSON.stringify({ pulls, regularAcks }))
+    return
+  }
   if (incoming.url === '/api/v1/__submission_committed') {
     const held = await submissionCommitted.promise
     outgoing.end(JSON.stringify({ held: !held.destroyed && !held.headersSent }))
@@ -72,16 +108,30 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   const submission = incoming.method === 'POST' && incoming.url.endsWith('/mixing-submissions')
   if (submission) submissionPosts += 1
   if (materialRequest) materialPostsReceived += 1
-  const capture = materialRequest || critical || measurement || consumption || remaining || preparation || submission
+  const ack = t13 && incoming.method === 'POST' && incoming.url === '/api/v1/sync/ack'
+  const capture = ack || materialRequest || critical || measurement || consumption || remaining || preparation || submission
   const chunks = []
   if (queueMove || capture) for await (const chunk of incoming) chunks.push(chunk)
   const body = queueMove || capture ? Buffer.concat(chunks) : null
+  const syncAck = ack ? JSON.parse(body) : null
+  if (syncAck?.stream === 'regular') {
+    regularAcks.push(syncAck)
+    if (pulls.length === 2) {
+      ackArrived.resolve()
+      await forwardAck.promise
+    }
+  }
   const reason = preparation ? 'preparation' : submission ? 'submission' : remaining ? 'remaining' : consumption ? 'consumption' : measurement ? 'measurement' : critical ? (critical[1] ? "criticalConfirm" : "criticalCheck") : materialRequest ? "Запрос материалов" : queueMove ? JSON.parse(body).reason : null
   const tracked = Object.hasOwn(attempts, reason) ? attempts[reason] : null
   if (queueMove) process.stdout.write(`Queue request: ${JSON.stringify(reason)}\n`)
   const upstream = request({ host: '127.0.0.1', port: Number(process.env.PORT), method: incoming.method,
     path: incoming.url, headers: incoming.headers, ca,
     checkServerIdentity: (_, cert) => checkServerIdentity('10.0.2.2', cert) }, response => {
+    if (t13 && incoming.method === 'GET' && incoming.url.startsWith('/api/v1/sync/regular') && response.statusCode === 200) {
+      void sendRegular(response, outgoing, incoming.url)
+      return
+    }
+    if (syncAck?.stream === 'regular') syncAck.status = response.statusCode
     if (batchRead) preflight?.push(`batch ${response.statusCode}`)
     if (incoming.method === 'GET' && incoming.url.endsWith('/mixing-inputs')) preflight?.push(`inputs ${response.statusCode}`)
     if (incoming.method === 'GET' && incoming.url.startsWith('/api/v1/operations?workshopId=') && response.statusCode === 200) {

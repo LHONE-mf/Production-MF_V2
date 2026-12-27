@@ -521,6 +521,96 @@ class ServerFlowTest {
         }
     }
 
+    @Test fun interruptedRegularPull() = runBlocking {
+        val encoded = InstrumentationRegistry.getArguments().getString("mfPullFixture")
+        assumeNotNull(encoded)
+        val fixture = JSONObject(Base64.decode(encoded, Base64.DEFAULT).decodeToString())
+        val vault = Vault(application)
+        WifiApi(application).use { api ->
+            val settings = enrollRollbackDevice(api, vault, fixture)
+            val token = checkNotNull(vault.session())
+            val direct = DraftSync(application, api, vault, settings, token)
+            refreshRollback(direct)
+            val permit = checkNotNull(direct.savedPermit())
+            val store = direct.store(permit.author)
+            val previous = checkNotNull(store.use { it.drafts().cursor("regular") })
+            val ids = List(2) { UUID.randomUUID().toString() }
+            ids.forEachIndexed { index, id ->
+                store.saveDraft(DraftEdit(id, 0, null, DraftSpec("T13 draft $index", "")), permit) {
+                    permitClock(application)
+                }
+            }
+            val originals = store.use { it.drafts().pending(2) }
+            assertEquals(2, originals.size)
+            application.filesDir.resolve("t13-originals").writeText(originals.sortedBy { it.eventId }.joinToString("\n") {
+                assertEquals(permit.author, JSONObject(it.original).getString("authorId"))
+                "${it.eventId}|${permit.author}|${sourceChecksum(it.original)}"
+            })
+            val proxy = settings.copy(origin = "https://10.0.2.2:3444")
+            val sync = DraftSync(application, api, vault, proxy, token)
+            suspend fun probe() = api.request(proxy.origin, "/__pull_probe")
+            suspend fun verifyRoom(cursor: String, drafts: List<ConfirmedDraft>) = store.use { db ->
+                assertEquals(cursor, db.drafts().cursor("regular"))
+                assertEquals(drafts.sortedBy { it.id }, db.drafts().confirmed().sortedBy { it.id })
+                for (original in originals) {
+                    assertEquals(original, db.drafts().original(original.eventId))
+                    assertEquals("applied", db.drafts().outbox(original.eventId)?.processing)
+                }
+            }
+
+            val failure = runCatching { refreshRollback(sync) }.exceptionOrNull()
+            assertTrue("Expected truncated HTTPS body, got $failure", failure is java.net.ProtocolException &&
+                failure.message == "unexpected end of stream")
+            val interrupted = probe()
+            assertEquals(0, interrupted.getJSONArray("regularAcks").length())
+            val first = interrupted.getJSONArray("pulls").objects().single()
+            assertEquals("/api/v1/sync/regular?cursor=$previous", first.getString("path"))
+            val batch = SyncPackage(first.getJSONObject("packet"), "regular")
+            val drafts = batch.drafts(permit.author)
+            assertTrue(!batch.more && batch.cursor != previous)
+            assertEquals(ids.sorted(), drafts.map { it.id }.sorted())
+            assertTrue(drafts.all { it.revision == 1 })
+            verifyRoom(previous, emptyList())
+
+            val recovery = async(Dispatchers.IO) { refreshRollback(sync) }
+            api.request(proxy.origin, "/__pull_ack")
+            // Reopen Room while the proxy still holds the request upstream of PostgreSQL.
+            try {
+                verifyRoom(batch.cursor, drafts)
+            } finally {
+                api.request(proxy.origin, "/__pull_probe", "POST")
+            }
+            recovery.await()
+            val recovered = probe()
+            val pulls = recovered.getJSONArray("pulls")
+            assertEquals(2, pulls.length())
+            val retry = pulls.getJSONObject(1)
+            assertEquals(first.getString("path"), retry.getString("path"))
+            // asOf is sampled per request. Compare the entire stable payload.
+            val complete = SyncPackage(retry.getJSONObject("packet"), "regular")
+            assertEquals(batch.cursor, complete.cursor)
+            assertEquals(batch.more, complete.more)
+            assertEquals(drafts, complete.drafts(permit.author))
+            assertEquals(canonicalOrderPlan(first.getJSONObject("packet").apply { remove("asOf") }),
+                canonicalOrderPlan(retry.getJSONObject("packet").apply { remove("asOf") }))
+            val ack = recovered.getJSONArray("regularAcks").objects().single()
+            assertEquals(batch.cursor, ack.getString("cursor"))
+            assertEquals(204, ack.getInt("status"))
+
+            for (original in originals) {
+                val receipt = api.request(proxy.origin, "/sync/events", "POST", token = token, rawBody = original.original)
+                assertEquals(original.eventId, receipt.getString("eventId"))
+                assertEquals("applied", receipt.getString("processingStatus"))
+            }
+            store.commitRegular(complete.cursor, complete.drafts(permit.author))
+            val tail = SyncPackage(api.request(settings.origin, "/sync/regular?cursor=${batch.cursor}", token = token), "regular")
+            assertTrue(!tail.more && tail.changes.isEmpty())
+            assertEquals(batch.cursor, tail.cursor)
+            verifyRoom(batch.cursor, drafts)
+            assertEquals(1, probe().getJSONArray("regularAcks").length())
+        }
+    }
+
     @Test fun signedV3QueueSurvivesServerRollback() = runBlocking {
         val args = InstrumentationRegistry.getArguments()
         val phase = args.getString("mfRollbackPhase")

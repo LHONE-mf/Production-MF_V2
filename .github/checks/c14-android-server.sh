@@ -56,8 +56,9 @@ openssl x509 -req -in "$state/server.csr" -CA "$debug_ca" -CAkey "$state/ca.key"
 sed -i '/<certificates src="user"/a\        <certificates src="@raw/mf_c14_test_ca" />' "$debug_config"
 npm ci --no-audit --no-fund
 npm run build
+bootstrap_android() {
 node server/dist/admin.js migrate
-node --input-type=module - <<'JS' > "$fixture"
+node --input-type=module - <<'JS' > "$1"
 import { bootstrap, connect, required } from './server/dist/db.js'
 const db = connect(required('MIGRATION_DATABASE_URL'))
 try {
@@ -68,6 +69,8 @@ try {
   await db.end()
 }
 JS
+}
+bootstrap_android "$fixture"
 start_server() {
   node server/dist/main.js >> "$state/server.log" 2>&1 &
   server_pid=$!
@@ -715,3 +718,30 @@ kill "$server_pid"
 wait "$server_pid" || true
 server_pid=
 bash .github/checks/c216-android-room-rollback.sh "$database" "$state" "$debug_ca"
+
+# Rollback finished with a clean emulator. Run T13 against the current build in a fresh database.
+queue_db=mf_android_pull
+docker exec "$database" createdb -U postgres "$queue_db"
+export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
+export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
+bootstrap_android "$state/pull.json"
+start_server
+MF_T13=1 node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 &
+proxy_pid=$!
+curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
+  --cacert "$debug_ca" --connect-to '10.0.2.2:3444:127.0.0.1:3444' 'https://10.0.2.2:3444/api/v1/environment' |
+  jq -e '.environment == "test"' >/dev/null
+adb shell am instrument -w -e class 'ru.productionmf.v2.ServerFlowTest#interruptedRegularPull' \
+  -e mfPullFixture "$(base64 -w 0 "$state/pull.json")" ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner |
+  tr -d '\r' | tee "$state/pull.txt"
+grep -Fxq 'OK (1 test)' "$state/pull.txt"
+expected=$(adb shell run-as ru.productionmf.v2 cat files/t13-originals | tr -d '\r')
+actual=$(queue_database "SELECT event_id,author_id,encode(sha256(convert_to(original,'UTF8')),'hex')
+  FROM server_events ORDER BY event_id")
+[[ -n "$expected" && "$actual" == "$expected" ]]
+[[ $(queue_database "SELECT (SELECT count(*) FROM server_events),
+  (SELECT count(*) FROM event_processing WHERE status='applied'),
+  (SELECT count(*) FROM server_changes), (SELECT count(DISTINCT draft_id) FROM server_changes),
+  (SELECT sequence FROM device_sync_state WHERE stream='regular')") == '2|2|2|2|2' ]]
+echo 'T13: truncated regular, no ACK, retry 2 drafts, one ACK 204, SQL sequence 2, replay preserved authors and SHA-256'
+adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
