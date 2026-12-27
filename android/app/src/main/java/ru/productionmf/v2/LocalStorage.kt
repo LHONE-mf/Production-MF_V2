@@ -16,6 +16,8 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import org.json.JSONObject
@@ -26,6 +28,7 @@ import java.security.SecureRandom
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -271,20 +274,29 @@ private val backupMigration = object : Migration(2, 3) {
     }
 }
 
+// WorkManager and the UI create separate Room instances for the same encrypted file.
+private val profileLocks = ConcurrentHashMap<String, Mutex>()
+
 class ProfileStore(context: Context, private val vault: Vault, settings: ServerSettings, val employeeId: String) {
     private val context = context.applicationContext
     private val scope = digest("${settings.scope}:$employeeId")
+    private val fileLock = profileLocks.computeIfAbsent(scope) { Mutex() }
 
-    suspend fun <T> use(block: suspend (ProfileDatabase) -> T): T = withContext(Dispatchers.IO) {
-        System.loadLibrary("sqlcipher")
-        val passphrase = vault.roomPassphrase(scope)
-        val db = Room.databaseBuilder(context, ProfileDatabase::class.java, "profile-$scope.db")
-            .openHelperFactory(SupportOpenHelperFactory(passphrase)).addMigrations(draftMigration, backupMigration).build()
-        try {
-            block(db)
-        } finally {
-            db.close()
-            passphrase.fill(0)
+    suspend fun <T> use(block: suspend (ProfileDatabase) -> T): T = fileLock.withLock {
+        withContext(Dispatchers.IO) {
+            System.loadLibrary("sqlcipher")
+            val passphrase = vault.roomPassphrase(scope)
+            try {
+                val db = Room.databaseBuilder(context, ProfileDatabase::class.java, "profile-$scope.db")
+                    .openHelperFactory(SupportOpenHelperFactory(passphrase)).addMigrations(draftMigration, backupMigration).build()
+                try {
+                    block(db)
+                } finally {
+                    db.close()
+                }
+            } finally {
+                passphrase.fill(0)
+            }
         }
     }
 }

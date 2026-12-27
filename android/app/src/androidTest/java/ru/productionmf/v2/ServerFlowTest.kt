@@ -9,9 +9,14 @@ import android.util.Base64
 import android.util.Log
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -244,6 +249,9 @@ class ServerFlowTest {
             assertTrue(loggedOut.pendingInbound.isEmpty())
             assertTrue("Warehouse original changed", signedOriginal == warehouseStore.use { it.drafts().original(received.eventId)?.original })
 
+            val recovering = ProfileStore(application, Vault(application), activeSettings, warehouseAuthor)
+            checkConcurrentSelection(recovering, warehouseStore, received.eventId)
+
             switchWifi(true)
             awaitWifiServer(origin)
             act("вход ОТК после восстановления Wi-Fi") { login(qaLogin, qaPassword) }
@@ -270,9 +278,33 @@ class ServerFlowTest {
                 }
             }
             assertTrue("Warehouse original changed", signedOriginal == warehouseStore.use { it.drafts().original(received.eventId)?.original })
-            val physical = office.request("/inventory/snapshot")
             trace("visited=$visited retryAnyQueue=$retry")
             deliveryError?.let { trace("deliveryError=${it.javaClass.simpleName}") }
+
+            suspend fun receiptStatus(): String {
+                val permit = JSONObject(signedOriginal).getJSONObject("offlineProof").getString("signedPermit")
+                return try {
+                    val receipt = WifiApi(application).use { api ->
+                        api.request(origin, "/sync/events/${received.eventId}", token = "draft-delivery.$permit")
+                    }
+                    val state = receipt.getString("processingStatus")
+                    if (receipt.getString("eventId") != received.eventId) "identity_mismatch" else when (state) {
+                        "received", "waiting_dependency", "applied", "conflict", "rejected" -> state
+                        else -> "unknown"
+                    }
+                } catch (failure: IOException) {
+                    if (failure is ApiRejected) "HTTP-${failure.status}" else failure.javaClass.simpleName
+                }
+            }
+
+            val before = checkNotNull(warehouseStore.use { it.drafts().outbox(received.eventId) })
+            val receiptState = receiptStatus()
+            trace("preSnapshot room=${before.delivery}/${before.processing} receipt=$receiptState")
+            assertNull("Warehouse delivery failed", deliveryError?.javaClass?.simpleName)
+            assertEquals("preSnapshot Room delivery", "received", before.delivery)
+            assertEquals("preSnapshot Room processing", "applied", before.processing)
+            assertEquals("preSnapshot receipt", "applied", receiptState)
+            val physical = office.request("/inventory/snapshot")
 
             suspend fun verifySnapshot(snapshot: JSONObject, field: String) {
                 val positions = snapshot.getJSONArray("positions").objects()
@@ -289,19 +321,7 @@ class ServerFlowTest {
                     else -> "other"
                 }
                 trace("$field postSnapshot room=${row.delivery}/${row.processing} reason=$reason")
-                val permit = JSONObject(signedOriginal).getJSONObject("offlineProof").getString("signedPermit")
-                val status = try {
-                    val receipt = WifiApi(application).use { api ->
-                        api.request(origin, "/sync/events/${received.eventId}", token = "draft-delivery.$permit")
-                    }
-                    val state = receipt.getString("processingStatus")
-                    if (receipt.getString("eventId") != received.eventId) "identity_mismatch" else when (state) {
-                        "received", "waiting_dependency", "applied", "conflict", "rejected" -> state
-                        else -> "unknown"
-                    }
-                } catch (failure: IOException) {
-                    if (failure is ApiRejected) "HTTP-${failure.status}" else failure.javaClass.simpleName
-                }
+                val status = receiptStatus()
                 trace("$field postSnapshot receipt=$status")
                 assertEquals("$field snapshot", listOf("1.5", "2"), positions.map { it.getString(field) })
                 assertEquals("$field movement count", 2, movements.size)
@@ -358,6 +378,32 @@ class ServerFlowTest {
         } finally {
             withContext(Dispatchers.Main) { store.clear() }
             switchWifi(true)
+        }
+    }
+
+    private suspend fun checkConcurrentSelection(recovering: ProfileStore, sending: ProfileStore, eventId: String) {
+        withContext(Dispatchers.IO) {
+            val reading = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            launch {
+                recovering.use { db ->
+                    db.withTransaction {
+                        assertTrue(db.drafts().outstanding().any { it.eventId == eventId })
+                        reading.complete(Unit)
+                        release.await()
+                    }
+                }
+            }
+            reading.await()
+            // Run up to the first suspension while the other transaction is still open.
+            val selected = async(start = CoroutineStart.UNDISPATCHED) {
+                sending.use { db ->
+                    assertTrue("Overlapping Room access to the warehouse profile", release.isCompleted)
+                    db.withTransaction { db.drafts().deliveryBatch().map { it.first.eventId } }
+                }
+            }
+            release.complete(Unit)
+            assertTrue(eventId in selected.await())
         }
     }
 
