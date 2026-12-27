@@ -247,23 +247,32 @@ class ServerFlowTest {
             assertTrue(loggedOut.pendingInbound.isEmpty())
             assertTrue("Warehouse original changed", signedOriginal == warehouseStore.use { it.drafts().original(received.eventId)?.original })
 
-            // Race the closed-queue scan against Room batch selection, before any network delivery.
+            // Diagnostic only. Hold a profile transaction until the independent caller returns.
             val scanner = ProfileStore(application, Vault(application), activeSettings, warehouseAuthor)
-            repeat(8) {
-                val start = CompletableDeferred<Unit>()
-                val scan = async(Dispatchers.IO) {
-                    start.await()
-                    scanner.use { it.drafts().awaitingDelivery() }
-                }
-                val batch = async(Dispatchers.IO) {
-                    start.await()
-                    warehouseStore.use { db ->
+            val entered = CompletableDeferred<Unit>()
+            val selection = async(Dispatchers.IO) {
+                entered.await()
+                try {
+                    Log.i("MFInboundTrace", "inbound probe=counter")
+                    assertTrue(scanner.use { it.drafts().awaitingDelivery() } > 0)
+                    Log.i("MFInboundTrace", "inbound probe=batch")
+                    scanner.use { db ->
                         db.withTransaction { db.drafts().deliveryBatch().map { it.first.eventId } }
                     }
+                } catch (failure: Exception) {
+                    Log.i("MFInboundTrace", "inbound probeError=${failure.javaClass.simpleName}")
+                    failure.stackTrace.take(16).forEach {
+                        Log.i("MFInboundTrace", "inbound frame=${it.className}.${it.methodName}:${it.lineNumber}")
+                    }
+                    throw failure
                 }
-                start.complete(Unit)
-                assertTrue(scan.await() > 0)
-                assertTrue(received.eventId in batch.await())
+            }
+            warehouseStore.use { db ->
+                db.withTransaction {
+                    assertTrue(db.drafts().pendingCount() > 0)
+                    entered.complete(Unit)
+                    assertTrue(received.eventId in withTimeout(15_000) { selection.await() })
+                }
             }
 
             switchWifi(true)
