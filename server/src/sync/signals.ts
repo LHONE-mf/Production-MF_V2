@@ -1,3 +1,4 @@
+import { TLSSocket } from 'node:tls'
 import type { Server } from 'node:https'
 import type { Pool } from 'pg'
 import { WebSocket, WebSocketServer } from 'ws'
@@ -14,6 +15,7 @@ export function registerSignals(server: Server, db: Pool) {
   let pending = 0
   let stopping = false
   server.on('upgrade', async (request, socket, head) => {
+    if (!(socket instanceof TLSSocket) || !socket.encrypted) { socket.destroy(); return }
     socket.on('error', () => socket.destroy())
     socket.setTimeout(10000, () => socket.destroy())
     const reject = (status: string) => { socket.end('HTTP/1.1 ' + status + '\r\nConnection: close\r\nContent-Length: 0\r\n\r\n') }
