@@ -192,8 +192,7 @@ internal suspend fun downloadOriginal(context: Context, api: QualityRequest, pat
         require(!file.isNull("verifiedAt"))
         val parts = "$path/${file.getString("fileId")}/parts/"
         val size = file.whole("sizeBytes")
-        require(declared == null || declared == size) { "Неполный оригинал" }
-    require(size > 0)
+        require(size > 0)
         val count = (size - 1) / partSize + 1
         val hash = MessageDigest.getInstance("SHA-256")
         val vault = Vault(context)
