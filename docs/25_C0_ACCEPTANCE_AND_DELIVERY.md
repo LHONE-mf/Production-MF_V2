@@ -136,3 +136,5 @@
 ### T13 · повторное скачивание на Android
 
 [Проверка экспорта и границы](38_PHASE_I.md#t13--повторное-скачивание-на-android). На базе [#156](https://github.com/LHONE-mf/Production-MF_V2/pull/156) прошли [C0](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/52089949085), [C1](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/52089949127) и независимое ревью APPROVE. Новый сценарий A8.4 проверяет ручной повтор GET. Локально diff-check пройден, API 35 пропущен без SDK/KVM. Результаты CI точного дерева фиксируются в PR. Автоматическая дозагрузка A5.10 и очистка A7.7 открыты.
+
+Первый [API 35](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/52097302757/job/161089845824) подтвердил повтор GET и SQL 1/2/1/1. Тест Compose упал, 11 пропусков. Подробности и границы приведены в docs/38.

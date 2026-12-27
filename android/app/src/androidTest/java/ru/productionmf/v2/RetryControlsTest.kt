@@ -1,5 +1,7 @@
 package ru.productionmf.v2
 
+import android.app.Activity
+import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.activity.result.ActivityResultRegistry
@@ -68,13 +70,14 @@ class OriginalControlsTest {
     @Test fun downloadButtonOnlyExportsVerifiedBytesOnRetry() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val document = File.createTempFile("picked-", ".txt", context.cacheDir)
+        var pendingRequest: Int? = null
         val picker = object : ActivityResultRegistryOwner {
             override val activityResultRegistry = object : ActivityResultRegistry() {
                 override fun <I, O> onLaunch(requestCode: Int, contract: ActivityResultContract<I, O>,
                     input: I, options: ActivityOptionsCompat?) {
-                    assertTrue(contract is ActivityResultContracts.CreateDocument)
+                    assertTrue("Expected CreateDocument", contract is ActivityResultContracts.CreateDocument)
                     assertEquals("ready.txt", input)
-                    dispatchResult(requestCode, Uri.fromFile(document))
+                    pendingRequest = requestCode
                 }
             }
         }
@@ -104,10 +107,25 @@ class OriginalControlsTest {
             execute("")
             compose.onNodeWithText("Скачать pending.txt").assertDoesNotExist()
             val download = compose.onNodeWithText("Скачать ready.txt")
-            download.performClick()
-            assertTrue(runCatching { execute("eA==") }.exceptionOrNull() is IllegalArgumentException)
+            fun chooseDocument() {
+                download.performClick()
+                compose.runOnIdle {
+                    val code = checkNotNull(pendingRequest) { "Document picker did not launch" }
+                    pendingRequest = null
+                    val result = Intent().setData(Uri.fromFile(document))
+                    check(picker.activityResultRegistry.dispatchResult(code, Activity.RESULT_OK, result))
+                    check(actions.size == 1) { "Expected one download after selection, got ${actions.size}" }
+                }
+            }
+            chooseDocument()
+            try {
+                execute("eA==")
+                error("Exported corrupt original")
+            } catch (failure: IllegalArgumentException) {
+                assertEquals("Проверка целостности оригинала не пройдена", failure.message)
+            }
             assertEquals(0L, document.length())
-            download.performClick()
+            chooseDocument()
             execute("Yg==")
             assertEquals("b", document.readText())
         } finally {
