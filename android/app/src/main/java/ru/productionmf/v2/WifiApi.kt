@@ -6,6 +6,9 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -17,6 +20,9 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
@@ -72,10 +78,14 @@ internal class NetworkRoutes {
     }
 }
 
+internal enum class SyncSignal { Connected, Critical }
+
 class WifiApi(context: Context) : Closeable {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val lock = Any()
     private val calls = mutableMapOf<Call, Network>()
+    private val sockets = mutableMapOf<WebSocket, Network>()
+    private var closed = false
     private val routes = NetworkRoutes()
     internal val networkChanges = routes.changes
     private val baseClient = OkHttpClient.Builder()
@@ -90,6 +100,7 @@ class WifiApi(context: Context) : Closeable {
 
         override fun onLost(network: Network) = synchronized(lock) {
             routes.wifiLost(network.networkHandle)
+            sockets.filterValues { it == network }.keys.forEach(WebSocket::cancel)
             calls.filterValues { it == network }.keys.forEach(Call::cancel)
         }
 
@@ -105,7 +116,7 @@ class WifiApi(context: Context) : Closeable {
             val vpn = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             routes.defaultChanged(network.networkHandle, isWifi(capabilities), vpn)
             if (vpn) {
-                synchronized(lock) { calls.keys.forEach(Call::cancel) }
+                cancelConnections()
             }
         }
     }
@@ -138,6 +149,43 @@ class WifiApi(context: Context) : Closeable {
         return connectivity.allNetworks.singleOrNull { isWifi(connectivity.getNetworkCapabilities(it)) }
             ?: throw WifiUnavailable()
     }
+
+    private fun wifiClient(network: Network, pool: ConnectionPool) = baseClient.newBuilder()
+            .connectionPool(pool)
+            .socketFactory(network.socketFactory)
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = network.getAllByName(hostname).toList()
+            })
+            .build()
+
+    internal fun signals(settings: ServerSettings, token: String) = callbackFlow<SyncSignal> {
+        confirm(settings)
+        val network = selectWifi()
+        val pool = ConnectionPool(0, 1, TimeUnit.SECONDS)
+        val client = wifiClient(network, pool).newBuilder().pingInterval(30, TimeUnit.SECONDS).build()
+        val request = Request.Builder().url(serverOrigin(settings.origin) + "/api/v1/sync/signals")
+            .header("Authorization", "Bearer $token").build()
+        fun allowed() = isWifi(connectivity.getNetworkCapabilities(network)) && !defaultIsVpn()
+        val listener = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (allowed()) trySend(SyncSignal.Connected) else channel.close()
+            }
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (allowed() && text == "critical") trySend(SyncSignal.Critical) else channel.close()
+            }
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { channel.close() }
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { channel.close() }
+        }
+        val socket = synchronized(lock) {
+            if (closed || !allowed()) throw WifiUnavailable()
+            client.newWebSocket(request, listener).also { sockets[it] = network }
+        }
+        awaitClose {
+            synchronized(lock) { sockets.remove(socket) }
+            socket.cancel()
+            pool.evictAll()
+        }
+    }.conflate()
 
     suspend fun request(
         origin: String,
@@ -175,13 +223,7 @@ class WifiApi(context: Context) : Closeable {
     ): T = withContext(Dispatchers.IO) {
         val network = selectWifi()
         val pool = ConnectionPool(0, 1, TimeUnit.SECONDS)
-        val client = baseClient.newBuilder()
-            .connectionPool(pool)
-            .socketFactory(network.socketFactory)
-            .dns(object : Dns {
-                override fun lookup(hostname: String): List<InetAddress> = network.getAllByName(hostname).toList()
-            })
-            .build()
+        val client = wifiClient(network, pool)
         val request = Request.Builder().url(serverOrigin(origin) + "/api/v1" + path)
             .header("X-MF-Draft-Plan", orderDraftEnvelope.toString())
         if (token != null) request.header("Authorization", "Bearer $token")
@@ -217,9 +259,15 @@ class WifiApi(context: Context) : Closeable {
         }
     }
 
+    private fun cancelConnections() = synchronized(lock) {
+        calls.keys.forEach(Call::cancel)
+        sockets.keys.forEach(WebSocket::cancel)
+    }
+
     override fun close() {
+        synchronized(lock) { closed = true }
         connectivity.unregisterNetworkCallback(wifiCallback)
         connectivity.unregisterNetworkCallback(defaultCallback)
-        synchronized(lock) { calls.keys.forEach(Call::cancel) }
+        cancelConnections()
     }
 }

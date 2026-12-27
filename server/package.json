@@ -15,11 +15,13 @@
     "@fastify/rate-limit": "^10.3.0",
     "argon2": "^0.44.0",
     "fastify": "^5.7.3",
-    "pg": "^8.18.0"
+    "pg": "^8.18.0",
+    "ws": "8.23.4"
   },
   "devDependencies": {
     "@types/node": "^22.19.0",
     "@types/pg": "^8.16.0",
+    "@types/ws": "8.18.2",
     "typescript": "^5.9.3"
   }
 }

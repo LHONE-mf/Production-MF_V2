@@ -20,7 +20,8 @@ import { registerInventory } from './inventory.js'
 import { registerProductionOrders } from './orders/production-orders.js'
 import { registerTechCards } from './documents/tech-cards.js'
 import { decodeBase64, login, ownProfile, password, registerIdentityRoutes, revokeEmployee } from './identity/routes.js'
-import type { DeviceStatus } from './identity/routes.js'
+import { bearerSecret, sessions } from './identity/session-read.js'
+import { registerSignals } from './sync/signals.js'
 import type { AuthorizedActor, RouteAccess } from './identity/route-access.js'
 
 type Role = typeof roles[number]
@@ -73,6 +74,8 @@ export async function buildApp(options: {
   }
   const app = Fastify({ ...settings, https: options.https ?? {} })
 
+  app.addHook('preClose', registerSignals(app.server, db))
+
   const mac = (purpose: string, data: string) =>
     createHmac('sha256', signingSecret).update(`${instance.id}:${purpose}:${data}`).digest()
   const csrf = (secret: string) => mac('csrf', secret).toString('base64url')
@@ -101,7 +104,7 @@ export async function buildApp(options: {
   ) {
     const authorization = request.headers.authorization
     const bearer = authorization !== undefined
-    const secret = bearer ? authorization.match(/^Bearer ([A-Za-z0-9_-]{43})$/i)?.[1] : request.cookies[sessionCookie]
+    const secret = bearer ? bearerSecret(authorization) : request.cookies[sessionCookie]
     if (!secret || !tokenPattern.test(secret)) return unauthenticated()
     if (!bearer && mode === 'write') requireCsrf(request, secret)
     const tokenHash = hashSecret(secret)
@@ -112,13 +115,7 @@ export async function buildApp(options: {
         if (!result.rows[0]) return unauthenticated()
         await lockOrganization(tx, result.rows[0].org_id)
       }
-      const result = await tx.query<Omit<Access, 'secret'> & { blocked_at: Date | null; device_status: DeviceStatus | null }>(`
-        SELECT s.id,s.org_id,s.employee_id,s.device_id,e.role,e.must_change_password,e.blocked_at,
-          e.access_revision,d.approval_epoch,d.status AS device_status
-        FROM sessions s JOIN employees e ON e.org_id=s.org_id AND e.id=s.employee_id
-        LEFT JOIN devices d ON d.org_id=s.org_id AND d.id=s.device_id
-        WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>clock_timestamp()`, [tokenHash])
-      const access = result.rows[0]
+      const [access] = await sessions(tx, [tokenHash])
       if (!access || Boolean(access.device_id) !== bearer) return unauthenticated()
       if (access.blocked_at) fail(403, 'account_blocked', 'Учётная запись заблокирована')
       if (bearer && access.device_status !== 'approved') notApproved()

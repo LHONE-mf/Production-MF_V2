@@ -51,11 +51,12 @@ export async function openWarehouseScenarioApp(build: (https?: { key: Buffer; ce
 }
 
 export async function verifyWarehouseMaterialRequests({
-  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, foreignChief, tech, browserOrigin, request,
+  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, foreignChief, tech, browserOrigin, request, verifySignals,
 }: {
   owner: Pool; organizationId: string; otherOrg: string; firstOperation: string; secondOperation: string;
   firstSite: string; secondSite: string; materialId: string; chief: Headers; foreignChief: Headers; tech: Headers;
   browserOrigin: string;
+  verifySignals: (actor: { author: string; access: Headers }, others: Headers[]) => Promise<void>;
   request: (method: 'GET' | 'POST' | 'PATCH', path: string, access?: Headers, body?: object) => Promise<Response>;
 }) {
   async function login(organizationId: string, login: string, password: string) {
@@ -446,6 +447,8 @@ export async function verifyWarehouseMaterialRequests({
       },
     },
     receiver: operator.author, replacement: replacement.author, operator: operator.access, otherOperator: otherWorkshop.access, chief, request })
+
+  await verifySignals(outsideMaster, [operator.access, foreign.access])
 }
 
 async function seedPackageOptions(owner: Pool, { org, action, lot, expiredLot, shelf, room }: {

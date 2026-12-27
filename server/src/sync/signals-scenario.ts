@@ -1,0 +1,78 @@
+import { randomUUID } from 'node:crypto'
+import type { Response } from '../orders/warehouse-request-scenario.js'
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { WebSocket } from 'ws'
+
+type Headers = Record<string, string>
+
+async function checkSignals(origin: string, directory: string, mobile: Headers, others: Headers[],
+  change: () => Promise<void>, logout: () => Promise<void>) {
+  const ca = await readFile(join(directory, 'cert.pem'))
+  const url = origin.replace(/^https:/, 'wss:') + '/api/v1/sync/signals'
+  const connect = (headers: Headers, trusted = true) => new WebSocket(url, {
+    headers, ca: trusted ? ca : undefined, handshakeTimeout: 5000,
+  })
+  const opened = (ws: WebSocket) => once(ws, 'open')
+  const denied = async (headers: Headers, code: number) =>
+    assert.rejects(opened(connect(headers)), new RegExp('Unexpected server response: ' + code))
+  await assert.rejects(opened(connect(mobile, false)), /self.signed|certificate/i)
+  await denied({}, 401)
+  await denied({ ...mobile, origin }, 401)
+  const socket = connect(mobile)
+  const neighbours = others.map(headers => connect(headers))
+  const leaked: string[] = []
+  for (const neighbour of neighbours) neighbour.on('message', data => leaked.push(String(data)))
+  try {
+    await Promise.all([opened(socket), ...neighbours.map(opened)])
+    await denied(mobile, 409)
+    const timeout = AbortSignal.timeout(15000)
+    const signal = once(socket, 'message', { signal: timeout })
+    await change()
+    const [frame, binary] = await signal
+    assert.equal(binary, false)
+    assert.equal(String(frame), 'critical')
+    const closed = once(socket, 'close', { signal: timeout })
+    await logout()
+    await closed
+    await denied(mobile, 401)
+    for (const neighbour of neighbours) assert.equal(neighbour.readyState, WebSocket.OPEN)
+    assert.deepEqual(leaked, [])
+  } finally {
+    socket.terminate()
+    for (const neighbour of neighbours) neighbour.terminate()
+  }
+}
+
+export function verifySignals(origin: string | undefined,
+  request: (method: 'GET' | 'POST' | 'PATCH', path: string, access?: Headers, body?: object) => Promise<Response>,
+  chief: Headers) {
+  return async (actor: { author: string; access: Headers }, others: Headers[]) => {
+    const tls = process.env.C218_TEST_TLS_DIR
+    if (!tls) return
+    assert.ok(origin)
+    const read = async () => {
+      const result = await request('GET', '/sync/critical', actor.access)
+      assert.equal(result.statusCode, 200)
+      return result.json().changes[0]
+    }
+    const before = await read()
+    const update = async (workshopIds: string[]) => {
+      const result = await request('PATCH', '/employees/' + actor.author,
+        { ...chief, 'idempotency-key': randomUUID() }, { workshopIds })
+      assert.equal(result.statusCode, 200)
+    }
+    await checkSignals(origin, tls, actor.access, others, () => update([]), async () => {
+      const after = await read()
+      assert.equal(after.id, actor.author)
+      assert.ok(after.data.scopeRevision > before.data.scopeRevision)
+      assert.deepEqual(after.data.profile.employee.workshopIds, [])
+      assert.equal((await request('POST', '/auth/logout', actor.access, {})).statusCode, 204)
+    })
+    await update(before.data.profile.employee.workshopIds)
+    assert.equal((await request('GET', '/sync/critical', actor.access)).statusCode, 401)
+    console.log('A5.8 WSS: critical only, own HTTPS revision, isolated employee and organization, closed on logout')
+  }
+}

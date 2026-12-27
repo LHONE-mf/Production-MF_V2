@@ -20,6 +20,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.TimeoutCancellationException
@@ -392,8 +393,33 @@ class ServerFlowTest {
             verifySnapshot(after, "availableQuantity")
             assertEquals(1, qaOffice.request(qaPath).getJSONArray("reports").length())
 
+            phase = "A5.8 · смена участков ОТК"
+            val employeePath = "/employees/" + qaEmployee.getString("employeeId")
+            suspend fun changeSites(ids: List<String>) {
+                office.request(employeePath, JSONObject().put("workshopIds", JSONArray(ids)), method = "PATCH")
+            }
+            WifiApi(application).use { api ->
+                val observer = deviceToken(api, activeSettings, qaLogin, qaPassword)
+                withTimeout(30_000) {
+                    api.signals(activeSettings, observer).first { signal ->
+                        if (signal == SyncSignal.Connected) changeSites(emptyList())
+                        signal == SyncSignal.Critical
+                    }
+                    val access = checkNotNull(SyncPackage(api.request(origin, "/sync/critical", token = observer), "critical").access())
+                    assertEquals(qaEmployee.getString("employeeId"), access.author)
+                    assertTrue(profileView(access.profile).workshops.isEmpty())
+                    model.state.first { it.profile?.role == "qa" && it.profile?.workshops?.isEmpty() == true }
+                    api.revoke(activeSettings, observer)
+                    assertNull(api.signals(activeSettings, observer).firstOrNull())
+                }
+            }
+            withContext(Dispatchers.Main) { store.clear() }
+            changeSites(listOf(workshop)) // No connected client can receive this change.
+            model = createModel()
+            val recovered = awaitState { it.profile?.workshops == listOf("Test") && it.profile?.role == "qa" }
+            assertTrue(recovered.pendingInbound.isEmpty())
+            trace("A5.8 WSS critical GET confirmed, revoked observer denied, missed workshop recovered")
             office.request("/devices/$deviceId/decision", JSONObject().put("status", "revoked").put("reason", "Android CI"))
-            act("обновление после отзыва устройства") { refresh() }
             val revoked = withTimeout(90_000) {
                 model.state.first { !it.busy && it.page == Page.Device && it.error != null }
             }
@@ -1009,7 +1035,7 @@ class ServerFlowTest {
         return settings
     }
 
-    private suspend fun loginDevice(api: WifiApi, vault: Vault, settings: ServerSettings, login: String, password: String) {
+    private suspend fun deviceToken(api: WifiApi, settings: ServerSettings, login: String, password: String): String {
         val origin = settings.origin
         val device = settings.deviceId
         val organization = settings.organizationId
@@ -1018,9 +1044,14 @@ class ServerFlowTest {
         val session = api.request(origin, "/auth/login", "POST", JSONObject().put("organizationId", organization)
             .put("login", login).put("password", password).put("deviceId", device).put("deviceSignature", signature)
             .put("challengeId", challenge.getString("challengeId")))
+        return session.getString("sessionToken")
+    }
+
+    private suspend fun loginDevice(api: WifiApi, vault: Vault, settings: ServerSettings, login: String, password: String) {
+        val token = deviceToken(api, settings, login, password)
         withContext(Dispatchers.IO) {
             vault.saveSettings(settings)
-            vault.saveSession(session.getString("sessionToken"))
+            vault.saveSession(token)
         }
     }
 

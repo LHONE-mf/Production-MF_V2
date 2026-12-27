@@ -94,6 +94,8 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     private val token get() = session.token
     private val permit get() = session.permit
     private var syncJob: Job? = null
+    private var signalsJob: Job? = null
+    private var criticalPending = false
     private var nextSync = 0L
     private var backoff = 5_000L
     private var reconnect = false
@@ -104,7 +106,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
             while (isActive) {
                 delay(1_000)
                 checkPermitClock()
-                if (!ui.value.busy && SystemClock.elapsedRealtime() >= nextSync) startSync()
+                if (!ui.value.busy && (criticalPending || SystemClock.elapsedRealtime() >= nextSync)) startSync()
             }
         }
     }
@@ -113,6 +115,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun restore() {
         syncJob?.cancelAndJoin()
+        stopSignals()
         val previous = token
         val settings = session.restore()
         val secret = token
@@ -189,6 +192,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     private suspend fun acceptSession(response: JSONObject) {
         val secret = response.getString("sessionToken")
         syncJob?.cancelAndJoin()
+        stopSignals()
         session.accept(secret)
         hideLocal()
         if (response.getString("status") == "password_change_required") {
@@ -478,11 +482,41 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun stopSignals() {
+        signalsJob?.cancel()
+        signalsJob = null
+        criticalPending = false
+    }
+
+    private fun watchCritical(settings: ServerSettings, secret: String) {
+        if (signalsJob?.isActive == true) return
+        val identity = session.identity
+        signalsJob = viewModelScope.launch {
+            var connected = false
+            fun refreshCritical() {
+                if (!isActive || session.identity !== identity) return
+                criticalPending = true
+                if (!ui.value.busy) startSync()
+            }
+            try {
+                wifi.signals(settings, secret).collect { signal ->
+                    if (signal == SyncSignal.Connected) connected = true else refreshCritical()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A failed upgrade leaves the normal REST poll in charge.
+            }
+            if (connected) refreshCritical()
+        }
+    }
+
     private fun startSync() {
         if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.IncomingQuality, Page.Orders, Page.WorkshopQueue, Page.TransferReceipts)) return
         val secret = token ?: return
         val settings = ui.value.settings ?: return
         val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
+        criticalPending = false
         syncJob = viewModelScope.launch {
             val known = permit
             try {
@@ -493,6 +527,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                     },
                     publishAccess = { profile, current ->
                         session.publishPermit(secret, current)
+                        watchCritical(settings, secret)
                         if (current == null) ui.update { it.copy(profile = profile) }
                         else showLocal(sync, secret)
                     },
@@ -516,6 +551,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
             } catch (error: Exception) {
                 if (token != secret) return@launch
                 if (error is ApiRejected && error.code == "password_change_required") {
+                    stopSignals()
                     hideLocal()
                     session.clearPermit(secret)
                     ui.update { it.copy(page = Page.Password, syncError = null) }
@@ -523,6 +559,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                 }
                 if ((error is ApiRejected && error.status in listOf(401, 403) &&
                         error.code != "invalid_offline_proof") || error is ServerScopeChanged) {
+                    stopSignals()
                     hideLocal()
                     ui.update { it.copy(page = Page.Device, status = null, error = error.message, syncError = null) }
                     session.revoke()
@@ -624,6 +661,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     fun logout() = runAction {
         val settings = checkNotNull(ui.value.settings)
         syncJob?.cancelAndJoin()
+        stopSignals()
         session.logout(settings) {
             hideLocal()
             ui.update { it.copy(page = Page.Login, syncError = null) }
@@ -643,6 +681,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                     (token != null && (error.status == 401 || error.status == 403)) || error.code == "device_not_approved"
                 )) {
                     syncJob?.cancelAndJoin()
+                    stopSignals()
                     hideLocal()
                     ui.update { it.copy(page = Page.Device, status = null, syncError = null) }
                     try {
