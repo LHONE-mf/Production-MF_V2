@@ -124,6 +124,14 @@ class ServerFlowTest {
             assertEquals(draft.version.spec.title, server.getJSONObject("spec").getString("title"))
             assertEquals(proposed, CatalogItem.from(server.getJSONObject("spec").getJSONArray("proposedItems").getJSONObject(0)))
             assertEquals(initialPlan, canonicalOrderPlan(server.getJSONObject("spec").getJSONObject("orderPlan")))
+            val chiefSettings = checkNotNull(model.state.value.settings)
+            val previous = WifiApi(application).use { api ->
+                api.confirm(chiefSettings)
+                val token = withContext(Dispatchers.IO) { checkNotNull(Vault(application).session()) }
+                val batch = SyncPackage(api.request(origin, "/sync/regular", token = token), "regular")
+                assertEquals(draft.version.id, batch.drafts(server.getString("ownerId")).single().id)
+                batch.cursor
+            }
             val plan = JSONObject(initialPlan)
                 .put("result", JSONObject().put("kind", "finished").put("itemId", proposed.itemId).put("quantity", "1.25")
                     .put("unit", proposed.unit).put("format", "Учебный"))
@@ -137,6 +145,7 @@ class ServerFlowTest {
             val complete = awaitState { it.drafts.singleOrNull()?.let { view ->
                 view.version.revision == 2 && view.status == "Подтверждено сервером"
             } == true }.drafts.single()
+            checkRegularRetry(chiefSettings, server, previous)
             act("открытие списка ПЗ") { openOrders() }
             awaitState { it.page == Page.Orders }
             val id = UUID.randomUUID().toString()
@@ -182,7 +191,7 @@ class ServerFlowTest {
                 .put("workshopIds", JSONArray(listOf(workshop))), expected = 201)
             val qaLogin = "qa-ci"
             val qaTemporary = UUID.randomUUID().toString()
-            office.request("/employees", JSONObject().put("login", qaLogin).put("name", "QA CI")
+            val qaEmployee = office.request("/employees", JSONObject().put("login", qaLogin).put("name", "QA CI")
                 .put("role", "qa").put("temporaryPassword", qaTemporary)
                 .put("workshopIds", JSONArray(listOf(workshop))), expected = 201)
             val shelf = office.request("/inventory/locations", JSONObject().put("workshopId", workshop).put("code", "Shelf CI"),
@@ -350,11 +359,29 @@ class ServerFlowTest {
                     .put("observations", JSONArray(listOf(JSONObject().put("field", "Synthetic observation")
                         .put("value", "Synthetic value").put("observedAt", Instant.now().toString()))))
                     .put("results", JSONArray(listOf(JSONObject().put("field", "Synthetic observation").put("result", "conforms"))))
-                val report = api("$qaPath/reports", payload, UUID.randomUUID().toString())
+                val author = qaEmployee.getString("employeeId")
+                checkQualityFile(api, qaPath, author, payload, office)
+                verifySnapshot(office.request("/inventory/snapshot"), "physicalQuantity")
+                val key = UUID.randomUUID().toString()
+                val report = api("$qaPath/reports", payload, key)
+                val replay = api("$qaPath/reports", payload, key)
+                assertEquals(report.getString("reportId"), replay.getString("reportId"))
+                val saved = qaOffice.request(qaPath).getJSONArray("reports").objects().single()
+                assertEquals(report.getString("reportId"), saved.getString("reportId"))
+                assertEquals(author, saved.getString("authorId"))
+                assertEquals(payload.getJSONArray("fileIds").toString(), saved.getJSONArray("fileIds").toString())
                 assertEquals("positive", report.getString("conclusion"))
                 assertEquals(qaVersion.getString("versionId"), report.getString("versionId"))
             } }
             awaitState { it.page == Page.IncomingQuality }
+            val warehouseOffice = Office(origin)
+            warehouseOffice.request("/auth/login", JSONObject().put("organizationId", organizationId)
+                .put("login", warehouseLogin).put("password", warehousePassword))
+            val qaFile = qaOffice.request("$qaPath/files").getJSONArray("files").objects().single().getString("fileId")
+            assertEquals(0, warehouseOffice.request("$qaPath/files").getJSONArray("files").length())
+            val hidden = warehouseOffice.request("$qaPath/files/$qaFile/parts/0", expected = 404)
+            assertEquals("not_found", hidden.getString("code"))
+            assertTrue(signedOriginal == warehouseStore.use { it.drafts().original(received.eventId)?.original })
             val after = office.request("/inventory/snapshot")
             verifySnapshot(after, "availableQuantity")
             assertEquals(1, qaOffice.request(qaPath).getJSONArray("reports").length())
@@ -379,6 +406,93 @@ class ServerFlowTest {
             withContext(Dispatchers.Main) { store.clear() }
             switchWifi(true)
         }
+    }
+
+    private suspend fun checkRegularRetry(settings: ServerSettings, first: JSONObject, previous: String) {
+        val vault = Vault(application)
+        val token = withContext(Dispatchers.IO) { checkNotNull(vault.session()) }
+        val owner = first.getString("ownerId")
+        // Keep the failure trigger out of the active profile and its background sync.
+        val replica = ProfileStore(application, vault, settings.copy(instanceId = UUID.randomUUID().toString()), owner)
+        val initial = confirmedDraft(first, owner)
+        replica.commitRegular(previous, listOf(initial))
+        suspend fun pull() = WifiApi(application).use { api ->
+            api.confirm(settings)
+            SyncPackage(api.request(settings.origin, "/sync/regular?cursor=$previous", token = token), "regular")
+        }
+        val batch = pull()
+        val next = batch.drafts(owner).single()
+        assertEquals(initial.id, next.id)
+        assertEquals(2, next.revision)
+        assertTrue(!batch.more && previous != batch.cursor)
+        replica.use { db ->
+            db.openHelper.writableDatabase.execSQL("""CREATE TRIGGER interrupt_cursor BEFORE INSERT ON sync_cursors
+                WHEN NEW.stream = 'regular' AND EXISTS (SELECT 1 FROM confirmed_drafts WHERE revision = 2)
+                BEGIN SELECT RAISE(ABORT, 'T13 interrupted'); END""")
+        }
+        val failure = runCatching { replica.commitRegular(batch.cursor, listOf(next)) }.exceptionOrNull()
+        assertTrue("Expected cursor write failure: $failure", failure?.message?.contains("T13 interrupted") == true)
+        replica.use { db ->
+            assertEquals(previous, db.drafts().cursor("regular"))
+            assertEquals(listOf(initial), db.drafts().confirmed())
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER interrupt_cursor")
+        }
+        val retry = pull()
+        assertEquals(batch.cursor, retry.cursor)
+        assertEquals(listOf(next), retry.drafts(owner))
+        repeat(2) { replica.commitRegular(retry.cursor, retry.drafts(owner)) }
+        replica.use { db ->
+            assertEquals(retry.cursor, db.drafts().cursor("regular"))
+            assertEquals(listOf(next), db.drafts().confirmed())
+        }
+        Log.i("MFInboundTrace", "inbound T13 regular rollback=1 retry=2 replay=2")
+    }
+
+    private suspend fun checkQualityFile(api: QualityRequest, path: String, author: String, report: JSONObject, chief: Office) {
+        val id = UUID.randomUUID().toString()
+        val file = "$path/files/$id"
+        val first = "a".repeat(262_144)
+        val sha = sourceChecksum(first + "b")
+        val manifest = JSONObject().put("name", "synthetic.txt").put("mediaType", "text/plain")
+            .put("sizeBytes", first.length + 1).put("sha256", sha)
+        suspend fun part(index: Int, bytes: String) {
+            val body = JSONObject().put("base64", Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP))
+            assertTrue(api.request("$file/parts/$index", body, null, "PUT").getBoolean("stored"))
+        }
+        suspend fun reject(status: Int, code: String, action: suspend () -> Unit) {
+            try {
+                action()
+                throw AssertionError("Expected $code")
+            } catch (error: ApiRejected) {
+                assertEquals(status, error.status)
+                assertEquals(code, error.code)
+            }
+        }
+        report.put("fileIds", JSONArray().put(id))
+        val key = UUID.randomUUID().toString()
+        reject(400, "invalid_request") { api("$path/reports", report, key) }
+        api.request(file, manifest, null, "PUT")
+        part(0, first)
+        reject(409, "checksum_mismatch") { part(0, "x".repeat(first.length)) }
+        reject(409, "file_required") { api("$file/verify", JSONObject()) }
+        assertEquals(0, chief.request("$path/files").getJSONArray("files").length())
+        reject(404, "not_found") { api("$file/parts/0") }
+        part(1, "b")
+        reject(400, "invalid_request") { api("$path/reports", report, key) }
+        assertEquals(0, api(path).getJSONArray("reports").length())
+        assertEquals("pending", api(path).getString("state"))
+        val verified = api("$file/verify", JSONObject())
+        assertTrue(!verified.isNull("verifiedAt"))
+        assertEquals(verified.getString("verifiedAt"), api("$file/verify", JSONObject()).getString("verifiedAt"))
+        val listed = chief.request("$path/files").getJSONArray("files").objects().single()
+        assertEquals(id, listed.getString("fileId"))
+        assertEquals(author, listed.getString("authorId"))
+        assertEquals(sha, listed.getString("sha256"))
+        for ((index, bytes) in listOf(first, "b").withIndex()) {
+            val encoded = api("$file/parts/$index").getString("base64")
+            assertTrue(Base64.decode(encoded, Base64.DEFAULT).contentEquals(bytes.toByteArray()))
+        }
+        Log.i("MFInboundTrace", "inbound T13 missing and unverified rejected, corrupt replay refused, verified SHA-256")
     }
 
     private suspend fun checkConcurrentSelection(recovering: ProfileStore, sending: ProfileStore, eventId: String) {
@@ -592,7 +706,8 @@ class ServerFlowTest {
                 }
                 assertEquals("Request $path", expected, connection.responseCode)
                 connection.getHeaderField("Set-Cookie")?.let { cookie = it.substringBefore(';') }
-                JSONObject(connection.inputStream.bufferedReader().use { it.readText() }).also { response ->
+                val stream = if (expected >= 400) connection.errorStream else connection.inputStream
+                JSONObject(stream.bufferedReader().use { it.readText() }).also { response ->
                     if (response.has("csrfToken")) csrf = response.getString("csrfToken")
                 }
             } finally {
