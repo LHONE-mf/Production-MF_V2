@@ -162,3 +162,5 @@
 ### C2.1.11 · A5.11 · приоритет коротких событий
 
 База [#159](https://github.com/LHONE-mf/Production-MF_V2/pull/159) `11f58ec8b0ce6c6ac0d8f2f995ba3c20519b9ace`, [C0](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/52137655418) и [C1](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/52137655431). Для активного кладовщика после critical отправляется одна партия существующей очереди и обновляется снимок склада. Проверка пересечения запросов привязана к ответу о применении поступления. [Проверка с удержанием PUT и границы](38_PHASE_I.md#a511--приоритет-поступления).
+
+На `7b85f44e1d2061b2df6775ece5437d554d509b08`, дерево `e24dec9a15b2cd7659c0a5430818b70d393c44c1`, [C0](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/52145605391) и [C1](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/52145605397) прошли с первой попытки, независимый разбор кода — APPROVE. Два поступления дали два движения. После потери ответа PUT 0 передана только часть 1, оригинал подтверждён один раз.
