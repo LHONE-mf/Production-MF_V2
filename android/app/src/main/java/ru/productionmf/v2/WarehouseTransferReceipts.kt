@@ -33,6 +33,43 @@ internal data class ReceiptLocation(val id: String, val workshopId: String, val 
 internal data class TransferReceiptQueue(val transfers: List<IncomingTransfer>, val locations: List<ReceiptLocation>)
 internal data class TransferReceiptCommand(val transfer: IncomingTransfer, val location: ReceiptLocation, val key: String)
 
+data class TransferStatus(val eventId: String, val state: String, val reason: String?)
+
+internal fun transferStatuses(view: JSONObject): List<TransferStatus> {
+    val rows = view.getJSONArray("receipts")
+    return List(rows.length()) { index ->
+        val row = rows.getJSONObject(index)
+        val id = row.getString("eventId")
+        val state = row.getString("processingStatus")
+        val reason = row.optString("reasonCode").takeIf { it.isNotBlank() }
+        require(validUuid(id) && row.get("deliveryStatus") == "received")
+        require(when (state) {
+            "waiting_dependency" -> row.whole("revision") == 2L && reason == "dependency_missing"
+            "applied" -> row.whole("revision") >= 3 && reason == null
+            "conflict", "rejected" -> row.whole("revision") >= 3 && reason != null
+            else -> false
+        })
+        TransferStatus(id, state, reason)
+    }
+}
+
+@Composable
+internal fun ReceiptIndicator(statuses: List<TransferStatus>, stale: Boolean, details: Boolean) {
+    if (statuses.isEmpty()) return
+    val waiting = statuses.count { it.state == "waiting_dependency" }
+    val applied = statuses.count { it.state == "applied" }
+    Text("Приёмки · ожидают: $waiting · применены: $applied · проблемы: ${statuses.size - waiting - applied}")
+    if (stale) Text("Последнее подтверждение сервера. Данные могут быть устаревшими.")
+    if (details) statuses.forEach { status ->
+        val label = when (status.state) {
+            "waiting_dependency" -> "Ожидает отправки"
+            "applied" -> "Применена"
+            else -> "Не применена · ${status.reason}"
+        }
+        Text("${status.eventId} · $label")
+    }
+}
+
 private const val transferPath = "/inventory/warehouse-transfers"
 
 internal suspend fun loadTransferReceipts(wifi: WifiApi, settings: ServerSettings, token: String): TransferReceiptQueue {
@@ -68,6 +105,7 @@ internal suspend fun sendTransferReceipt(
 
 @Composable
 internal fun TransferReceiptScreen(
+    statuses: List<TransferStatus>,
     networkChanges: StateFlow<Long>,
     read: suspend () -> TransferReceiptQueue,
     send: suspend (TransferReceiptCommand) -> String,
@@ -87,9 +125,10 @@ internal fun TransferReceiptScreen(
     var command by remember(network, visible) { mutableStateOf<TransferReceiptCommand?>(null) }
     val keys = remember { mutableMapOf<Pair<String, String>, String>() }
 
-    LaunchedEffect(network, visible, reload) {
+    LaunchedEffect(network, visible, reload, statuses) {
         if (!visible) return@LaunchedEffect
         queue = null
+        if (statuses.any { it.eventId in keys.values }) notice = ""
         try {
             val loaded = read()
             currentCoroutineContext().ensureActive()

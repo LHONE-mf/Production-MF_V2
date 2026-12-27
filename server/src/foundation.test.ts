@@ -1974,7 +1974,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         owner, organizationId, otherOrg, firstOperation: first.operationId, secondOperation: planned[0].operationId,
         firstSite: workshopId, secondSite: site, materialId: requirements.materials[0].itemId, chief: session, foreignChief: foreign, tech,
         browserOrigin, request: warehouseScenarioRequest,
-        verifySignals: verifySignals(app.listeningOrigin, warehouseScenarioRequest, session),
+        ...verifySignals(app.listeningOrigin, warehouseScenarioRequest, session),
       }))
     })
   })

@@ -78,7 +78,7 @@ internal class NetworkRoutes {
     }
 }
 
-internal enum class SyncSignal { Connected, Critical }
+internal enum class SyncSignal { Connected, Critical, Receipt }
 
 class WifiApi(context: Context) : Closeable {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -171,7 +171,11 @@ class WifiApi(context: Context) : Closeable {
                 if (allowed()) trySend(SyncSignal.Connected) else channel.close()
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (allowed() && text == "critical") trySend(SyncSignal.Critical) else channel.close()
+                when (text.takeIf { allowed() }) {
+                    "critical" -> trySend(SyncSignal.Critical)
+                    "receipt" -> trySend(SyncSignal.Receipt)
+                    else -> channel.close()
+                }
             }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { channel.close() }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { channel.close() }

@@ -1,15 +1,17 @@
 import { randomUUID } from 'node:crypto'
 import type { Response } from '../orders/warehouse-request-scenario.js'
 import assert from 'node:assert/strict'
-import { once } from 'node:events'
+import { on, once } from 'node:events'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { WebSocket } from 'ws'
 
 type Headers = Record<string, string>
 
-async function checkSignals(origin: string, directory: string, mobile: Headers, others: Headers[],
-  change: () => Promise<void>, logout: () => Promise<void>) {
+async function checkSignals(origin: string | undefined, directory: string | undefined, mobile: Headers, others: Headers[],
+  change: () => Promise<void>, check: { logout: () => Promise<void> } | { resolved: () => Promise<boolean> }) {
+  if (!directory) return change()
+  assert.ok(origin)
   const ca = await readFile(join(directory, 'cert.pem'))
   const url = origin.replace(/^https:/, 'wss:') + '/api/v1/sync/signals'
   const connect = (headers: Headers, trusted = true) => new WebSocket(url, {
@@ -29,15 +31,20 @@ async function checkSignals(origin: string, directory: string, mobile: Headers, 
     await Promise.all([opened(socket), ...neighbours.map(opened)])
     await denied(mobile, 409)
     const timeout = AbortSignal.timeout(15000)
-    const signal = once(socket, 'message', { signal: timeout })
+    const frames = on(socket, 'message', { signal: timeout })
     await change()
-    const [frame, binary] = await signal
-    assert.equal(binary, false)
-    assert.equal(String(frame), 'critical')
-    const closed = once(socket, 'close', { signal: timeout })
-    await logout()
-    await closed
-    await denied(mobile, 401)
+    for await (const [frame, binary] of frames) {
+      assert.equal(binary, false)
+      assert.equal(String(frame), 'logout' in check ? 'critical' : 'receipt')
+      // The sweep commits each receipt separately. One frame can cover either or both.
+      if ('logout' in check || await check.resolved()) break
+    }
+    if ('logout' in check) {
+      const closed = once(socket, 'close', { signal: timeout })
+      await check.logout()
+      await closed
+      await denied(mobile, 401)
+    }
     for (const neighbour of neighbours) assert.equal(neighbour.readyState, WebSocket.OPEN)
     assert.deepEqual(leaked, [])
   } finally {
@@ -49,7 +56,7 @@ async function checkSignals(origin: string, directory: string, mobile: Headers, 
 export function verifySignals(origin: string | undefined,
   request: (method: 'GET' | 'POST' | 'PATCH', path: string, access?: Headers, body?: object) => Promise<Response>,
   chief: Headers) {
-  return async (actor: { author: string; access: Headers }, others: Headers[]) => {
+  const critical = async (actor: { author: string; access: Headers }, others: Headers[]) => {
     const tls = process.env.C218_TEST_TLS_DIR
     if (!tls) return
     assert.ok(origin)
@@ -64,15 +71,20 @@ export function verifySignals(origin: string | undefined,
         { ...chief, 'idempotency-key': randomUUID() }, { workshopIds })
       assert.equal(result.statusCode, 200)
     }
-    await checkSignals(origin, tls, actor.access, others, () => update([]), async () => {
+    await checkSignals(origin, tls, actor.access, others, () => update([]), { logout: async () => {
       const after = await read()
       assert.equal(after.id, actor.author)
       assert.ok(after.data.scopeRevision > before.data.scopeRevision)
       assert.deepEqual(after.data.profile.employee.workshopIds, [])
       assert.equal((await request('POST', '/auth/logout', actor.access, {})).statusCode, 204)
-    })
+    } })
     await update(before.data.profile.employee.workshopIds)
     assert.equal((await request('GET', '/sync/critical', actor.access)).statusCode, 401)
     console.log('A5.8 WSS: critical only, own HTTPS revision, isolated employee and organization, closed on logout')
+  }
+  return {
+    verifySignals: critical,
+    verifyReceiptSignal: (actor: Headers, others: Headers[], change: () => Promise<void>, resolved: () => Promise<boolean>) =>
+      checkSignals(origin, process.env.C218_TEST_TLS_DIR, actor, others, change, { resolved }),
   }
 }

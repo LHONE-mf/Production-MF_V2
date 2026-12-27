@@ -3827,13 +3827,39 @@ paths:
           регистрирует повреждение и изоляцию. ОТК оформляет протокол и итоговый выпуск. Снятие изоляции, допуск, доработка,
           списание и продление — ОТК/начальник по критериям и доказательствам.
         retest_program_proposed, retest_program_approved: Технолог готовит/редактирует. ОТК или начальник утверждает.
+  /sync/transfer-receipts:
+    get:
+      operationId: readWaitingTransferReceipts
+      tags: [sync]
+      description: Квитанции ожидавших отправку приёмок текущего автора на исходном устройстве в действующей области доступа.
+      responses:
+        '200':
+          description: Ожидание или подтверждённый итог
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [scopeRevision, receipts]
+                properties:
+                  scopeRevision: { type: integer, minimum: 0 }
+                  receipts:
+                    type: array
+                    items: { $ref: '#/components/schemas/ReceiptStatus' }
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '429':
+          $ref: '#/components/responses/E429'
+        '503':
+          $ref: '#/components/responses/E503'
   /sync/events/{eventId}:
     get:
       operationId: readEventStatus
       tags:
       - sync
       description: Автор или уполномоченный по объекту. Ограниченный канал устройства — только квитанция передачи доказанного
-        оригинала. Квитанция приёмки складской упаковки доступна её автору с действующей Android-сессией.
+        оригинала. Квитанция приёмки складской упаковки доступна её автору с действующей Android-сессией исходного устройства.
       responses:
         '200':
           description: Успешный ответ

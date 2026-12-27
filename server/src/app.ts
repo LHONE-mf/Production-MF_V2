@@ -74,7 +74,8 @@ export async function buildApp(options: {
   }
   const app = Fastify({ ...settings, https: options.https ?? {} })
 
-  app.addHook('preClose', registerSignals(app.server, db))
+  const signals = registerSignals(app.server, db)
+  app.addHook('preClose', signals.close)
 
   const mac = (purpose: string, data: string) =>
     createHmac('sha256', signingSecret).update(`${instance.id}:${purpose}:${data}`).digest()
@@ -325,7 +326,7 @@ export async function buildApp(options: {
     const profile = (tx: PoolClient, access: AuthorizedActor) => ownProfile(tx, access, fail)
     api.get('/me', request => withAccess(request, 'read', 'active', profile))
     const backupKey = Buffer.from(hkdfSync('sha256', signingSecret, instance.id, `mf-private-backup:${environment}:v1`, 32))
-    registerDraftSync(api, { db, environment, instanceId: instance.id, syncEpoch: instance.sync_epoch, backupKey, mac, fail, withAccess, command, profile })
+    registerDraftSync(api, { receiptChanged: signals.receiptChanged, db, environment, instanceId: instance.id, syncEpoch: instance.sync_epoch, backupKey, mac, fail, withAccess, command, profile })
     registerCatalog(api, { fail, withAccess, command })
     registerInventory(api, { fail, withAccess, command })
     registerWarehouseTransferReceipts(api, { fail, withAccess, command })

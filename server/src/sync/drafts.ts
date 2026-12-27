@@ -43,6 +43,7 @@ type EventRow = {
   original_hash: Buffer; scope_revision: string; received_at: Date;
 }
 type DraftSyncOptions = RouteAccess & PrivateBackupOptions & {
+  receiptChanged: (org: string, author: string, device: string, epoch: string, revision: string) => void;
   syncEpoch: string;
   profile: (tx: PoolClient, access: AuthorizedActor) => Promise<unknown>;
 }
@@ -164,7 +165,8 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
   }
 
   async function process(org: string, author: string, id: string) {
-    return transaction(db, async tx => {
+    let notify: (() => void) | undefined
+    const result = await transaction(db, async tx => {
       await lockOrganization(tx, org)
       const previous = await receipt(tx, org, author, id)
       if (!['received', 'waiting_dependency'].includes(previous.processingStatus)) return previous
@@ -183,6 +185,9 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
         const conflictId = status === 'conflict' ? id : null
         await tx.query(`UPDATE event_processing SET status=$2, revision=revision+1, reason_code=$3, conflict_id=$4
           WHERE event_id=$1`, [id, status, reason ?? null, conflictId])
+        if (event.type === 'warehouse_transfer_receipt' && previous.processingStatus === 'waiting_dependency') {
+          notify = () => hooks.receiptChanged(org, author, event.deviceId, event.approvalEpoch, row.scope_revision)
+        }
         const auditKind = eventAuditPrefix(event)
         await audit(tx, org, auditKind + status, { actor: author, device: event.deviceId, reason, detail: { eventId: id } })
         return receipt(tx, org, author, id)
@@ -277,6 +282,8 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       [org, author, draft.draftId, draft.revision, draft])
       return finish('applied')
     })
+    notify?.()
+    return result
   }
 
   // The database is the queue. A listener restarts pending work after a process crash,
@@ -456,6 +463,19 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     },
   )
 
+  api.get('/sync/transfer-receipts', request => withAccess(request, 'read', 'active', async (tx, access) => {
+    if (!access.device_id || !mayReceiveTransfer(access.role)) return denied()
+    // received is revision 1. Only a wait can precede a third revision for this event kind.
+    const { rows } = await tx.query<Receipt>(`
+      SELECT ${receiptColumns} FROM server_events e JOIN event_processing p USING (event_id)
+      WHERE (e.org_id,e.author_id,e.device_id,e.scope_revision)=($1,$2,$3,$4)
+        AND e.kind='warehouse_transfer_receipt' AND e.original::jsonb->>'approvalEpoch'=$5
+        AND (p.status='waiting_dependency' OR p.revision>=3)
+      ORDER BY e.received_at DESC,e.event_id`,
+    [access.org_id, access.employee_id, access.device_id, access.access_revision, access.approval_epoch])
+    return { scopeRevision: Number(access.access_revision), receipts: rows.map(cleanReceipt) }
+  }))
+
   api.get<{ Params: { eventId: string } }>('/sync/events/:eventId', { schema: { params: object({ eventId: uuid }) } }, async request => {
     const delivery = deliveryToken(request)
     if (delivery) {
@@ -475,7 +495,8 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       const kind = access.role === 'chief' ? 'draft_saved' : access.role === 'warehouse' ? 'inventory_inbound'
         : access.device_id && mayReceiveTransfer(access.role) ? 'warehouse_transfer_receipt' : undefined
       if (!kind) return denied()
-      return receipt(tx, access.org_id, access.employee_id, request.params.eventId, undefined, [kind])
+      return receipt(tx, access.org_id, access.employee_id, request.params.eventId,
+        kind === 'warehouse_transfer_receipt' ? access.device_id! : undefined, [kind])
     })
   })
 

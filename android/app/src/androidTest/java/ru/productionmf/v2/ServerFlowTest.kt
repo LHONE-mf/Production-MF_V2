@@ -8,6 +8,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Base64
 import android.util.Log
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.room.withTransaction
@@ -21,6 +22,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.TimeoutCancellationException
@@ -41,6 +43,18 @@ import java.time.Instant
 import java.util.UUID
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLException
+
+// Keep the real Wi-Fi client and channel. No periodic poll is due within the assertion window.
+private class SignalModel(private val app: Application) : ViewModelProvider.Factory {
+    val connected = CompletableDeferred<Unit>()
+    val frame = CompletableDeferred<SyncSignal>()
+    override fun <T : ViewModel> create(modelClass: Class<T>): T =
+        modelClass.cast(FoundationModel(app, 300_000) { api, settings, token ->
+            api.signals(settings, token).onEach {
+                if (it == SyncSignal.Connected) connected.complete(Unit) else frame.complete(it)
+            }
+        })!!
+}
 
 @RunWith(AndroidJUnit4::class)
 class ServerFlowTest {
@@ -394,6 +408,13 @@ class ServerFlowTest {
             assertEquals(1, qaOffice.request(qaPath).getJSONArray("reports").length())
 
             phase = "A5.8 · смена участков ОТК"
+            withContext(Dispatchers.Main) { store.clear() }
+            val watched = SignalModel(application)
+            model = withContext(Dispatchers.Main) { ViewModelProvider(store, watched)[FoundationModel::class.java] }
+            withTimeout(30_000) {
+                watched.connected.await()
+                model.state.first { it.receiptNetwork != null && it.profile?.workshops == listOf("Test") }
+            }
             val employeePath = "/employees/" + qaEmployee.getString("employeeId")
             suspend fun changeSites(ids: List<String>) {
                 office.request(employeePath, JSONObject().put("workshopIds", JSONArray(ids)), method = "PATCH")
@@ -405,6 +426,7 @@ class ServerFlowTest {
                         if (signal == SyncSignal.Connected) changeSites(emptyList())
                         signal == SyncSignal.Critical
                     }
+                    assertEquals(SyncSignal.Critical, watched.frame.await())
                     val access = checkNotNull(SyncPackage(api.request(origin, "/sync/critical", token = observer), "critical").access())
                     assertEquals(qaEmployee.getString("employeeId"), access.author)
                     assertTrue(profileView(access.profile).workshops.isEmpty())
@@ -1113,6 +1135,75 @@ class ServerFlowTest {
         assertEquals("Ожидает отправки", store.draftViews().single().status)
     }
 
+    @Test fun delayedDispatch() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeNotNull(args.getString("mfDelayed"))
+        val vault = Vault(application)
+        val saved = checkNotNull(vault.settings())
+        val settings = saved.copy(origin = checkNotNull(args.getString("mfDirect")))
+        val token = checkNotNull(vault.session())
+        val store = ViewModelStore()
+        val factory = SignalModel(application)
+        fun arg(name: String) = checkNotNull(args.getString(name))
+        val applied = arg("mfApplied")
+        val conflict = arg("mfConflict")
+        val missed = arg("mfMissed")
+        val live = arg("mfPhase") == "live"
+        runBlocking {
+            try {
+                vault.saveSettings(settings)
+                WifiApi(application).use { api ->
+                    val queue = loadTransferReceipts(api, settings, token)
+                    val template = queue.transfers.single { it.id == arg("mfTemplate") }
+                    val place = queue.locations.single { it.workshopId == template.workshopId && it.code == "Android mix" }
+                    suspend fun waitForDispatch(key: String, dependency: String) {
+                        val transfer = template.copy(eventId = dependency,
+                            id = if (key == applied) arg("mfDelayed") else UUID.randomUUID().toString())
+                        assertEquals("waiting_dependency", sendTransferReceipt(api, settings, token,
+                            TransferReceiptCommand(transfer, place, key)))
+                    }
+                    if (live) {
+                        waitForDispatch(applied, arg("mfDependency"))
+                        waitForDispatch(conflict, arg("mfDependency"))
+                    }
+                    val model = withContext(Dispatchers.Main) {
+                        ViewModelProvider(store, factory)[FoundationModel::class.java]
+                    }
+                    withTimeout(60_000) {
+                        if (live) {
+                            factory.connected.await()
+                            model.state.first { ui -> ui.receiptNetwork != null &&
+                                ui.transferStatuses.filter { it.state == "waiting_dependency" }.map { it.eventId }.toSet() ==
+                                setOf(applied, conflict) }
+                            // The host imports the first dependency only after this third POST.
+                            waitForDispatch(missed, arg("mfLate"))
+                            assertEquals(SyncSignal.Receipt, factory.frame.await())
+                        }
+                        val state = model.state.first { ui ->
+                            val rows = ui.transferStatuses.associateBy { it.eventId }
+                            rows[applied]?.state == "applied" && rows[conflict]?.state == "conflict" &&
+                                rows[missed]?.state == (if (live) "waiting_dependency" else "conflict")
+                        }
+                        assertEquals("transfer_mismatch", state.transferStatuses.single { it.eventId == conflict }.reason)
+                        if (live) {
+                            try {
+                                switchWifi(false)
+                                awaitWifi(false)
+                                val stale = model.state.first { it.syncError != null }
+                                assertEquals(state.transferStatuses, stale.transferStatuses)
+                            } finally {
+                                switchWifi(true)
+                                awaitWifiServer(settings.origin)
+                            }
+                        }
+                    }
+                }
+            } finally {
+                withContext(Dispatchers.Main) { store.clear() }
+                vault.saveSettings(saved)
+            }
+        }
+    }
     private fun switchWifi(enabled: Boolean) {
         val action = if (enabled) "enable" else "disable"
         val command = instrumentation.uiAutomation.executeShellCommand("svc wifi $action")

@@ -5,7 +5,7 @@ import { readFile } from 'node:fs/promises'
 import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 import type { Pool } from 'pg'
-import { hashPassword, hashSecret } from '../db.js'
+import { canonicalJson, hashPassword, hashSecret, transaction } from '../db.js'
 import { verifyCriticalStart } from './critical-start-scenario.js'
 
 type Headers = Record<string, string>
@@ -51,11 +51,12 @@ export async function openWarehouseScenarioApp(build: (https?: { key: Buffer; ce
 }
 
 export async function verifyWarehouseMaterialRequests({
-  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, foreignChief, tech, browserOrigin, request, verifySignals,
+  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, foreignChief, tech, browserOrigin, verifyReceiptSignal, request, verifySignals,
 }: {
   owner: Pool; organizationId: string; otherOrg: string; firstOperation: string; secondOperation: string;
   firstSite: string; secondSite: string; materialId: string; chief: Headers; foreignChief: Headers; tech: Headers;
   browserOrigin: string;
+  verifyReceiptSignal: (actor: Headers, others: Headers[], change: () => Promise<void>, resolved: () => Promise<boolean>) => Promise<void>;
   verifySignals: (actor: { author: string; access: Headers }, others: Headers[]) => Promise<void>;
   request: (method: 'GET' | 'POST' | 'PATCH', path: string, access?: Headers, body?: object) => Promise<Response>;
 }) {
@@ -68,13 +69,13 @@ export async function verifyWarehouseMaterialRequests({
     assert.ok(cookie)
     return { cookie: cookie.split(';')[0], origin: browserOrigin, 'x-csrf-token': session.csrfToken }
   }
-  async function loginRecipient(org: string, employeeRole: string, workshop?: string) {
-    const author = randomUUID()
+  async function loginRecipient(org: string, employeeRole: string, workshop?: string, existing?: string) {
+    const author = existing ?? randomUUID()
     const id = randomUUID()
     const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
     const login = 'receipt-' + author
     const password = 'Synthetic-Transfer-Receipt'
-    await owner.query(`INSERT INTO employees (org_id,id,login,name,role,password_hash,must_change_password)
+    if (!existing) await owner.query(`INSERT INTO employees (org_id,id,login,name,role,password_hash,must_change_password)
       VALUES ($1,$2,$3,'Учебный получатель',$4,$5,false)`, [org, author, login, employeeRole, await hashPassword(password)])
     if (workshop) await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, author, workshop])
     await owner.query("INSERT INTO devices VALUES ($1,$2,$3,'approved',1)", [id, org, pair.publicKey.export({ type: 'spki', format: 'der' })])
@@ -83,7 +84,7 @@ export async function verifyWarehouseMaterialRequests({
       organizationId: org, login, password, deviceId: id, challengeId: nonce.challengeId,
       deviceSignature: sign('sha256', Buffer.from(nonce.nonce, 'base64url'), pair.privateKey).toString('base64'),
     }), 200)
-    return { access: { authorization: 'Bearer ' + result.sessionToken }, author }
+    return { access: { authorization: 'Bearer ' + result.sessionToken }, author, device: id }
   }
 
   const warehouse = await login(organizationId, 'test-warehouse', 'Synthetic-Role-warehouse-Changed')
@@ -411,19 +412,61 @@ export async function verifyWarehouseMaterialRequests({
   await owner.query(`
     INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
     VALUES ($1,$2,$3,$4,$5,0)`, [organizationId, newPosition, lot, newUnit, shelf])
-  const delayedOriginal = JSON.stringify({ type: 'warehouse_dispatch', eventId: early.dispatchEventId })
-  await owner.query(`
-    INSERT INTO server_events (org_id,event_id,author_id,kind,original,original_hash,scope_revision)
-    VALUES ($1,$2,$3,'warehouse_dispatch',$4,$5,0)`,
-  [organizationId, early.dispatchEventId, author.author_id, delayedOriginal, hashSecret(delayedOriginal)])
-  await owner.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [early.dispatchEventId])
-  await owner.query('INSERT INTO physical_actions (org_id,action_id,event_id,input_hash) VALUES ($1,$2,$3,$4)',
-    [organizationId, early.transferId, early.dispatchEventId, hashSecret(delayedOriginal)])
-  await owner.query(`INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity,dispatched_at)
-    VALUES ($1,$2,$3,$4,'warehouse_dispatch',-4,statement_timestamp())`,
-  [organizationId, randomUUID(), newPosition, early.transferId])
-  await owner.query(`INSERT INTO transfers (org_id,id,operation_id,source_position_id,destination_workshop_id,sent_quantity,dispatched_at)
-    VALUES ($1,$2,$3,$4,$5,4,statement_timestamp())`, [organizationId, early.transferId, secondOperation, newPosition, secondSite])
+  const mismatch = randomUUID()
+  const wrong = { ...early, transferId: randomUUID() }
+  assert.equal(expect(await sendReceipt(wrong, supervisor.access, recipientLocation, mismatch), 202).processingStatus,
+    'waiting_dependency')
+  const secondDevice = await loginRecipient(organizationId, 'supervisor', undefined, supervisor.author)
+  const neighbours = [operator.access, foreign.access, secondDevice.access]
+  const statuses = async (access: Headers) => expect(await request('GET', '/sync/transfer-receipts', access), 200).receipts
+  const originals = async () => (await owner.query(`
+    SELECT event_id,author_id,device_id,original,original_hash FROM server_events
+    WHERE event_id=ANY($1) ORDER BY event_id`, [[earlyKey, mismatch]])).rows
+  const before = await originals()
+  assert.equal(before.length, 2)
+  for (const row of before) {
+    assert.equal(row.author_id, supervisor.author)
+    assert.equal(row.device_id, supervisor.device)
+    assert.equal(JSON.parse(row.original).eventId, row.event_id)
+    assert.deepEqual(row.original_hash, hashSecret(canonicalJson(JSON.parse(row.original))))
+  }
+  assert.deepEqual((await statuses(supervisor.access)).map((r: { revision: number }) => r.revision), [2, 2])
+  await verifyReceiptSignal(supervisor.access, neighbours, async () => {
+    await transaction(owner, async tx => {
+      const delayedOriginal = JSON.stringify({ type: 'warehouse_dispatch', eventId: early.dispatchEventId })
+      await tx.query(`
+        INSERT INTO server_events (org_id,event_id,author_id,kind,original,original_hash,scope_revision)
+        VALUES ($1,$2,$3,'warehouse_dispatch',$4,$5,0)`,
+      [organizationId, early.dispatchEventId, author.author_id, delayedOriginal, hashSecret(delayedOriginal)])
+      await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [early.dispatchEventId])
+      await tx.query('INSERT INTO physical_actions (org_id,action_id,event_id,input_hash) VALUES ($1,$2,$3,$4)',
+        [organizationId, early.transferId, early.dispatchEventId, hashSecret(delayedOriginal)])
+      await tx.query(`INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity,dispatched_at)
+        VALUES ($1,$2,$3,$4,'warehouse_dispatch',-4,statement_timestamp())`,
+      [organizationId, randomUUID(), newPosition, early.transferId])
+      await tx.query(`INSERT INTO transfers (org_id,id,operation_id,source_position_id,destination_workshop_id,sent_quantity,dispatched_at)
+        VALUES ($1,$2,$3,$4,$5,4,statement_timestamp())`, [organizationId, early.transferId, secondOperation, newPosition, secondSite])
+    })
+  }, async () => (await statuses(supervisor.access)).filter((r: { revision: number }) => r.revision === 3).length === 2)
+  if (process.env.C218_TEST_TLS_DIR) {
+    const path = '/sync/events/' + earlyKey
+    const applied = expect(await request('GET', path, supervisor.access), 200)
+    assert.equal(applied.processingStatus, 'applied')
+    assert.equal(applied.revision, 3)
+    const conflict = expect(await request('GET', '/sync/events/' + mismatch, supervisor.access), 200)
+    assert.equal(conflict.processingStatus, 'conflict')
+    assert.equal(conflict.reasonCode, 'transfer_mismatch')
+    assert.equal(conflict.revision, 3)
+    assert.deepEqual(await statuses(supervisor.access), [conflict, applied])
+    for (const other of neighbours) {
+      expect(await request('GET', path, other), 404)
+      assert.deepEqual(await statuses(other), [])
+    }
+    expect(await request('GET', '/sync/transfer-receipts', warehouse), 403)
+    assert.equal(await receivedStock(), '16.5')
+    assert.deepEqual(await originals(), before)
+    console.log('A5.13 WSS → HTTPS before replay: applied + transfer_mismatch, original hashes, isolated peers, 12.5 → 16.5')
+  }
   const resumed = expect(await sendReceipt(early, supervisor.access, recipientLocation, earlyKey), 200)
   assert.equal(resumed.processingStatus, 'applied')
   assert.equal(resumed.eventId, earlyReceipt.eventId)

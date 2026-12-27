@@ -83,9 +83,15 @@ data class UiState(
     val inventory: InventorySnapshot? = null, val pendingInbound: List<PendingInbound> = emptyList(),
     val inboundAccess: Boolean = false,
     val techCards: TechCardsSnapshot? = null,
+    val transferStatuses: List<TransferStatus> = emptyList(), val receiptNetwork: Long? = null,
 )
 
-class FoundationModel(application: Application) : AndroidViewModel(application) {
+class FoundationModel internal constructor(
+    application: Application, private val pollMillis: Long,
+    private val signals: (WifiApi, ServerSettings, String) -> kotlinx.coroutines.flow.Flow<SyncSignal>,
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(application, 15_000, WifiApi::signals)
+
     private val wifi = WifiApi(application)
     private val vault = Vault(application)
     private val ui = MutableStateFlow(UiState())
@@ -95,7 +101,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     private val permit get() = session.permit
     private var syncJob: Job? = null
     private var signalsJob: Job? = null
-    private var criticalPending = false
+    private var syncPending = false
     private var nextSync = 0L
     private var backoff = 5_000L
     private var reconnect = false
@@ -106,7 +112,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
             while (isActive) {
                 delay(1_000)
                 checkPermitClock()
-                if (!ui.value.busy && (criticalPending || SystemClock.elapsedRealtime() >= nextSync)) startSync()
+                if (!ui.value.busy && (syncPending || SystemClock.elapsedRealtime() >= nextSync)) startSync()
             }
         }
     }
@@ -205,7 +211,8 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
 
     private fun hideLocal() {
         ui.update { it.copy(profile = null, drafts = emptyList(), draftAccess = false, otherPending = 0, recoveryNotice = null,
-            catalog = null, inventory = null, pendingInbound = emptyList(), inboundAccess = false, techCards = null) }
+            catalog = null, inventory = null, pendingInbound = emptyList(), inboundAccess = false, techCards = null,
+            transferStatuses = emptyList(), receiptNetwork = null) }
     }
 
     private suspend fun checkPermitClock() = session.hideExpiredPermit(::hideLocal)
@@ -469,6 +476,8 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
             confirmed.optLong("approvalEpoch", -1) == current.approvalEpoch
         val catalog = if (matching && view.role in catalogRoles) confirmed.optJSONObject("catalog")?.let(CatalogSnapshot::from) else null
         val inventory = if (matching && view.role in inventoryRoles) confirmed.optJSONObject("inventory")?.let(InventorySnapshot::from) else null
+        val statuses = if (matching && canReadWorkshopQueue(view.role))
+            confirmed.optJSONObject("transferReceipts")?.let(::transferStatuses).orEmpty() else emptyList()
         val canInbound = current.canInbound && view.role == "warehouse"
         val inbound = if (canInbound) store.inboundViews() else emptyList()
         val cards = if (matching && view.role in techCardRoles) confirmed.optJSONObject("cards")?.let(TechCardsSnapshot::from) else null
@@ -477,7 +486,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         val settings = ui.value.settings ?: return
         val otherPending = withContext(Dispatchers.IO) { vault.otherQueueCount(settings, current.author) }
         if (session.owns(secret, current) && current.time(permitClock(getApplication())) != null) {
-            ui.update { it.copy(profile = view, drafts = drafts, draftAccess = canWrite, otherPending = otherPending, catalog = catalog,
+            ui.update { it.copy(profile = view, transferStatuses = statuses, drafts = drafts, draftAccess = canWrite, otherPending = otherPending, catalog = catalog,
                 inventory = inventory, pendingInbound = inbound, inboundAccess = canInbound, techCards = cards) }
         }
     }
@@ -485,29 +494,29 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
     private fun stopSignals() {
         signalsJob?.cancel()
         signalsJob = null
-        criticalPending = false
+        syncPending = false
     }
 
-    private fun watchCritical(settings: ServerSettings, secret: String) {
+    private fun watchSignals(settings: ServerSettings, secret: String) {
         if (signalsJob?.isActive == true) return
         val identity = session.identity
         signalsJob = viewModelScope.launch {
             var connected = false
-            fun refreshCritical() {
+            fun requestSync() {
                 if (!isActive || session.identity !== identity) return
-                criticalPending = true
+                syncPending = true
                 if (!ui.value.busy) startSync()
             }
             try {
-                wifi.signals(settings, secret).collect { signal ->
-                    if (signal == SyncSignal.Connected) connected = true else refreshCritical()
+                signals(wifi, settings, secret).collect { signal ->
+                    if (signal == SyncSignal.Connected) connected = true else requestSync()
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 // A failed upgrade leaves the normal REST poll in charge.
             }
-            if (connected) refreshCritical()
+            if (connected) requestSync()
         }
     }
 
@@ -516,9 +525,10 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         val secret = token ?: return
         val settings = ui.value.settings ?: return
         val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
-        criticalPending = false
+        syncPending = false
         syncJob = viewModelScope.launch {
             val known = permit
+            val network = wifi.networkChanges.value
             try {
                 sync.refresh(known, reconnect,
                     discardPermit = {
@@ -527,7 +537,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                     },
                     publishAccess = { profile, current ->
                         session.publishPermit(secret, current)
-                        watchCritical(settings, secret)
+                        watchSignals(settings, secret)
                         if (current == null) ui.update { it.copy(profile = profile) }
                         else showLocal(sync, secret)
                     },
@@ -544,8 +554,8 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                 }
                 reconnect = false
                 backoff = 5_000
-                nextSync = SystemClock.elapsedRealtime() + 15_000
-                ui.update { it.copy(syncError = null) }
+                nextSync = SystemClock.elapsedRealtime() + pollMillis
+                ui.update { it.copy(syncError = null, receiptNetwork = network) }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -728,6 +738,11 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
             ui.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             ui.syncError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (ui.busy) Text("Выполняется действие…")
+            if (ui.transferStatuses.isNotEmpty()) {
+                val network by model.queueNetworkChanges.collectAsStateWithLifecycle()
+                ReceiptIndicator(ui.transferStatuses, ui.syncError != null || network != ui.receiptNetwork,
+                    ui.page == Page.TransferReceipts)
+            }
             when (ui.page) {
                 Page.Loading -> if (!ui.busy) Button(onClick = model::reload) { Text("Повторить") }
                 Page.Setup -> Setup(ui.settings, ui.busy, model::configure)
@@ -804,7 +819,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                 }
                 Page.TransferReceipts -> {
                     if (canReadWorkshopQueue(ui.profile?.role)) key(model.queueSessionIdentity, ui.profile?.role) {
-                        TransferReceiptScreen(model.queueNetworkChanges, model::readTransferReceipts, model::confirmTransferReceipt)
+                        TransferReceiptScreen(ui.transferStatuses, model.queueNetworkChanges, model::readTransferReceipts, model::confirmTransferReceipt)
                     }
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }

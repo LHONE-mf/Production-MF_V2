@@ -6,6 +6,7 @@ import { hashSecret } from '../db.js'
 import { activeDevices, bearerSecret } from '../identity/session-read.js'
 
 type Peer = {
+  org: string; author: string; device: string; receiptPending: boolean
   socket: WebSocket; hash: Buffer; revision: string; epoch: string | null; alive: boolean
 }
 
@@ -32,7 +33,10 @@ export function registerSignals(server: Server, db: Pool) {
       if (peers.has(access.id)) return reject('409 Conflict')
       socket.setTimeout(0)
       wss.handleUpgrade(request, socket, head, ws => {
-        const peer = { socket: ws, hash, revision: access.access_revision, epoch: access.approval_epoch, alive: true }
+        const peer = {
+          org: access.org_id, author: access.employee_id, device: access.device_id!, receiptPending: false,
+          socket: ws, hash, revision: access.access_revision, epoch: access.approval_epoch, alive: true,
+        }
         peers.set(access.id, peer)
         ws.on('close', () => peers.delete(access.id))
         ws.on('error', () => ws.terminate())
@@ -49,10 +53,15 @@ export function registerSignals(server: Server, db: Pool) {
   // Recheck the same committed permission revision used by the critical cursor.
   // One snapshot per process, no per-socket database connections or event history.
   async function check() {
-    const batch = [...peers]
-    const rows = await activeDevices(db, batch.map(([, peer]) => peer.hash))
+    const batch = [...peers].map(([id, peer]) => {
+      // Only flush hints queued before this access check.
+      const receipt = peer.receiptPending
+      peer.receiptPending = false
+      return { id, peer, receipt }
+    })
+    const rows = await activeDevices(db, batch.map(({ peer }) => peer.hash))
     const current = new Map(rows.map(row => [row.id, row]))
-    for (const [id, peer] of batch) {
+    for (const { id, peer, receipt } of batch) {
       if (peers.get(id) !== peer || peer.socket.readyState !== WebSocket.OPEN) continue
       const access = current.get(id)
       if (!access || access.approval_epoch !== peer.epoch || peer.socket.bufferedAmount) {
@@ -60,6 +69,8 @@ export function registerSignals(server: Server, db: Pool) {
       } else if (access.access_revision !== peer.revision) {
         peer.revision = access.access_revision
         peer.socket.send('critical')
+      } else if (receipt) {
+        peer.socket.send('receipt')
       }
     }
   }
@@ -80,7 +91,14 @@ export function registerSignals(server: Server, db: Pool) {
       }
     }
   }, 30000).unref()
-  return async () => {
+  function receiptChanged(org: string, author: string, device: string, epoch: string, revision: string) {
+    for (const peer of peers.values()) {
+      if (peer.org === org && peer.author === author && peer.device === device &&
+          peer.epoch === epoch && peer.revision === revision) peer.receiptPending = true
+    }
+  }
+
+  async function close() {
     stopping = true
     clearInterval(timer)
     clearInterval(heartbeat)
@@ -88,4 +106,5 @@ export function registerSignals(server: Server, db: Pool) {
     wss.close()
     await checking
   }
+  return { close, receiptChanged }
 }

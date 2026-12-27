@@ -173,6 +173,9 @@ internal class DraftSync(
 
         val store = store(current.author)
         val role = profile.role
+        if (canReadWorkshopQueue(role)) {
+            refreshView(store, current, "transferReceipts", "/sync/transfer-receipts") { transferStatuses(it) }
+        }
         if (role in inventoryRoles) refreshInventory(store, current)
         if (current.canQueue) {
             withContext(Dispatchers.IO) { vault.registerQueue(settings, current.author) }
@@ -214,7 +217,7 @@ internal class DraftSync(
             val old = JSONObject(it.confirmedJson)
             if (old.optLong("scopeRevision", -1) == access.scopeRevision &&
                 old.optLong("approvalEpoch", -1) == access.approvalEpoch) {
-                for (view in listOf("catalog", "inventory", "cards")) {
+                for (view in listOf("catalog", "inventory", "cards", "transferReceipts")) {
                     old.optJSONObject(view)?.let { confirmed.put(view, it) }
                 }
             }

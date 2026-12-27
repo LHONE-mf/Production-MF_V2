@@ -591,6 +591,70 @@ receive_package replay -e mfReceiptKey "$receipt_key"
   ON (h.org_id,h.id)=(p.org_id,p.handling_unit_id)
   WHERE m.org_id='$queue_org' AND h.code='R3-60' AND m.kind='warehouse_transfer_receipt'") == 1 ]]
 echo "R3-60 Android: master accepted Chromium dispatch via UI, one +60 g credit, stock unchanged on same-key replay"
+# A5.13. Pin synthetic dispatch IDs to deliver the confirmations first.
+IFS='|' read -r delayed dependency late applied conflict missed unit position < <(
+  queue_database "SELECT gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),
+    gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid()")
+receipt_signal() {
+  timeout -k 5s 110s adb shell am instrument -w -r -e class "$package.ServerFlowTest#delayedDispatch" \
+    -e mfDirect "$WEB_ORIGIN" -e mfTemplate "$dispatch_id" -e mfDelayed "$delayed" \
+    -e mfDependency "$dependency" -e mfLate "$late" -e mfApplied "$applied" \
+    -e mfConflict "$conflict" -e mfMissed "$missed" -e mfPhase "$1" \
+    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/receipt-$1.txt"
+  grep -Fxq 'OK (1 test)' "$state/receipt-$1.txt"
+}
+receipt_sources() {
+  queue_database "SELECT event_id,author_id,device_id,encode(original_hash,'hex'),encode(sha256(convert_to(original,'UTF8')),'hex')
+    FROM server_events WHERE event_id IN ('$applied','$conflict','$missed') ORDER BY event_id"
+}
+receipt_signal live &
+live_pid=$!
+for attempt in {1..75}; do
+  [[ $(queue_database "SELECT count(*) FROM event_processing WHERE status='waiting_dependency'
+    AND event_id IN ('$applied','$conflict','$missed')") == 3 ]] && break
+  kill -0 "$live_pid" || break
+  sleep 1
+done
+sources=$(receipt_sources)
+[[ $(wc -l <<< "$sources") == 3 ]]
+import_dispatch() {
+  queue_database "INSERT INTO server_events (org_id,event_id,author_id,kind,original,original_hash,scope_revision)
+    SELECT t.org_id,'$1',e.author_id,'warehouse_dispatch',src,sha256(convert_to(src,'UTF8')),0
+    FROM transfers t JOIN physical_actions a ON (a.org_id,a.action_id)=(t.org_id,t.id)
+    JOIN server_events e USING(event_id)
+    CROSS JOIN (SELECT json_build_object('type','warehouse_dispatch','eventId','$1')::text AS src) f
+    WHERE t.id='$dispatch_id';
+    INSERT INTO event_processing (event_id,status) VALUES ('$1','applied');
+    $2"
+}
+# queue_database runs the whole SQL command in one transaction.
+import_dispatch "$dependency" "
+  INSERT INTO handling_units (org_id,id,lot_id,code,kind)
+    SELECT t.org_id,'$unit',p.lot_id,'A513','package' FROM transfers t JOIN stock_positions p
+    ON p.id=t.source_position_id WHERE t.id='$dispatch_id';
+  INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
+    SELECT t.org_id,'$position',p.lot_id,'$unit',p.location_id,0 FROM transfers t JOIN stock_positions p
+    ON p.id=t.source_position_id WHERE t.id='$dispatch_id';
+  INSERT INTO physical_actions (org_id,action_id,event_id,input_hash)
+    SELECT org_id,'$delayed',event_id,original_hash FROM server_events WHERE event_id='$dependency';
+  INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity,dispatched_at)
+    VALUES ('$queue_org',gen_random_uuid(),'$position','$delayed','warehouse_dispatch',-4,statement_timestamp());
+  INSERT INTO transfers (org_id,id,operation_id,source_position_id,destination_workshop_id,sent_quantity,dispatched_at)
+    SELECT org_id,'$delayed',operation_id,'$position',destination_workshop_id,4,statement_timestamp()
+    FROM transfers WHERE id='$dispatch_id';"
+wait "$live_pid"
+# No model running. A different dispatch identity cannot satisfy the third transfer.
+import_dispatch "$late" ""
+for attempt in {1..20}; do
+  [[ $(queue_database "SELECT status FROM event_processing WHERE event_id='$missed'") == conflict ]] && break
+  sleep 1
+done
+[[ $(queue_database "SELECT reason_code FROM event_processing WHERE event_id='$missed'") == transfer_mismatch ]]
+receipt_signal reconnect
+[[ "$(receipt_sources)" == "$sources" ]]
+[[ $(queue_database "SELECT count(*),sum(quantity) FROM stock_movements
+  WHERE action_id IN ('$applied','$conflict','$missed') AND kind='warehouse_transfer_receipt'") == '1|4' ]]
+echo "A5.13 API 35: receipt signal, HTTPS applied/conflict, missed conflict recovered, sources intact, one +4"
 # Each preparation case uses a separate organization and a fresh emulator profile.
 preparation_case() {
   node .github/checks/c216-android-queue-fixture.mjs --preparation "$1" |
