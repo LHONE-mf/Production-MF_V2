@@ -952,6 +952,9 @@ class ServerFlowTest {
             val transfer = async(Dispatchers.IO) { deliverUploads(application, vault, api) }
             api.request(settings.origin, "/__priority/held")
             assertEquals("applied", store.use { it.drafts().outbox(first)?.processing })
+            val confirmed = store.use { checkNotNull(it.profiles().get(permit.author)).confirmedJson }
+            val stock = InventorySnapshot.from(JSONObject(confirmed).getJSONObject("inventory"))
+            assertTrue(stock.movements.any { it.getString("eventId") == first })
             val second = enqueue("A511-2")
             sync.refresh(permit, reconnected = false, discardPermit = { error("permit changed") },
                 publishAccess = { _, _ -> }, localChanged = {})
@@ -960,12 +963,18 @@ class ServerFlowTest {
             val replay = api.request(settings.origin, "/sync/events", "POST", token = token, rawBody = original)
             assertEquals("applied", replay.getString("processingStatus"))
             assertFalse(transfer.isCompleted)
-            val retry = async(Dispatchers.IO) { deliverUploads(application, vault, api) }
+            withContext(Dispatchers.IO) {
+                val competitor = async(start = CoroutineStart.UNDISPATCHED) {
+                    uploads.resume(id, QualityRequest { _, _, _, _ -> error("Overlapping file requests") }, automatic = true)
+                }
+                assertFalse(competitor.isCompleted)
+                competitor.cancel()
+            }
             val trace = api.request(settings.origin, "/__priority/drop")
             assertTrue(trace.toString(), trace.getBoolean("held"))
             assertTrue(transfer.await())
-            assertFalse(retry.await())
-            assertEquals("critical,event,event,manifest,0,critical,event,event,event,critical,drop,manifest,1,verify",
+            assertFalse(deliverUploads(application, vault, api))
+            assertEquals("critical,event,event,manifest,0,critical,event,event,event,drop,critical,manifest,1,verify",
                 api.request(settings.origin, "/__priority/end").getString("order"))
             assertFalse(vault.awaitingUpload(uploadOwner(settings, permit.author, "supplier"), id))
             assertEquals(262145L, checkNotNull(uploads.pending(emptyList())[id]).size)

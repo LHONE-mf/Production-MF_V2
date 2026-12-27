@@ -34,7 +34,6 @@ async function sendRegular(response, outgoing, path) {
 // Only armed by the isolated supplier upload. Record successful critical replies and request arrivals.
 let priority
 const heldPart = Promise.withResolvers()
-const retryReady = Promise.withResolvers()
 
 let materialPostsReceived = 0
 let queueReads = 0
@@ -61,7 +60,6 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   }
   if (incoming.url === '/api/v1/__priority/drop') {
     const held = await heldPart.promise
-    await retryReady.promise
     outgoing.end(JSON.stringify({ held: !held.destroyed && !held.headersSent }))
     priority.push('drop')
     held.destroy()
@@ -172,7 +170,6 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     checkServerIdentity: (_, cert) => checkServerIdentity('10.0.2.2', cert) }, response => {
     if (priority && incoming.url === '/api/v1/sync/critical' && response.statusCode === 200) {
       priority.push('critical')
-      if (priority.filter(step => step === 'critical').length === 3) retryReady.resolve()
     }
     if (file?.[1] === '0' && response.statusCode === 200) {
       response.resume()

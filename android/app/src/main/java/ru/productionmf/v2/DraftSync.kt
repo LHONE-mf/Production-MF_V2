@@ -255,10 +255,11 @@ internal class DraftSync(
                 refreshInventory(store, permit)
                 try {
                     pushDraftOriginals(store, api, settings, sessionToken, maySend = eligible)
-                } catch (error: java.io.IOException) {
-                    // An unacknowledged event stays in Room for normal sync. Don't starve the file.
-                    if (error is ApiRejected && (error.status == 401 || error.status == 403)) throw error
+                } catch (error: ApiRejected) {
+                    // A temporary event endpoint failure leaves the row queued. Transport loss needs a new preflight.
+                    if (error.status < 500 && error.status != 429) throw error
                 }
+                if (eligible()) refreshInventory(store, permit)
             }
         }
         return source.takeIf { eligible() }
