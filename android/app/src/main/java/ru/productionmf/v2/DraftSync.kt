@@ -226,13 +226,42 @@ internal class DraftSync(
         val pkg = pull("critical", null)
         val access = checkNotNull(pkg.access())
         require(known == null || known.author == access.author)
+        commitCritical(access, pkg.cursor)
+        return access to pkg.cursor
+    }
+
+    private suspend fun commitCritical(access: CriticalAccess, cursor: String) {
         store(access.author).use { db ->
             db.withTransaction {
                 db.profiles().saveAccess(access)
-                db.drafts().cursor(LocalCursor("critical", pkg.cursor))
+                db.drafts().cursor(LocalCursor("critical", cursor))
             }
         }
-        return access to pkg.cursor
+    }
+
+    // A single existing delivery window gets a head start. Never drain a growing outbox here.
+    suspend fun prepareUpload(permit: OfflinePermit, eligible: () -> Boolean): String? {
+        if (!eligible()) return null
+        val pkg = pull("critical", null)
+        val access = pkg.access() ?: return null
+        if (!permit.matches(access)) return null
+        val source = uploadSource(profileView(access.profile).role) ?: return null
+        if (permit.canInbound && eligible()) {
+            val store = store(permit.author)
+            if (store.use { it.drafts().pendingCount() } > 0) {
+                commitCritical(access, pkg.cursor)
+                compatibility()
+                ack("critical", pkg.cursor)
+                refreshInventory(store, permit)
+                try {
+                    pushDraftOriginals(store, api, settings, sessionToken, maySend = eligible)
+                } catch (error: java.io.IOException) {
+                    // An unacknowledged event stays in Room for normal sync. Don't starve the file.
+                    if (error is ApiRejected && (error.status == 401 || error.status == 403)) throw error
+                }
+            }
+        }
+        return source.takeIf { eligible() }
     }
 
     private suspend fun permit(known: OfflinePermit?, access: CriticalAccess, reconnected: Boolean): OfflinePermit? {

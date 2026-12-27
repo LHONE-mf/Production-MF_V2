@@ -65,7 +65,7 @@ const db = connect(required('MIGRATION_DATABASE_URL'))
 try {
   const result = await bootstrap(db, 'test', 'Android CI', 'chief', 'Android CI Chief', ['Test'])
   const workshopId = (await db.query('SELECT id FROM workshops')).rows[0].id
-  process.stdout.write(JSON.stringify({ ...result, workshopId, chiefPassword: randomUUID(), qaPassword: randomUUID(), origin: required('WEB_ORIGIN') }))
+  process.stdout.write(JSON.stringify({ ...result, workshopId, chiefPassword: randomUUID(), qaPassword: randomUUID(), warehousePassword: randomUUID(), origin: required('WEB_ORIGIN') }))
 } finally {
   await db.end()
 }
@@ -205,6 +205,35 @@ held=$(adb shell run-as "$package" cat files/held-id | tr -d '\r')
 [[ $held =~ ^[0-9a-f-]{36}$ ]]
 [[ $(queue_database "SELECT count(*) FROM file_attachments WHERE id IN ('$held','$other')") == 0 ]]
 echo "A5.10 held=$held expired session, logout, switch, invalid permit, changed role, revoked device, SQL manifests=0"
+adb shell pm clear "$package" | grep -Fxq Success
+item=$(queue_database "SELECT original::jsonb#>>'{payload,itemId}' FROM server_events WHERE kind='inventory_inbound' AND original::jsonb->>'physicalActionId'='$upload_case'")
+shelf=$(queue_database "SELECT original::jsonb#>>'{payload,locationId}' FROM server_events WHERE kind='inventory_inbound' AND original::jsonb->>'physicalActionId'='$upload_case'")
+[[ $item =~ ^[0-9a-f-]{36}$ && $shelf =~ ^[0-9a-f-]{36}$ ]]
+timeout -k 5s 120s adb shell am instrument -w -r -e class "$package.ServerFlowTest#inboundDuringUpload" \
+  -e priorityCase "$upload_case" -e item "$item" -e shelf "$shelf" "$package.test/androidx.test.runner.AndroidJUnitRunner" |
+  tr -d '\r' | tee "$state/priority.log"
+grep -Fxq 'OK (1 test)' "$state/priority.log"
+IFS='|' read -r supplier warehouse terminal first second < <(adb shell run-as "$package" cat files/priority | tr -d '\r'; echo)
+for id in "$supplier" "$warehouse" "$terminal" "$first" "$second"; do [[ $id =~ ^[0-9a-f-]{36}$ ]]; done
+[[ $first != "$second" ]]
+for event in "$first" "$second"; do
+  [[ $(queue_database "SELECT count(*),sum(m.quantity),count(DISTINCT m.id)
+    FROM server_events e JOIN event_processing p USING(event_id) JOIN physical_actions a USING(org_id,event_id)
+    JOIN stock_movements m USING(org_id,action_id)
+    WHERE e.event_id='$event' AND e.author_id='$warehouse' AND e.device_id='$terminal'
+      AND e.kind='inventory_inbound' AND p.status='applied' AND m.kind=e.kind") == '1|1|1' ]]
+  [[ $(queue_database "SELECT count(*),count(DISTINCT action),bool_and(actor_id='$warehouse' AND device_id='$terminal')
+    FROM security_audit WHERE detail->>'eventId'='$event'
+      AND action IN ('inventory_inbound_received','inventory_inbound_applied')") == '2|2|t' ]]
+done
+[[ $(queue_database "SELECT count(*) FROM file_attachments f
+  WHERE f.id='$supplier' AND f.case_id='$upload_case' AND f.source='supplier' AND f.author_id='$warehouse'
+    AND f.verified_at IS NOT NULL AND f.size_bytes=262145 AND f.sha256='$sha'
+    AND (SELECT count(*)=2 AND string_agg(contents,''::bytea ORDER BY part)=convert_to(repeat('a',262144)||'b','UTF8')
+      FROM file_chunks WHERE file_id=f.id)
+    AND (SELECT count(*)=1 AND bool_and(actor_id=f.author_id AND device_id='$terminal') FROM security_audit
+      WHERE action='incoming_file_verified' AND detail->>'fileId'=f.id::text)") == 1 ]]
+echo "A5.11 case=$upload_case file=$supplier author=$warehouse device=$terminal events=$first,$second SQL 2 movements, 2 received, 2 applied, held PUT 0 lost, resumed 1, bytes=262145 sha256=$sha verified=1"
 adb shell pm clear "$package" | grep -Fxq Success
 echo 'Starting server-backed OperatorQueueTest (240-second limit)'
 queue_status=0

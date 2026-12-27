@@ -31,6 +31,11 @@ async function sendRegular(response, outgoing, path) {
   outgoing.end(bytes)
 }
 
+// Only armed by the isolated supplier upload. Record successful critical replies and request arrivals.
+let priority
+const heldPart = Promise.withResolvers()
+const retryReady = Promise.withResolvers()
+
 let materialPostsReceived = 0
 let queueReads = 0
 let measurementReads = 0
@@ -44,6 +49,32 @@ const attempts = { 'Проверка порядка': [], 'Отзыв участ
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
+  if (incoming.url === '/api/v1/__priority/start') {
+    priority = []
+    outgoing.end('{}')
+    return
+  }
+  if (incoming.url === '/api/v1/__priority/held') {
+    await heldPart.promise
+    outgoing.end('{}')
+    return
+  }
+  if (incoming.url === '/api/v1/__priority/drop') {
+    const held = await heldPart.promise
+    await retryReady.promise
+    outgoing.end(JSON.stringify({ held: !held.destroyed && !held.headersSent }))
+    priority.push('drop')
+    held.destroy()
+    return
+  }
+  if (incoming.url === '/api/v1/__priority/end') {
+    outgoing.end(JSON.stringify({ order: priority.join(',') }))
+    priority = undefined
+    return
+  }
+  const file = priority && incoming.url.match(/\/files\/[a-f0-9-]+(?:\/parts\/(\d+)|\/(verify))?$/)
+  if (file) priority.push(file[1] ?? file[2] ?? 'manifest')
+  if (priority && incoming.url === '/api/v1/sync/events') priority.push('event')
   if (t13 && incoming.method === 'POST' && /^\/api\/v1\/__ack_phase\/(request|response|retry|next)$/.test(incoming.url)) {
     ackPhase = incoming.url.split('/').at(-1)
     pulls.length = regularAcks.length = 0
@@ -139,6 +170,15 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   const upstream = request({ host: '127.0.0.1', port: Number(process.env.PORT), method: incoming.method,
     path: incoming.url, headers: incoming.headers, ca,
     checkServerIdentity: (_, cert) => checkServerIdentity('10.0.2.2', cert) }, response => {
+    if (priority && incoming.url === '/api/v1/sync/critical' && response.statusCode === 200) {
+      priority.push('critical')
+      if (priority.filter(step => step === 'critical').length === 3) retryReady.resolve()
+    }
+    if (file?.[1] === '0' && response.statusCode === 200) {
+      response.resume()
+      heldPart.resolve(outgoing)
+      return
+    }
     if (t13 && incoming.method === 'GET' && incoming.url.startsWith('/api/v1/sync/regular') && response.statusCode === 200) {
       void sendRegular(response, outgoing, incoming.url)
       return

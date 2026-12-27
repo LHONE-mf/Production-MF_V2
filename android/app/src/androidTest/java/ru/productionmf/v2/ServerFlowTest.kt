@@ -203,7 +203,7 @@ class ServerFlowTest {
             awaitState { it.page == Page.Login }
             act("вход кладовщика") { login(warehouseLogin, warehouseTemporary) }
             awaitState { it.page == Page.Password }
-            val warehousePassword = UUID.randomUUID().toString()
+            val warehousePassword = settings.getString("warehousePassword")
             act("смена пароля кладовщика") { changePassword(warehousePassword, warehousePassword) }
             val warehouse = awaitState { it.inventory != null && it.catalog != null && it.inboundAccess }
             assertEquals(shelf, warehouse.inventory?.locations?.single()?.locationId)
@@ -887,7 +887,7 @@ class ServerFlowTest {
         val fixture = JSONObject(instrumentation.context.assets.open("mf-c14-server.json").bufferedReader().use { it.readText() })
         val vault = Vault(application)
         WifiApi(application).use { api ->
-            val settings = enrollDevice(api, vault, fixture, upload = true)
+            val settings = enrollDevice(api, vault, fixture, uploadLogin = "qa-ci")
             val token = checkNotNull(vault.session())
             val sync = DraftSync(application, api, vault, settings, token)
             refreshDevice(sync)
@@ -919,12 +919,70 @@ class ServerFlowTest {
         }
     }
 
-    private suspend fun enrollDevice(api: WifiApi, vault: Vault, fixture: JSONObject, upload: Boolean = false): ServerSettings {
+    @Test fun inboundDuringUpload() = runBlocking<Unit> {
+        val args = InstrumentationRegistry.getArguments()
+        val caseId = args.getString("priorityCase")
+        assumeNotNull(caseId)
+        val fixture = JSONObject(instrumentation.context.assets.open("mf-c14-server.json").bufferedReader().use { it.readText() })
+        val vault = Vault(application)
+        WifiApi(application).use { api ->
+            val settings = enrollDevice(api, vault, fixture, uploadLogin = "warehouse-ci").copy(origin = "https://10.0.2.2:3444")
+            vault.saveSettings(settings)
+            val token = checkNotNull(vault.session())
+            val sync = DraftSync(application, api, vault, settings, token)
+            refreshDevice(sync)
+            val permit = checkNotNull(sync.savedPermit())
+            val store = sync.store(permit.author)
+            fun uuid() = UUID.randomUUID().toString()
+            suspend fun enqueue(code: String): String {
+                val receipt = InboundReceipt(uuid(), uuid(), checkNotNull(args.getString("item")), code, null,
+                    "CI", "CI", checkNotNull(args.getString("shelf")), "1", true,
+                    Instant.ofEpochMilli(permit.issuedAt).toString(), null, null,
+                    listOf(InboundPackage(uuid(), code, "Пакет", "1")), arrivalAtCapture = true)
+                store.saveInbound(uuid(), receipt, permit) { permitClock(application) }
+                return store.inboundViews().single().eventId
+            }
+            val uploads = OriginalUploads(application, settings, permit.author, "supplier", checkNotNull(caseId))
+            val picked = File(application.cacheDir, "priority.txt")
+            picked.writeText("a".repeat(262144) + "b")
+            val id = uploads.stage(Uri.fromFile(picked), emptyList())
+            check(picked.delete())
+            val first = enqueue("A511-1")
+            api.request(settings.origin, "/__priority/start")
+            val transfer = async(Dispatchers.IO) { deliverUploads(application, vault, api) }
+            api.request(settings.origin, "/__priority/held")
+            assertEquals("applied", store.use { it.drafts().outbox(first)?.processing })
+            val second = enqueue("A511-2")
+            sync.refresh(permit, reconnected = false, discardPermit = { error("permit changed") },
+                publishAccess = { _, _ -> }, localChanged = {})
+            assertEquals("applied", store.use { it.drafts().outbox(second)?.processing })
+            val original = store.use { checkNotNull(it.drafts().original(second)).original }
+            val replay = api.request(settings.origin, "/sync/events", "POST", token = token, rawBody = original)
+            assertEquals("applied", replay.getString("processingStatus"))
+            assertFalse(transfer.isCompleted)
+            val retry = async(Dispatchers.IO) { deliverUploads(application, vault, api) }
+            val trace = api.request(settings.origin, "/__priority/drop")
+            assertTrue(trace.toString(), trace.getBoolean("held"))
+            assertTrue(transfer.await())
+            assertFalse(retry.await())
+            assertEquals("critical,event,event,manifest,0,critical,event,event,event,critical,drop,manifest,1,verify",
+                api.request(settings.origin, "/__priority/end").getString("order"))
+            assertFalse(vault.awaitingUpload(uploadOwner(settings, permit.author, "supplier"), id))
+            assertEquals(262145L, checkNotNull(uploads.pending(emptyList())[id]).size)
+            File(application.filesDir, "priority").writeText("$id|${permit.author}|${settings.deviceId}|$first|$second")
+        }
+    }
+
+    private suspend fun enrollDevice(api: WifiApi, vault: Vault, fixture: JSONObject, uploadLogin: String? = null): ServerSettings {
         val origin = fixture.getString("origin")
         awaitWifiServer(origin)
         val organization = fixture.getString("organizationId")
-        val login = if (upload) "qa-ci" else fixture.getString("login")
-        val password = if (upload) fixture.getString("qaPassword") else UUID.randomUUID().toString()
+        val login = uploadLogin ?: fixture.getString("login")
+        val password = when (uploadLogin) {
+            "qa-ci" -> fixture.getString("qaPassword")
+            "warehouse-ci" -> fixture.getString("warehousePassword")
+            else -> UUID.randomUUID().toString()
+        }
         val device = UUID.randomUUID().toString()
         val environment = api.request(origin, "/environment")
         val settings = ServerSettings(origin, environment.getString("environment"), environment.getString("instanceId"),
@@ -935,8 +993,8 @@ class ServerFlowTest {
             .put("publicKey", key), idempotencyKey = UUID.randomUUID().toString())
         val office = Office(origin)
         office.request("/auth/login", JSONObject().put("organizationId", organization).put("login", fixture.getString("login"))
-            .put("password", fixture.getString(if (upload) "chiefPassword" else "temporaryPassword")))
-        if (!upload) office.request("/auth/password", JSONObject().put("newPassword", password))
+            .put("password", fixture.getString(if (uploadLogin != null) "chiefPassword" else "temporaryPassword")))
+        if (uploadLogin == null) office.request("/auth/password", JSONObject().put("newPassword", password))
         office.request("/devices/$device/decision", JSONObject().put("status", "approved").put("reason", "Rollback test"))
         loginDevice(api, vault, settings, login, password)
         return settings

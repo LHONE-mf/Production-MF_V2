@@ -34,9 +34,7 @@ internal suspend fun deliverUploads(context: Context, vault: Vault, api: WifiApi
         if (!eligible()) throw IOException("Сессия или допуск изменились")
         api.request(settings.origin, path, method, body, token, key, uploadRevision = permit.scopeRevision.takeIf { method != "GET" })
     }
-    val access = SyncPackage(request("/sync/critical"), "critical").access() ?: return false
-    if (!permit.matches(access)) return false
-    val source = uploadSource(profileView(access.profile).role) ?: return false
+    val source = sync.prepareUpload(permit, ::eligible) ?: return false
     var retry = false
     for ((id, caseId) in pending.getValue(source)) {
         if (!eligible()) return true

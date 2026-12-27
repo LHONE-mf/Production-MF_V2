@@ -403,6 +403,15 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                 override suspend fun request(path: String, body: JSONObject?, key: String?, method: String): JSONObject {
                     require(session.owns(secret, current)) { "Войдите повторно" }
                     val revision = current.scopeRevision.takeIf { method != "GET" && "/files/" in path }
+                    if (revision != null && method == "PUT" && "/parts/" !in path) {
+                        val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
+                        val source = sync.prepareUpload(current) {
+                            session.owns(secret, current) && current.time(permitClock(getApplication())) != null
+                        }
+                        require(source != null && source == uploadSource(state.profile?.role)) {
+                            "Подтвердите полномочия по Wi-Fi"
+                        }
+                    }
                     return wifi.request(settings.origin, path, method, body, secret, key, uploadRevision = revision)
                 }
             })
