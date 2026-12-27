@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { request } from 'node:https'
+import { fileRecovery } from './c211-t11.files.mjs'
 import { buildApp } from '../server/dist/app.js'
 import { connect, hashPassword, hashSecret, migrate } from '../server/dist/db.js'
 import { manifestHash } from '../server/dist/sync/private-backups.js'
@@ -57,6 +58,7 @@ async function start(admin, environment) {
   const options = { db, environment, webOrigin: origin, signingSecret: randomBytes(48),
     https: { key: readFileSync(state + '/' + environment + '.key'), cert, minVersion: 'TLSv1.2' } }
   const app = await buildApp(options)
+  const recover = environment === 'test' && fileRecovery(app, caseId, organizationId)
   cleanup.push(() => app.close())
   const endpoint = await app.listen({ host: '127.0.0.1', port: 0 })
   const api = client(endpoint, cert)
@@ -64,6 +66,7 @@ async function start(admin, environment) {
   assert.equal(label.environment, environment)
   assert.equal(label.instanceId, (await owner.query('SELECT id FROM app_installation')).rows[0].id)
   const accounts = await seed(owner, environment, api, origin)
+  if (recover) await recover(api, accounts, () => snapshot(owner), owner)
   return { name, login, owner, options, api, origin, label, ...accounts }
 }
 
@@ -85,7 +88,9 @@ async function seed(owner, environment, api, origin) {
     return { credentials, session: { origin, cookie: headers['set-cookie'][0].split(';')[0], 'x-csrf-token': data.csrfToken } }
   }
   const { credentials, session } = await account('chief', chiefId)
-  const { session: warehouse } = await account('warehouse', randomUUID())
+  const authorId = randomUUID()
+  const { session: warehouse } = await account('warehouse', authorId)
+  const outsider = environment === 'test' && (await account('technologist', randomUUID())).session
   const { session: qa } = await account('qa', randomUUID())
   await owner.query(`INSERT INTO items(org_id,id,sku,name,kind,unit,created_by)
     VALUES ($1,$2,'T11','SYNTHETIC','raw','kg',$3)`, [organizationId, itemId, chiefId])
@@ -104,7 +109,7 @@ async function seed(owner, environment, api, origin) {
     sha256: hashSecret(bytes.toString()).toString('hex') })
   await api('PUT', file + '/parts/0', 200, warehouse, part)
   await api('POST', file + '/verify', 200, warehouse, {})
-  return { chiefId, credentials, session, warehouse, qa, file, part }
+  return { chiefId, credentials, session, authorId, outsider, warehouse, qa, file, part }
 }
 
 const keyed = headers => ({ ...headers, 'idempotency-key': randomUUID() })
