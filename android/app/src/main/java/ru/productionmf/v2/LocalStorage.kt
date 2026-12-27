@@ -115,6 +115,8 @@ class Vault(context: Context) {
     }
 
     // Discovery only. Progress and completion always come from the server.
+    internal fun hasUploadHints() = preferences.all.keys.any { it.startsWith("upload.") }
+
     private fun uploadPrefix(owner: String) = "upload.${digest(owner)}."
 
     internal fun rememberUpload(owner: String, id: UUID, caseId: String) {

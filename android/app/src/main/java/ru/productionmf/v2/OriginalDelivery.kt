@@ -14,6 +14,7 @@ internal fun uploadSource(role: String?) = when (role) {
 
 // Closed queues use delivery proofs. Files require the active employee's live session.
 internal suspend fun deliverUploads(context: Context, vault: Vault, api: WifiApi): Boolean {
+    if (!vault.hasUploadHints()) return false
     val settings = vault.settings() ?: return false
     val token = vault.session() ?: return false
     val sync = DraftSync(context, api, vault, settings, token)
