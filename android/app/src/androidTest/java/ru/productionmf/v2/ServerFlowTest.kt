@@ -26,6 +26,7 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeNotNull
@@ -608,6 +609,80 @@ class ServerFlowTest {
             assertEquals(batch.cursor, tail.cursor)
             verifyRoom(batch.cursor, drafts)
             assertEquals(1, probe().getJSONArray("regularAcks").length())
+        }
+    }
+
+    // Each invocation reopens the T13 profile. The host checks PostgreSQL between processes.
+    @Test fun regularAckRecovery() = runBlocking {
+        val phase = InstrumentationRegistry.getArguments().getString("mfAckPhase")
+        assumeNotNull(phase)
+        val vault = Vault(application)
+        val settings = checkNotNull(vault.settings()).copy(origin = "https://10.0.2.2:3444")
+        awaitWifiServer(settings.origin)
+        val manifest = application.filesDir.resolve("t13-originals")
+        WifiApi(application).use { api ->
+            val sync = DraftSync(application, api, vault, settings, checkNotNull(vault.session()))
+            val permit = checkNotNull(sync.savedPermit())
+            val store = sync.store(permit.author)
+            val (previous, before) = store.use { db ->
+                checkNotNull(db.drafts().cursor("regular")) to db.drafts().confirmed().sortedBy { it.id }
+            }
+            assertEquals(2, before.size)
+            val target = before.first()
+            val title = "T13 revision ${target.revision + 1}"
+            if (phase != "retry") {
+                val prior = store.draftViews().single { it.version.id == target.id }
+                val edit = DraftEdit(target.id, target.revision, checkNotNull(prior.outbox).eventId, DraftSpec(title, ""))
+                store.saveDraft(edit, permit) { permitClock(application) }
+                val event = store.use { it.drafts().pending(2).single() }
+                manifest.appendText("\n${event.eventId}|${permit.author}|${sourceChecksum(event.original)}")
+            }
+            api.request(settings.origin, "/__ack_phase/$phase", "POST")
+            val lost = phase == "request" || phase == "response"
+            if (lost) {
+                val failure = runCatching { refreshRollback(sync) }.exceptionOrNull()
+                assertTrue("Expected ACK transport failure", failure is IOException &&
+                    failure !is ApiRejected && failure !is WifiUnavailable)
+            } else refreshRollback(sync)
+
+            val trace = api.request(settings.origin, "/__pull_probe")
+            val pull = trace.getJSONArray("pulls").objects().single()
+            assertEquals("/api/v1/sync/regular?cursor=$previous", pull.getString("path"))
+            val batch = SyncPackage(pull.getJSONObject("packet"), "regular")
+            assertFalse(batch.more)
+            val ack = trace.getJSONArray("regularAcks").objects().single()
+            assertEquals(batch.cursor, ack.getString("cursor"))
+            assertEquals(if (lost) phase else "", ack.optString("dropped"))
+            if (phase == "request") assertFalse(ack.has("status")) else assertEquals(204, ack.getInt("status"))
+
+            val changes = batch.drafts(permit.author)
+            val expected = if (phase == "retry") {
+                assertTrue(changes.isEmpty())
+                assertEquals(previous, batch.cursor)
+                before
+            } else {
+                val updated = changes.single()
+                assertTrue(previous != batch.cursor)
+                assertEquals(target.id, updated.id)
+                assertEquals(target.revision + 1, updated.revision)
+                assertEquals(title, JSONObject(updated.json).getJSONObject("spec").getString("title"))
+                listOf(updated, before.last())
+            }
+            store.use { db ->
+                val dao = db.drafts()
+                assertEquals(batch.cursor, dao.cursor("regular"))
+                assertEquals(expected, dao.confirmed().sortedBy { it.id })
+                for (line in manifest.readLines()) {
+                    val (id, author, hash) = line.split('|')
+                    val event = checkNotNull(dao.original(id))
+                    assertEquals(permit.author, author)
+                    assertEquals(id, JSONObject(event.original).getString("eventId"))
+                    assertEquals(author, JSONObject(event.original).getString("authorId"))
+                    assertEquals(hash, sourceChecksum(event.original))
+                    assertEquals("applied", dao.outbox(id)?.processing)
+                }
+                assertEquals(0, dao.pendingCount())
+            }
         }
     }
 

@@ -6,6 +6,7 @@ const [caFile, port, receiptKeys] = process.argv.slice(2)
 const ca = readFileSync(caFile)
 // Separate listener lifetime for the two-draft API 35 test. Never log cursors or envelopes.
 const t13 = process.env.MF_T13 === '1'
+let ackPhase = null
 const pulls = []
 const regularAcks = []
 const ackArrived = Promise.withResolvers()
@@ -18,7 +19,7 @@ async function sendRegular(response, outgoing, path) {
   const packet = JSON.parse(bytes)
   pulls.push({ path, packet })
   outgoing.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': bytes.length, Connection: 'close' })
-  if (pulls.length === 1) {
+  if (!ackPhase && pulls.length === 1) {
     // Flush one entire change and part of the second, retaining the actual full Content-Length.
     const second = bytes.indexOf(JSON.stringify(packet.changes[1]))
     if (second <= 0 || !bytes.subarray(0, second).includes(JSON.stringify(packet.changes[0]))) {
@@ -43,6 +44,12 @@ const attempts = { 'Проверка порядка': [], 'Отзыв участ
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
+  if (t13 && incoming.method === 'POST' && /^\/api\/v1\/__ack_phase\/(request|response|retry|next)$/.test(incoming.url)) {
+    ackPhase = incoming.url.split('/').at(-1)
+    pulls.length = regularAcks.length = 0
+    outgoing.end('{}')
+    return
+  }
   if (t13 && incoming.url === '/api/v1/__pull_ack') {
     await ackArrived.promise
     outgoing.end('{}')
@@ -116,7 +123,12 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   const syncAck = ack ? JSON.parse(body) : null
   if (syncAck?.stream === 'regular') {
     regularAcks.push(syncAck)
-    if (pulls.length === 2) {
+    if (ackPhase === 'request' && regularAcks.length === 1) {
+      syncAck.dropped = 'request'
+      outgoing.destroy()
+      return
+    }
+    if (!ackPhase && pulls.length === 2) {
       ackArrived.resolve()
       await forwardAck.promise
     }
@@ -131,7 +143,15 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
       void sendRegular(response, outgoing, incoming.url)
       return
     }
-    if (syncAck?.stream === 'regular') syncAck.status = response.statusCode
+    if (syncAck?.stream === 'regular') {
+      syncAck.status = response.statusCode
+      if (ackPhase === 'response' && regularAcks.length === 1 && response.statusCode === 204) {
+        syncAck.dropped = 'response'
+        response.resume()
+        outgoing.destroy()
+        return
+      }
+    }
     if (batchRead) preflight?.push(`batch ${response.statusCode}`)
     if (incoming.method === 'GET' && incoming.url.endsWith('/mixing-inputs')) preflight?.push(`inputs ${response.statusCode}`)
     if (incoming.method === 'GET' && incoming.url.startsWith('/api/v1/operations?workshopId=') && response.statusCode === 200) {

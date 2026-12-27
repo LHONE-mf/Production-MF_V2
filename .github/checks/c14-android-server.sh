@@ -744,4 +744,38 @@ actual=$(queue_database "SELECT event_id,author_id,encode(sha256(convert_to(orig
   (SELECT count(*) FROM server_changes), (SELECT count(DISTINCT draft_id) FROM server_changes),
   (SELECT sequence FROM device_sync_state WHERE stream='regular')") == '2|2|2|2|2' ]]
 echo 'T13: truncated regular, no ACK, retry 2 drafts, one ACK 204, SQL sequence 2, replay preserved authors and SHA-256'
+
+# Keep the two confirmed drafts, credentials and proxy from the pull test. No refresh
+# can race the SQL checkpoint: the instrumentation process has exited.
+ack_phase() {
+  local phase=$1 events=$2 sequence=$3
+  adb shell am instrument -w -e class 'ru.productionmf.v2.ServerFlowTest#regularAckRecovery' \
+    -e mfAckPhase "$phase" ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner |
+    tr -d '\r' | tee "$state/ack-$phase.txt"
+  grep -Fxq 'OK (1 test)' "$state/ack-$phase.txt"
+  expected=$(adb shell run-as ru.productionmf.v2 cat files/t13-originals | tr -d '\r' | LC_ALL=C sort)
+  actual=$(queue_database "SELECT event_id,author_id,encode(sha256(convert_to(original,'UTF8')),'hex')
+    FROM server_events ORDER BY event_id")
+  [[ -n "$expected" && "$actual" == "$expected" ]]
+  [[ $(queue_database "SELECT
+    (SELECT sequence FROM device_sync_state WHERE stream='regular'),
+    (SELECT max(sequence) FROM server_changes), (SELECT count(*) FROM server_changes),
+    (SELECT count(*) FROM server_events), (SELECT count(*) FROM event_processing WHERE status='applied'),
+    (SELECT count(*) FROM security_audit WHERE action='draft_event_applied'),
+    (SELECT count(DISTINCT detail->>'eventId') FROM security_audit WHERE action='draft_event_applied'),
+    (SELECT count(*) FROM event_variants), (SELECT count(*) FROM stock_movements),
+    (SELECT count(*) FROM stock_positions), (SELECT count(*) FROM reservations)") == \
+    "$sequence|$events|$events|$events|$events|$events|$events|0|0|0|0" ]]
+  [[ $(queue_database "SELECT (SELECT count(*) FROM draft_devices), count(*)
+    FROM server_events e JOIN draft_devices d
+      ON (d.org_id,d.owner_id,d.device_id,d.draft_id)=(e.org_id,e.author_id,e.device_id,e.draft_id)
+    JOIN device_sync_state s ON (s.org_id,s.owner_id,s.device_id)=(d.org_id,d.owner_id,d.device_id)
+    WHERE s.stream='regular'") == "2|$events" ]]
+  echo "T13 ACK $phase: Room and originals verified, SQL applied=$events regular=$sequence, private device links=2, no stock effects"
+}
+ack_phase request 3 2
+ack_phase retry 3 3
+ack_phase response 4 4
+ack_phase retry 4 4
+ack_phase next 5 5
 adb shell pm clear ru.productionmf.v2 | grep -Fxq Success

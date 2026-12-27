@@ -124,3 +124,7 @@
 ### T13 · обрыв HTTPS внутри regular
 
 [Критерии и границы](38_PHASE_I.md#t13--обрыв-https-внутри-regular). Passed — [C0](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/52064437850) и [C1 с маркером T13 и SQL-сверкой на API 35](https://github.com/LHONE-mf/Production-MF_V2/actions/runs/52064437933/job/160984698897) с первой попытки на `a1476d4`. Failed — отказов CI в этом прогоне нет. Skipped — локальный эмулятор без KVM. Потеря ACK, ожидание файла и A7.7 остаются за пределами этого прогона. Физические M1–M8/L1–L4 недоступны.
+
+### T13 · потеря ACK regular после commit Room
+
+[Сценарий и границы](38_PHASE_I.md#t13--потеря-ack-regular-после-commit-room). После #154 проверяем отдельно потерю запроса и ответа, восстановление пустым пакетом и следующую ревизию. Passed локально — Bash, Node, diff-check и TypeScript 0.2.0. Failed у deslop 0.3.0 — прежние Kotlin 8 и TypeScript 1. Skipped локально — API 35 без KVM. Физические M1–M8/L1–L4 недоступны. Полная T13 и T15 открыты.
