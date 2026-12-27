@@ -60,6 +60,7 @@ const limited = (max: number) => ({ rateLimit: { max, timeWindow: '1 minute' } }
 
 export async function buildApp(options: {
   db: Pool; environment: Environment; webOrigin: string; signingSecret: Buffer;
+  receiptWarningSeconds?: string;
   https?: ServerOptions; webRoot?: string; logger?: boolean;
 }) {
   const { db, environment, webOrigin, signingSecret } = options
@@ -329,7 +330,7 @@ export async function buildApp(options: {
     registerDraftSync(api, { receiptChanged: signals.receiptChanged, db, environment, instanceId: instance.id, syncEpoch: instance.sync_epoch, backupKey, mac, fail, withAccess, command, profile })
     registerCatalog(api, { fail, withAccess, command })
     registerInventory(api, { fail, withAccess, command })
-    registerWarehouseTransferReceipts(api, { fail, withAccess, command })
+    registerWarehouseTransferReceipts(api, { fail, withAccess, command }, options.receiptWarningSeconds)
     registerIncomingQuality(api, { fail, withAccess, command })
     registerTechCards(api, { fail, withAccess, command })
     registerProductionOrders(api, { fail, withAccess, command })

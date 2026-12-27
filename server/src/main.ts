@@ -10,6 +10,7 @@ try {
   if (!runtime.rows[0]?.allowed) throw new Error('DATABASE_URL must authenticate as the restricted APP_DB_ROLE')
   const [key, cert] = await Promise.all([readFile(required('TLS_KEY_FILE')), readFile(required('TLS_CERT_FILE'))])
   const app = await buildApp({
+    receiptWarningSeconds: process.env.RECEIPT_WARNING_SECONDS,
     db, environment: parseEnvironment(required('APP_ENV')), webOrigin: required('WEB_ORIGIN'),
     signingSecret: Buffer.from(required('APP_SECRET'), 'base64'), https: { key, cert, minVersion: 'TLSv1.2' },
     webRoot: fileURLToPath(new URL('../../web/dist/', import.meta.url)), logger: true,

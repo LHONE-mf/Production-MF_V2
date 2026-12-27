@@ -2,6 +2,9 @@ package ru.productionmf.v2
 
 import android.os.Bundle
 import android.util.Base64
+import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
@@ -394,6 +397,40 @@ class LiveTransferReceiptTest {
                 val received = loadTransferReceipts(wifi, settings, token).transfers.single { it.id == id }
                 assertEquals(sent.copy(receivedLocation = place.code), received)
             }
+        }
+    }
+}
+
+class ReceiptWarningTest {
+    @get:Rule val compose = createComposeRule()
+
+    @Test fun masterQueue() {
+        val args = InstrumentationRegistry.getArguments()
+        val phase = args.getString("mfWarning")
+        assumeNotNull(phase)
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val vault = Vault(context)
+        val settings = checkNotNull(vault.settings()).copy(origin = checkNotNull(args.getString("mfDirect")))
+        val token = checkNotNull(vault.session())
+        WifiApi(context).use { api ->
+            compose.setContent {
+                Column {
+                    TransferReceiptScreen(emptyList(), api.networkChanges,
+                        { loadTransferReceipts(api, settings, token) }, { error("Read only") })
+                }
+            }
+            fun checkQueue() {
+                compose.waitUntil(40_000) {
+                    compose.onAllNodesWithText("партия", substring = true).fetchSemanticsNodes().isNotEmpty()
+                }
+                val expected = if (phase == "pending") 1 else 0
+                compose.onAllNodesWithText("превышен срок ожидания", substring = true).assertCountEquals(expected)
+                compose.onAllNodesWithText("Участок А · Выдано · превышен срок ожидания отправки: 1. Приёмки не применены.")
+                    .assertCountEquals(expected)
+            }
+            checkQueue()
+            compose.onNodeWithText("Обновить отправки").performClick()
+            checkQueue()
         }
     }
 }

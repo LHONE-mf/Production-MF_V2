@@ -61,8 +61,8 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   await assert.rejects(db.query('CREATE TABLE unauthorized (id integer)'), { code: '42501' })
   const appOptions = { db, webOrigin: browserOrigin, signingSecret: randomBytes(32) }
   await assert.rejects(buildApp({ ...appOptions, environment: 'production' }), /different environment/)
-  const { app, warehouseScenarioRequest } = await openWarehouseScenarioApp(https =>
-    buildApp({ ...appOptions, environment: 'test', https }))
+  const { app, warehouseScenarioRequest, freshQueue } = await openWarehouseScenarioApp((https, receiptWarningSeconds) =>
+    buildApp({ ...appOptions, environment: 'test', https, receiptWarningSeconds }))
   t.after(() => app.close())
   const request = (method: InjectOptions['method'], segment: string, payload?: object, headers?: Record<string, string>,
     remoteAddress = '192.0.2.1') => app.inject({ method, url: path(segment), payload, headers, remoteAddress })
@@ -1973,7 +1973,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       await priorityTest.test('warehouse requests are scoped to the organization and read-only', () => verifyWarehouseMaterialRequests({
         owner, organizationId, otherOrg, firstOperation: first.operationId, secondOperation: planned[0].operationId,
         firstSite: workshopId, secondSite: site, materialId: requirements.materials[0].itemId, chief: session, foreignChief: foreign, tech,
-        browserOrigin, request: warehouseScenarioRequest,
+        browserOrigin, request: warehouseScenarioRequest, freshQueue,
         ...verifySignals(app.listeningOrigin, warehouseScenarioRequest, session),
       }))
     })

@@ -16,6 +16,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
@@ -30,7 +31,11 @@ internal data class IncomingTransfer(
     val item: String, val amount: String, val receivedLocation: String?,
 )
 internal data class ReceiptLocation(val id: String, val workshopId: String, val code: String)
-internal data class TransferReceiptQueue(val transfers: List<IncomingTransfer>, val locations: List<ReceiptLocation>)
+internal data class OverdueReceipts(val workshopCode: String, val count: Int)
+internal data class TransferReceiptQueue(
+    val transfers: List<IncomingTransfer>, val locations: List<ReceiptLocation>,
+    val overdueReceipts: List<OverdueReceipts>?,
+)
 internal data class TransferReceiptCommand(val transfer: IncomingTransfer, val location: ReceiptLocation, val key: String)
 
 data class TransferStatus(val eventId: String, val state: String, val reason: String?)
@@ -89,6 +94,9 @@ internal suspend fun loadTransferReceipts(wifi: WifiApi, settings: ServerSetting
         result.getJSONArray("locations").rows { row ->
             ReceiptLocation(row.getString("locationId"), row.getString("workshopId"), row.getString("code"))
         },
+        result.optJSONArray("overdueReceipts")?.rows { row ->
+            OverdueReceipts(row.getString("workshopCode"), row.getInt("count"))
+        },
     )
 }
 
@@ -129,16 +137,22 @@ internal fun TransferReceiptScreen(
         if (!visible) return@LaunchedEffect
         queue = null
         if (statuses.any { it.eventId in keys.values }) notice = ""
-        try {
-            val loaded = read()
-            currentCoroutineContext().ensureActive()
-            queue = loaded
-            keys.keys.removeAll { (id, _) -> loaded.transfers.none { it.id == id && it.receivedLocation == null } }
-        } catch (errorResult: CancellationException) {
-            throw errorResult
-        } catch (errorResult: Exception) {
-            error = transferError(errorResult)
-        }
+        do {
+            try {
+                val loaded = read()
+                currentCoroutineContext().ensureActive()
+                queue = loaded
+                keys.keys.removeAll { (id, _) -> loaded.transfers.none { it.id == id && it.receivedLocation == null } }
+                if (loaded.overdueReceipts == null) return@LaunchedEffect
+            } catch (errorResult: CancellationException) {
+                throw errorResult
+            } catch (errorResult: Exception) {
+                queue = null
+                error = transferError(errorResult)
+                return@LaunchedEffect
+            }
+            delay(15_000)
+        } while (true)
     }
     LaunchedEffect(command) {
         val pending = command ?: return@LaunchedEffect
@@ -166,6 +180,10 @@ internal fun TransferReceiptScreen(
     if (visible && queue == null && error.isBlank()) Text("Загрузка отправок…")
     val snapshot = queue
     if (visible && snapshot != null) {
+        snapshot.overdueReceipts.orEmpty().forEach { warning ->
+            Text("Участок ${warning.workshopCode} · превышен срок ожидания отправки: ${warning.count}. " +
+                "Приёмки не применены.", color = MaterialTheme.colorScheme.error)
+        }
         if (snapshot.transfers.isEmpty()) Text("Нет отправок на ваши участки.")
         snapshot.transfers.forEach { transfer ->
             HorizontalDivider()

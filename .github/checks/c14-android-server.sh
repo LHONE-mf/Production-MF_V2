@@ -643,6 +643,18 @@ import_dispatch "$dependency" "
     SELECT org_id,'$delayed',operation_id,'$position',destination_workshop_id,4,statement_timestamp()
     FROM transfers WHERE id='$dispatch_id';"
 wait "$live_pid"
+# A5.12: restart with a synthetic interval while only the missed receipt is waiting.
+kill "$server_pid"
+wait "$server_pid"
+server_pid=
+RECEIPT_WARNING_SECONDS=1 start_server
+master_warning() {
+  timeout -k 5s 110s adb shell am instrument -w -r -e class "$package.ReceiptWarningTest#masterQueue" \
+    -e mfDirect "$WEB_ORIGIN" -e mfWarning "$1" \
+    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/warning-$1.txt"
+  grep -Fxq 'OK (1 test)' "$state/warning-$1.txt"
+}
+master_warning pending
 # No model running. A different dispatch identity cannot satisfy the third transfer.
 import_dispatch "$late" ""
 for attempt in {1..20}; do
@@ -651,6 +663,8 @@ for attempt in {1..20}; do
 done
 [[ $(queue_database "SELECT reason_code FROM event_processing WHERE event_id='$missed'") == transfer_mismatch ]]
 receipt_signal reconnect
+master_warning resolved
+echo "A5.12 API 35: one workshop warning after restart, absent after conflict"
 [[ "$(receipt_sources)" == "$sources" ]]
 [[ $(queue_database "SELECT count(*),sum(quantity) FROM stock_movements
   WHERE action_id IN ('$applied','$conflict','$missed') AND kind='warehouse_transfer_receipt'") == '1|4' ]]

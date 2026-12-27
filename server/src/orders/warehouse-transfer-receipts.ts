@@ -74,7 +74,12 @@ export async function applyTransferReceipt(tx: PoolClient, org: string, event: T
     VALUES ($1,$2,$3,$4)`, [org, transferId, eventId, position.id])
 }
 
-export function registerWarehouseTransferReceipts(api: FastifyInstance, { withAccess, fail }: RouteAccess) {
+export function registerWarehouseTransferReceipts(
+  api: FastifyInstance, { withAccess, fail }: RouteAccess, warningSeconds?: string,
+) {
+  if (warningSeconds !== undefined && (!/^[1-9]\d*$/.test(warningSeconds) || !Number.isSafeInteger(Number(warningSeconds)))) {
+    throw new Error('RECEIPT_WARNING_SECONDS must be a positive whole number of seconds')
+  }
   api.get('/inventory/warehouse-transfers', request => withAccess(request, 'read', 'active', async (tx, actor: AuthorizedActor) => {
     if (!actor.device_id || !mayReceiveTransfer(actor.role)) return fail(403, 'permission_denied', 'Недостаточно полномочий')
     const scope = [actor.org_id, actor.employee_id]
@@ -105,6 +110,22 @@ export function registerWarehouseTransferReceipts(api: FastifyInstance, { withAc
       SELECT l.id AS "locationId",l.workshop_id AS "workshopId",l.code
       FROM locations l JOIN employee_workshops ew USING (org_id,workshop_id)
       WHERE (l.org_id,ew.employee_id)=($1,$2) ORDER BY l.code,l.id`, scope)
-    return { transfers, locations }
+    if (!warningSeconds || actor.role !== 'supervisor') return { transfers, locations }
+
+    // Before dispatch there is no transfer row. Resolve the receiving workshop from the
+    // operation and location, as for canReceiveAt. Never expose another user's outbox.
+    const { rows: overdueReceipts } = await tx.query(`
+      SELECT w.code AS "workshopCode", count(*)::int AS "count"
+      FROM event_processing p JOIN server_events e USING (event_id)
+      JOIN operations o ON o.org_id=e.org_id AND o.id::text=e.original::jsonb#>>'{payload,operationId}'
+      JOIN locations l ON (l.org_id,l.workshop_id)=(o.org_id,o.workshop_id)
+        AND l.id::text=e.original::jsonb#>>'{payload,locationId}'
+      JOIN workshops w ON (w.org_id,w.id)=(o.org_id,o.workshop_id)
+      JOIN employee_workshops ew ON (ew.org_id,ew.workshop_id)=(w.org_id,w.id)
+      WHERE (e.org_id,ew.employee_id)=($1,$2) AND e.kind='warehouse_transfer_receipt'
+        AND p.status='waiting_dependency' AND p.reason_code='dependency_missing'
+        AND extract(epoch FROM transaction_timestamp()-e.received_at) >= $3::numeric
+      GROUP BY w.id,w.code ORDER BY w.code,w.id`, [...scope, warningSeconds])
+    return { transfers, locations, overdueReceipts }
   }))
 }

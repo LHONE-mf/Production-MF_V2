@@ -17,23 +17,38 @@ function expect(response: Response, status: number, code?: string) {
   return response.body ? response.json() : undefined
 }
 
-export async function openWarehouseScenarioApp(build: (https?: { key: Buffer; cert: Buffer }) => Promise<FastifyInstance>) {
+export async function openWarehouseScenarioApp(
+  build: (https?: { key: Buffer; cert: Buffer }, warningSeconds?: string) => Promise<FastifyInstance>,
+) {
   const tlsDirectory = process.env.C218_TEST_TLS_DIR
   const https = tlsDirectory ? {
     key: await readFile(join(tlsDirectory, 'key.pem')), cert: await readFile(join(tlsDirectory, 'cert.pem')),
   } : undefined
-  const app = await build(https)
+  const app = await build(https, '1')
+  async function freshQueue(headers: Headers, seconds?: string) {
+    const fresh = await build(https, seconds)
+    try {
+      const read = scenarioRequests(fresh, https?.cert)
+      return expect(await read('GET', '/inventory/warehouse-transfers', headers), 200)
+    } finally {
+      await fresh.close()
+    }
+  }
+  return { app, warehouseScenarioRequest: scenarioRequests(app, https?.cert), freshQueue }
+}
+
+function scenarioRequests(app: FastifyInstance, ca?: Buffer) {
   let scenarioOrigin: Promise<string> | undefined
   const path = (segment: string) => '/api/v1' + segment
-  const warehouseScenarioRequest = async (
+  return async (
     method: 'GET' | 'POST' | 'PUT' | 'PATCH', segment: string, headers?: Record<string, string>, body?: object,
   ): Promise<Response> => {
-    if (!https) return app.inject({ method, url: path(segment), payload: body, headers, remoteAddress: '192.0.2.24' })
+    if (!ca) return app.inject({ method, url: path(segment), payload: body, headers, remoteAddress: '192.0.2.24' })
     const origin = await (scenarioOrigin ??= app.listen({ host: '127.0.0.1', port: 0 }))
     return new Promise((resolve, reject) => {
       const data = body === undefined ? undefined : JSON.stringify(body)
       const outgoing = httpsRequest(origin + path(segment), {
-        method, ca: https.cert, headers: data === undefined ? headers
+        method, ca, headers: data === undefined ? headers
           : { ...headers, 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) },
       }, incoming => {
         incoming.setEncoding('utf8')
@@ -47,15 +62,15 @@ export async function openWarehouseScenarioApp(build: (https?: { key: Buffer; ce
       outgoing.end(data)
     })
   }
-  return { app, warehouseScenarioRequest }
 }
 
 export async function verifyWarehouseMaterialRequests({
-  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, foreignChief, tech, browserOrigin, verifyReceiptSignal, request, verifySignals,
+  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, foreignChief, tech, browserOrigin, freshQueue, verifyReceiptSignal, request, verifySignals,
 }: {
   owner: Pool; organizationId: string; otherOrg: string; firstOperation: string; secondOperation: string;
   firstSite: string; secondSite: string; materialId: string; chief: Headers; foreignChief: Headers; tech: Headers;
   browserOrigin: string;
+  freshQueue: (headers: Headers, seconds?: string) => Promise<{ overdueReceipts?: unknown[] }>;
   verifyReceiptSignal: (actor: Headers, others: Headers[], change: () => Promise<void>, resolved: () => Promise<boolean>) => Promise<void>;
   verifySignals: (actor: { author: string; access: Headers }, others: Headers[]) => Promise<void>;
   request: (method: 'GET' | 'POST' | 'PATCH', path: string, access?: Headers, body?: object) => Promise<Response>;
@@ -127,6 +142,7 @@ export async function verifyWarehouseMaterialRequests({
     (SELECT jsonb_agg(to_jsonb(m) ORDER BY m.id) FROM stock_movements m) AS movements,
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM reservations r) AS reservations,
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.operation_id) FROM material_requests r) AS requests,
+    (SELECT jsonb_agg(to_jsonb(h) ORDER BY h.position_id,h.reason) FROM active_quality_holds h) AS holds,
     (SELECT count(*) FROM security_audit) AS audit,
     (SELECT count(*) FROM command_idempotency) AS commands`)).rows[0]
   const beforeRead = await state()
@@ -347,7 +363,7 @@ export async function verifyWarehouseMaterialRequests({
   ) => request('POST', queue + '/' + transfer.transferId + '/receipts',
     { ...access, 'idempotency-key': key }, { operationId: transfer.operationId, dispatchEventId: transfer.dispatchEventId, locationId })
   const arriving = await readQueue(operator.access)
-  assert.deepEqual(await readQueue(supervisor.access), arriving)
+  assert.deepEqual(await readQueue(supervisor.access), { ...arriving, overdueReceipts: [] })
   assert.equal(arriving.transfers.length, 2)
   assert.ok(arriving.transfers.every((row: { receivedAt: unknown }) => row.receivedAt === null))
   assert.deepEqual((await readQueue(otherWorkshop.access)).transfers, [])
@@ -431,6 +447,29 @@ export async function verifyWarehouseMaterialRequests({
     assert.deepEqual(row.original_hash, hashSecret(canonicalJson(JSON.parse(row.original))))
   }
   assert.deepEqual((await statuses(supervisor.access)).map((r: { revision: number }) => r.revision), [2, 2])
+  const master = await loginRecipient(organizationId, 'supervisor', secondSite)
+  const outsideMaster = await loginRecipient(organizationId, 'supervisor', firstSite)
+  const revokedMaster = await loginRecipient(organizationId, 'supervisor', undefined, master.author)
+  await owner.query("UPDATE devices SET status='revoked' WHERE id=$1", [revokedMaster.device])
+  expect(await request('GET', queue, revokedMaster.access), 403)
+  await assert.rejects(freshQueue(master.access, '0'), /RECEIPT_WARNING_SECONDS/)
+  const pendingStock = await state()
+  const warnings = async () => (await readQueue(master.access)).overdueReceipts
+  const expectedWarnings = [{ workshopCode: unreceived.workshopCode, count: 2 }]
+  assert.deepEqual((await freshQueue(master.access, '86400')).overdueReceipts, [])
+  assert.equal((await freshQueue(master.access)).overdueReceipts, undefined)
+  // Synchronize with the configured test boundary on the same clock as the projection.
+  await owner.query(`SELECT pg_sleep(GREATEST(0, 1-extract(epoch FROM clock_timestamp()-max(received_at))))
+    FROM server_events WHERE event_id=ANY($1)`, [[earlyKey, mismatch]])
+  assert.deepEqual(await Promise.all([warnings(), warnings()]), [expectedWarnings, expectedWarnings])
+  assert.deepEqual((await freshQueue(master.access, '1')).overdueReceipts, expectedWarnings)
+  assert.deepEqual((await readQueue(outsideMaster.access)).overdueReceipts, [])
+  assert.deepEqual((await readQueue(foreign.access)).overdueReceipts, [])
+  assert.equal((await readQueue(operator.access)).overdueReceipts, undefined)
+  expect(await request('GET', queue, chief), 403)
+  assert.deepEqual(await statuses(master.access), [])
+  assert.deepEqual(await originals(), before)
+  assert.deepEqual(await state(), pendingStock)
   await verifyReceiptSignal(supervisor.access, neighbours, async () => {
     await transaction(owner, async tx => {
       const delayedOriginal = JSON.stringify({ type: 'warehouse_dispatch', eventId: early.dispatchEventId })
@@ -446,9 +485,16 @@ export async function verifyWarehouseMaterialRequests({
       [organizationId, randomUUID(), newPosition, early.transferId])
       await tx.query(`INSERT INTO transfers (org_id,id,operation_id,source_position_id,destination_workshop_id,sent_quantity,dispatched_at)
         VALUES ($1,$2,$3,$4,$5,4,statement_timestamp())`, [organizationId, early.transferId, secondOperation, newPosition, secondSite])
+      assert.deepEqual(await warnings(), expectedWarnings)
     })
-  }, async () => (await statuses(supervisor.access)).filter((r: { revision: number }) => r.revision === 3).length === 2)
+  }, async () => {
+    const [current, snapshot] = await Promise.all([statuses(supervisor.access), warnings()])
+    // Each read has its own snapshot. The second commit can land between reads.
+    assert.ok(snapshot.length <= 1 && (snapshot.length === 0 || [1, 2].includes(snapshot[0].count)))
+    return current.filter((r: { revision: number }) => r.revision === 3).length === 2
+  })
   if (process.env.C218_TEST_TLS_DIR) {
+    assert.deepEqual(await warnings(), [])
     const path = '/sync/events/' + earlyKey
     const applied = expect(await request('GET', path, supervisor.access), 200)
     assert.equal(applied.processingStatus, 'applied')
@@ -466,17 +512,23 @@ export async function verifyWarehouseMaterialRequests({
     assert.equal(await receivedStock(), '16.5')
     assert.deepEqual(await originals(), before)
     console.log('A5.13 WSS → HTTPS before replay: applied + transfer_mismatch, original hashes, isolated peers, 12.5 → 16.5')
+  } else {
+    // Injection has no onListen sweep. Drive the second terminal transition by replay.
+    expect(await sendReceipt(wrong, supervisor.access, recipientLocation, mismatch), 409, 'transfer_mismatch')
+    assert.deepEqual(await warnings(), [{ ...expectedWarnings[0], count: 1 }])
   }
   const resumed = expect(await sendReceipt(early, supervisor.access, recipientLocation, earlyKey), 200)
   assert.equal(resumed.processingStatus, 'applied')
   assert.equal(resumed.eventId, earlyReceipt.eventId)
+  assert.deepEqual(await warnings(), [])
+  assert.deepEqual(await originals(), before)
+  console.log('A5.12: scoped master count, disabled/early/overdue, restart, applied and conflict cleared')
   assert.equal(await receivedStock(), '16.5')
   assert.equal((await owner.query(`SELECT count(*)::int AS count FROM stock_movements
     WHERE kind='warehouse_transfer_receipt' AND action_id=$1`, [earlyKey])).rows[0].count, 1)
   assert.equal((await readQueue(operator.access)).transfers.find((row: { transferId: string }) =>
     row.transferId === unreceived.transferId).receivedAt, null)
   const replacement = await loginRecipient(organizationId, 'operator', secondSite)
-  const outsideMaster = await loginRecipient(organizationId, 'supervisor', firstSite)
   await verifyCriticalStart({ readers: { master: supervisor.access, outsideMaster: outsideMaster.access,
     foreignChief, teammate: replacement.access, tech, qa, warehouse },
     owner, org: organizationId, workshop: secondSite, author: author.author_id,
