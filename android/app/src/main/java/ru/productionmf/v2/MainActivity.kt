@@ -396,11 +396,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
             action(object : QualityRequest {
                 override fun uploads(caseId: String): OriginalUploads {
                     require(session.owns(secret, current)) { "Войдите повторно" }
-                    val source = when (state.profile?.role) {
-                        "qa" -> "qa"
-                        "warehouse" -> "supplier"
-                        else -> error("Нет доступа к загрузке")
-                    }
+                    val source = uploadSource(state.profile?.role) ?: error("Нет доступа к загрузке")
                     return OriginalUploads(getApplication(), settings, current.author, source, caseId)
                 }
 
@@ -492,6 +488,7 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                     },
                     localChanged = { showLocal(sync, secret) },
                 )
+                if (permit != null && known?.id != permit?.id) QueueDeliveryWorker.schedule(getApplication())
                 reconnect = false
                 backoff = 5_000
                 nextSync = SystemClock.elapsedRealtime() + 15_000

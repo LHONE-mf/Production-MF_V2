@@ -114,6 +114,27 @@ class Vault(context: Context) {
         return decrypt(name, Base64.decode(stored, Base64.NO_WRAP), key)
     }
 
+    // Discovery only. Progress and completion always come from the server.
+    private fun uploadPrefix(owner: String) = "upload.${digest(owner)}."
+
+    internal fun rememberUpload(owner: String, id: UUID, caseId: String) {
+        val key = uploadPrefix(owner) + id
+        if (!preferences.contains(key)) save(key, caseId.toByteArray(), "upload")
+    }
+
+    internal fun uploadCases(owner: String): Map<UUID, String> {
+        val prefix = uploadPrefix(owner)
+        return preferences.all.keys.filter { it.startsWith(prefix) }.mapNotNull { key ->
+            runCatching {
+                UUID.fromString(key.removePrefix(prefix)) to checkNotNull(read(key, "upload")).decodeToString()
+            }.getOrNull()
+        }.toMap()
+    }
+
+    internal fun finishUpload(owner: String, id: UUID) {
+        check(preferences.edit().remove(uploadPrefix(owner) + id).commit())
+    }
+
     internal fun sealUpload(id: String, bytes: ByteArray) = encrypt(id, bytes, "upload")
     internal fun openUpload(id: String, bytes: ByteArray) = decrypt(id, bytes, "upload")
 

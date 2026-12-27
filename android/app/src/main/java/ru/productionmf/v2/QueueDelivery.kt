@@ -165,11 +165,23 @@ class QueueDeliveryWorker(context: Context, parameters: WorkerParameters) : Coro
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val vault = Vault(applicationContext)
         val retry = WifiApi(applicationContext).use { api ->
-            deliverClosedQueues(applicationContext, vault) { scope, store ->
+            val closedRetry = deliverClosedQueues(applicationContext, vault) { scope, store ->
                 api.confirm(scope.settings)
                 // The worker only reads signed originals and writes receipts.
                 pushDraftOriginals(store, api, scope.settings, maySend = { !vault.activeQueue(scope.settings, scope.author) })
             }
+            val uploadRetry = try {
+                deliverUploads(applicationContext, vault, api)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: ApiRejected) {
+                error.status >= 500 || error.status == 429
+            } catch (_: java.io.IOException) {
+                true
+            } catch (_: Exception) {
+                false
+            }
+            closedRetry || uploadRetry
         }
         if (retry) Result.retry() else Result.success()
     }

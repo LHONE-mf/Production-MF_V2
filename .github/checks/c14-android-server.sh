@@ -59,12 +59,13 @@ npm run build
 bootstrap_android() {
 node server/dist/admin.js migrate
 node --input-type=module - <<'JS' > "$1"
+import { randomUUID } from 'node:crypto'
 import { bootstrap, connect, required } from './server/dist/db.js'
 const db = connect(required('MIGRATION_DATABASE_URL'))
 try {
   const result = await bootstrap(db, 'test', 'Android CI', 'chief', 'Android CI Chief', ['Test'])
   const workshopId = (await db.query('SELECT id FROM workshops')).rows[0].id
-  process.stdout.write(JSON.stringify({ ...result, workshopId, origin: required('WEB_ORIGIN') }))
+  process.stdout.write(JSON.stringify({ ...result, workshopId, chiefPassword: randomUUID(), qaPassword: randomUUID(), origin: required('WEB_ORIGIN') }))
 } finally {
   await db.end()
 }
@@ -150,6 +151,51 @@ jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' "$state/operato
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk >/dev/null
 adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk >/dev/null
 adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
+# The first QA file belongs to the manual recovery test in the same disposable database.
+package=ru.productionmf.v2
+upload_case=$(queue_database "SELECT case_id FROM file_attachments WHERE source='qa' AND verified_at IS NOT NULL")
+[[ $upload_case =~ ^[0-9a-f-]{36}$ ]]
+timeout -k 5s 150s adb shell am instrument -w -r -e class "$package.ServerFlowTest#interruptOriginalUpload" \
+  -e uploadCase "$upload_case" "$package.test/androidx.test.runner.AndroidJUnitRunner" > "$state/upload.log" &
+instrument=$!
+for attempt in {1..120}; do
+  ready=$(adb shell run-as "$package" cat files/upload-ready 2>/dev/null | tr -d '\r') && [[ -n $ready ]] && break
+  if ! kill -0 "$instrument" 2>/dev/null; then cat "$state/upload.log"; exit 1; fi
+  sleep 1
+done
+IFS='|' read -r file other author device pid <<< "$ready"
+for value in "$file" "$other" "$author" "$device"; do [[ $value =~ ^[0-9a-f-]{36}$ ]]; done
+[[ $pid =~ ^[0-9]+$ && $(adb shell pidof "$package") == "$pid" ]]
+upload_prefix() {
+  queue_database "SELECT part,xmin,sha256(contents) FROM file_chunks WHERE file_id='$file' ORDER BY part"
+}
+prefix=$(upload_prefix)
+[[ $prefix == 0\|* && $prefix != *$'\n'* ]]
+adb shell am force-stop "$package"
+wait "$instrument" || true
+[[ -z $(adb shell pidof "$package" || true) ]]
+adb shell am start -W -n "$package/.MainActivity" >/dev/null
+restarted=$(adb shell pidof "$package")
+[[ $restarted =~ ^[0-9]+$ && $restarted != "$pid" && $(upload_prefix) == "$prefix" ]]
+echo "A5.10 Wi-Fi down, part 0 retained, force-stop PID $pid -> absent -> offline app restart $restarted"
+adb shell svc wifi enable
+for attempt in {1..180}; do
+  [[ $(queue_database "SELECT verified_at IS NOT NULL FROM file_attachments WHERE id='$file'") == t ]] && break
+  sleep 1
+done
+sha=351d840ecf1d340d9e09a9e54972c02563cb0f271369967e59cbaeed0bd30d0e
+[[ $(upload_prefix) == "$prefix"$'\n1|'* ]]
+[[ $(queue_database "SELECT count(*) FROM file_attachments WHERE id='$other'") == 0 ]]
+[[ $(queue_database "SELECT count(*) FROM file_attachments f JOIN security_audit a ON a.org_id=f.org_id
+    AND a.action='incoming_file_verified' AND a.detail->>'fileId'=f.id::text AND a.detail->>'caseId'=f.case_id::text
+    WHERE f.id='$file' AND f.case_id='$upload_case' AND f.source='qa' AND f.author_id='$author'
+    AND a.actor_id=f.author_id AND a.device_id='$device' AND f.verified_at IS NOT NULL
+    AND f.size_bytes=262145 AND f.sha256='$sha' AND (SELECT count(*)=2
+      AND string_agg(contents,''::bytea ORDER BY part)=convert_to(repeat('a',262144)||'b','UTF8')
+      AND encode(sha256(string_agg(contents,''::bytea ORDER BY part)),'hex')=f.sha256
+      FROM file_chunks WHERE file_id=f.id AND org_id=f.org_id)") == 1 ]]
+echo "A5.10 qa case=$upload_case file=$file author=$author device=$device bytes=262145 sha256=$sha chunks=2 verified=1 wrong-source=0"
+adb shell pm clear "$package" | grep -Fxq Success
 echo 'Starting server-backed OperatorQueueTest (240-second limit)'
 queue_status=0
 queue_tests=ru.productionmf.v2.OperatorQueueTest,ru.productionmf.v2.OperatorQueueSessionTest

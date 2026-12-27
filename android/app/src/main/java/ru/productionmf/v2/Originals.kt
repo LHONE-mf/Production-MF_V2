@@ -20,6 +20,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -71,13 +73,19 @@ private fun ContentResolver.manifest(uri: Uri): OriginalManifest {
     return OriginalManifest(name, mediaType, size, hash.hex())
 }
 
+private val transferLock = Mutex()
+
+internal fun uploadOwner(settings: ServerSettings, author: String, source: String) =
+    "${settings.scope}:${settings.deviceId}:$author:$source"
+
 internal class OriginalUploads(
     private val context: Context, settings: ServerSettings, private val author: String,
-    private val source: String, caseId: String,
+    private val source: String, private val caseId: String,
 ) {
     private val vault = Vault(context)
     private val directory = context.noBackupFilesDir
-    private val scope = sourceChecksum("${settings.scope}:${settings.deviceId}:$author:$source:$caseId")
+    private val owner = uploadOwner(settings, author, source)
+    private val scope = sourceChecksum("$owner:$caseId")
     private val path = "/incoming-quality/cases/$caseId/files"
     private fun file(id: UUID) = File(directory, "$scope-$id.upload")
 
@@ -142,6 +150,7 @@ internal class OriginalUploads(
                 }
                 output.fd.sync()
             }
+            vault.rememberUpload(owner, id, caseId)
             require(temp.renameTo(file(id))) { "Не удалось сохранить оригинал" }
             val fd = Os.open(directory.path, OsConstants.O_RDONLY, 0)
             try {
@@ -157,7 +166,16 @@ internal class OriginalUploads(
         }
     }
 
-    suspend fun resume(id: UUID, api: QualityRequest) = withContext(Dispatchers.IO) {
+    suspend fun resume(id: UUID, api: QualityRequest, automatic: Boolean = false) = withContext(Dispatchers.IO) {
+        transferLock.withLock {
+            if (automatic && vault.uploadCases(owner)[id] != caseId) return@withLock
+            if (!automatic && file(id).exists()) vault.rememberUpload(owner, id, caseId)
+            transfer(id, api)
+            vault.finishUpload(owner, id)
+        }
+    }
+
+    private suspend fun transfer(id: UUID, api: QualityRequest) {
         val route = "$path/$id"
         RandomAccessFile(file(id), "r").use { input ->
             val manifest = input.header(id)
@@ -170,7 +188,7 @@ internal class OriginalUploads(
                 }
             val saved = api.request(route, manifest, null, "PUT")
             require(matches(saved)) { "Сервер вернул другой оригинал" }
-            if (!saved.isNull("verifiedAt")) return@withContext
+            if (!saved.isNull("verifiedAt")) return
             val next = if (saved.has("nextPart")) saved.whole("nextPart") else 0L
             require(next in 0..count)
             // Each full frame has a four-byte length, a 12-byte IV and a 16-byte tag.
@@ -248,6 +266,15 @@ internal fun OriginalControls(caseId: String, canUpload: Boolean, busy: Boolean,
         changed(files.filter { !it.isNull("verifiedAt") })
     }
 
+    suspend fun send(uploads: OriginalUploads, id: UUID, api: QualityRequest) {
+        try {
+            uploads.resume(id, api)
+        } finally {
+            QueueDeliveryWorker.schedule(context)
+        }
+        load(api)
+    }
+
     var requested by remember(caseId) { mutableStateOf(false) }
     LaunchedEffect(caseId, busy) {
         if (!busy && !requested) {
@@ -270,8 +297,7 @@ internal fun OriginalControls(caseId: String, canUpload: Boolean, busy: Boolean,
                 return@forEach
             }
             OutlinedButton(enabled = !busy, onClick = { run { api ->
-                api.uploads(caseId).resume(id, api)
-                load(api)
+                send(api.uploads(caseId), id, api)
             } }) { Text("Продолжить передачу ${manifest.name}") }
         }
         chosen?.let { uri ->
@@ -280,8 +306,7 @@ internal fun OriginalControls(caseId: String, canUpload: Boolean, busy: Boolean,
                 val id = uploads.stage(uri, files)
                 chosen = null
                 pending = uploads.pending(files)
-                uploads.resume(id, api)
-                load(api)
+                send(uploads, id, api)
             } }) { Text("Передать выбранный оригинал") }
         }
     }

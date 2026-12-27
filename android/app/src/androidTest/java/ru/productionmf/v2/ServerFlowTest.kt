@@ -55,7 +55,7 @@ class ServerFlowTest {
         val origin = settings.getString("origin")
         val organizationId = settings.getString("organizationId")
         val login = settings.getString("login")
-        val newPassword = UUID.randomUUID().toString()
+        val newPassword = settings.getString("chiefPassword")
         val store = ViewModelStore()
         val factory = ViewModelProvider.AndroidViewModelFactory.getInstance(application)
         suspend fun createModel() = withContext(Dispatchers.Main) { ViewModelProvider(store, factory)[FoundationModel::class.java] }
@@ -215,7 +215,7 @@ class ServerFlowTest {
             val qaOffice = Office(origin)
             qaOffice.request("/auth/login", JSONObject().put("organizationId", organizationId)
                 .put("login", qaLogin).put("password", qaTemporary))
-            val qaPassword = UUID.randomUUID().toString()
+            val qaPassword = settings.getString("qaPassword")
             qaOffice.request("/auth/password", JSONObject().put("newPassword", qaPassword))
             val requirementsPath = "/incoming-quality/items/${material.itemId}/versions"
             val qaVersion = qaOffice.request(requirementsPath, JSONObject().put("baseRevision", 0).put("required", true)
@@ -611,10 +611,10 @@ class ServerFlowTest {
         val fixture = JSONObject(Base64.decode(encoded, Base64.DEFAULT).decodeToString())
         val vault = Vault(application)
         WifiApi(application).use { api ->
-            val settings = enrollRollbackDevice(api, vault, fixture)
+            val settings = enrollDevice(api, vault, fixture)
             val token = checkNotNull(vault.session())
             val direct = DraftSync(application, api, vault, settings, token)
-            refreshRollback(direct)
+            refreshDevice(direct)
             val permit = checkNotNull(direct.savedPermit())
             val store = direct.store(permit.author)
             val previous = checkNotNull(store.use { it.drafts().cursor("regular") })
@@ -642,7 +642,7 @@ class ServerFlowTest {
                 }
             }
 
-            val failure = runCatching { refreshRollback(sync) }.exceptionOrNull()
+            val failure = runCatching { refreshDevice(sync) }.exceptionOrNull()
             assertTrue("Expected truncated HTTPS body, got $failure", failure is java.net.ProtocolException &&
                 failure.message == "unexpected end of stream")
             val interrupted = probe()
@@ -656,7 +656,7 @@ class ServerFlowTest {
             assertTrue(drafts.all { it.revision == 1 })
             verifyRoom(previous, emptyList())
 
-            val recovery = async(Dispatchers.IO) { refreshRollback(sync) }
+            val recovery = async(Dispatchers.IO) { refreshDevice(sync) }
             api.request(proxy.origin, "/__pull_ack")
             // Reopen Room while the proxy still holds the request upstream of PostgreSQL.
             try {
@@ -723,10 +723,10 @@ class ServerFlowTest {
             api.request(settings.origin, "/__ack_phase/$phase", "POST")
             val lost = phase == "request" || phase == "response"
             if (lost) {
-                val failure = runCatching { refreshRollback(sync) }.exceptionOrNull()
+                val failure = runCatching { refreshDevice(sync) }.exceptionOrNull()
                 assertTrue("Expected ACK transport failure", failure is IOException &&
                     failure !is ApiRejected && failure !is WifiUnavailable)
-            } else refreshRollback(sync)
+            } else refreshDevice(sync)
 
             val trace = api.request(settings.origin, "/__pull_probe")
             val pull = trace.getJSONArray("pulls").objects().single()
@@ -779,10 +779,10 @@ class ServerFlowTest {
             when (phase) {
                 "reject" -> {
                     val fixture = JSONObject(Base64.decode(args.getString("mfRollbackFixture"), Base64.DEFAULT).decodeToString())
-                    val settings = enrollRollbackDevice(api, vault, fixture)
+                    val settings = enrollDevice(api, vault, fixture)
                     val token = checkNotNull(vault.session())
                     val sync = DraftSync(application, api, vault, settings, token)
-                    refreshRollback(sync)
+                    refreshDevice(sync)
                     val permit = checkNotNull(sync.savedPermit())
                     val store = sync.store(permit.author)
                     val draftId = UUID.randomUUID().toString()
@@ -807,7 +807,7 @@ class ServerFlowTest {
                     val signature = event.getString("deviceSignature")
                     assertTrue(signature.isNotBlank())
 
-                    val failure = runCatching { refreshRollback(sync) }.exceptionOrNull() as? ApiRejected
+                    val failure = runCatching { refreshDevice(sync) }.exceptionOrNull() as? ApiRejected
                     assertEquals(400, failure?.status)
                     assertEquals("invalid_request", failure?.code)
                     assertPendingRollback(store, original.eventId)
@@ -837,7 +837,7 @@ class ServerFlowTest {
                     assertEquals(saved.getString("sha256"), sourceChecksum(original.original))
                     assertEquals(saved.getString("signature"), sourceChecksum(event.getString("deviceSignature")))
 
-                    refreshRollback(sync)
+                    refreshDevice(sync)
                     val outbox = checkNotNull(store.use { it.drafts().outbox(eventId) })
                     assertEquals("received", outbox.delivery)
                     assertEquals("applied", outbox.processing)
@@ -859,12 +859,50 @@ class ServerFlowTest {
         }
     }
 
-    private suspend fun enrollRollbackDevice(api: WifiApi, vault: Vault, fixture: JSONObject): ServerSettings {
+    @Test fun interruptOriginalUpload() = runBlocking<Unit> {
+        val caseId = InstrumentationRegistry.getArguments().getString("uploadCase")
+        assumeNotNull(caseId)
+        val fixture = JSONObject(instrumentation.context.assets.open("mf-c14-server.json").bufferedReader().use { it.readText() })
+        val vault = Vault(application)
+        WifiApi(application).use { api ->
+            val settings = enrollDevice(api, vault, fixture, upload = true)
+            val token = checkNotNull(vault.session())
+            val sync = DraftSync(application, api, vault, settings, token)
+            refreshDevice(sync)
+            val author = checkNotNull(sync.savedPermit()).author
+            val uploads = OriginalUploads(application, settings, author, "qa", checkNotNull(caseId))
+            val picked = File(application.cacheDir, "automatic.txt")
+            picked.writeText("a".repeat(262144) + "b")
+            val id = uploads.stage(Uri.fromFile(picked), emptyList())
+            check(picked.delete())
+            val wrong = OriginalUploads(application, settings, author, "supplier", caseId)
+            picked.writeText("wrong source")
+            val other = wrong.stage(Uri.fromFile(picked), emptyList())
+            check(picked.delete())
+            val failure = runCatching {
+                uploads.resume(id, QualityRequest { path, body, key, method ->
+                    val reply = api.request(settings.origin, path, method, body, token, key)
+                    if (path.endsWith("/parts/0")) {
+                        switchWifi(false)
+                        awaitWifi(false)
+                    }
+                    reply
+                })
+            }.exceptionOrNull()
+            assertTrue("Expected Wi-Fi loss: $failure", failure is WifiUnavailable)
+            QueueDeliveryWorker.schedule(application)
+            File(application.filesDir, "upload-ready").writeText("$id|$other|$author|${settings.deviceId}|${Process.myPid()}")
+            // The host checks SQL and kills this process while the original is pending.
+            kotlinx.coroutines.awaitCancellation()
+        }
+    }
+
+    private suspend fun enrollDevice(api: WifiApi, vault: Vault, fixture: JSONObject, upload: Boolean = false): ServerSettings {
         val origin = fixture.getString("origin")
         awaitWifiServer(origin)
         val organization = fixture.getString("organizationId")
-        val login = fixture.getString("login")
-        val password = UUID.randomUUID().toString()
+        val login = if (upload) "qa-ci" else fixture.getString("login")
+        val password = if (upload) fixture.getString("qaPassword") else UUID.randomUUID().toString()
         val device = UUID.randomUUID().toString()
         val environment = api.request(origin, "/environment")
         val settings = ServerSettings(origin, environment.getString("environment"), environment.getString("instanceId"),
@@ -874,9 +912,9 @@ class ServerFlowTest {
         api.request(origin, "/devices", "POST", JSONObject().put("organizationId", organization).put("deviceId", device)
             .put("publicKey", key), idempotencyKey = UUID.randomUUID().toString())
         val office = Office(origin)
-        office.request("/auth/login", JSONObject().put("organizationId", organization).put("login", login)
-            .put("password", fixture.getString("temporaryPassword")))
-        office.request("/auth/password", JSONObject().put("newPassword", password))
+        office.request("/auth/login", JSONObject().put("organizationId", organization).put("login", fixture.getString("login"))
+            .put("password", fixture.getString(if (upload) "chiefPassword" else "temporaryPassword")))
+        if (!upload) office.request("/auth/password", JSONObject().put("newPassword", password))
         office.request("/devices/$device/decision", JSONObject().put("status", "approved").put("reason", "Rollback test"))
         val challenge = api.request(origin, "/devices/$device/challenge", "POST")
         val signature = withContext(Dispatchers.IO) { DeviceIdentity.sign(device, challenge.getString("nonce")) }
@@ -890,7 +928,7 @@ class ServerFlowTest {
         return settings
     }
 
-    private suspend fun refreshRollback(sync: DraftSync) =
+    private suspend fun refreshDevice(sync: DraftSync) =
         sync.refresh(sync.savedPermit(), reconnected = true, discardPermit = { error("Unexpected permit change") },
             publishAccess = { _, _ -> }, localChanged = {})
 
