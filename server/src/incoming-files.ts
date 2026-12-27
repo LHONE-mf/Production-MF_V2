@@ -80,7 +80,12 @@ export function registerIncomingFiles(api: FastifyInstance, { withAccess, fail }
     if (stored.name !== name || stored.mediaType !== mediaType || stored.sizeBytes !== sizeBytes || stored.sha256 !== sha256) {
       return fail(409, 'idempotency_mismatch', 'UUID уже связан с другим оригиналом.')
     }
-    return stored
+    // Sequential uploaders can skip only the contiguous prefix, even if later parts exist.
+    const { rows } = await tx.query<{ next: number }>(`
+      SELECT coalesce(min(idx) FILTER (WHERE part <> idx), count(*))::float8 AS next
+      FROM (SELECT part, row_number() OVER (ORDER BY part) - 1 AS idx
+            FROM file_chunks WHERE org_id=$1 AND file_id=$2) AS acknowledged`, [access.org_id, fileId])
+    return { ...stored, nextPart: rows[0].next }
   }))
 
   api.put<{ Params: PartParams; Body: { base64: string } }>(chunk, {

@@ -390,11 +390,24 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
         val secret = checkNotNull(token)
         val settings = checkNotNull(state.settings)
         require(state.profile?.role in inventoryRoles && permit != null) { "Подтвердите полномочия по Wi-Fi" }
+        val current = checkNotNull(permit)
         wifi.confirm(settings)
         try {
-            action(QualityRequest { path, body, key, method ->
-                require(token == secret) { "Войдите повторно" }
-                wifi.request(settings.origin, path, method, body, secret, key)
+            action(object : QualityRequest {
+                override fun uploads(caseId: String): OriginalUploads {
+                    require(session.owns(secret, current)) { "Войдите повторно" }
+                    val source = when (state.profile?.role) {
+                        "qa" -> "qa"
+                        "warehouse" -> "supplier"
+                        else -> error("Нет доступа к загрузке")
+                    }
+                    return OriginalUploads(getApplication(), settings, current.author, source, caseId)
+                }
+
+                override suspend fun request(path: String, body: JSONObject?, key: String?, method: String): JSONObject {
+                    require(session.owns(secret, current)) { "Войдите повторно" }
+                    return wifi.request(settings.origin, path, method, body, secret, key)
+                }
             })
         } finally {
             nextSync = 0L

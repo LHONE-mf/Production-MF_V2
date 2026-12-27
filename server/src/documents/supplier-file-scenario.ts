@@ -17,12 +17,17 @@ export async function checkSupplierFile<Response>(
   const recovery = process.env.C13_TEST_DIR
   if (recovery) await writeFile(join(recovery, 'source', 'test.txt'), bytes, { flag: 'wx' })
   const manifest = { name: 'test.txt', mediaType: 'text/plain', sizeBytes: bytes.length, sha256: hashSecret(bytes.toString()).toString('hex') }
-  expect(await request('PUT', filePath, manifest, warehouse), 200)
+  async function checkPrefix(nextPart: number) {
+    const saved = expect(await request('PUT', filePath, manifest, warehouse), 200)
+    assert.deepEqual(saved, { ...manifest, verifiedAt: null, fileId, authorId: whId, source: 'supplier', nextPart })
+  }
+  await checkPrefix(0)
   expect(await request('POST', filePath + '/verify', {}, warehouse), 409, 'file_required')
   expect(await request('GET', filePath + '/parts/0', undefined, qa), 404)
   const part = { base64: bytes.toString('base64') }
   expect(await request('PUT', filePath + '/parts/0', part, warehouse), 200)
   expect(await request('PUT', filePath + '/parts/0', part, warehouse), 200)
+  await checkPrefix(1)
   const verified = expect(await request('POST', filePath + '/verify', {}, warehouse), 200)
   assert.ok(verified && typeof verified === 'object' && 'verifiedAt' in verified && verified.verifiedAt)
   assert.deepEqual(verified, { ...manifest, verifiedAt: verified.verifiedAt, fileId, authorId: whId, source: 'supplier' })

@@ -7401,6 +7401,10 @@ components:
         fileId: {type: string, format: uuid}
         authorId: {type: string, format: uuid}
         source: {type: string, enum: [supplier, qa]}
+        nextPart:
+          description: PUT манифеста возвращает длину непрерывного префикса принятых частей (индекс с нуля).
+          type: integer
+          minimum: 0
         verifiedAt:
           type: [string, 'null']
           format: date-time

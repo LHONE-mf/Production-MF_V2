@@ -4,6 +4,8 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.system.Os
+import android.system.OsConstants
 import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.security.MessageDigest
@@ -60,6 +63,110 @@ private fun ContentResolver.manifest(uri: Uri): OriginalManifest {
     }
     require(size > 0) { "Выберите непустой оригинал" }
     return OriginalManifest(name, mediaType, size, hash.hex())
+}
+
+internal class OriginalUploads(
+    private val context: Context, settings: ServerSettings, private val author: String,
+    private val source: String, caseId: String,
+) {
+    private val vault = Vault(context)
+    private val directory = context.noBackupFilesDir
+    private val scope = sourceChecksum("${settings.scope}:${settings.deviceId}:$author:$source:$caseId")
+    private val path = "/incoming-quality/cases/$caseId/files"
+    private fun file(id: UUID) = File(directory, "$scope-$id.upload")
+
+    private fun RandomAccessFile.readFrame(key: String): ByteArray {
+        val length = readInt()
+        require(length in 29..(partSize + 28)) { "Повреждён локальный оригинал" }
+        return vault.openUpload("$scope/$key", ByteArray(length).also { readFully(it) })
+    }
+
+    private fun RandomAccessFile.header(id: UUID) = JSONObject(readFrame("$id/manifest").decodeToString())
+
+    suspend fun pending(files: List<JSONObject>) = withContext(Dispatchers.IO) {
+        val verified = files.filterNot { it.isNull("verifiedAt") }.map { it.getString("fileId") }.toSet()
+        checkNotNull(directory.listFiles()).filter { it.name.startsWith("$scope-") && it.extension == "upload" }
+            .map { UUID.fromString(it.nameWithoutExtension.removePrefix("$scope-")) }
+            .filterNot { it.toString() in verified }
+            .associateWith { id -> RandomAccessFile(file(id), "r").use { it.header(id).getString("name") } }
+    }
+
+    suspend fun stage(uri: Uri): UUID = withContext(Dispatchers.IO) {
+        val content = context.contentResolver
+        val manifest = try {
+            content.manifest(uri)
+        } catch (failure: IOException) {
+            throw IllegalArgumentException("Не удалось прочитать оригинал", failure)
+        }
+        val count = (manifest.size - 1) / partSize + 1
+        require(directory.usableSpace >= manifest.size + count * 32 + 8192) {
+            "Недостаточно места для полного оригинала"
+        }
+        val id = UUID.randomUUID()
+        val temp = File(directory, "$scope-$id.tmp")
+        try {
+            RandomAccessFile(temp, "rw").use { output ->
+                fun writeFrame(label: String, bytes: ByteArray) {
+                    val sealed = vault.sealUpload("$scope/$id/$label", bytes)
+                    output.writeInt(sealed.size)
+                    output.write(sealed)
+                }
+                writeFrame("manifest", manifest.json().toString().toByteArray())
+                val hash = MessageDigest.getInstance("SHA-256")
+                requireNotNull(content.openInputStream(uri)) { "Не удалось открыть оригинал" }.use { input ->
+                    for (part in 0 until count) {
+                        val bytes = ByteArray(minOf(partSize.toLong(), manifest.size - part * partSize).toInt())
+                        require(input.part(bytes) == bytes.size) { "Оригинал изменился при чтении" }
+                        hash.update(bytes)
+                        writeFrame(part.toString(), bytes)
+                    }
+                    require(input.read() == -1 && hash.hex() == manifest.sha256) { "Оригинал изменился при чтении" }
+                }
+                output.fd.sync()
+            }
+            require(temp.renameTo(file(id))) { "Не удалось сохранить оригинал" }
+            val fd = Os.open(directory.path, OsConstants.O_RDONLY or OsConstants.O_DIRECTORY, 0)
+            try {
+                Os.fsync(fd)
+            } finally {
+                Os.close(fd)
+            }
+            id
+        } catch (failure: IOException) {
+            throw IllegalArgumentException("Не удалось сохранить полный оригинал. Проверьте место на устройстве", failure)
+        } finally {
+            temp.delete()
+        }
+    }
+
+    suspend fun resume(id: UUID, api: QualityRequest) = withContext(Dispatchers.IO) {
+        val route = "$path/$id"
+        RandomAccessFile(file(id), "r").use { input ->
+            val manifest = input.header(id)
+            val size = manifest.whole("sizeBytes")
+            val count = (size - 1) / partSize + 1
+            fun matches(reply: JSONObject) = reply.getString("fileId") == id.toString() &&
+                reply.getString("authorId") == author && reply.getString("source") == source &&
+                reply.whole("sizeBytes") == size && listOf("sha256", "name", "mediaType").all {
+                    reply.getString(it) == manifest.getString(it)
+                }
+            val saved = api.request(route, manifest, null, "PUT")
+            require(matches(saved)) { "Сервер вернул другой оригинал" }
+            if (!saved.isNull("verifiedAt")) return@withContext
+            val next = if (saved.has("nextPart")) saved.whole("nextPart") else 0L
+            require(next in 0..count)
+            // Each full frame has a four-byte length, a 12-byte IV and a 16-byte tag.
+            input.seek(input.filePointer + next * (partSize + 32L))
+            for (part in next until count) {
+                val bytes = input.readFrame("$id/$part")
+                val body = JSONObject().put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                val ack = api.request("$route/parts/$part", body, null, "PUT")
+                require(ack.getBoolean("stored") && ack.whole("part") == part)
+            }
+            val verified = api("$route/verify", JSONObject())
+            require(matches(verified) && !verified.isNull("verifiedAt")) { "Оригинал не подтверждён" }
+        }
+    }
 }
 
 internal suspend fun downloadOriginal(context: Context, api: QualityRequest, path: String, file: JSONObject, uri: Uri) =
@@ -103,7 +210,7 @@ internal fun OriginalControls(caseId: String, canUpload: Boolean, busy: Boolean,
     run: (suspend (QualityRequest) -> Unit) -> Unit, changed: (List<JSONObject>) -> Unit = {},
 ) {
     val context = LocalContext.current
-    val content = context.contentResolver
+    var pending by remember(caseId) { mutableStateOf(emptyMap<UUID, String>()) }
     val path = "/incoming-quality/cases/$caseId/files"
     var files by remember { mutableStateOf(emptyList<JSONObject>()) }
     var chosen by remember { mutableStateOf<Uri?>(null) }
@@ -119,6 +226,7 @@ internal fun OriginalControls(caseId: String, canUpload: Boolean, busy: Boolean,
 
     suspend fun load(api: QualityRequest) {
         files = api(path).getJSONArray("files").objects()
+        if (canUpload) pending = api.uploads(caseId).pending(files)
         changed(files.filter { !it.isNull("verifiedAt") })
     }
 
@@ -138,31 +246,20 @@ internal fun OriginalControls(caseId: String, canUpload: Boolean, busy: Boolean,
     OutlinedButton(enabled = !busy, onClick = { run { load(it) } }) { Text("Обновить документы") }
     if (canUpload) {
         OutlinedButton(enabled = !busy, onClick = { picker.launch(arrayOf("*/*")) }) { Text("Выбрать оригинал") }
+        pending.forEach { (id, name) ->
+            OutlinedButton(enabled = !busy, onClick = { run { api ->
+                api.uploads(caseId).resume(id, api)
+                load(api)
+            } }) { Text("Продолжить передачу $name") }
+        }
         chosen?.let { uri ->
             OutlinedButton(enabled = !busy, onClick = { run { api ->
-                val manifest = withContext(Dispatchers.IO) { content.manifest(uri) }
-                load(api)
-                val fileId = files.find { it.isNull("verifiedAt") && it.getString("name") == manifest.name &&
-                    it.getString("sha256") == manifest.sha256 && it.getString("mediaType") == manifest.mediaType }
-                    ?.getString("fileId") ?: UUID.randomUUID().toString()
-                val file = "$path/$fileId"
-                api.request(file, manifest.json(), null, "PUT")
-                withContext(Dispatchers.IO) {
-                    requireNotNull(content.openInputStream(uri)).use { input ->
-                        val buffer = ByteArray(partSize)
-                        var part = 0
-                        while (true) {
-                            val length = input.part(buffer)
-                            if (length == 0) break
-                            val encoded = Base64.encodeToString(buffer, 0, length, Base64.NO_WRAP)
-                            api.request("$file/parts/$part", JSONObject().put("base64", encoded), null, "PUT")
-                            part++
-                        }
-                    }
-                }
-                api("$file/verify", JSONObject())
-                load(api)
+                val uploads = api.uploads(caseId)
+                val id = uploads.stage(uri)
                 chosen = null
+                pending = uploads.pending(files)
+                uploads.resume(id, api)
+                load(api)
             } }) { Text("Передать выбранный оригинал") }
         }
     }

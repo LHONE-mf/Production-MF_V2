@@ -452,12 +452,41 @@ class ServerFlowTest {
     }
 
     private suspend fun checkQualityFile(api: QualityRequest, path: String, author: String, report: JSONObject, chief: Office) {
-        val id = UUID.randomUUID().toString()
-        val file = "$path/files/$id"
+        val caseId = path.substringAfterLast('/')
         val first = "a".repeat(262_144)
         val sha = sourceChecksum(first + "b")
-        val manifest = JSONObject().put("name", "synthetic.txt").put("mediaType", "text/plain")
-            .put("sizeBytes", first.length + 1).put("sha256", sha)
+        val picked = File.createTempFile("upload-", ".txt", application.cacheDir)
+        picked.writeText(first + "b")
+        val id = api.uploads(caseId).stage(Uri.fromFile(picked))
+        check(picked.delete())
+        val file = "$path/files/$id"
+        val settings = checkNotNull(Vault(application).settings())
+        val routes = mutableListOf<String>()
+        suspend fun deliver(lose: String) {
+            val reopened = api.uploads(caseId)
+            assertEquals(id, reopened.pending(emptyList()).keys.single())
+            routes.clear()
+            val failure = runCatching {
+                reopened.resume(id, QualityRequest { route, body, key, method ->
+                    routes.add(route)
+                    val reply = api.request(route, body, key, method)
+                    if (route == lose) throw IOException("lost $route")
+                    reply
+                })
+            }.exceptionOrNull()
+            if (lose.isEmpty()) check(failure == null) { failure.toString() }
+            else assertEquals("lost $lose", failure?.message)
+        }
+        for (wrong in listOf(
+            OriginalUploads(application, settings, UUID.randomUUID().toString(), "qa", caseId),
+            OriginalUploads(application, settings.copy(deviceId = "other"), author, "qa", caseId),
+            OriginalUploads(application, settings.copy(environment = "other"), author, "qa", caseId),
+            OriginalUploads(application, settings, author, "supplier", caseId),
+            api.uploads(UUID.randomUUID().toString()),
+        )) {
+            assertTrue(wrong.pending(emptyList()).isEmpty())
+            assertTrue(runCatching { wrong.resume(id, api) }.exceptionOrNull() is java.io.FileNotFoundException)
+        }
         suspend fun part(index: Int, bytes: String) {
             val body = JSONObject().put("base64", Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP))
             assertTrue(api.request("$file/parts/$index", body, null, "PUT").getBoolean("stored"))
@@ -471,24 +500,33 @@ class ServerFlowTest {
                 assertEquals(code, error.code)
             }
         }
-        report.put("fileIds", JSONArray().put(id))
+        report.put("fileIds", JSONArray().put(id.toString()))
         val key = UUID.randomUUID().toString()
         reject(400, "invalid_request") { api("$path/reports", report, key) }
-        api.request(file, manifest, null, "PUT")
-        part(0, first)
+        deliver("$file/parts/0")
+        assertEquals(listOf(file, "$file/parts/0"), routes)
         reject(409, "checksum_mismatch") { part(0, "x".repeat(first.length)) }
         reject(409, "file_required") { api("$file/verify", JSONObject()) }
         assertEquals(0, chief.request("$path/files").getJSONArray("files").length())
         reject(404, "not_found") { api("$file/parts/0") }
-        part(1, "b")
+        deliver("$file/parts/1")
+        assertEquals(listOf(file, "$file/parts/1"), routes)
         reject(400, "invalid_request") { api("$path/reports", report, key) }
         assertEquals(0, api(path).getJSONArray("reports").length())
         assertEquals("pending", api(path).getString("state"))
+        deliver("$file/verify")
+        assertEquals(listOf(file, "$file/verify"), routes)
+        deliver("")
+        assertEquals(listOf(file), routes)
         val verified = api("$file/verify", JSONObject())
         assertTrue(!verified.isNull("verifiedAt"))
         assertEquals(verified.getString("verifiedAt"), api("$file/verify", JSONObject()).getString("verifiedAt"))
         val listed = chief.request("$path/files").getJSONArray("files").objects().single()
-        assertEquals(id, listed.getString("fileId"))
+        assertEquals(id.toString(), listed.getString("fileId"))
+        assertEquals(262145L, listed.whole("sizeBytes"))
+        assertTrue(api.uploads(caseId).pending(listOf(listed)).isEmpty())
+        assertEquals(id, api.uploads(caseId).pending(emptyList()).keys.single())
+        Log.i("MFInboundTrace", "inbound T13 upload reopen PUT losses 0,1,verify device=${settings.deviceId} file=$id")
         assertEquals(author, listed.getString("authorId"))
         assertEquals(sha, listed.getString("sha256"))
         assertEquals("qa", listed.getString("source"))

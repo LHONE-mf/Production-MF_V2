@@ -23,6 +23,7 @@ import java.time.LocalDate
 import java.util.UUID
 
 internal fun interface QualityRequest {
+    fun uploads(caseId: String): OriginalUploads = error("Нет доступа к локальным оригиналам")
     suspend fun request(path: String, body: JSONObject?, key: String?, method: String): JSONObject
     suspend operator fun invoke(path: String, body: JSONObject? = null, key: String? = null) =
         request(path, body, key, if (body == null) "GET" else "POST")

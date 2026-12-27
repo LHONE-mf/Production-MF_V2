@@ -66,6 +66,49 @@ class MaterialRetryTest {
 }
 
 class OriginalControlsTest {
+    @Test fun reopenedUploadButtonUsesStoredBytesAndId() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val settings = ServerSettings("https://test.invalid", "Test", "instance", "org", "device")
+        val case = java.util.UUID.randomUUID().toString()
+        val picked = File.createTempFile("upload-", ".txt", context.cacheDir)
+        picked.writeText("b")
+        val id = runBlocking {
+            OriginalUploads(context, settings, "author", "qa", case).stage(Uri.fromFile(picked))
+        }
+        check(picked.delete())
+        val files = JSONArray()
+        val api = object : QualityRequest {
+            override fun uploads(caseId: String) = OriginalUploads(context, settings, "author", "qa", caseId)
+            override suspend fun request(path: String, body: JSONObject?, key: String?, method: String): JSONObject {
+                if (method == "GET") return JSONObject().put("files", files)
+                if (path.endsWith("/parts/0")) {
+                    assertEquals("Yg==", body?.getString("base64"))
+                    return JSONObject().put("stored", true).put("part", 0)
+                }
+                if (method == "PUT") {
+                    assertTrue(path.endsWith("/$id"))
+                    val file = checkNotNull(body).put("fileId", id.toString()).put("source", "qa")
+                        .put("authorId", "author").put("nextPart", 0)
+                    files.put(file)
+                    return file
+                }
+                assertTrue(path.endsWith("/$id/verify"))
+                return files.getJSONObject(0).put("verifiedAt", "verified")
+            }
+        }
+        val actions = mutableListOf<suspend (QualityRequest) -> Unit>()
+        fun execute() {
+            val action = compose.runOnIdle { actions.single().also { actions.clear() } }
+            runBlocking { action(api) }
+        }
+        compose.setContent { Column { OriginalControls(case, true, false, run = { actions.add(it) }) } }
+        execute()
+        compose.onNodeWithText("Продолжить передачу original").performClick()
+        execute()
+        compose.onNodeWithText("Продолжить передачу original").assertDoesNotExist()
+        compose.onNodeWithText("Скачать original").assertIsDisplayed()
+    }
+
     @get:Rule val compose = createComposeRule()
 
     @Test fun downloadButtonOnlyExportsVerifiedBytesOnRetry() {

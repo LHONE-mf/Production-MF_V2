@@ -114,6 +114,9 @@ class Vault(context: Context) {
         return decrypt(name, Base64.decode(stored, Base64.NO_WRAP), key)
     }
 
+    internal fun sealUpload(id: String, bytes: ByteArray) = encrypt(id, bytes, "upload")
+    internal fun openUpload(id: String, bytes: ByteArray) = decrypt(id, bytes, "upload")
+
     internal fun sealDownloadPart(id: String, bytes: ByteArray) = encrypt(id, bytes, "download")
     internal fun openDownloadPart(id: String, bytes: ByteArray) = decrypt(id, bytes, "download")
 
