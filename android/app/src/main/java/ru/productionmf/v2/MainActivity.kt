@@ -402,7 +402,8 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
 
                 override suspend fun request(path: String, body: JSONObject?, key: String?, method: String): JSONObject {
                     require(session.owns(secret, current)) { "Войдите повторно" }
-                    return wifi.request(settings.origin, path, method, body, secret, key)
+                    val revision = current.scopeRevision.takeIf { method != "GET" && "/files/" in path }
+                    return wifi.request(settings.origin, path, method, body, secret, key, uploadRevision = revision)
                 }
             })
         } finally {
@@ -488,7 +489,15 @@ class FoundationModel(application: Application) : AndroidViewModel(application) 
                     },
                     localChanged = { showLocal(sync, secret) },
                 )
-                if (permit != null && known?.id != permit?.id) QueueDeliveryWorker.schedule(getApplication())
+                val renewed = permit
+                val source = uploadSource(ui.value.profile?.role)
+                if (renewed != null && renewed.id != known?.id && source != null) {
+                    withContext(Dispatchers.IO) {
+                        if (vault.uploadCases(uploadOwner(settings, renewed.author, source)).isNotEmpty()) {
+                            QueueDeliveryWorker.schedule(getApplication())
+                        }
+                    }
+                }
                 reconnect = false
                 backoff = 5_000
                 nextSync = SystemClock.elapsedRealtime() + 15_000

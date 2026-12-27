@@ -18,26 +18,27 @@ internal suspend fun deliverUploads(context: Context, vault: Vault, api: WifiApi
     val token = vault.session() ?: return false
     val sync = DraftSync(context, api, vault, settings, token)
     val permit = sync.savedPermit() ?: return false
+    if (permit.time(permitClock(context)) == null) return false
     fun eligible() = vault.settings() == settings && vault.session() == token &&
         sync.savedPermit()?.let { it.id == permit.id && it.time(permitClock(context)) != null } == true
 
-    if (!eligible()) return false
     val pending = listOf("qa", "supplier").associateWith {
         vault.uploadCases(uploadOwner(settings, permit.author, it))
     }
     if (pending.values.all { it.isEmpty() }) return false
+    if (!eligible()) return true
     sync.confirm()
     val request = QualityRequest { path, body, key, method ->
         currentCoroutineContext().ensureActive()
-        check(eligible())
-        api.request(settings.origin, path, method, body, token, key)
+        if (!eligible()) throw IOException("Сессия или допуск изменились")
+        api.request(settings.origin, path, method, body, token, key, uploadRevision = permit.scopeRevision.takeIf { method != "GET" })
     }
     val access = SyncPackage(request("/sync/critical"), "critical").access() ?: return false
     if (!permit.matches(access)) return false
     val source = uploadSource(profileView(access.profile).role) ?: return false
     var retry = false
     for ((id, caseId) in pending.getValue(source)) {
-        if (!eligible()) break
+        if (!eligible()) return true
         if (!validUuid(caseId)) continue
         try {
             OriginalUploads(context, settings, permit.author, source, caseId).resume(id, request, automatic = true)

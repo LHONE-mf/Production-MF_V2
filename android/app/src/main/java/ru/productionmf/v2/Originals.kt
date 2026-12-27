@@ -116,6 +116,13 @@ internal class OriginalUploads(
             }
     }
 
+    // A pre-upgrade file has only a hashed scope. Rebuild its lookup when the case is opened.
+    suspend fun indexPending(files: Map<UUID, OriginalManifest?>) = withContext(Dispatchers.IO) {
+        val missing = files.filter { (id, manifest) -> manifest != null && !vault.awaitingUpload(owner, id) }
+        missing.keys.forEach { vault.rememberUpload(owner, it, caseId) }
+        missing.isNotEmpty()
+    }
+
     suspend fun stage(uri: Uri, files: List<JSONObject>): UUID = withContext(Dispatchers.IO) {
         val content = context.contentResolver
         val manifest = try {
@@ -168,7 +175,7 @@ internal class OriginalUploads(
 
     suspend fun resume(id: UUID, api: QualityRequest, automatic: Boolean = false) = withContext(Dispatchers.IO) {
         transferLock.withLock {
-            if (automatic && vault.uploadCases(owner)[id] != caseId) return@withLock
+            if (automatic && !vault.awaitingUpload(owner, id)) return@withLock
             if (!automatic && file(id).exists()) vault.rememberUpload(owner, id, caseId)
             transfer(id, api)
             vault.finishUpload(owner, id)
@@ -262,7 +269,11 @@ internal fun OriginalControls(caseId: String, canUpload: Boolean, busy: Boolean,
 
     suspend fun load(api: QualityRequest) {
         files = api(path).getJSONArray("files").objects()
-        if (canUpload) pending = api.uploads(caseId).pending(files)
+        if (canUpload) {
+            val uploads = api.uploads(caseId)
+            pending = uploads.pending(files)
+            if (uploads.indexPending(pending)) QueueDeliveryWorker.schedule(context)
+        }
         changed(files.filter { !it.isNull("verifiedAt") })
     }
 

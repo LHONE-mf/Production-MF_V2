@@ -21,12 +21,18 @@ export async function checkSupplierFile<Response>(
     const saved = expect(await request('PUT', filePath, manifest, warehouse), 200)
     assert.deepEqual(saved, { ...manifest, verifiedAt: null, fileId, authorId: whId, source: 'supplier', nextPart })
   }
+  const stale = { ...warehouse, 'x-mf-upload-revision': '9007199254740991' }
+  expect(await request('PUT', filePath, manifest, stale), 403, 'permission_denied')
   await checkPrefix(0)
   expect(await request('POST', filePath + '/verify', {}, warehouse), 409, 'file_required')
   expect(await request('GET', filePath + '/parts/0', undefined, qa), 404)
   const part = { base64: bytes.toString('base64') }
+  expect(await request('PUT', filePath + '/parts/0', part, stale), 403, 'permission_denied')
+  await checkPrefix(0)
   expect(await request('PUT', filePath + '/parts/0', part, warehouse), 200)
   expect(await request('PUT', filePath + '/parts/0', part, warehouse), 200)
+  await checkPrefix(1)
+  expect(await request('POST', filePath + '/verify', {}, stale), 403, 'permission_denied')
   await checkPrefix(1)
   const verified = expect(await request('POST', filePath + '/verify', {}, warehouse), 200)
   assert.ok(verified && typeof verified === 'object' && 'verifiedAt' in verified && verified.verifiedAt)

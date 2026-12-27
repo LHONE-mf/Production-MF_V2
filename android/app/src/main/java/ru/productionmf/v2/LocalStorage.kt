@@ -131,6 +131,8 @@ class Vault(context: Context) {
         }.toMap()
     }
 
+    internal fun awaitingUpload(owner: String, id: UUID) = preferences.contains(uploadPrefix(owner) + id)
+
     internal fun finishUpload(owner: String, id: UUID) {
         check(preferences.edit().remove(uploadPrefix(owner) + id).commit())
     }

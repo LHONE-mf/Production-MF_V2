@@ -479,8 +479,7 @@ class ServerFlowTest {
                     reply
                 })
             }.exceptionOrNull()
-            if (lose.isEmpty()) check(failure == null) { failure.toString() }
-            else assertEquals("lost $lose", failure?.message)
+            assertEquals("lost $lose", failure?.message)
         }
         for (wrong in listOf(
             OriginalUploads(application, settings, warehouseAuthor, "qa", caseId),
@@ -521,7 +520,30 @@ class ServerFlowTest {
         assertEquals("pending", api(path).getString("state"))
         deliver("$file/verify")
         assertEquals(listOf(file, "$file/verify"), routes)
-        deliver("")
+        withContext(Dispatchers.IO) {
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            routes.clear()
+            val manual = launch {
+                api.uploads(caseId).resume(id, QualityRequest { route, body, key, method ->
+                    entered.complete(Unit)
+                    release.await()
+                    routes.add(route)
+                    api.request(route, body, key, method)
+                })
+            }
+            entered.await()
+            val automatic = async(start = CoroutineStart.UNDISPATCHED) {
+                api.uploads(caseId).resume(id, QualityRequest { route, body, key, method ->
+                    routes.add(route)
+                    api.request(route, body, key, method)
+                }, automatic = true)
+            }
+            assertFalse(automatic.isCompleted)
+            release.complete(Unit)
+            manual.join()
+            automatic.await()
+        }
         assertEquals(listOf(file), routes)
         val verified = api("$file/verify", JSONObject())
         assertTrue(!verified.isNull("verifiedAt"))
@@ -916,6 +938,14 @@ class ServerFlowTest {
             .put("password", fixture.getString(if (upload) "chiefPassword" else "temporaryPassword")))
         if (!upload) office.request("/auth/password", JSONObject().put("newPassword", password))
         office.request("/devices/$device/decision", JSONObject().put("status", "approved").put("reason", "Rollback test"))
+        loginDevice(api, vault, settings, login, password)
+        return settings
+    }
+
+    private suspend fun loginDevice(api: WifiApi, vault: Vault, settings: ServerSettings, login: String, password: String) {
+        val origin = settings.origin
+        val device = settings.deviceId
+        val organization = settings.organizationId
         val challenge = api.request(origin, "/devices/$device/challenge", "POST")
         val signature = withContext(Dispatchers.IO) { DeviceIdentity.sign(device, challenge.getString("nonce")) }
         val session = api.request(origin, "/auth/login", "POST", JSONObject().put("organizationId", organization)
@@ -925,7 +955,53 @@ class ServerFlowTest {
             vault.saveSettings(settings)
             vault.saveSession(session.getString("sessionToken"))
         }
-        return settings
+    }
+
+    @Test fun originalSessionIsolation() = runBlocking {
+        val caseId = InstrumentationRegistry.getArguments().getString("uploadCase")
+        assumeNotNull(caseId)
+        val fixture = JSONObject(instrumentation.context.assets.open("mf-c14-server.json").bufferedReader().use { it.readText() })
+        val vault = Vault(application)
+        val settings = checkNotNull(vault.settings())
+        WifiApi(application).use { api ->
+            fun sync() = DraftSync(application, api, vault, settings, checkNotNull(vault.session()))
+            val author = checkNotNull(sync().savedPermit()).author
+            val uploads = OriginalUploads(application, settings, author, "qa", checkNotNull(caseId))
+            val picked = File(application.cacheDir, "held.txt")
+            picked.writeText("must remain local")
+            val id = uploads.stage(Uri.fromFile(picked), emptyList())
+            check(picked.delete())
+            suspend fun denied() {
+                val failure = runCatching { deliverUploads(application, vault, api) }.exceptionOrNull()
+                assertEquals(401, (failure as? ApiRejected)?.status)
+            }
+            denied() // Host expired the server session, preserving the local permit.
+            vault.queueLogout(settings, checkNotNull(vault.session()))
+            assertFalse(deliverUploads(application, vault, api))
+            val chief = fixture.getString("login")
+            val password = fixture.getString("chiefPassword")
+            loginDevice(api, vault, settings, chief, password)
+            refreshDevice(sync())
+            assertTrue(checkNotNull(sync().savedPermit()).author != author)
+            assertFalse(deliverUploads(application, vault, api))
+            vault.queueLogout(settings, checkNotNull(vault.session()))
+            loginDevice(api, vault, settings, "qa-ci", fixture.getString("qaPassword"))
+            refreshDevice(sync())
+            val permit = checkNotNull(sync().savedPermit())
+            assertEquals(author, permit.author)
+            vault.invalidatePermit(checkNotNull(vault.session()), permit.id)
+            assertFalse(deliverUploads(application, vault, api))
+            refreshDevice(sync())
+            val office = Office(settings.origin)
+            office.request("/auth/login", JSONObject().put("organizationId", settings.organizationId)
+                .put("login", chief).put("password", password))
+            office.request("/employees/$author", JSONObject().put("role", "warehouse"), method = "PATCH")
+            assertFalse(deliverUploads(application, vault, api))
+            office.request("/devices/${settings.deviceId}/decision", JSONObject().put("status", "revoked").put("reason", "Android CI"))
+            denied()
+            assertTrue(id in uploads.pending(emptyList()))
+            File(application.filesDir, "held-id").writeText(id.toString())
+        }
     }
 
     private suspend fun refreshDevice(sync: DraftSync) =

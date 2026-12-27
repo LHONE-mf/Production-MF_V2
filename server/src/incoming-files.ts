@@ -34,7 +34,9 @@ export function registerIncomingFiles(api: FastifyInstance, { withAccess, fail }
     if (!['chief', 'qa', 'warehouse'].includes(access.role)) denied()
   }
 
-  function canUpload(access: AuthorizedActor) {
+  function canUpload(access: AuthorizedActor, revision: string | string[] | undefined) {
+    // The profile can change after Android's critical pull, even within the same session.
+    if (revision !== undefined && revision !== String(access.access_revision)) denied()
     if (!['qa', 'warehouse'].includes(access.role)) denied()
   }
 
@@ -45,8 +47,8 @@ export function registerIncomingFiles(api: FastifyInstance, { withAccess, fail }
     return rows[0] ?? missing()
   }
 
-  async function owned(tx: PoolClient, access: AuthorizedActor, params: FileParams) {
-    canUpload(access)
+  async function owned(tx: PoolClient, access: AuthorizedActor, params: FileParams, revision: string | string[] | undefined) {
+    canUpload(access, revision)
     await findCase(tx, access, params.caseId)
     const stored = await get(tx, access, params)
     if (stored.authorId !== access.employee_id) return denied()
@@ -68,7 +70,7 @@ export function registerIncomingFiles(api: FastifyInstance, { withAccess, fail }
       pattern: '^[a-zA-Z0-9][a-zA-Z0-9.+-]*/[a-zA-Z0-9][a-zA-Z0-9.+-]*$' }, sizeBytes: { type: 'integer',
       minimum: 1, maximum: partSize * 2147483648 }, sha256: { type: 'string', pattern: '^[0-9a-f]{64}$' } }) },
   }, request => withAccess(request, 'write', 'inventory', async (tx, access) => {
-    canUpload(access)
+    canUpload(access, request.headers['x-mf-upload-revision'])
     await findCase(tx, access, request.params.caseId)
     const { fileId, caseId } = request.params
     const { name, mediaType, sizeBytes, sha256 } = request.body
@@ -92,7 +94,7 @@ export function registerIncomingFiles(api: FastifyInstance, { withAccess, fail }
     bodyLimit: 360_000, schema: { params: partParams,
       body: object({ base64: { type: 'string', minLength: 4, maxLength: 349_528, pattern: '^[A-Za-z0-9+/]+={0,2}$' } }) },
   }, request => withAccess(request, 'write', 'inventory', async (tx, access) => {
-    const stored = await owned(tx, access, request.params)
+    const stored = await owned(tx, access, request.params, request.headers['x-mf-upload-revision'])
     const { fileId } = request.params
     const part = Number(request.params.part)
     const bytes = Buffer.from(request.body.base64, 'base64')
@@ -111,7 +113,7 @@ export function registerIncomingFiles(api: FastifyInstance, { withAccess, fail }
 
   api.post<{ Params: FileParams }>(file + '/verify', { schema: { params: fileParams } }, request =>
     withAccess(request, 'write', 'inventory', async (tx, access) => {
-      const stored = await owned(tx, access, request.params)
+      const stored = await owned(tx, access, request.params, request.headers['x-mf-upload-revision'])
       if (stored.verifiedAt) return stored
       const count = Math.ceil(stored.sizeBytes / partSize)
       const args = [access.org_id, request.params.fileId]

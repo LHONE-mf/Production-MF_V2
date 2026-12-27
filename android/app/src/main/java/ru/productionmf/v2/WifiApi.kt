@@ -149,7 +149,8 @@ class WifiApi(context: Context) : Closeable {
         rawBody: String? = null,
         restoredProof: String? = null,
         queueRevision: String? = null,
-    ): JSONObject = send(origin, path, method, body, token, idempotencyKey, rawBody, restoredProof, queueRevision) { raw, _ -> JSONObject(raw) }
+        uploadRevision: Long? = null,
+    ): JSONObject = send(origin, path, method, body, token, idempotencyKey, rawBody, restoredProof, queueRevision, uploadRevision) { raw, _ -> JSONObject(raw) }
 
     internal suspend fun readArray(origin: String, path: String, token: String): JSONArray =
         send(origin, path, "GET", null, token, null, null, null, null) { raw, _ -> JSONArray(raw) }
@@ -169,6 +170,7 @@ class WifiApi(context: Context) : Closeable {
         rawBody: String?,
         restoredProof: String?,
         queueRevision: String?,
+        uploadRevision: Long? = null,
         decode: (String, String?) -> T,
     ): T = withContext(Dispatchers.IO) {
         val network = selectWifi()
@@ -184,6 +186,7 @@ class WifiApi(context: Context) : Closeable {
             .header("X-MF-Draft-Plan", orderDraftEnvelope.toString())
         if (token != null) request.header("Authorization", "Bearer $token")
         if (idempotencyKey != null) request.header("Idempotency-Key", idempotencyKey)
+        if (uploadRevision != null) request.header("X-MF-Upload-Revision", uploadRevision.toString())
         if (queueRevision != null) request.header("X-Queue-Revision", queueRevision)
         if (restoredProof != null) request.header("X-Restored-Device-Proof", restoredProof)
         if (method != "GET") {

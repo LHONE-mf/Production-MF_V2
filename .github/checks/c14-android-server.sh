@@ -195,6 +195,16 @@ sha=351d840ecf1d340d9e09a9e54972c02563cb0f271369967e59cbaeed0bd30d0e
       AND encode(sha256(string_agg(contents,''::bytea ORDER BY part)),'hex')=f.sha256
       FROM file_chunks WHERE file_id=f.id AND org_id=f.org_id)") == 1 ]]
 echo "A5.10 qa case=$upload_case file=$file author=$author device=$device bytes=262145 sha256=$sha chunks=2 verified=1 wrong-source=0"
+adb shell am force-stop "$package"
+[[ $(queue_database "UPDATE sessions SET expires_at=clock_timestamp() WHERE device_id='$device' AND revoked_at IS NULL") == 'UPDATE 1' ]]
+timeout -k 5s 120s adb shell am instrument -w -r -e class "$package.ServerFlowTest#originalSessionIsolation" \
+  -e uploadCase "$upload_case" "$package.test/androidx.test.runner.AndroidJUnitRunner" |
+  tr -d '\r' | tee "$state/held.log"
+grep -Fxq 'OK (1 test)' "$state/held.log"
+held=$(adb shell run-as "$package" cat files/held-id | tr -d '\r')
+[[ $held =~ ^[0-9a-f-]{36}$ ]]
+[[ $(queue_database "SELECT count(*) FROM file_attachments WHERE id IN ('$held','$other')") == 0 ]]
+echo "A5.10 held=$held expired session, logout, switch, invalid permit, changed role, revoked device, SQL manifests=0"
 adb shell pm clear "$package" | grep -Fxq Success
 echo 'Starting server-backed OperatorQueueTest (240-second limit)'
 queue_status=0
