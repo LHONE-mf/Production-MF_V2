@@ -9,8 +9,11 @@ import android.util.Base64
 import android.util.Log
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -243,6 +246,25 @@ class ServerFlowTest {
             assertNull(loggedOut.profile)
             assertTrue(loggedOut.pendingInbound.isEmpty())
             assertTrue("Warehouse original changed", signedOriginal == warehouseStore.use { it.drafts().original(received.eventId)?.original })
+
+            // Race the closed-queue scan against Room batch selection, before any network delivery.
+            val scanner = ProfileStore(application, Vault(application), activeSettings, warehouseAuthor)
+            repeat(8) {
+                val start = CompletableDeferred<Unit>()
+                val scan = async(Dispatchers.IO) {
+                    start.await()
+                    scanner.use { it.drafts().awaitingDelivery() }
+                }
+                val batch = async(Dispatchers.IO) {
+                    start.await()
+                    warehouseStore.use { db ->
+                        db.withTransaction { db.drafts().deliveryBatch().map { it.first.eventId } }
+                    }
+                }
+                start.complete(Unit)
+                assertTrue(scan.await() > 0)
+                assertTrue(received.eventId in batch.await())
+            }
 
             switchWifi(true)
             awaitWifiServer(origin)

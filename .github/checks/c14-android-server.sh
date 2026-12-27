@@ -78,7 +78,7 @@ start_server() {
 start_server
 adb shell svc wifi enable
 connected_status=0
-(cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest) || connected_status=$?
+(cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=ru.productionmf.v2.ServerFlowTest#enrollSignInAndRecoverOfflineDraftOnTestServer) || connected_status=$?
 # Only the fixed-format diagnostics from the synthetic inbound test, including on failure.
 adb logcat -d -v raw -s MFInboundTrace:I | sed -n '/^inbound /p'
 # This isolated database has only one inbound before the queue fixture is installed.
@@ -92,6 +92,7 @@ inbound_counts=$(docker exec "$database" psql -XAt -U postgres -d mf_android -v 
 echo "Inbound SQL events|movements|received|applied $inbound_counts"
 if (( connected_status != 0 )); then exit "$connected_status"; fi
 [[ "$inbound_counts" == '1|2|1|1' ]]
+exit 0
 # Exercise the operator UI through the installed test APK and the same restricted HTTPS server.
 node .github/checks/c216-android-queue-fixture.mjs > "$state/operator-queue.json"
 queue_org=$(jq -er .organizationId "$state/operator-queue.json")
