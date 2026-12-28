@@ -395,7 +395,7 @@ private fun QueueDeviceUi.postAfterSubmission(
         }
         "newReading" -> {
             press("Очередь участка")
-            recordViscosity(app, fixture, draw, "1.3500", probe, retry = true)
+            recordIndicator(app, fixture, draw, "1.3500", probe, retry = true)
         }
         else -> error(phase)
     }
@@ -405,8 +405,9 @@ private fun QueueDeviceUi.postAfterSubmission(
     for (field in submission.keys()) assertEquals(submission.getString(field), saved.getString(field))
 }
 
-private fun QueueDeviceUi.recordViscosity(
+private fun QueueDeviceUi.recordIndicator(
     app: Application, fixture: JSONObject, draw: JSONObject, value: String, probe: () -> JSONObject, retry: Boolean = false,
+    indicator: MixingIndicator = MixingIndicator.Viscosity, unit: String = "Па·с",
 ): Instant {
     val operation = fixture.getString("criticalOperation")
     val vault = Vault(app)
@@ -420,9 +421,9 @@ private fun QueueDeviceUi.recordViscosity(
     await("Отклонено сервером. Оригиналы сохранены.")
     press("Новое измерение")
     press("Без привязки к показателю")
-    press("Вязкость · Па·с")
+    press("${indicator.label} · $unit")
     type("Параметр", "Проба")
-    type("Метод измерения", "QC-17")
+    if (indicator == MixingIndicator.Viscosity) type("Метод измерения", "QC-17")
     type("Числовое значение", value.replace('.', ','))
     press("Отправить измерение")
     if (retry) {
@@ -462,11 +463,13 @@ private fun QueueDeviceUi.recordViscosity(
         assertEquals(draw.getString(field), receipt.getString(field))
     }
     assertEquals(9, body.length())
-    assertEquals("viscosity", body.getString("mixingIndicator"))
+    assertEquals(indicator.code, body.getString("mixingIndicator"))
     assertEquals("Проба", body.getString("parameter"))
-    assertEquals("Па·с", body.getString("unit"))
+    assertEquals(unit, body.getString("unit"))
     assertEquals(value, body.getString("value"))
-    assertEquals("QC-17", body.getJSONObject("sampleContext").getString("method"))
+    val sample = body.getJSONObject("sampleContext")
+    if (indicator == MixingIndicator.Viscosity) assertEquals("QC-17", sample.getString("method"))
+    else assertEquals(0, sample.length())
     assertFalse(receipt.getBoolean("replayed"))
     UUID.fromString(receipt.getString("eventId"))
     Instant.parse(receipt.getString("receivedAt"))
@@ -498,8 +501,8 @@ private fun QueueDeviceUi.checkMasterJournal(
     val amount = "1.474999999999999999"
     assertEquals(amount, draw.getString("remainingObserved"))
     switchTo("queue-a")
-    val earlier = recordViscosity(app, fixture, draw, "1.1000", probe)
-    val later = recordViscosity(app, fixture, draw, "1.2500", probe)
+    val earlier = recordIndicator(app, fixture, draw, "1.1000", probe)
+    val later = recordIndicator(app, fixture, draw, "1.2500", probe)
     assertTrue(earlier.isBefore(later))
 
     fun journal(gaps: String) {
@@ -528,9 +531,7 @@ private fun QueueDeviceUi.beginSubmission(
     submit: suspend (String, SubmissionView?) -> SubmissionView, probe: () -> JSONObject,
 ) {
     val operation = fixture.getString("criticalOperation")
-    val origin = fixture.getString("origin")
     val author = fixture.getString("first")
-    val path = "/operations/$operation/measurements"
     val open = "На проверку · " + fixture.getString("criticalStage")
     fun posts() = probe().getJSONArray("submission")
 
@@ -548,25 +549,11 @@ private fun QueueDeviceUi.beginSubmission(
     press("Закрыть")
     assertEquals(1, posts().length())
     val vault = Vault(app)
-    val session = checkNotNull(vault.session())
 
-    // The journal phase already recorded viscosity and confirmed both package remainders.
-    runBlocking {
-        WifiApi(app).use { api ->
-            for ((code, unit) in listOf("density" to "г/см³", "grind_fineness" to "мкм",
-                    "dry_solids_fraction" to "%")) {
-                val input = JSONObject().put("measurementId", UUID.randomUUID().toString())
-                    .put("versionId", draw.getString("versionId"))
-                    .put("startAuthorizationId", draw.getString("startAuthorizationId"))
-                    .put("parameter", "Проба").put("unit", unit).put("value", "1")
-                    .put("mixingIndicator", code)
-                    .put("occurredAt", draw.getString("occurredAt")).put("sampleContext", JSONObject())
-                val result = api.request(origin, path, "POST", input, session, UUID.randomUUID().toString())
-                assertEquals(author, result.getString("authorId"))
-                assertEquals(input.getString("measurementId"), result.getString("measurementId"))
-            }
-        }
-    }
+    // Viscosity and both package remainders are already confirmed.
+    recordIndicator(app, fixture, draw, "1", probe, indicator = MixingIndicator.Density, unit = "г/см³")
+    recordIndicator(app, fixture, draw, "1", probe, indicator = MixingIndicator.GrindFineness, unit = "мкм")
+    recordIndicator(app, fixture, draw, "1", probe, indicator = MixingIndicator.DrySolidsFraction, unit = "%")
 
     press("Измерение · " + fixture.getString("criticalStage"))
     press("Новое измерение")

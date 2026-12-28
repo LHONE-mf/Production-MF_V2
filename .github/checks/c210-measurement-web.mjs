@@ -31,12 +31,22 @@ async function loseReceipt(page, endpoint) {
   return attempts
 }
 
-async function checkQuality(endpoint, receipt) {
+async function checkOutput(page, receipt, available) {
+  // Independent read only. The close and disposition both go through the UI.
+  const stock = await page.evaluate(async lot => (await fetch('/api/v1/inventory?lotId=' + lot)).json(), receipt.outputLotId)
+  assert.equal(stock.length, 1)
+  const [row] = stock
+  assert.deepEqual([row.unit, row.availableQuantity, row.positionId], ['kg', available, receipt.positionId])
+  assert.deepEqual([row.physicalQuantity, row.reservedQuantity, row.handlingUnitId], ['1', '0', receipt.handlingUnitId])
+}
+
+async function checkQuality(endpoint, receipt, viscosityId) {
   const { page, button } = await openOrders('queue-qa')
   await page.getByText('Партия web-1', { exact: false }).waitFor()
   await page.getByText('QC-17 · max 1.3000 Па·с', { exact: false }).waitFor()
   await page.getByText('Факт 1.2500 Па·с', { exact: false }).waitFor()
   await page.getByText('Автор ' + fixture.first, { exact: false }).waitFor()
+  await checkOutput(page, receipt, '0')
   await page.evaluate(() => {
     const channel = new BroadcastChannel('mf-session-changed')
     channel.postMessage(null)
@@ -44,7 +54,15 @@ async function checkQuality(endpoint, receipt) {
   })
   await page.getByText('Обновите список для проверки полномочий.').waitFor()
   assert.equal(await page.getByLabel('Заключение').count(), 0)
+  const refreshed = page.waitForResponse(fixture.origin + '/api/v1/production-quality')
   await button('Обновить выходы').click()
+  const { outputs } = await (await refreshed).json()
+  assert.equal(outputs.length, 1)
+  const [{ source, operationId, positionId, checks, holds }] = outputs
+  assert.deepEqual(source, { versionId: receipt.versionId, closeEventId: receipt.eventId,
+    resultEventId: receipt.resultEventId, outputLotId: receipt.outputLotId, handlingUnitId: receipt.handlingUnitId })
+  assert.deepEqual([operationId, positionId, holds], [fixture.criticalOperation, receipt.positionId, ['production_pending']])
+  assert.deepEqual(checks.map(row => [row.measurementId, row.authorId, row.value]), [[viscosityId, fixture.first, '1.2500']])
   const attempts = await loseReceipt(page, endpoint)
   assert.equal(await page.getByLabel('Заключение').inputValue(), '')
   await page.getByLabel('Заключение').selectOption('positive')
@@ -69,9 +87,8 @@ async function checkQuality(endpoint, receipt) {
   await page.getByText('Решение подтверждено сервером · ' + ack.eventId).waitFor()
   assert.equal(attempts.length, 2)
   assert.deepEqual(attempts[0], attempts[1])
-  const stock = await page.evaluate(async lot => (await fetch('/api/v1/inventory?lotId=' + lot)).json(), ack.outputLotId)
-  assert.equal(stock.length, 1)
-  assert.deepEqual([stock[0].unit, stock[0].availableQuantity, stock[0].positionId], ['kg', '1', ack.positionId])
+  await checkOutput(page, receipt, '1')
+  return page
 }
 
 async function openOrders(login = 'queue-chief') {
@@ -128,6 +145,16 @@ async function checkJournal() {
   }
   const data = await (await response).json()
   if (process.argv[4] === 'close') {
+    const handoff = JSON.parse(readFileSync(process.argv[6], 'utf8'))
+    assert.deepEqual([handoff.operationId, handoff.versionId, handoff.authorId, handoff.snapshot],
+      [fixture.criticalOperation, data.versionId, fixture.first, handoff.payload.snapshot])
+    assert.equal(data.latestSubmission.stale, false)
+    assert.equal(handoff.readings.length, 5)
+    assert.equal(handoff.latestDrawIds.length, 2)
+    assert.deepEqual(data.submissionReview, { eventId: handoff.eventId, currentReadings: handoff.readings,
+      matchesSubmittedReadings: true, matchesSubmittedDraws: true })
+    assert.deepEqual(data.consumptionReview.latestDraws, handoff.latestDrawIds.map(consumptionEventId =>
+      ({ consumptionEventId, remainingConfirmed: true })))
     await panel.getByText('До допуска ОТК остаток недоступен.').waitFor()
     await panel.getByText('Версия ПЗ ' + data.versionId).waitFor()
     await panel.getByText('Масса минус закладки ' + data.balance.differenceMg + ' мг').waitFor()
@@ -166,8 +193,15 @@ async function checkJournal() {
     assert.equal(receipt.submissionEventId, data.latestSubmission.eventId)
     assert.equal(await button('Закрыть замес').count(), 0)
     assert.equal(await button('Производственный контроль').count(), 0)
-    await checkQuality(endpoint.replace(/measurements$/, 'production-quality'), receipt)
-    writeFileSync(process.argv[5], JSON.stringify(await checkSuspensionChoice(page, receipt)))
+    assert.deepEqual([receipt.operationId, receipt.versionId, receipt.startAuthorizationId, receipt.submissionEventId],
+      [handoff.operationId, handoff.versionId, handoff.startAuthorizationId, handoff.eventId])
+    const qa = await checkQuality(endpoint.replace(/measurements$/, 'production-quality'), receipt, data.latestMeasurementIds.viscosity)
+    const reuse = await checkSuspensionChoice(page, receipt)
+    const denied = await qa.evaluate(async id => (await fetch('/api/v1/production-orders/drafts/' + id,
+      { headers: { 'X-MF-Draft-Plan': '3' } })).status, reuse.draftId)
+    assert.equal(denied, 403)
+    await checkOutput(qa, receipt, '1')
+    writeFileSync(process.argv[5], JSON.stringify(reuse))
     return
   }
   const { missingConsumptionItemIds, latestDraws } = data.consumptionReview

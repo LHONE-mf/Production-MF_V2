@@ -450,26 +450,13 @@ submitted=$(submission_digest)
 [[ $submitted =~ ^[0-9a-f]{64}$ ]]
 create_backup
 docker cp "$database:$snapshot" "$state/submission"
-docker stop "$database" >/dev/null
-database="$database-submission"
-start_database
-target_cluster=$(queue_database "SELECT system_identifier FROM pg_control_system()")
-[[ -n "$source_cluster" && -n "$target_cluster" && "$target_cluster" != "$source_cluster" ]]
-docker cp "$state/submission" "$database:/tmp/submission"
-docker exec -i "$database" bash -s -- verify /tmp/submission < scripts/c13-server-backup.sh
-docker exec "$database" pg_restore --exit-on-error --single-transaction -U postgres -d "$queue_db" /tmp/submission/database.dump
-node server/dist/admin.js migrate
-[[ $(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'") == "$old_epoch" ]]
-[[ -n "$installation" && $(queue_database "SELECT id FROM app_installation WHERE environment='test'") == "$installation" ]]
-[[ $(submission_digest) == "$submitted" ]]
-[[ $(request_snapshot) == "$saved_requests" ]]
-echo "Material requests: existing receipts unchanged across cluster restore (before R3-R8 request)"
 close_inputs() {
   queue_database "SELECT to_jsonb(p) FROM stock_positions p JOIN handling_units u ON u.id=p.handling_unit_id
       WHERE p.org_id='$queue_org' AND u.code IN ('Android mix','Android mix B') ORDER BY p.id;
     SELECT to_jsonb(r) FROM reservations r WHERE r.org_id='$queue_org' ORDER BY r.id;
     SELECT original,original_hash FROM server_events WHERE org_id='$queue_org'
-      AND kind IN ('material_consumed','remaining_confirmed','measurement_recorded') ORDER BY event_id"
+      AND kind IN ('material_consumed','remaining_confirmed','measurement_recorded',
+        'critical_start_authorized','mixing_submitted') ORDER BY event_id"
 }
 check_close() {
   local login=$1 pack=$2
@@ -503,23 +490,71 @@ check_qc() {
   [[ $(close_inputs) == "$inputs_before_close" ]]
   echo "HTTPS production QC $1: signed method and author, one original decision, inputs unchanged"
 }
-# The browser closes a disposable copy. The restored Android timeline continues with the stale handoff.
+# T15 stays on the source cluster. Only T09 uses the independent pre-close snapshot.
+[[ $(queue_database "SELECT system_identifier FROM pg_control_system()") == "$source_cluster" ]]
+[[ $(queue_database "SELECT count(*) FILTER (WHERE e.kind='measurement_recorded'),
+    count(*) FILTER (WHERE e.kind='material_consumed'), count(*) FILTER (WHERE e.kind='remaining_confirmed')
+  FROM server_events e JOIN event_processing ep USING(event_id)
+  JOIN start_authorizations a ON (a.org_id,a.employee_id,a.device_id)=(e.org_id,e.author_id,e.device_id)
+  WHERE a.org_id='$queue_org' AND a.operation_id='$critical_operation' AND a.employee_id='$queue_operator'
+    AND ep.status='applied' AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+    AND e.original::jsonb @> jsonb_build_object('eventId',e.event_id,'deviceId',a.device_id,'authorId',a.employee_id)
+    AND coalesce(e.original::jsonb->>'startAuthorizationId',e.original::jsonb#>>'{payload,startAuthorizationId}')=a.id::text") == '8|2|2' ]]
+queue_database "SELECT e.original FROM server_events e
+  JOIN start_authorizations a ON (a.org_id,a.employee_id,a.device_id)=(e.org_id,e.author_id,e.device_id)
+  JOIN server_events start_event ON (start_event.org_id,start_event.event_id)=(a.org_id,a.event_id)
+  WHERE e.org_id='$queue_org' AND e.kind='mixing_submitted' AND e.author_id='$queue_operator'
+    AND a.operation_id='$critical_operation' AND a.used_at IS NOT NULL
+    AND start_event.kind='critical_start_authorized'
+    AND start_event.original_hash=sha256(convert_to(start_event.original,'UTF8'))
+    AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+    AND e.original::jsonb @> jsonb_build_object('eventId',e.event_id,'deviceId',a.device_id,
+      'authorId',a.employee_id,'startAuthorizationId',a.id,'versionId',a.order_version_id)
+    AND start_event.original::jsonb @> jsonb_build_object('eventId',a.event_id,'deviceId',a.device_id,
+      'authorId',a.employee_id,'startAuthorizationId',a.id,'versionId',a.order_version_id,'operationId',a.operation_id)" > "$state/handoff.json"
 (
-  queue_db=mf_web_close
-  docker exec "$database" createdb -U postgres -T mf_android "$queue_db"
-  export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
-  export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
   trap 'if [[ -n $server_pid ]]; then kill "$server_pid"; wait "$server_pid"; fi' EXIT
   start_server
   inputs_before_close=$(close_inputs)
-  check_web_journal close "$state/reuse.json"
+  check_web_journal close "$state/reuse.json" "$state/handoff.json"
   timeout -k 5s 45s adb shell am instrument -w -r -e class "$package.OrderRecipeEditorTest#selectProducedSuspension" \
     -e mfReuse "$(jq -sc 'add' "$state/operator-queue.json" "$state/reuse.json" | base64 -w 0)" \
     ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/reuse.txt"
   grep -Fxq 'OK (1 test)' "$state/reuse.txt"
   check_close queue-chief web-pack
   check_qc positive 1.2500
+  [[ $(queue_database "SELECT count(*) FROM server_events q
+    JOIN server_events r ON r.org_id=q.org_id AND r.event_id::text=q.original::jsonb->>'resultEventId'
+    JOIN server_events c ON c.org_id=q.org_id AND c.event_id::text=q.original::jsonb->>'closeEventId'
+    JOIN server_events h ON h.org_id=q.org_id AND h.event_id::text=q.original::jsonb->>'submissionEventId'
+    JOIN physical_actions a ON (a.org_id,a.event_id)=(r.org_id,r.event_id)
+    JOIN stock_movements m ON (m.org_id,m.action_id)=(a.org_id,a.action_id)
+    WHERE q.org_id='$queue_org' AND q.kind='production_quality_decided' AND q.device_id IS NULL
+      AND c.kind='operation_closed' AND r.kind='operation_result' AND h.kind='mixing_submitted'
+      AND c.device_id IS NULL AND r.device_id IS NULL AND m.kind='output'
+      AND q.original::jsonb @> jsonb_build_object('snapshot',h.original::jsonb->>'snapshot',
+        'resultHash',encode(r.original_hash,'hex'),'closeHash',encode(c.original_hash,'hex'),
+        'movementId',m.id,'positionId',m.position_id,'operationId','$critical_operation'::uuid)
+      AND r.original::jsonb#>>'{payload,parameters,snapshot}'=h.original::jsonb->>'snapshot'
+      AND c.original::jsonb->>'submissionEventId'=h.event_id::text
+      AND NOT EXISTS (SELECT FROM reservations WHERE org_id=q.org_id AND position_id=m.position_id)") == 1 ]]
+  echo 'T15 HTTPS API 35 → Chromium: source cluster, Android handoff → chief close → QC, one unreserved output'
 )
+docker stop "$database" >/dev/null
+database="$database-submission"
+start_database
+target_cluster=$(queue_database "SELECT system_identifier FROM pg_control_system()")
+[[ -n "$source_cluster" && -n "$target_cluster" && "$target_cluster" != "$source_cluster" ]]
+docker cp "$state/submission" "$database:/tmp/submission"
+docker exec -i "$database" bash -s -- verify /tmp/submission < scripts/c13-server-backup.sh
+docker exec "$database" pg_restore --exit-on-error --single-transaction -U postgres -d "$queue_db" /tmp/submission/database.dump
+node server/dist/admin.js migrate
+[[ $(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'") == "$old_epoch" ]]
+[[ -n "$installation" && $(queue_database "SELECT id FROM app_installation WHERE environment='test'") == "$installation" ]]
+[[ $(submission_digest) == "$submitted" ]]
+[[ $(queue_database "SELECT original FROM server_events WHERE org_id='$queue_org' AND kind='mixing_submitted'") == "$(cat "$state/handoff.json")" ]]
+[[ $(request_snapshot) == "$saved_requests" ]]
+echo "Material requests: existing receipts unchanged across cluster restore (before R3-R8 request)"
 rotate_epoch
 start_server
 echo "T09 submission: source stopped, verified restore on a distinct cluster, original events and accounting preserved, new epoch"
