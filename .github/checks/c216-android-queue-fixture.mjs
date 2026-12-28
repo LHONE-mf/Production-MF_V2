@@ -42,7 +42,8 @@ try {
       await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
         SELECT $1,gen_random_uuid(),'R'||i,'Сырьё '||i,'raw','г',$2 FROM generate_series(0,8) i`, [org, chief])
       await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
-        VALUES ($1,$2,'F','Изделие','finished','шт',$3),($1,gen_random_uuid(),'S','Суспензия','intermediate','kg',$3)`, [org, randomUUID(), chief])
+        VALUES ($1,$2,'F','Изделие','finished','шт',$3),($1,gen_random_uuid(),'S','Проба','intermediate','kg',$3),
+               ($1,gen_random_uuid(),'S2','Проба','intermediate','kg',$3)`, [org, randomUUID(), chief])
     }
     for (const [index, entry] of cases.entries()) {
       const { order, version, operation, event, draft, stage, priority, critical } = entry

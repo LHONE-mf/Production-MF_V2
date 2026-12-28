@@ -6,7 +6,8 @@ export function MixOutputs({ rows = [], items, update }: {
 }) {
   if (!update) return rows.length ? <>{rows.map(row => {
     const item = items.find(entry => entry.itemId === row.itemId?.toLowerCase())
-    return <p key={row.mixType}>{row.mixType} · Суспензия {item?.name ?? row.itemId} · ОТК {row.qcRequired === undefined
+    const suspension = item ? item.name + ' · ' + item.sku : row.itemId
+    return <p key={row.mixType}>{row.mixType} · Суспензия {suspension} · ОТК {row.qcRequired === undefined
       ? 'не указан' : row.qcRequired ? 'нужен' : 'не нужен'} · Допуск {row.toleranceText ?? 'не задан'}</p>
   })}</> : <p>Выход суспензии и ОТК не указаны</p>
   return <fieldset>

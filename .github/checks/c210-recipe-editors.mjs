@@ -35,6 +35,7 @@ export async function checkRecipeEditors(browser, fixture) {
   const cards = root + '/tech-cards'
   const cardId = randomUUID()
   const reason = 'Учебная рецептура'
+  const otherSuspension = catalog.find(item => item.sku === 'S2').itemId
   const mixOutputs = [{ mixType: 'А', itemId: catalog.find(item => item.sku === 'S').itemId, qcRequired: false }]
   await click('Личные черновики ПЗ')
   await click('Новый черновик')
@@ -84,6 +85,7 @@ export async function checkRecipeEditors(browser, fixture) {
     await click(isCard ? 'Подготовить новую версию' : 'Изменить требования')
     const rows = page.locator(isCard ? 'form.inline-form' : 'form.inline-form fieldset:has(legend:text-is("Рецептура"))')
     if (isCard) {
+      await rows.getByLabel('Выходная суспензия').selectOption(otherSuspension)
       await rows.getByLabel('Обязателен ОТК').selectOption('true')
       await rows.getByLabel('Допуск расхождения массы').fill('По методике Т')
     } else {
@@ -115,8 +117,15 @@ export async function checkRecipeEditors(browser, fixture) {
     assert.equal(current.versionId, isCard ? saved.headVersionId : saved.currentVersionId)
     assert.deepEqual((isCard ? current : current.snapshot.plan).requirements.materials, expected)
     assert.deepEqual((isCard ? current : current.snapshot.plan).requirements.mixOutputs,
-      isCard ? [{ ...mixOutputs[0], qcRequired: true, toleranceText: 'По методике Т' }] : mixOutputs)
+      isCard ? [{ ...mixOutputs[0], itemId: otherSuspension, qcRequired: true, toleranceText: 'По методике Т' }] : mixOutputs)
     assert.deepEqual(previous, isCard ? originalCard : originalOrder)
+    if (isCard) {
+      for (const [index, sku] of ['S2', 'S'].entries()) {
+        const version = page.locator('li').filter({ has: page.locator('strong', { hasText: 'Версия ' + (2 - index) + ' ·' }) }).last()
+        await version.locator('summary').click()
+        await version.getByText('Суспензия Проба · ' + sku + ' · ОТК').waitFor()
+      }
+    }
   }
   await page.close()
   console.log('Chromium HTTPS: recipe editors preserve true/false/absent on unchanged items, clear replacements and retain both original versions')
