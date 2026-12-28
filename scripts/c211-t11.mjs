@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { appendFileSync, cpSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
 import { request } from 'node:https'
 import { fileRecovery } from './c211-t11.files.mjs'
 import { buildApp } from '../server/dist/app.js'
@@ -66,8 +67,45 @@ async function start(admin, environment) {
   assert.equal(label.environment, environment)
   assert.equal(label.instanceId, (await owner.query('SELECT id FROM app_installation')).rows[0].id)
   const accounts = await seed(owner, environment, api, origin)
-  if (recover) await recover(api, accounts, () => snapshot(owner), owner)
+  if (recover) await recover(api, accounts, snapshot, owner, backups(admin, name, login, role, options))
   return { name, login, owner, options, api, origin, label, ...accounts }
+}
+
+function backups(admin, name, login, role, options) {
+  const destination = state + '/snapshots'
+  mkdirSync(destination)
+  const env = { PGHOST: state, PGPORT: '5432', PGUSER: 'fixture', PGDATABASE: name, PATH: process.env.PATH }
+  const backup = (...args) => execFileSync('scripts/c13-server-backup.sh', args, { env, encoding: 'utf8', stdio: 'pipe' })
+  // Failure after pg_dump must not publish a snapshot.
+  assert.throws(() => backup('create', destination, state + '/missing-root'), { status: 1, stdout: '' })
+  assert.deepEqual(readdirSync(destination), [])
+
+  function capture() {
+    const path = backup('create', destination).trim()
+    assert.ok(path.startsWith(destination + '/mf-'))
+    return path
+  }
+
+  async function restore(path) {
+    backup('verify', path)
+    const target = 'restore_' + randomBytes(8).toString('hex')
+    await admin.query('CREATE DATABASE ' + target)
+    await admin.query('REVOKE CONNECT ON DATABASE ' + target + ' FROM PUBLIC')
+    await admin.query('GRANT CONNECT ON DATABASE ' + target + ' TO ' + role)
+    execFileSync('pg_restore', ['--exit-on-error', '--single-transaction', '-d', target, path + '/database.dump'], { env })
+    const restored = await buildApp({ ...options, db: pool(login, target) })
+    cleanup.push(() => restored.close())
+    const url = await restored.listen({ host: '127.0.0.1', port: 0 })
+    return { api: client(url, options.https.cert), owner: pool('fixture', target) }
+  }
+
+  function checkCorruption(path) {
+    const damaged = state + '/damaged'
+    cpSync(path, damaged, { recursive: true })
+    appendFileSync(damaged + '/database.dump', 'corrupt')
+    assert.throws(() => backup('verify', damaged), { status: 1 })
+  }
+  return { capture, restore, checkCorruption }
 }
 
 async function seed(owner, environment, api, origin) {
