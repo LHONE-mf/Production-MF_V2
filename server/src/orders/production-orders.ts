@@ -1,3 +1,4 @@
+import { registerProductionQuality } from './mixing/production-quality.js'
 import { registerMixingClose } from './mixing/mixing-close.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
@@ -502,6 +503,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   registerMixingPreparations(api, { withAccess, command, fail })
   registerMixingMeasurements(api, { withAccess, command, fail })
   registerMixingClose(api, { withAccess, command, fail })
+  registerProductionQuality(api, { withAccess, command, fail })
   registerMeasurementCorrections(api, { withAccess, command, fail })
   registerCriticalStart(api, { withAccess, command, fail }, async (tx, org, orderId, operationId, versionId) => {
     const order = await currentOrder(tx, org, orderId)

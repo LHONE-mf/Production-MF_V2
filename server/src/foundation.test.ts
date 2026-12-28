@@ -38,7 +38,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 29)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 30)
   assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -62,7 +62,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   await assert.rejects(db.query('CREATE TABLE unauthorized (id integer)'), { code: '42501' })
   const appOptions = { db, webOrigin: browserOrigin, signingSecret: randomBytes(32) }
   await assert.rejects(buildApp({ ...appOptions, environment: 'production' }), /different environment/)
-  const { app, warehouseScenarioRequest, freshQueue } = await openWarehouseScenarioApp((https, receiptWarningSeconds) =>
+  const { app, warehouseScenarioRequest, productionRequest, freshQueue } = await openWarehouseScenarioApp((https, receiptWarningSeconds) =>
     buildApp({ ...appOptions, environment: 'test', https, receiptWarningSeconds }))
   t.after(() => app.close())
   const request = (method: InjectOptions['method'], segment: string, payload?: object, headers?: Record<string, string>,
@@ -1945,7 +1945,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       await priorityTest.test('warehouse requests are scoped to the organization and read-only', () => verifyWarehouseMaterialRequests({
         owner, organizationId, otherOrg, firstOperation: first.operationId, secondOperation: planned[0].operationId,
         firstSite: workshopId, secondSite: site, materialId: requirements.materials[0].itemId, chief: session, foreignChief: foreign, tech,
-        browserOrigin, request: warehouseScenarioRequest, freshQueue,
+        browserOrigin, request: warehouseScenarioRequest, productionRequest, freshQueue,
         ...verifySignals(process.env.C218_TEST_TLS_DIR ? app.listeningOrigin : undefined, warehouseScenarioRequest, session),
       }))
     })

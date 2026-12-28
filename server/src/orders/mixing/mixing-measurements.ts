@@ -38,6 +38,7 @@ export async function readBatch(tx: PoolClient, actor: AuthorizedActor, operatio
       (e.original_hash=sha256(convert_to(e.original,'UTF8')) AND coalesce(history.valid,true)
        AND e.original::jsonb @> jsonb_build_object('authorId',e.author_id,'eventId',e.event_id,
          'payload',jsonb_build_object('value',m.original_value,'unit',m.unit,'operationId',$4::uuid))
+       AND e.original::jsonb#>'{payload,sampleContext}'=m.sample_context
        AND lower(e.original::jsonb#>>'{payload,measurementId}')=m.id::text
        AND lower(e.original::jsonb#>>'{payload,versionId}')=$3::uuid::text
        AND lower(e.original::jsonb#>>'{payload,startAuthorizationId}')=m.authorization_id::text) AS verified,

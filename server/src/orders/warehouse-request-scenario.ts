@@ -34,14 +34,17 @@ export async function openWarehouseScenarioApp(
       await fresh.close()
     }
   }
-  return { app, warehouseScenarioRequest: scenarioRequests(app, https?.cert), freshQueue }
+  const production = await build(https)
+  app.addHook('onClose', async () => production.close())
+  return { app, warehouseScenarioRequest: scenarioRequests(app, https?.cert), freshQueue,
+    productionRequest: scenarioRequests(production, https?.cert) }
 }
 
 function scenarioRequests(app: FastifyInstance, ca?: Buffer) {
   let scenarioOrigin: Promise<string> | undefined
   const path = (segment: string) => '/api/v1' + segment
   return async (
-    method: 'GET' | 'POST' | 'PUT' | 'PATCH', segment: string, headers?: Record<string, string>, body?: object,
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH', segment: string, headers?: Record<string, string>, body?: object, loseReceipt = false,
   ): Promise<Response> => {
     if (!ca) return app.inject({ method, url: path(segment), payload: body, headers, remoteAddress: '192.0.2.24' })
     const origin = await (scenarioOrigin ??= app.listen({ host: '127.0.0.1', port: 0 }))
@@ -51,6 +54,10 @@ function scenarioRequests(app: FastifyInstance, ca?: Buffer) {
         method, ca, headers: data === undefined ? headers
           : { ...headers, 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) },
       }, incoming => {
+        if (loseReceipt && incoming.statusCode === 201) {
+          incoming.destroy()
+          return reject(new Error('Receipt lost after commit'))
+        }
         incoming.setEncoding('utf8')
         let response = ''
         incoming.on('data', chunk => { response += chunk })
@@ -65,7 +72,7 @@ function scenarioRequests(app: FastifyInstance, ca?: Buffer) {
 }
 
 export async function verifyWarehouseMaterialRequests({
-  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, foreignChief, tech, browserOrigin, freshQueue, verifyReceiptSignal, request, verifySignals,
+  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, foreignChief, tech, browserOrigin, freshQueue, verifyReceiptSignal, request, productionRequest, verifySignals,
 }: {
   owner: Pool; organizationId: string; otherOrg: string; firstOperation: string; secondOperation: string;
   firstSite: string; secondSite: string; materialId: string; chief: Headers; foreignChief: Headers; tech: Headers;
@@ -73,6 +80,7 @@ export async function verifyWarehouseMaterialRequests({
   freshQueue: (headers: Headers, seconds?: string) => Promise<{ overdueReceipts?: unknown[] }>;
   verifyReceiptSignal: (actor: Headers, others: Headers[], change: () => Promise<void>, resolved: () => Promise<boolean>) => Promise<void>;
   verifySignals: (actor: { author: string; access: Headers }, others: Headers[]) => Promise<void>;
+  productionRequest: ReturnType<typeof scenarioRequests>;
   request: (method: 'GET' | 'POST' | 'PATCH', path: string, access?: Headers, body?: object) => Promise<Response>;
 }) {
   async function login(organizationId: string, login: string, password: string) {
@@ -84,7 +92,7 @@ export async function verifyWarehouseMaterialRequests({
     assert.ok(cookie)
     return { cookie: cookie.split(';')[0], origin: browserOrigin, 'x-csrf-token': session.csrfToken }
   }
-  async function loginRecipient(org: string, employeeRole: string, workshop?: string, existing?: string) {
+  async function loginRecipient(org: string, employeeRole: string, workshop?: string, existing?: string, send = request) {
     const author = existing ?? randomUUID()
     const id = randomUUID()
     const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
@@ -94,8 +102,8 @@ export async function verifyWarehouseMaterialRequests({
       VALUES ($1,$2,$3,'Учебный получатель',$4,$5,false)`, [org, author, login, employeeRole, await hashPassword(password)])
     if (workshop) await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, author, workshop])
     await owner.query("INSERT INTO devices VALUES ($1,$2,$3,'approved',1)", [id, org, pair.publicKey.export({ type: 'spki', format: 'der' })])
-    const nonce = expect(await request('POST', '/devices/' + id + '/challenge', undefined, {}), 200)
-    const result = expect(await request('POST', '/auth/login', undefined, {
+    const nonce = expect(await send('POST', '/devices/' + id + '/challenge', undefined, {}), 200)
+    const result = expect(await send('POST', '/auth/login', undefined, {
       organizationId: org, login, password, deviceId: id, challengeId: nonce.challengeId,
       deviceSignature: sign('sha256', Buffer.from(nonce.nonce, 'base64url'), pair.privateKey).toString('base64'),
     }), 200)
@@ -529,7 +537,9 @@ export async function verifyWarehouseMaterialRequests({
   assert.equal((await readQueue(operator.access)).transfers.find((row: { transferId: string }) =>
     row.transferId === unreceived.transferId).receivedAt, null)
   const replacement = await loginRecipient(organizationId, 'operator', secondSite)
-  await verifyCriticalStart({ readers: { master: supervisor.access, outsideMaster: outsideMaster.access,
+  const localQa = await loginRecipient(organizationId, 'qa', secondSite, undefined, productionRequest)
+  const foreignQa = await loginRecipient(otherOrg, 'qa', undefined, undefined, productionRequest)
+  await verifyCriticalStart({ localQa, readers: { localQa: localQa.access, foreignQa: foreignQa.access, master: supervisor.access, outsideMaster: outsideMaster.access,
     foreignChief, teammate: replacement.access, tech, qa, warehouse },
     owner, org: organizationId, workshop: secondSite, author: author.author_id,
     delivery: {
@@ -541,7 +551,7 @@ export async function verifyWarehouseMaterialRequests({
         return accepted.eventId
       },
     },
-    receiver: operator.author, replacement: replacement.author, operator: operator.access, otherOperator: otherWorkshop.access, chief, request })
+    receiver: operator.author, replacement: replacement.author, operator: operator.access, otherOperator: otherWorkshop.access, chief, request: productionRequest })
 
   await verifySignals(outsideMaster, [operator.access, foreign.access])
 }

@@ -6,7 +6,7 @@ import { hashSecret, transaction } from '../db.js'
 
 type Headers = Record<string, string>
 type Response = Pick<LightMyRequestResponse, 'statusCode' | 'body' | 'json' | 'headers'>
-type Request = (method: 'GET' | 'POST' | 'PATCH', path: string, headers?: Headers, body?: object) => Promise<Response>
+type Request = (method: 'GET' | 'POST' | 'PATCH', path: string, headers?: Headers, body?: object, loseReceipt?: boolean) => Promise<Response>
 
 function expect(response: Response, status: number, code?: string) {
   assert.equal(response.statusCode, status, response.body)
@@ -23,13 +23,14 @@ function oneMicrosecondBefore(startedAt: string) {
 }
 
 export async function verifyCriticalStart({
-  owner, org, workshop, author, receiver, replacement, operator, otherOperator, chief, request, readers, delivery,
+  owner, org, workshop, author, receiver, replacement, operator, otherOperator, chief, request, readers, delivery, localQa,
 }: {
   owner: Pool; org: string; workshop: string; author: string; receiver: string; replacement: string;
   delivery: {
     itemId: string; lotId: string; existingUnit: string; incomingUnit: string; transferId: string; receive: () => Promise<string>
   }
-  readers: Record<'master' | 'outsideMaster' | 'foreignChief' | 'teammate' | 'tech' | 'qa' | 'warehouse', Headers>;
+  localQa: { author: string; device: string }
+  readers: Record<'localQa' | 'foreignQa' | 'master' | 'outsideMaster' | 'foreignChief' | 'teammate' | 'tech' | 'qa' | 'warehouse', Headers>;
   operator: Headers; otherOperator: Headers; chief: Headers; request: Request;
 }) {
   const fixture = await transaction(owner, async tx => {
@@ -76,7 +77,7 @@ export async function verifyCriticalStart({
         { itemId: itemB, quantityPerBatch: '0.75', preparationRequired: false }],
       // Separate approved batch needs 8 g of the material from the warehouse scenario.
       [{ itemId: delivery.itemId, quantityPerBatch: '1' }],
-      pending, free,
+      pending, free, pending, pending,
     ]) {
       const mixOutputs = materials === pending || materials === free
         ? [{ mixType: 'А', itemId: suspension, qcRequired: materials === pending }] : undefined
@@ -123,7 +124,7 @@ export async function verifyCriticalStart({
     }
     return { item, itemB, lossItem, location, position, operations, lot, lotB, lossLot, action }
   })
-  const [first, second, kitA, kitB, partial, preparation, twoInputs, fromWarehouse, pendingBatch, freeBatch] = fixture.operations
+  const [first, second, kitA, kitB, partial, preparation, twoInputs, fromWarehouse, pendingBatch, freeBatch, failedBatch, isolatedBatch] = fixture.operations
   const send = (target: typeof first, key = randomUUID(), existingAuthorizationId?: string, access = operator,
     versionId = target.version, requestedQuantity = '8',
   ) => request('POST', '/operations/' + target.operation + '/critical-start',
@@ -1004,6 +1005,8 @@ export async function verifyCriticalStart({
   await verifyReceivedStock()
   await checkClose(pendingBatch, true)
   await checkClose(freeBatch, false)
+  await checkClose(failedBatch, true)
+  await checkClose(isolatedBatch, true)
 
   async function checkClose(batch: typeof first, qcRequired: boolean) {
     await inboundPosition(fixture.lossLot, 'RAW-' + batch.operation, 8)
@@ -1089,13 +1092,73 @@ export async function verifyCriticalStart({
     const [position] = await inventory()
     assert.deepEqual([position.positionId, position.physicalQuantity, position.availableQuantity, position.qualityState],
       [receipt.positionId, '1000', qcRequired ? '0' : '1000', qcRequired ? 'unknown' : 'eligible'])
-    if (qcRequired) {
-      assert.equal(position.qualityReason, 'production_pending')
-      await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'production_negative')",
-        [org, receipt.positionId])
-      assert.equal((await inventory())[0].availableQuantity, '0')
+    const negative = batch === failedBatch
+    const input = { resultEventId: receipt.resultEventId, closeEventId: receipt.eventId, versionId: batch.version,
+      outputLotId: receipt.outputLotId, handlingUnitId: receipt.handlingUnitId,
+      conclusion: negative ? 'negative' : 'positive', reason: negative ? 'Плотность ниже минимума' : 'Критерии выполнены' }
+    const decide = (id = randomUUID(), change = {}, who = readers.localQa) =>
+      post('/production-quality', { ...input, ...change }, who, id)
+    if (!qcRequired) {
+      expect(await decide(), 409)
+      return
     }
-    console.log('Atomic operation close, exact output, QC required:', qcRequired)
+    assert.equal(position.qualityReason, 'production_pending')
+    for (const who of [operator, chief, readers.master]) expect(await decide(randomUUID(), {}, who), 403)
+    for (const who of [readers.qa, readers.foreignQa]) expect(await decide(randomUUID(), {}, who), 404)
+    for (const field of ['versionId', 'resultEventId', 'closeEventId', 'outputLotId', 'handlingUnitId']) {
+      expect(await decide(randomUUID(), { [field]: randomUUID() }), 409)
+    }
+    expect(await decide(randomUUID(), { quantity: '500' }), 400)
+    expect(await decide(randomUUID(), { conclusion: 'negative', reason: ' ' }), 400)
+    if (negative) expect(await decide(randomUUID(), { conclusion: 'positive' }), 409, 'invalid_request')
+    const decisions = async () => (await owner.query(`SELECT original,original_hash,author_id,device_id FROM server_events
+      WHERE org_id=$1 AND kind='production_quality_decided' AND original::jsonb->>'resultEventId'=$2`,
+    [org, receipt.resultEventId])).rows
+    const retryKey = randomUUID()
+    if (batch === pendingBatch) {
+      for (const change of [{ method: 'Другой метод' }, { mixingIndicator: undefined }, { comparison: 'unknown' }]) {
+        const altered = structuredClone(plan)
+        Object.assign(altered.plan.requirements.criteria[0], change)
+        await replace(altered)
+        try { expect(await decide(), 409) } finally { await replace(plan) }
+      }
+      await owner.query("ALTER TABLE security_audit ADD CONSTRAINT fail_qc CHECK(action <> 'production_quality_decided') NOT VALID")
+      try { expect(await decide(retryKey), 503) } finally { await owner.query('ALTER TABLE security_audit DROP CONSTRAINT fail_qc') }
+    }
+    assert.deepEqual(await decisions(), [])
+    assert.equal((await inventory())[0].availableQuantity, '0')
+    if (batch === isolatedBatch) {
+      await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'isolation')", [org, receipt.positionId])
+    }
+    if (negative && process.env.C218_TEST_TLS_DIR) {
+      await assert.rejects(request('POST', root + '/production-quality',
+        { ...readers.localQa, 'idempotency-key': retryKey }, input, true), /Receipt lost after commit/)
+      assert.equal((await decisions()).length, 1)
+    }
+    const keys = [retryKey, batch === isolatedBatch ? randomUUID() : retryKey]
+    const results = await Promise.all(keys.map(id => decide(id)))
+    const winner = results[0].statusCode === 201 ? 0 : 1
+    const accepted = expect(results[winner], 201)
+    if (keys[0] === keys[1]) assert.deepEqual(expect(results[1-winner], 201), accepted)
+    else expect(results[1-winner], 409)
+    assert.deepEqual(expect(await decide(keys[winner]), 201), accepted)
+    expect(await decide(keys[winner], { reason: 'Замена' }), 409, 'idempotency_mismatch')
+    expect(await decide(randomUUID(), { conclusion: negative ? 'positive' : 'negative', reason: 'Замена' }), 409)
+    const rows = await decisions()
+    assert.equal(rows.length, 1)
+    const [event] = rows
+    const original = JSON.parse(event.original)
+    assert.deepEqual(event.original_hash, hashSecret(event.original))
+    assert.deepEqual([event.author_id, event.device_id, original.eventId, original.quantity, original.unit, original.reason],
+      [localQa.author, localQa.device, accepted.eventId, '1000', 'g', input.reason])
+    assert.equal(original.checks[0].passed, !negative)
+    assert.deepEqual(original.checks[0].criterion, plan.plan.requirements.criteria[0])
+    assert.deepEqual(await originals(), events)
+    assert.deepEqual(await effects(), after)
+    const [updated] = await inventory()
+    assert.deepEqual([updated.physicalQuantity, updated.availableQuantity, updated.qualityReason],
+      ['1000', batch === pendingBatch ? '1000' : '0', negative ? 'production_negative' : batch === isolatedBatch ? 'isolation' : null])
+    console.log('Production QC, full output:', accepted.conclusion, updated.availableQuantity, updated.qualityReason)
   }
 
 
@@ -1512,7 +1575,8 @@ export async function verifyCriticalStart({
       ['grind_fineness', 'мкм'], ['dry_solids_fraction', '%'], [undefined, 'kg']]) {
       const input = { measurementId: randomUUID(), versionId: batch.version,
         startAuthorizationId: start.startAuthorizationId, occurredAt: start.startedAt,
-        parameter: 'Проба', unit, value: '1', sampleContext: {},
+        parameter: 'Проба', unit, value: batch === failedBatch && mixingIndicator === 'density' ? '0.999999999999999999' : '1',
+        sampleContext: mixingIndicator === 'density' ? { method: 'Тест' } : {},
         ...(mixingIndicator ? { mixingIndicator } : { measurementPurpose: 'suspension_mass' }) }
       const body = mixingIndicator ? input : { ...input, measurementId: input.measurementId.toUpperCase(),
         versionId: input.versionId.toUpperCase(), startAuthorizationId: input.startAuthorizationId.toUpperCase() }

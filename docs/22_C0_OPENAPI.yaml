@@ -2345,6 +2345,66 @@ paths:
         '404': { $ref: '#/components/responses/E404' }
         '409': { $ref: '#/components/responses/E409' }
         '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/production-quality:
+    post:
+      operationId: decideProductionQuality
+      tags: [operations]
+      description: >-
+        Только ОТК участка. Решение для всей неизрасходованной упаковки по закрытию и результату
+        той же утверждённой версии. Каждый критерий требует явного mixingIndicator, совпадения
+        единицы и sampleContext.method последнего переданного замера. Для допуска должны пройти
+        все проверки. Остальные блокировки сохраняются. Повтор с исходным ключом и телом
+        возвращает квитанцию при действующих правах. Новое решение и частичный допуск исключены.
+      parameters:
+      - { name: operationId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      - { name: X-CSRF-Token, in: header, description: Обязателен для веб-сессии, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [versionId, resultEventId, closeEventId, outputLotId, handlingUnitId, conclusion, reason]
+              properties:
+                versionId: { type: string, format: uuid }
+                resultEventId: { type: string, format: uuid }
+                closeEventId: { type: string, format: uuid }
+                outputLotId: { type: string, format: uuid }
+                handlingUnitId: { type: string, format: uuid }
+                conclusion: { enum: [positive, negative] }
+                reason: { type: string, maxLength: 800, pattern: '^(?=[\s\S]*\S)[^\u0000]+$' }
+      responses:
+        '201':
+          description: Решение ОТК и полное количество из исходного прихода.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [eventId, operationId, versionId, resultEventId, closeEventId, outputLotId, handlingUnitId,
+                  conclusion, reason, authorId, deviceId, positionId, quantity, unit]
+                properties:
+                  eventId: { type: string, format: uuid }
+                  operationId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  resultEventId: { type: string, format: uuid }
+                  closeEventId: { type: string, format: uuid }
+                  outputLotId: { type: string, format: uuid }
+                  handlingUnitId: { type: string, format: uuid }
+                  conclusion: { enum: [positive, negative] }
+                  reason: { type: string }
+                  authorId: { type: string, format: uuid }
+                  deviceId: { type: [string, 'null'], format: uuid }
+                  positionId: { type: string, format: uuid }
+                  quantity: { type: string }
+                  unit: { type: string }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '503': { $ref: '#/components/responses/E503' }
   /operations/{operationId}/measurements:
     get:
       operationId: listOpenMixingMeasurements
