@@ -107,11 +107,11 @@ private fun consumptionDetails(data: JSONObject, gaps: List<Any?>?) = buildList<
     })
 }
 
-private data class Journal(val review: String, val consumption: List<String>, val summary: List<String>, val history: List<String>)
+private data class Journal(val status: String, val review: String, val consumption: List<String>, val summary: List<String>, val history: List<String>)
 
 private fun journal(data: JSONObject, operation: String, version: String): Journal {
     check(data.getString("operationId") == operation && data.getString("versionId") == version &&
-        data.getString("operationStatus") == "Операция не закрыта")
+        data.getString("operationStatus") in listOf("Операция не закрыта", "Операция закрыта"))
     val rows = data.getJSONArray("measurements").objects()
     val latest = data.optJSONObject("latestMeasurementIds")
     val missing = data.optJSONArray("missingMixingIndicators")
@@ -171,7 +171,7 @@ private fun journal(data: JSONObject, operation: String, version: String): Journ
                 row.optString("measurementId") == mass && row.optString("measurementPurpose") == "suspension_mass"
             }
     }
-    return Journal(reviewGapText(review), consumptionDetails(data, gaps), summary, history)
+    return Journal(data.getString("operationStatus"), reviewGapText(review), consumptionDetails(data, gaps), summary, history)
 }
 
 internal enum class JournalSection(val path: String) {
@@ -213,7 +213,7 @@ internal fun SupervisorMeasurements(
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 val data = result
                 if (data == null) Text(message) else {
-                    Text("Операция не закрыта", style = MaterialTheme.typography.titleMedium)
+                    Text(data.status, style = MaterialTheme.typography.titleMedium)
                     Text("Проверка на момент запроса", style = MaterialTheme.typography.titleMedium)
                     Text(data.review)
                     HorizontalDivider()

@@ -1,3 +1,4 @@
+import { registerMixingClose } from './mixing/mixing-close.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
@@ -14,7 +15,7 @@ import { confirmRoute, confirmedRoute, issueRouteOperation, routeConfirmationSch
 import type { RouteConfirmationInput } from './route-confirmation.js'
 import {
   confirmRemaining, consumeMixingInput, missingComponentFacts, remainingBases, type Consumption, type RemainingConfirmation,
-} from './mixing-consumption.js'
+} from './mixing/mixing-consumption.js'
 import { registerMeasurementCorrections } from './measurement-corrections.js'
 import { registerMixingMeasurements } from './mixing/mixing-measurements.js'
 import { registerCriticalStart } from './critical-start.js'
@@ -500,6 +501,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
 
   registerMixingPreparations(api, { withAccess, command, fail })
   registerMixingMeasurements(api, { withAccess, command, fail })
+  registerMixingClose(api, { withAccess, command, fail })
   registerMeasurementCorrections(api, { withAccess, command, fail })
   registerCriticalStart(api, { withAccess, command, fail }, async (tx, org, orderId, operationId, versionId) => {
     const order = await currentOrder(tx, org, orderId)

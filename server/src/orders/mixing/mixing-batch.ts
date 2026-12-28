@@ -5,9 +5,11 @@ import { assignedOperator } from '../operation-assignments.js'
 
 export async function currentBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
   const org = actor.org_id
-  const { rows: [batch] } = await tx.query<{ id: string; version: string; route: OrderPlan["route"]; requirements: Requirements | null }>(`
-    SELECT a.id, a.order_version_id AS version, v.snapshot #> '{plan,route}' AS route, v.snapshot #> '{plan,requirements}' AS requirements
+  const { rows: [batch] } = await tx.query<{ id: string; version: string; closed: boolean; stage: string; route: OrderPlan["route"]; requirements: Requirements | null }>(`
+    SELECT a.id, o.stage, c.event_id IS NOT NULL AS closed, a.order_version_id AS version,
+      v.snapshot #> '{plan,route}' AS route, v.snapshot #> '{plan,requirements}' AS requirements
     FROM start_authorizations a
+    LEFT JOIN closed_operations c ON (c.org_id,c.operation_id)=(a.org_id,a.operation_id)
     JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(a.org_id,a.order_id,a.order_version_id)
     JOIN operations o ON (o.org_id,o.id)=(a.org_id,a.operation_id)
     JOIN production_orders p ON (p.org_id,p.id,p.current_version_id,p.approved_version_id)=
@@ -26,5 +28,12 @@ export async function checkJournalAccess(tx: PoolClient, actor: AuthorizedActor,
     if (!await assignedOperator(tx, actor, operationId)) return missing()
   } else if (actor.role !== 'chief' && actor.role !== 'supervisor') {
     return fail(403, 'permission_denied', 'Недостаточно полномочий для просмотра измерений')
+  }
+}
+
+// Called inside the idempotent command, after replay lookup, under the organization write lock.
+export async function requireOpenMix(tx: PoolClient, org: string, operationId: string, fail: RouteAccess['fail']) {
+  if ((await tx.query('SELECT 1 FROM closed_operations WHERE (org_id,operation_id)=($1,$2)', [org, operationId])).rowCount) {
+    return fail(409, 'version_stale', 'Операция закрыта. Для исправления требуется отдельное разрешение')
   }
 }

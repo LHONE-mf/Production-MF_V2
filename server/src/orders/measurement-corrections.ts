@@ -1,3 +1,4 @@
+import { requireOpenMix } from './mixing/mixing-batch.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../db.js'
@@ -52,6 +53,7 @@ export function registerMeasurementCorrections(api: FastifyInstance, { withAcces
 
       return command(tx, request, org, authorId + ':' + deviceId, 'measurement_corrected',
         [operationId, canonicalJson(input)], async () => {
+          await requireOpenMix(tx, org, operationId, fail)
           const { rows: [last] } = await tx.query(`
             SELECT id, revision, new_value FROM measurement_corrections
             WHERE (org_id,measurement_id)=($1,$2) ORDER BY revision DESC LIMIT 1`, [org, measurementId])

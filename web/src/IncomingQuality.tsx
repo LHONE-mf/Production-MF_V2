@@ -5,6 +5,7 @@ import { Originals } from './Originals'
 import type { Original } from './Originals'
 
 export const qualityReasons: Record<string, string> = {
+  production_pending: 'Ожидает ОТК после выпуска',
   incoming_negative: 'Отрицательное заключение ОТК',
   incoming_pending: 'Ожидает акта входного ОТК',
   incoming_time_review: 'ОТК уточняет время поступления',

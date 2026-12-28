@@ -153,7 +153,7 @@ const stockProjection = `
   ) h ON true
   CROSS JOIN LATERAL (SELECT CASE
     WHEN lot.original_expires_at <= statement_timestamp() THEN 'restricted'
-    WHEN h.reason IN ('incoming_pending','incoming_time_review','incoming_legacy_review') THEN 'unknown'
+    WHEN h.reason IN ('production_pending','incoming_pending','incoming_time_review','incoming_legacy_review') THEN 'unknown'
     WHEN h.reason IS NOT NULL THEN 'restricted' ELSE 'eligible' END AS state,
     CASE WHEN lot.original_expires_at <= statement_timestamp() THEN 'expired' ELSE h.reason END AS reason) q`
 

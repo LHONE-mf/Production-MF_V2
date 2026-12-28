@@ -24,7 +24,7 @@ type Result = {
   suspensionMassMeasurementId?: string
   latestMeasurementIds?: Partial<Record<Indicator, string>>
   missingMixingIndicators?: Indicator[]
-  operationId: string; versionId: string; operationStatus: 'Операция не закрыта'; measurements: Reading[]
+  operationId: string; versionId: string; operationStatus: 'Операция не закрыта' | 'Операция закрыта'; measurements: Reading[]
 }
 const disconnected = 'Нет связи с сервером. Проверьте подключение и повторите запрос.'
 const denied = 'Доступ к измерениям потерян. Проверьте сеанс.'
@@ -201,7 +201,7 @@ export function MixingMeasurements({ csrf, operationId, versionId }: {
         await requireChiefSession(csrf, signal)
         if (signal.aborted) return
         if (data.operationId !== operationId || data.versionId !== versionId ||
-          data.operationStatus !== 'Операция не закрыта' || !Array.isArray(data.measurements)) return clear(denied)
+          !['Операция не закрыта', 'Операция закрыта'].includes(data.operationStatus) || !Array.isArray(data.measurements)) return clear(denied)
         if (!validJournal(data)) return clear('Не удалось прочитать журнал замеса.')
         setResult(data)
         window.clearTimeout(timer)

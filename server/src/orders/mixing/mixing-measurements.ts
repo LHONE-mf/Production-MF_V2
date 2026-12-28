@@ -4,8 +4,8 @@ import { audit, canonicalJson, hashSecret, uuidPattern } from '../../db.js'
 import { massInMilligrams, mixingIndicator, type MixingIndicator, type Requirements } from '../../documents/order-planning.js'
 import type { PoolClient } from 'pg'
 import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
-import { missingComponentFacts, remainingCoverage, submissionDraws } from '../mixing-consumption.js'
-import { checkJournalAccess, currentBatch } from './mixing-batch.js'
+import { missingComponentFacts, remainingCoverage, submissionDraws } from './mixing-consumption.js'
+import { checkJournalAccess, currentBatch, requireOpenMix } from './mixing-batch.js'
 import { assignedOperator } from '../operation-assignments.js'
 
 type Reading = {
@@ -30,7 +30,7 @@ function indicatorUnits(requirements: Requirements | null) {
   return units
 }
 
-async function readBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
+export async function readBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
   const org = actor.org_id
   const batch = await currentBatch(tx, actor, operationId, fail)
   const { rows: measurements } = await tx.query(`
@@ -85,7 +85,7 @@ async function readBatch(tx: PoolClient, actor: AuthorizedActor, operationId: st
   }
   const missingMixingIndicators = mixingIndicator.enum.filter(code => !latestMeasurementIds[code])
   const journal = { suspensionMassMeasurementId, latestMeasurementIds, missingMixingIndicators,
-    operationId, versionId: batch.version, operationStatus: 'Операция не закрыта', measurements }
+    operationId, versionId: batch.version, operationStatus: batch.closed ? 'Операция закрыта' : 'Операция не закрыта', measurements }
   const ids = new Set([...Object.values(journal.latestMeasurementIds), journal.suspensionMassMeasurementId])
   const readings = journal.measurements.filter(row => ids.has(row.measurementId)).map(row => ({
     measurementId: row.measurementId, correctionId: row.corrections.at(-1)?.correctionId ?? null,
@@ -116,6 +116,7 @@ async function readBatch(tx: PoolClient, actor: AuthorizedActor, operationId: st
         'authorId',e.author_id,'deviceId',e.device_id)
       AND lower(e.original::jsonb#>>'{payload,startAuthorizationId}')=$2::uuid::text
       AND lower(e.original::jsonb#>>'{payload,versionId}')=$4::text
+      AND (e.original::jsonb->>'snapshot' IS NULL OR e.original::jsonb->>'snapshot'=e.original::jsonb#>>'{payload,snapshot}')
       AND jsonb_typeof(e.original::jsonb->'readings')='array'
       AND jsonb_typeof(e.original::jsonb->'latestDrawIds')='array'
       AND e.org_id=$1 AND e.kind='mixing_submitted' AND p.status='applied'
@@ -184,6 +185,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         }
         // The organization write lock covers assignment, observations, consumption and this event.
         return command(tx, request, org, authorId + ':' + deviceId, kind, [operationId, canonicalJson(request.body)], async () => {
+          await requireOpenMix(tx, org, operationId, fail)
           const { batch, journal, readings, coverage, snapshot, submission, current, verified } = await readBatch(tx, actor, operationId, fail)
           if (batch.id !== request.body.startAuthorizationId.toLowerCase() || batch.version !== request.body.versionId.toLowerCase()) {
             return fail(409, 'version_stale', 'Проверьте запуск и утверждённую версию ПЗ')
@@ -246,6 +248,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       }
       return command(tx, request, org, authorId + ':' + deviceId, 'measurement_recorded',
         [operationId, canonicalJson(input)], async () => {
+          await requireOpenMix(tx, org, operationId, fail)
           const { startAuthorizationId, versionId, measurementId, occurredAt, parameter, unit, value, sampleContext } = input
           if (input.measurementPurpose && (value.startsWith('-') || !/[1-9]/.test(value) || input.mixingIndicator || input.lotId || !Object.hasOwn(massInMilligrams, unit))) {
             return fail(400, 'invalid_request', 'Укажите массу суспензии в единице массы без показателя контроля и партии сырья')

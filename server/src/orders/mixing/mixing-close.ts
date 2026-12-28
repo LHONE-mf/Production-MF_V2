@@ -1,0 +1,131 @@
+import { randomUUID } from 'node:crypto'
+import type { FastifyInstance } from 'fastify'
+import type { PoolClient } from 'pg'
+import { audit, canonicalJson, hashSecret, uuidPattern } from '../../db.js'
+import { massInMilligrams } from '../../documents/order-planning.js'
+import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
+import { submissionDraws } from './mixing-consumption.js'
+import { readBatch } from './mixing-measurements.js'
+
+type Decision = {
+  versionId: string; submissionEventId: string; decision: 'close'
+  locationId: string; lotNumber: string; packageCode: string; packageKind: string
+}
+const uuid = { type: 'string', pattern: uuidPattern }
+const label = { type: 'string', maxLength: 120, pattern: '^[^\\s\\u0000-\\u001f](?:[^\\u0000-\\u001f]*[^\\s\\u0000-\\u001f])?$' }
+const properties = { versionId: uuid, submissionEventId: uuid, decision: { const: 'close' },
+  locationId: uuid, lotNumber: label, packageCode: label, packageKind: label }
+
+async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Decision,
+  fail: RouteAccess['fail']) {
+  const { batch, journal, current, submission, coverage, snapshot } = await readBatch(tx, actor, operationId, fail)
+  if (batch.closed || !current || submission.eventId !== input.submissionEventId.toLowerCase() ||
+      batch.version !== input.versionId.toLowerCase()) {
+    return fail(409, 'version_stale', 'Обновите журнал и проверьте последнюю передачу открытого замеса')
+  }
+  const { requirements, route } = batch
+  const output = requirements?.mixOutputs?.[0]
+  if (!output?.mixType?.trim() || requirements?.mixOutputs?.length !== 1 || typeof output.qcRequired !== 'boolean' ||
+      output.toleranceText !== undefined || route?.mixing !== true || route.mixingStage !== batch.stage ||
+      route.batches?.length !== 1 || route.batches[0].count !== 1 || route.batches[0].mixType !== output.mixType) {
+    return fail(409, 'invalid_request', 'Нужен однозначный выход одного вида замеса без заданного допуска')
+  }
+  const mass = journal.measurements.find(row => row.measurementId === journal.suspensionMassMeasurementId)
+  if (!requirements.materials?.length || requirements.materials.some(row => row.preparationRequired !== false) ||
+      journal.missingMixingIndicators.length || !mass || typeof coverage === 'string' ||
+      [...requirements.targets ?? [], ...requirements.criteria ?? []].some(row => !row.mixingIndicator)) {
+    return fail(409, 'invalid_request', 'Не подтверждены обязательные записи или требуется подготовка')
+  }
+  await submissionDraws(tx, actor, operationId, fail, coverage)
+  const org = actor.org_id
+  const { rows: [destination] } = await tx.query<{ unit: keyof typeof massInMilligrams; manufacturer: string; workshopId: string; orderId: string }>(`
+    SELECT i.unit, g.name AS manufacturer, o.workshop_id AS "workshopId", o.order_id AS "orderId"
+    FROM operations o JOIN organizations g ON g.id=o.org_id
+    JOIN locations l ON (l.org_id,l.workshop_id)=(o.org_id,o.workshop_id)
+    JOIN items i ON i.org_id=o.org_id AND i.kind='intermediate'
+    JOIN order_decisions d ON (d.org_id,d.order_id,d.version_id)=(o.org_id,o.order_id,o.order_version_id)
+    WHERE (o.org_id,o.id,l.id,i.id)=($1,$2,$3,$4) AND d.action IN ('approve','force_approve')`,
+  [org, operationId, input.locationId, output.itemId])
+  if (!destination || !Object.hasOwn(massInMilligrams, destination.unit)) {
+    return fail(409, 'invalid_request', 'Проверьте утверждение ПЗ, единицу выхода и место на участке изготовления')
+  }
+  // Powers of ten only. Numeric division could round a long fractional observation.
+  const scale = (unit: keyof typeof massInMilligrams) => String(massInMilligrams[unit]).length - 1
+  const { rows: [weight] } = await tx.query(`
+    SELECT trim_scale($1::numeric * $2::numeric)::text AS quantity WHERE $1::numeric > 0`,
+  [mass.value, '1e' + (scale(mass.unit) - scale(destination.unit))])
+  if (!weight) return fail(409, 'invalid_request', 'Нужна положительная масса суспензии')
+  const { rows: inputs } = await tx.query<{ actionId: string; lotId: string; eventId: string }>(`
+    SELECT a.action_id AS "actionId", p.lot_id AS "lotId", a.event_id AS "eventId"
+    FROM physical_actions a JOIN stock_movements m USING (org_id,action_id)
+    JOIN stock_positions p ON (p.org_id,p.id)=(m.org_id,m.position_id)
+    JOIN lots l ON (l.org_id,l.id)=(p.org_id,p.lot_id)
+    JOIN items i ON (i.org_id,i.id)=(l.org_id,l.item_id)
+    JOIN server_events e ON (e.org_id,e.event_id)=(a.org_id,a.event_id)
+    WHERE a.org_id=$1 AND a.event_id=ANY($2::uuid[]) AND m.kind='consumption'
+      AND e.original::jsonb @> jsonb_build_object('physicalActionId',a.action_id,'versionId',$3::text,
+        'payload',jsonb_build_object('operationId',$4::text,'itemId',i.id,'unit',i.unit))
+      AND lower(e.original::jsonb#>>'{payload,reservationId}')=m.reservation_id::text
+      AND lower(e.original::jsonb#>>'{payload,positionId}')=p.id::text
+    ORDER BY a.event_id`,
+  [org, coverage.drawEvents, batch.version, operationId])
+  if (inputs.length !== coverage.drawEvents.length || inputs.some((row, i) => row.eventId !== coverage.drawEvents[i])) return fail(409, 'invalid_request', 'Проверьте партии расхода')
+  return { ...destination, ...output, quantity: weight.quantity, inputs, snapshot, startAuthorizationId: batch.id,
+    measurementId: mass.measurementId, chargedMg: coverage.chargedMg, confirmations: coverage.confirmations }
+}
+
+export function registerMixingClose(api: FastifyInstance, { withAccess, fail, command }: RouteAccess) {
+  api.post<{ Params: { operationId: string }; Body: Decision }>('/operations/:operationId/close', {
+    schema: { params: { type: 'object', required: ['operationId'], properties: { operationId: uuid } },
+      body: { type: 'object', additionalProperties: false, required: Object.keys(properties), properties } },
+  }, async (request, reply) => {
+    const operationId = request.params.operationId.toLowerCase()
+    const input = request.body
+    const outcome = await withAccess(request, 'write', 'active', async (tx, actor) => {
+      const { org_id: org, employee_id: authorId, device_id: deviceId } = actor
+      if (actor.role !== 'chief' && actor.role !== 'supervisor') {
+        return fail(403, 'permission_denied', 'Замес закрывает мастер участка или начальник')
+      }
+      // Recheck workshop authority even for a lost-response retry.
+      if (!(await tx.query(`SELECT 1 FROM operations o WHERE (org_id,id)=($1,$2) AND ($3 OR EXISTS (
+        SELECT 1 FROM employee_workshops w WHERE (w.org_id,w.workshop_id,w.employee_id)=(o.org_id,o.workshop_id,$4)))`,
+      [org, operationId, actor.role === 'chief', authorId])).rowCount) return fail(404, 'not_found', 'Операция не найдена')
+      return command(tx, request, org, authorId + ':' + deviceId, 'operation_closed',
+        [operationId, canonicalJson(input)], async () => {
+          const output = await verifiedOutput(tx, actor, operationId, input, fail)
+          const { quantity, unit, manufacturer, itemId, qcRequired, inputs, startAuthorizationId } = output
+          const [eventId, resultEventId, outputLotId, handlingUnitId, positionId, physicalActionId, movementId] =
+            Array.from({ length: 7 }, randomUUID)
+          const context = { authorId, deviceId, versionId: input.versionId.toLowerCase(), startAuthorizationId,
+            submissionEventId: input.submissionEventId.toLowerCase(), requestId: request.headers['idempotency-key'] }
+          const result = canonicalJson({ ...context, type: 'operation_result', eventId: resultEventId, physicalActionId,
+            payload: { operationId, quantity, unit, outputLotId, consumptionActionIds: inputs.map(row => row.actionId),
+              parameters: { ...output, receipt: input, handlingUnitId, positionId, movementId } } })
+          const close = canonicalJson({ ...context, type: 'operation_closed', eventId, resultEventId,
+            decision: input.decision, payload: { operationId } })
+          for (const [id, kind, original] of [[resultEventId, 'operation_result', result], [eventId, 'operation_closed', close]]) {
+            await tx.query(`INSERT INTO server_events (org_id,event_id,author_id,device_id,kind,original,original_hash,scope_revision)
+              VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [org, id, authorId, deviceId, kind, original, hashSecret(original), actor.access_revision])
+            await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [id])
+            await audit(tx, org, kind, { actor: authorId, device: deviceId, detail: { operationId, eventId: id, outputLotId } })
+          }
+          const lot = await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
+            VALUES ($1,$2,$3,$4,$5,false,$6) ON CONFLICT DO NOTHING`, [org, outputLotId, itemId, input.lotNumber, manufacturer, resultEventId])
+          const pack = lot.rowCount && await tx.query(`INSERT INTO handling_units (org_id,id,lot_id,code,kind)
+            VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, [org, handlingUnitId, outputLotId, input.packageCode, input.packageKind])
+          if (!pack || !pack.rowCount) return fail(409, 'invalid_request', 'Номер партии или код упаковки уже используется')
+          await tx.query(`INSERT INTO physical_actions (org_id,action_id,event_id,input_hash) VALUES ($1,$2,$3,$4)`,
+            [org, physicalActionId, resultEventId, hashSecret(result)])
+          await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
+            VALUES ($1,$2,$3,$4,$5,$6)`, [org, positionId, outputLotId, handlingUnitId, input.locationId, quantity])
+          if (qcRequired) await tx.query(`INSERT INTO quality_holds (org_id,position_id,reason)
+            VALUES ($1,$2,'production_pending')`, [org, positionId])
+          await tx.query(`INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity,arrived_at)
+            VALUES ($1,$2,$3,$4,'output',$5,clock_timestamp())`, [org, movementId, positionId, physicalActionId, quantity])
+          return { status: 201, body: { ...context, operationId, eventId, resultEventId, outputLotId, positionId,
+            handlingUnitId, physicalActionId, movementId, itemId, quantity, unit, qcRequired } }
+        })
+    })
+    return reply.code(outcome.status).send(outcome.body)
+  })
+}

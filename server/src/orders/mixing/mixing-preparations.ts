@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../../db.js'
 import { massInMilligrams } from '../../documents/order-planning.js'
 import type { RouteAccess } from '../../identity/route-access.js'
-import { checkJournalAccess, currentBatch } from './mixing-batch.js'
+import { checkJournalAccess, currentBatch, requireOpenMix } from './mixing-batch.js'
 import { assignedOperator } from '../operation-assignments.js'
 
 type Observation = {
@@ -81,6 +81,7 @@ export function registerMixingPreparations(api: FastifyInstance, { withAccess, f
         }
         const batch = await currentBatch(tx, actor, operationId, fail)
         return command(tx, request, org, authorId + ':' + deviceId, recorded, [operationId, canonicalJson(input)], async () => {
+          await requireOpenMix(tx, org, operationId, fail)
           if (batch.id !== input.startAuthorizationId.toLowerCase() || batch.version !== input.versionId.toLowerCase()) {
             return fail(409, 'version_stale', 'Проверьте запуск и утверждённую версию ПЗ')
           }

@@ -2278,6 +2278,73 @@ paths:
         '404': { $ref: '#/components/responses/E404' }
         '409': { $ref: '#/components/responses/E409' }
         '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/close:
+    post:
+      operationId: closeMixingOperation
+      tags: [operations]
+      description: >-
+        Мастер своего участка или начальник явно подтверждает закрытие по последней передаче из журнала.
+        Сервер под блокировкой организации сверяет весь снимок, версию ПЗ, расход и подтверждения.
+        Для одного замеса с известным выходом, без допуска и подготовки в одной транзакции
+        фиксирует operation_result, operation_closed и один приход output на указанное место своего участка.
+        Ключ и неизменное тело возвращают исходную квитанцию при действующих правах.
+        Другой ключ после закрытия, неподдерживаемые требования и устаревшие данные дают 409.
+        Обязательный ОТК блокирует доступность. Команда не оформляет заключение ОТК.
+      parameters:
+      - { name: operationId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      - { name: X-CSRF-Token, in: header, description: Обязателен для веб-сессии, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [versionId, submissionEventId, decision, locationId, lotNumber, packageCode, packageKind]
+              properties:
+                versionId: { type: string, format: uuid }
+                submissionEventId: { type: string, format: uuid }
+                decision: { const: close }
+                locationId: { type: string, format: uuid }
+                lotNumber: { type: string, minLength: 1, maxLength: 120 }
+                packageCode: { type: string, minLength: 1, maxLength: 120 }
+                packageKind: { type: string, minLength: 1, maxLength: 120 }
+      responses:
+        '201':
+          description: Квитанция закрытия и единственного прихода, включая повтор.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [operationId, versionId, startAuthorizationId, submissionEventId, eventId, resultEventId,
+                  authorId, deviceId, requestId, outputLotId, positionId, handlingUnitId, physicalActionId,
+                  movementId, itemId, quantity, unit, qcRequired]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  versionId: { type: string, format: uuid }
+                  startAuthorizationId: { type: string, format: uuid }
+                  submissionEventId: { type: string, format: uuid }
+                  eventId: { type: string, format: uuid }
+                  resultEventId: { type: string, format: uuid }
+                  authorId: { type: string, format: uuid }
+                  deviceId: { type: [string, 'null'], format: uuid }
+                  requestId: { type: string, format: uuid }
+                  outputLotId: { type: string, format: uuid }
+                  positionId: { type: string, format: uuid }
+                  handlingUnitId: { type: string, format: uuid }
+                  physicalActionId: { type: string, format: uuid }
+                  movementId: { type: string, format: uuid }
+                  itemId: { type: string, format: uuid }
+                  quantity: { type: string }
+                  unit: { type: string }
+                  qcRequired: { type: boolean }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '503': { $ref: '#/components/responses/E503' }
   /operations/{operationId}/measurements:
     get:
       operationId: listOpenMixingMeasurements
@@ -2309,7 +2376,7 @@ paths:
                 properties:
                   operationId: { type: string, format: uuid }
                   versionId: { type: string, format: uuid }
-                  operationStatus: { type: string, const: Операция не закрыта }
+                  operationStatus: { type: string, enum: [Операция не закрыта, Операция закрыта] }
                   hasMissingConsumptionFact:
                     type: boolean
                     description: >-

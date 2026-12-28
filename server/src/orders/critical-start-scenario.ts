@@ -63,6 +63,11 @@ export async function verifyCriticalStart({
     const stage = 'Учебный критический замес'
     const single = [{ itemId: item, quantityPerBatch: '1' }]
     const kit = [{ itemId: item, quantityPerBatch: '0.5' }, { itemId: itemB, quantityPerBatch: '0.375' }]
+    const suspension = randomUUID()
+    await tx.query(`INSERT INTO items (id,org_id,sku,name,kind,unit,created_by)
+      VALUES ($1,$2,'T03-OUTPUT','Суспензия','intermediate','g',$3)`, [suspension, org, author])
+    const pending = [{ itemId: lossItem, quantityPerBatch: '1', preparationRequired: false }]
+    const free = [...pending]
     for (const materials of [
       single, single, kit, kit,
       [{ itemId: itemB, quantityPerBatch: '0.5' }],
@@ -71,8 +76,11 @@ export async function verifyCriticalStart({
         { itemId: itemB, quantityPerBatch: '0.75', preparationRequired: false }],
       // Separate approved batch needs 8 g of the material from the warehouse scenario.
       [{ itemId: delivery.itemId, quantityPerBatch: '1' }],
+      pending, free,
     ]) {
-      const mass = materials[0].itemId === lossItem && materials.length === 1 ? '18' : '8'
+      const mixOutputs = materials === pending || materials === free
+        ? [{ mixType: 'А', itemId: suspension, qcRequired: materials === pending }] : undefined
+      const mass = !mixOutputs && materials[0].itemId === lossItem && materials.length === 1 ? '18' : '8'
       // Keep both competing versions as legacy snapshots without indicator codes.
       const legacy = materials.length > 1 && materials[0].itemId === item
       const plan = { requirements: {
@@ -83,8 +91,8 @@ export async function verifyCriticalStart({
             { field: 'Сухой остаток', mixingIndicator: 'dry_solids_fraction', unit: '%', value: '1' },
           ] : [])],
         criteria: [{ field: 'Показатель', mixingIndicator: legacy ? undefined : 'density', unit: 'г/см³', value: '1', comparison: 'min', method: 'Тест' }],
-        materials, stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
-      }, route: { mixing: true, mixingStage: stage, batches: [{ count: 1, mass, unit: 'kg' }] } }
+        materials, mixOutputs, stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
+      }, route: { mixing: true, mixingStage: stage, batches: [{ mixType: mixOutputs?.[0].mixType, count: 1, mass, unit: 'kg' }] } }
       const [draft, event, order, version, operation] = Array.from({ length: 5 }, randomUUID)
       const spec = { title: 'Учебный T03', description: '' }
       const draftOriginal = JSON.stringify({ eventId: event, type: 'draft_saved', payload: { draftId: draft, spec } })
@@ -115,7 +123,7 @@ export async function verifyCriticalStart({
     }
     return { item, itemB, lossItem, location, position, operations, lot, lotB, lossLot, action }
   })
-  const [first, second, kitA, kitB, partial, preparation, twoInputs, fromWarehouse] = fixture.operations
+  const [first, second, kitA, kitB, partial, preparation, twoInputs, fromWarehouse, pendingBatch, freeBatch] = fixture.operations
   const send = (target: typeof first, key = randomUUID(), existingAuthorizationId?: string, access = operator,
     versionId = target.version, requestedQuantity = '8',
   ) => request('POST', '/operations/' + target.operation + '/critical-start',
@@ -994,6 +1002,103 @@ export async function verifyCriticalStart({
   await verifyPreparationLoss()
   await verifyComponentReview()
   await verifyReceivedStock()
+  await checkClose(pendingBatch, true)
+  await checkClose(freeBatch, false)
+
+  async function checkClose(batch: typeof first, qcRequired: boolean) {
+    await inboundPosition(fixture.lossLot, 'RAW-' + batch.operation, 8)
+    const key = randomUUID()
+    const start = expect(await confirm(batch, key, expect(await send(batch, key), 200)), 200)
+    const root = '/operations/' + batch.operation
+    const post = (suffix: string, input: object, access = operator, id = randomUUID()) =>
+      request('POST', root + suffix, { ...access, 'idempotency-key': id }, input)
+    const path = '/mixing-inputs'
+    const [source] = expect(await request('GET', root + path, operator), 200).sources
+    const draw = { versionId: batch.version, reservationId: source.reservationId, positionId: source.positionId,
+      handlingUnitId: source.handlingUnitId, lotId: fixture.lossLot, physicalActionId: randomUUID(), unit: 'kg',
+      quantity: '8', remainingObserved: '0', lossObserved: '0', occurredAt: start.startedAt }
+    const debit = expect(await post(path + '/consume', draw), 201)
+    const [reading] = await recordReviewReadings(batch, start)
+    const access = qcRequired ? readers.master : chief
+    const decision = { versionId: batch.version, decision: 'close', submissionEventId: randomUUID(),
+      locationId: fixture.location, packageCode: batch.operation, packageKind: 'Бак', lotNumber: batch.version }
+    const close = (id = randomUUID(), change = {}, who = access) => post('/close', { ...decision, ...change }, who, id)
+    expect(await close(), 409)
+    expect(await recordRemaining(root + path, confirmation(debit, '0')), 201)
+    async function submit() {
+      const journal = expect(await read(operator, batch.operation), 200)
+      const receipt = expect(await post('/mixing-submissions', { versionId: batch.version,
+        startAuthorizationId: start.startAuthorizationId, snapshot: journal.snapshot }), 201)
+      decision.submissionEventId = receipt.eventId
+    }
+    await submit()
+    expect(await close(randomUUID(), {}, operator), 403)
+    for (const who of [readers.foreignChief, readers.outsideMaster]) expect(await close(randomUUID(), {}, who), 404)
+    expect(await close(randomUUID(), { versionId: randomUUID() }), 409)
+    expect(await close(randomUUID(), { locationId: randomUUID() }), 409)
+    const originals = async () => (await owner.query(`SELECT original,original_hash FROM server_events
+      WHERE org_id=$1 AND kind IN ('operation_result','operation_closed')
+      AND original::jsonb#>>'{payload,operationId}'=$2 ORDER BY kind`, [org, batch.operation])).rows
+    const plan = (await owner.query('SELECT snapshot FROM production_order_versions WHERE id=$1', [batch.version])).rows[0].snapshot
+    const replace = (value: object) => owner.query('UPDATE production_order_versions SET snapshot=$2 WHERE id=$1', [batch.version, value])
+    for (const change of [{ toleranceText: 'По методике' }, { qcRequired: undefined }, { mixType: 'Б' }]) {
+      const altered = structuredClone(plan)
+      Object.assign(altered.plan.requirements.mixOutputs[0], change)
+      await replace(altered)
+      try { expect(await close(), 409, 'invalid_request') } finally { await replace(plan) }
+    }
+    const before = await effects()
+    expect(await close(randomUUID(), { packageCode: 'T03-10' }), 409)
+    assert.deepEqual(await originals(), [])
+    assert.deepEqual(await effects(), before)
+    const edit = () => post('/measurements', { ...reading, measurementId: randomUUID() })
+    expect(await edit(), 201)
+    expect(await close(), 409, 'version_stale')
+    await submit()
+    const ids = [randomUUID(), randomUUID()]
+    const race = await Promise.all([close(ids[0]), close(ids[1]), edit()])
+    if (race[2].statusCode === 201) {
+      expect(race[0], 409)
+      expect(race[1], 409)
+      expect(await close(), 409)
+      await submit()
+      race.splice(0, 2, ...await Promise.all(ids.map(id => close(id))))
+    } else expect(race[2], 409)
+    const won = race[0].statusCode === 201 ? 0 : 1
+    const receipt = expect(race[won], 201)
+    expect(race[1 - won], 409)
+    assert.deepEqual(expect(await close(ids[won]), 201), receipt)
+    expect(await close(ids[won], { packageCode: 'changed' }), 409, 'idempotency_mismatch')
+    expect(await close(), 409)
+    expect(await edit(), 409)
+    assert.equal(expect(await read(access, batch.operation), 200).operationStatus, 'Операция закрыта')
+    const after = await effects()
+    assert.deepEqual(after.reserves, before.reserves)
+    assert.equal(after.movements.length, before.movements.length + 1)
+    assert.equal(after.positions.length, before.positions.length + 1)
+    const events = await originals()
+    assert.equal(events.length, 2)
+    for (const row of events) {
+      assert.deepEqual(row.original_hash, hashSecret(row.original))
+      assert.equal(JSON.parse(row.original).versionId, batch.version)
+    }
+    const result = JSON.parse(events[1].original).payload
+    assert.deepEqual(result.consumptionActionIds, [draw.physicalActionId])
+    assert.equal(result.parameters.inputs[0].lotId, fixture.lossLot)
+    const inventory = async () => expect(await request('GET', '/inventory?lotId=' + receipt.outputLotId, chief), 200)
+    const [position] = await inventory()
+    assert.deepEqual([position.positionId, position.physicalQuantity, position.availableQuantity, position.qualityState],
+      [receipt.positionId, '1000', qcRequired ? '0' : '1000', qcRequired ? 'unknown' : 'eligible'])
+    if (qcRequired) {
+      assert.equal(position.qualityReason, 'production_pending')
+      await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'production_negative')",
+        [org, receipt.positionId])
+      assert.equal((await inventory())[0].availableQuantity, '0')
+    }
+    console.log('Atomic operation close, exact output, QC required:', qcRequired)
+  }
+
+
 
   async function verifyReceivedStock() {
     // PICK-DELAYED supplies 4 g. PICK-12 is physically present but isolated. PICK-4 is still in transit.
@@ -1356,6 +1461,10 @@ export async function verifyCriticalStart({
     expect(await submitBatch(randomUUID(), operator, { snapshot: beforeEdit }), 409, 'version_stale')
     assert.equal((await masterJournal()).balance.differenceMg, edits[0].statusCode === 201 ? '-1000' : '1000')
     assert.deepEqual(await effects(), afterExtraDraw)
+    const legacy = expect(await submitBatch(randomUUID(), operator, { snapshot: await snapshot() }), 201)
+    expect(await request('POST', '/operations/' + twoInputs.operation + '/close', { ...chief, 'idempotency-key': randomUUID() },
+      { versionId: twoInputs.version, submissionEventId: legacy.eventId, decision: 'close', locationId: fixture.location,
+        lotNumber: 'legacy', packageCode: 'legacy', packageKind: 'Бак' }), 409, 'invalid_request')
     console.log('§10 submitted readings: same number, distinct observation and correction IDs, original preserved.')
 
     async function checkMaster(latestViscosity: string, missingFact: boolean, gaps: string[]) {

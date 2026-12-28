@@ -1,10 +1,11 @@
+import { requireOpenMix } from './mixing-batch.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
-import { audit, canonicalJson, hashSecret } from '../db.js'
-import { massInMilligrams } from '../documents/order-planning.js'
-import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
-import { reservedMixingInputs } from '../inventory.js'
+import { audit, canonicalJson, hashSecret } from '../../db.js'
+import { massInMilligrams } from '../../documents/order-planning.js'
+import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
+import { reservedMixingInputs } from '../../inventory.js'
 
 export type Consumption = {
   lossReason?: string; expectedReservedRemaining?: string;
@@ -51,6 +52,7 @@ export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor,
       return { status: 409, body: { code: 'idempotency_mismatch', message: 'Физическое действие уже зарегистрировано' } }
     }
 
+    await requireOpenMix(tx, org, operationId, fail)
     const sources = await reservedMixingInputs(tx, org, operationId, versionId)
     const source = sources.find(row => row.reservationId === reservationId.toLowerCase())
     if (!source || input.versionId.toLowerCase() !== versionId || source.positionId !== positionId.toLowerCase() ||
@@ -257,6 +259,7 @@ export function confirmRemaining(tx: PoolClient, actor: AuthorizedActor, operati
   const action = { type: kind, operationId, authorId, deviceId, requestId, occurredAt, payload: input }
 
   return command(tx, request, org, authorId + ':' + deviceId, kind, [operationId, canonicalJson(input)], async () => {
+    await requireOpenMix(tx, org, operationId, fail)
     // The organization write lock serializes draws and confirmations. Never read the current balance.
     const { rows } = await tx.query(`
       SELECT id, event_id, observation,
