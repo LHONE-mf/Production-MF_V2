@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from 'react'
+import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { request, RequestError } from '../api'
 import { requireChiefSession } from '../OperationAssignment'
 
@@ -12,10 +12,14 @@ type Command = {
   body: { decision: 'close'; versionId: string; submissionEventId: string; locationId: string
     lotNumber: string; packageCode: string; packageKind: string }
 }
+export type CloseDraft = Pick<Command['body'], 'lotNumber' | 'packageCode' | 'packageKind' | 'locationId'>
+  & { scope: string }
+
 const labels = { lotNumber: 'Номер партии', packageCode: 'Код упаковки', packageKind: 'Вид упаковки' }
 const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 
-export function MixingClose({ operation, version, submission, csrf, refresh }: {
+export function MixingClose({ operation, version, submission, csrf, draft, refresh }: {
+  draft: RefObject<CloseDraft | undefined>
   operation: string; version: string; submission?: string; csrf: string; refresh: (movement?: string) => void
 }) {
   const path = '/operations/' + operation
@@ -23,13 +27,15 @@ export function MixingClose({ operation, version, submission, csrf, refresh }: {
   const [pending, setPending] = useState<Command>()
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
-  const [locationId, select] = useState('')
-  const [fields, edit] = useState({ lotNumber: '', packageCode: '', packageKind: '' })
+  const lifetime = useRef<AbortSignal>(undefined)
+  const [fields, edit] = useState({ lotNumber: '', packageCode: '', packageKind: '', locationId: '' })
+  const { locationId } = fields
   const storage = (actor: string) => 'mix-close:' + actor + ':' + operation
 
   useLayoutEffect(() => {
     const controller = new AbortController()
     const signal = controller.signal
+    lifetime.current = signal
     async function check() {
       try {
         const data = await request<Review>(path + '/close-review', { cache: 'no-store', signal })
@@ -43,6 +49,12 @@ export function MixingClose({ operation, version, submission, csrf, refresh }: {
           data.submissionEventId !== submission || !uuid.test(submission) || typeof data.qcRequired !== 'boolean' ||
           !uuid.test(data.itemId) || !data.locations?.length || !data.locations.every(l => uuid.test(l.id) && l.code) ||
           !data.quantity || !data.unit || !data.name || !data.sku || !data.mixType) throw Error()
+        const scope = [operation, version, submission, data.authorId].join(':')
+        if (!saved && draft.current?.scope === scope) {
+          const { lotNumber, packageCode, packageKind, locationId } = draft.current
+          edit({ lotNumber, packageCode, packageKind,
+            locationId: data.locations.some(l => l.id === locationId) ? locationId : '' })
+        }
         setReview(data)
       } catch (error) {
         if (!signal.aborted) setMessage(error instanceof RequestError && error.status === 409
@@ -53,12 +65,22 @@ export function MixingClose({ operation, version, submission, csrf, refresh }: {
     return () => controller.abort()
   }, [path, csrf, version, submission])
 
+  function change(field: string, value: string) {
+    if (!review) return
+    const next = { ...fields, [field]: value }
+    draft.current = { ...next, scope: [operation, version, submission, review.authorId].join(':') }
+    edit(next)
+  }
+
   async function send(data: Review, command: Command) {
     const name = storage(data.authorId)
+    const active = lifetime.current
+    if (!active || active.aborted) return
     setBusy(true)
     try {
-      const signal = AbortSignal.timeout(15000)
+      const signal = AbortSignal.any([active, AbortSignal.timeout(15000)])
       await requireChiefSession(csrf, signal)
+      if (signal.aborted) return
       const original = JSON.stringify(command)
       const saved = sessionStorage.getItem(name)
       if (saved && saved !== original) return refresh()
@@ -71,7 +93,8 @@ export function MixingClose({ operation, version, submission, csrf, refresh }: {
           ack.versionId !== command.body.versionId || ack.submissionEventId !== command.body.submissionEventId ||
           !uuid.test(ack.eventId) || !uuid.test(ack.movementId) || !uuid.test(ack.outputLotId)) throw Error()
       sessionStorage.removeItem(name)
-      refresh(ack.movementId)
+      draft.current = undefined
+      if (!active.aborted) refresh(ack.movementId)
     } catch (error) {
       if (error instanceof RequestError && [400, 409].includes(error.status)) {
         sessionStorage.removeItem(name)
@@ -94,18 +117,18 @@ export function MixingClose({ operation, version, submission, csrf, refresh }: {
       <legend>Приход суспензии · {review.mixType}</legend>
       <p>{review.sku} · {review.name} · {review.quantity} {review.unit}</p>
       <p>{review.qcRequired ? 'До допуска ОТК остаток недоступен.' : 'ОТК не требуется.'}</p>
-      <label>Место прихода<select value={locationId} onChange={e => select(e.target.value)}>
+      <label>Место прихода<select value={locationId} onChange={e => change('locationId', e.target.value)}>
         <option value="">Выберите место</option>
         {review.locations.map(l => <option key={l.id} value={l.id}>{l.code}</option>)}
       </select></label>
       {Object.entries(labels).map(([key, label]) => <label key={key}>{label}
         <input maxLength={120} value={fields[key as keyof typeof fields]}
-          onChange={e => edit({ ...fields, [key]: e.target.value })} /></label>)}
+          onChange={e => change(key, e.target.value)} /></label>)}
       <button type="button" disabled={!locationId || Object.values(fields).some(v => !v || v !== v.trim())}
         onClick={() => {
           if (window.confirm('Подтверждаю массу и расхождение. Закрыть замес и оформить один приход?')) {
             void send(review, { key: crypto.randomUUID(), body: { decision: 'close', versionId: version,
-              submissionEventId: review.submissionEventId, locationId, ...fields } })
+              submissionEventId: review.submissionEventId, ...fields } })
           }
         }}>Закрыть замес</button>
     </fieldset>)}

@@ -57,9 +57,20 @@ internal fun CloseForm(journal: JSONObject, read: suspend (String) -> JSONObject
         try {
             val review = read(operation)
             val last = journal.getJSONObject("latestSubmission")
+            val comparison = journal.getJSONObject("submissionReview")
+            val mass = journal.getJSONArray("measurements").objects().single {
+                it.getString("measurementId") == journal.getString("suspensionMassMeasurementId")
+            }
+            val balance = journal.getJSONObject("balance")
+            check(comparison.getString("eventId") == last.getString("eventId") &&
+                comparison.opt("matchesSubmittedReadings") == true && comparison.opt("matchesSubmittedDraws") == true &&
+                journal.getJSONArray("reviewGaps").length() == 0 && journal.opt("hasMissingConsumptionFact") == false &&
+                mass.getString("measurementPurpose") == "suspension_mass" && last.getString("authorId").isNotBlank() &&
+                listOf("value", "unit", "authorId").all { mass.getString(it).isNotBlank() } &&
+                balance.getString("chargedMg").isNotBlank() && balance.getString("differenceMg").isNotBlank())
             check(review.opt("closed") == false && review.getString("operationId") == operation &&
                 review.getString("versionId") == version && last.opt("stale") == false &&
-                journal.has("balance") && review.getString("submissionEventId") == last.getString("eventId") &&
+                review.getString("submissionEventId") == last.getString("eventId") &&
                 review.opt("qcRequired") is Boolean && review.getJSONArray("locations").objects().let {
                     it.isNotEmpty() && it.all { row -> row.getString("code").isNotBlank() && row.getString("id").isNotBlank() }
                 } && listOf("sku", "name", "mixType", "quantity", "unit", "itemId").all { review.getString(it).isNotBlank() })

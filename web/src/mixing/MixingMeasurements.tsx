@@ -1,5 +1,5 @@
-import { MixingClose } from './MixingClose'
-import { useLayoutEffect, useState } from 'react'
+import { MixingClose, type CloseDraft } from './MixingClose'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { request, RequestError } from '../api'
 import { requireChiefSession } from '../OperationAssignment'
 
@@ -19,7 +19,7 @@ type Result = {
   balance?: { chargedMg: string; differenceMg: string }
   tolerances?: { mixType: string; toleranceText?: string }[]
   consumptionReview?: { missingConsumptionItemIds?: unknown; latestDraws?: unknown }
-  submissionReview?: { matchesSubmittedDraws?: unknown; matchesSubmittedReadings?: unknown }
+  submissionReview?: { eventId: string; matchesSubmittedDraws?: unknown; matchesSubmittedReadings?: unknown }
   reviewGaps?: unknown
   hasMissingConsumptionFact?: unknown
   suspensionMassMeasurementId?: string
@@ -99,6 +99,18 @@ function consumptionText(hasMissingConsumptionFact: unknown, reviewGaps: unknown
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
 
+// Bind a fresh server review only to the complete handoff actually displayed.
+function displayedSubmission(result: Result) {
+  const { latestSubmission: last, submissionReview: comparison, reviewGaps, balance } = result
+  const mass = result.measurements.find(row => row.measurementId === result.suspensionMassMeasurementId)
+  if (result.operationStatus !== 'Операция не закрыта' || last?.stale !== false || !uuid.test(last.authorId) ||
+      !comparison || last.eventId !== comparison.eventId || comparison.matchesSubmittedReadings !== true ||
+      comparison.matchesSubmittedDraws !== true || !Array.isArray(reviewGaps) || reviewGaps.length ||
+      result.hasMissingConsumptionFact !== false || mass?.measurementPurpose !== 'suspension_mass' ||
+      !mass.value || !mass.unit || !uuid.test(mass.authorId) || !balance?.chargedMg || !balance.differenceMg) return
+  return last.eventId
+}
+
 function ConsumptionDetails({ result }: { result: Result }) {
   const { consumptionReview: review, submissionReview: submitted, hasMissingConsumptionFact: missing, reviewGaps } = result
   const gaps = Array.isArray(reviewGaps) ? reviewGaps : undefined
@@ -171,6 +183,7 @@ function IndicatorSummary({ result }: { result: Result }) {
 export function MixingMeasurements({ csrf, operationId, versionId, onClosed }: {
   csrf: string; operationId: string; versionId: string; onClosed: (movement: string) => void
 }) {
+  const draft = useRef<CloseDraft>(undefined)
   const [attempt, setAttempt] = useState(0)
   const [result, setResult] = useState<Result | string>()
 
@@ -237,9 +250,8 @@ export function MixingMeasurements({ csrf, operationId, versionId, onClosed }: {
         <h4>Расход по компонентам</h4>
         <div style={{ overflowWrap: 'anywhere' }}><ConsumptionDetails result={result} /></div>
         <IndicatorSummary result={result} />
-        <MixingClose key={attempt} operation={operationId} version={versionId} csrf={csrf}
-          submission={result.latestSubmission?.stale === false && result.balance && result.operationStatus === "Операция не закрыта"
-            ? result.latestSubmission.eventId : undefined} refresh={movement => {
+        <MixingClose key={attempt} draft={draft} operation={operationId} version={versionId} csrf={csrf}
+          submission={displayedSubmission(result)} refresh={movement => {
               if (movement) onClosed(movement)
               setAttempt(n => n + 1)
             }} />

@@ -73,17 +73,32 @@ async function checkJournal() {
     await panel.getByLabel('Номер партии').fill('web-1')
     await panel.getByLabel('Код упаковки').fill('web-pack')
     await panel.getByLabel('Вид упаковки').fill('Бак')
+    const reviewed = page.waitForResponse(endpoint.replace(/measurements$/, 'close-review'))
+    await refresh()
+    assert.equal((await reviewed).status(), 200)
+    assert.equal(await panel.getByLabel('Код упаковки').inputValue(), 'web-pack')
+    const close = endpoint.replace(/measurements$/, 'close')
+    // Chromium performs the real TLS request. Lose only delivery of its first response to the app.
+    await page.evaluate(url => {
+      const send = window.fetch
+      window.fetch = async (...args) => {
+        const response = await send(...args)
+        if (response.url !== url) return response
+        window.fetch = send
+        await response.arrayBuffer()
+        throw new TypeError('Lost receipt')
+      }
+    }, close)
     const attempts = []
-    await page.route(endpoint.replace(/measurements$/, 'close'), async route => {
-      const response = await route.fetch()
-      assert.equal(response.status(), 201)
-      attempts.push([route.request().headers()['idempotency-key'], route.request().postData(), await response.json()])
-      if (attempts.length === 1) await route.abort()
-      else await route.fulfill({ response })
+    page.on('request', request => {
+      if (request.url() === close) attempts.push([request.headers()['idempotency-key'], request.postData()])
     })
+    const first = page.waitForResponse(close)
     page.once('dialog', dialog => dialog.accept())
     await button('Закрыть замес').click()
     await panel.getByText('Нет квитанции.', { exact: false }).waitFor()
+    assert.equal((await first).status(), 201)
+    const receipt = await (await first).json()
     assert.equal(attempts.length, 1)
     await page.reload()
     await button('ПЗ').click()
@@ -92,12 +107,15 @@ async function checkJournal() {
     assert.equal(await button('Выдать участку').count(), 0)
     await button('Показать измерения').click()
     await panel.getByText('Операция закрыта', { exact: true }).waitFor()
+    const replay = page.waitForResponse(close)
     await button('Повторить исходное закрытие').click()
-    await page.getByText('Приход подтверждён сервером · ' + attempts[0][2].movementId).waitFor()
+    assert.equal((await replay).status(), 201)
+    assert.deepEqual(await (await replay).json(), receipt)
+    await page.getByText('Приход подтверждён сервером · ' + receipt.movementId).waitFor()
     await panel.getByText('Операция закрыта', { exact: true }).waitFor()
     assert.equal(attempts.length, 2)
     assert.deepEqual(attempts[1], attempts[0])
-    assert.equal(attempts[0][2].submissionEventId, data.latestSubmission.eventId)
+    assert.equal(receipt.submissionEventId, data.latestSubmission.eventId)
     assert.equal(await button('Закрыть замес').count(), 0)
     return
   }
@@ -164,6 +182,10 @@ async function checkJournal() {
     await panel.getByText('Расход совпадает.').waitFor()
     console.log('Chromium HTTPS: restored submission matches both readings and draws')
 
+    async function blocked() {
+      await panel.getByText('Закрытие недоступно. Обновите журнал.').waitFor()
+      assert.equal(await button('Закрыть замес').count(), 0)
+    }
     // Keep the five readings from the real response. Only replace draw facts in the browser.
     const extra = randomUUID()
     for (const confirmed of [false, true]) {
@@ -175,17 +197,20 @@ async function checkJournal() {
       const status = confirmed ? 'Остаток подтверждён' : 'Остаток не подтверждён'
       await panel.getByText(status + ' · расход ' + extra).waitFor()
       await panel.getByText('Расход изменился после передачи.').waitFor()
+      await blocked()
       assert.equal(await panel.getByText('Замеры совпадают.').count(), 1)
       assert.equal(await panel.getByText('Расход совпадает.').count(), 0)
     }
     await showResponse({ ...data, consumptionReview: { missingConsumptionItemIds: [] },
       reviewGaps: ['ambiguous_consumption'], submissionReview: { ...data.submissionReview, matchesSubmittedDraws: null } })
     await panel.getByText('Нельзя однозначно сравнить расход.').waitFor()
+    await blocked()
     for (const value of [undefined, 'false']) {
       await showResponse({ ...data, consumptionReview: undefined,
         submissionReview: { ...data.submissionReview, matchesSubmittedDraws: value } })
       await panel.getByText('Нет сведений о сверке расхода.').waitFor()
       await panel.getByText('Нет сведений по отдельным расходам.').waitFor()
+      await blocked()
     }
     await panel.getByRole('button', { name: 'Скрыть', exact: true }).click()
     await button('Показать измерения').click()
