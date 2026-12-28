@@ -170,5 +170,9 @@ export async function checkSuspensionChoice(page, receipt) {
   await page.getByText('Подтверждённая ревизия 2').waitFor()
   await click('Проверить полноту')
   await page.getByText('План прошёл проверку полноты.').waitFor()
+  // Android independently chooses the package on the same personal draft.
+  await click('Снять выбор суспензии')
+  await click('Сохранить черновик')
+  await page.getByText('Подтверждённая ревизия 3').waitFor()
   return { draftId, positionId: receipt.positionId }
 }

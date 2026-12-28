@@ -181,8 +181,9 @@ const produced = (excludeOrder = 'NULL') => `EXISTS (
         JOIN quality_holds hold ON (hold.org_id,hold.position_id)=(p.org_id,p.id) AND hold.reason='production_pending'
         WHERE d.org_id=r.org_id AND d.kind='production_quality_decided'
           AND d.original_hash=sha256(convert_to(d.original,'UTF8'))
-          AND d.original::jsonb @> jsonb_build_object('resultEventId',r.event_id,'closeEventId',e.event_id,
-            'positionId',p.id,'holdId',hold.id,'conclusion','positive'))))
+          AND (d.original::jsonb->>'resultEventId')::uuid=r.event_id
+          AND (d.original::jsonb->>'closeEventId')::uuid=e.event_id
+          AND d.original::jsonb @> jsonb_build_object('positionId',p.id,'holdId',hold.id,'conclusion','positive'))))
 )`
 
 export async function suspensionChoices(tx: PoolClient, org: string, item: string, quantity: string, orderId?: string) {

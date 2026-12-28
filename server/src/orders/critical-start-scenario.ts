@@ -1208,7 +1208,7 @@ export async function verifyCriticalStart({
     assert.deepEqual([position.positionId, position.physicalQuantity, position.availableQuantity, position.qualityState],
       [receipt.positionId, '1000', qcRequired ? '0' : '1000', qcRequired ? 'unknown' : 'eligible'])
     const negative = batch === failedBatch
-    const input = { resultEventId: receipt.resultEventId, closeEventId: receipt.eventId, versionId: batch.version,
+    const input = { resultEventId: receipt.resultEventId.toUpperCase(), closeEventId: receipt.eventId.toUpperCase(), versionId: batch.version,
       outputLotId: receipt.outputLotId, handlingUnitId: receipt.handlingUnitId,
       conclusion: negative ? 'negative' : 'positive', reason: negative ? 'Плотность ниже минимума' : 'Критерии выполнены' }
     const decide = (id = randomUUID(), change = {}, who = readers.localQa) =>
@@ -1236,7 +1236,7 @@ export async function verifyCriticalStart({
     expect(await decide(randomUUID(), { conclusion: 'negative', reason: ' ' }), 400)
     if (negative) expect(await decide(randomUUID(), { conclusion: 'positive' }), 409, 'invalid_request')
     const decisions = async () => (await owner.query(`SELECT original,original_hash,author_id,device_id FROM server_events
-      WHERE org_id=$1 AND kind='production_quality_decided' AND original::jsonb->>'resultEventId'=$2`,
+      WHERE org_id=$1 AND kind='production_quality_decided' AND (original::jsonb->>'resultEventId')::uuid=$2`,
     [org, receipt.resultEventId])).rows
     const retryKey = randomUUID()
     if (batch === pendingBatch) {
@@ -1277,6 +1277,8 @@ export async function verifyCriticalStart({
     assert.deepEqual(event.original_hash, hashSecret(event.original))
     assert.deepEqual([event.author_id, event.device_id, original.eventId, original.quantity, original.unit, original.reason],
       [localQa.author, localQa.device, accepted.eventId, '1000', 'g', input.reason])
+    assert.equal(original.resultEventId, input.resultEventId)
+    assert.equal(original.closeEventId, input.closeEventId)
     assert.equal(original.checks[0].passed, !negative)
     assert.deepEqual(original.checks[0].criterion, plan.plan.requirements.criteria[0])
     assert.deepEqual(await originals(), events)

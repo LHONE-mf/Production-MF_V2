@@ -34,6 +34,8 @@ class OrderRecipeEditorTest {
             office.request("/production-orders/drafts/$id")
         }
         val version = DraftVersion(id, draft.getInt("revision"), draft.getString("updatedAt"), DraftSpec.from(draft.getJSONObject("spec")))
+        val original = JSONObject(checkNotNull(version.spec.orderPlan))
+        assertEquals(0, original.getJSONObject("route").getJSONArray("selections").length())
         val request = OrderRequest { path, body, _, receive ->
             receive(runBlocking { office.request(path, body) })
         }
@@ -53,7 +55,9 @@ class OrderRecipeEditorTest {
         compose.runOnIdle {
             val selected = checkNotNull(edited.value)
             selected.validate()
-            assertEquals(version.spec.orderPlan, selected.orderPlan)
+            original.getJSONObject("route").getJSONArray("selections").put(JSONObject()
+                .put("positionId", fixture.getString("positionId")).put("quantity", "1").put("unit", "kg"))
+            assertEquals(canonicalOrderPlan(original), selected.orderPlan)
         }
     }
 
