@@ -814,7 +814,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }
                 Page.ProductionQuality -> {
-                    if (ui.profile?.role == "qa") key(model.queueSessionIdentity) {
+                    if (ui.profile?.role == "qa") key(model.queueSessionIdentity, ui.profile?.workshops) {
                         ProductionQualityScreen(model::reviewProduction)
                     }
                     OutlinedButton(onClick = model::openHome) { Text("На главный экран") }

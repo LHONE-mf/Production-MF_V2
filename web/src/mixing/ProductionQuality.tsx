@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { request, RequestError } from '../api'
 
 type Check = {
@@ -31,65 +31,90 @@ function valid(row: Output) {
 
 export function ProductionQuality({ csrf }: { csrf: string }) {
   const [review, show] = useState<Review>()
-  const [pending, save] = useState<Pending>()
+  const [pending, save] = useState<Pending[]>([])
   const [message, report] = useState('')
   const [busy, lock] = useState(false)
   const [revision, refresh] = useState(0)
-  useEffect(() => {
+  const lifetime = useRef<AbortSignal>(undefined)
+  useLayoutEffect(() => {
     const controller = new AbortController()
     const signal = controller.signal
+    lifetime.current = signal
+    const channel = new BroadcastChannel('mf-session-changed')
+    function clear() {
+      controller.abort()
+      show(undefined)
+      save([])
+      lock(false)
+      report('Обновите список для проверки полномочий.')
+    }
+    channel.onmessage = clear
+    window.addEventListener('pagehide', clear)
+    window.addEventListener('offline', clear)
+    document.addEventListener('visibilitychange', clear)
     lock(true)
-    request<Review>('/production-quality', { cache: 'no-store', csrf, signal }).then(data => {
+    request<Review>('/production-quality', { cache: 'no-store', csrf, signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) }).then(data => {
       if (signal.aborted) return
       if (!uuid.test(data.authorId) || data.deviceId !== null) throw Error()
-      const original = sessionStorage.getItem(storage(data.authorId))
-      if (original) save(JSON.parse(original))
-      else if (!data.outputs.every(valid)) throw Error()
+      if (!data.outputs.every(valid)) throw Error()
+      const prefix = storage(data.authorId) + ':'
+      save(Object.keys(sessionStorage).filter(key => key.startsWith(prefix))
+        .map(key => JSON.parse(sessionStorage.getItem(key)!)))
       show(data)
     }).catch(() => { if (!signal.aborted) report('Не удалось проверить выходы. Обновите список.') })
       .finally(() => { if (!signal.aborted) lock(false) })
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      channel.close()
+      window.removeEventListener('pagehide', clear)
+      window.removeEventListener('offline', clear)
+      document.removeEventListener('visibilitychange', clear)
+    }
   }, [csrf, revision])
 
   async function send(command: Pending) {
-    if (!review || busy) return
+    const active = lifetime.current
+    if (!review || busy || !active || active.aborted) return
     const { authorId } = review
-    const name = storage(authorId)
+    const name = storage(authorId) + ':' + command.operationId
+    const original = JSON.stringify(command)
+    function finish() {
+      if (sessionStorage.getItem(name) === original) sessionStorage.removeItem(name)
+      show(undefined)
+      save([])
+    }
     const { operationId, key, body, quantity, unit, positionId } = command
     lock(true)
     report('')
     try {
-      const original = JSON.stringify(command)
       const saved = sessionStorage.getItem(name)
       if (saved && original !== saved) throw Error()
       sessionStorage.setItem(name, original)
-      save(command)
+      if (!saved) save(previous => [...previous, command])
       const ack = await request<Record<string, string | null>>('/operations/' + operationId + '/production-quality',
-        { method: 'POST', body, csrf, idempotencyKey: key, signal: AbortSignal.timeout(15000) })
+        { method: 'POST', body, csrf, idempotencyKey: key, signal: AbortSignal.any([active, AbortSignal.timeout(15000)]) })
+      if (active.aborted) return
       if (!uuid.test(ack.eventId ?? '') || ack.deviceId !== null ||
           !Object.entries({ ...body, requestId: key, authorId, operationId, positionId, quantity, unit })
             .every(([field, value]) => ack[field] === value)) throw Error()
-      sessionStorage.removeItem(name)
-      save(undefined)
-      show(undefined)
+      finish()
       report('Решение подтверждено сервером · ' + ack.eventId)
     } catch (error) {
+      if (active.aborted) return
       if (error instanceof RequestError && [400, 409].includes(error.status)) {
-        sessionStorage.removeItem(name)
-        save(undefined)
-        show(undefined)
+        finish()
         report(error.message + '. Обновите список.')
       } else report('Нет квитанции ОТК. Проверьте соединение и сеанс.')
-    } finally { lock(false) }
+    } finally { if (!active.aborted) lock(false) }
   }
 
   return <section><h2>Производственный контроль</h2>
     {message && <p role="status">{message}</p>}
-    <button disabled={busy} onClick={() => { show(undefined); save(undefined); report(''); refresh(n => n + 1) }}>Обновить выходы</button>
-    {review && (pending ? <p>Нет подтверждения · запрос {pending.key}
-      <button disabled={busy} onClick={() => void send(pending)}>Повторить исходное решение</button></p>
-      : review.outputs.length === 0 ? <p>Нет доступных выходов для решения</p>
-        : review.outputs.map(row => <form key={row.positionId} onSubmit={event => {
+    <button disabled={busy} onClick={() => { show(undefined); save([]); report(''); refresh(n => n + 1) }}>Обновить выходы</button>
+    {review && pending.map(item => <p key={item.key}>Нет подтверждения · запрос {item.key}
+      <button disabled={busy} onClick={() => void send(item)}>Повторить исходное решение</button></p>)}
+    {review && !pending.length && !review.outputs.length && <p>Нет доступных выходов для решения</p>}
+    {review?.outputs.filter(row => !pending.some(item => item.operationId === row.operationId)).map(row => <form key={row.positionId} onSubmit={event => {
           event.preventDefault()
           const fields = new FormData(event.currentTarget)
           const conclusion = fields.get('conclusion') as keyof typeof labels
@@ -112,6 +137,6 @@ export function ProductionQuality({ csrf }: { csrf: string }) {
             <label>Основание решения<input name="reason" required maxLength={800}/></label>
             <button>Проверить решение</button>
           </fieldset>
-        </form>))}
+        </form>)}
   </section>
 }

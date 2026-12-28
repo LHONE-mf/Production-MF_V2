@@ -5,13 +5,14 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import java.util.UUID
 
 internal data class QualityCommand(val key: String, val operation: String, val body: String,
     val position: String, val quantity: String, val unit: String)
-internal data class QualityView(val outputs: List<JSONObject> = emptyList(), val pending: QualityCommand? = null,
+internal data class QualityView(val outputs: List<JSONObject> = emptyList(), val pending: List<QualityCommand> = emptyList(),
     val message: String = "")
 
 private fun JSONObject.id(field: String) = (get(field) as String).also { require(UUID.fromString(it).toString() == it) }
@@ -47,29 +48,35 @@ private fun details(row: JSONObject) = buildString {
 internal suspend fun productionQuality(wifi: WifiApi, vault: Vault, settings: ServerSettings, token: String,
     author: String, command: QualityCommand?): QualityView {
     val address = "production-quality"
-    val saved = vault.criticalStart(settings, author, address)?.optJSONObject("pending")?.let {
-        QualityCommand(it.id("key"), it.id("operation"), it.label("body"), it.id("position"), it.label("quantity"), it.label("unit"))
-    }
-    if (saved != null && saved != command) return QualityView(pending = saved, message = "Нет квитанции ОТК")
+    val pending = vault.criticalStart(settings, author, address)?.getJSONObject("pending") ?: JSONObject()
+    val saved = pending.keys().asSequence().map { operation ->
+        val item = pending.getJSONObject(operation)
+        QualityCommand(item.id("key"), operation, item.label("body"), item.id("position"), item.label("quantity"), item.label("unit"))
+    }.toList()
     wifi.confirm(settings)
     check(vault.session() == token && vault.settings() == settings)
     if (command == null) {
         val data = wifi.request(settings.origin, "/production-quality", token = token)
         check(data.id("authorId") == author && data.id("deviceId") == settings.deviceId)
-        val outputs = data.getJSONArray("outputs").objects()
+        val outputs = data.getJSONArray("outputs").objects().filterNot { pending.has(it.id("operationId")) }
         outputs.forEach { details(it) }
-        return QualityView(outputs, message = if (outputs.isEmpty()) "Нет доступных выходов для решения" else "")
+        return QualityView(outputs, saved, message = if (outputs.isEmpty() && saved.isEmpty()) "Нет доступных выходов для решения" else "")
     }
     val (key, operation, body, position, quantity, unit) = command
     val original = JSONObject().put("key", key).put("operation", operation).put("body", body)
         .put("position", position).put("quantity", quantity).put("unit", unit)
-    fun store(record: JSONObject) = vault.saveCriticalStart(settings, token, author, address, record)
-    if (saved == null) store(JSONObject().put("pending", original))
+    fun store(record: JSONObject) = vault.saveCriticalStart(settings, token, author, address, record.put("pending", pending))
+    if (pending.has(operation)) check(command in saved)
+    else {
+        pending.put(operation, original)
+        store(JSONObject())
+    }
     val ack = try {
         wifi.request(settings.origin, "/operations/$operation/production-quality", "POST", token = token,
             idempotencyKey = key, rawBody = body)
     } catch (failure: ApiRejected) {
         if (failure.status != 400 && failure.status != 409) throw failure
+        pending.remove(operation)
         store(JSONObject().put("rejected", original))
         return QualityView(message = failure.message.orEmpty() + ". Обновите список.")
     }
@@ -77,6 +84,7 @@ internal suspend fun productionQuality(wifi: WifiApi, vault: Vault, settings: Se
         .put("deviceId", settings.deviceId).put("positionId", position).put("quantity", quantity).put("unit", unit)
     for (field in expected.keys()) check(expected.get(field) == ack.get(field))
     val event = ack.id("eventId")
+    pending.remove(operation)
     store(JSONObject().put("command", original).put("receipt", ack))
     return QualityView(message = "Решение подтверждено сервером · $event")
 }
@@ -94,17 +102,16 @@ internal fun ProductionQualityScreen(load: suspend (QualityCommand?) -> QualityV
     LaunchedEffect(revision) {
         view = try {
             load(sending)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
         } catch (_: Exception) {
-            QualityView(pending = sending, message = "Нет квитанции ОТК. Проверьте Wi-Fi и сеанс.")
+            currentCoroutineContext().ensureActive()
+            QualityView(pending = listOfNotNull(sending), message = "Нет квитанции ОТК. Проверьте Wi-Fi и сеанс.")
         }
     }
     Text("Производственный контроль")
     val current = view ?: return Text("Проверка по Wi-Fi…")
     if (current.message.isNotEmpty()) Text(current.message)
     OutlinedButton(onClick = { run(null) }) { Text("Обновить выходы") }
-    current.pending?.let {
+    current.pending.forEach {
         Text("Запрос ${it.key}")
         OutlinedButton(onClick = { run(it) }) { Text("Повторить исходное решение") }
     }
