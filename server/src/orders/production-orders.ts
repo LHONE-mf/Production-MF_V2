@@ -112,7 +112,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       status: OrderStatus; currentVersionId: string; approvedVersionId: string | null;
       versions: { versionId: string; snapshot: Snapshot }[];
       routeConfirmation?: NonNullable<Awaited<ReturnType<typeof confirmedRoute>>> & {
-        mixingOperation?: { operationId: string; workshopId: string };
+        mixingOperation?: { operationId: string; workshopId: string; closed?: true };
       };
     }>(`
       SELECT o.id AS "orderId", 'ПЗ-' || o.number AS number, o.created_by AS "createdBy",o.created_at AS "createdAt",
@@ -136,7 +136,10 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       if (confirmation) {
         const plan = order.versions.find(entry => entry.versionId === version)?.snapshot.plan
         const operation = plan && mixingOperation(plan, confirmation)
-        order.routeConfirmation = operation ? { ...confirmation, mixingOperation: operation } : confirmation
+        const closed = operation && (await tx.query(
+          'SELECT 1 FROM closed_operations WHERE (org_id,operation_id)=($1,$2)', [org, operation.operationId])).rowCount
+        order.routeConfirmation = operation ? { ...confirmation,
+          mixingOperation: closed ? { ...operation, closed: true } : operation } : confirmation
       }
     }
     return order

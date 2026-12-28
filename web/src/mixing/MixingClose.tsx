@@ -1,6 +1,6 @@
 import { useLayoutEffect, useState } from 'react'
-import { request, RequestError } from './api'
-import { requireChiefSession } from './OperationAssignment'
+import { request, RequestError } from '../api'
+import { requireChiefSession } from '../OperationAssignment'
 
 type Review = {
   operationId: string; authorId: string; closed: boolean; versionId: string; submissionEventId: string
@@ -16,7 +16,7 @@ const labels = { lotNumber: 'Номер партии', packageCode: 'Код уп
 const uuid = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 
 export function MixingClose({ operation, version, submission, csrf, refresh }: {
-  operation: string; version: string; submission?: string; csrf: string; refresh: () => void
+  operation: string; version: string; submission?: string; csrf: string; refresh: (movement?: string) => void
 }) {
   const path = '/operations/' + operation
   const [review, setReview] = useState<Review>()
@@ -71,7 +71,7 @@ export function MixingClose({ operation, version, submission, csrf, refresh }: {
           ack.versionId !== command.body.versionId || ack.submissionEventId !== command.body.submissionEventId ||
           !uuid.test(ack.eventId) || !uuid.test(ack.movementId) || !uuid.test(ack.outputLotId)) throw Error()
       sessionStorage.removeItem(name)
-      refresh()
+      refresh(ack.movementId)
     } catch (error) {
       if (error instanceof RequestError && [400, 409].includes(error.status)) {
         sessionStorage.removeItem(name)

@@ -1052,9 +1052,20 @@ export async function verifyCriticalStart({
       AND original::jsonb#>>'{payload,operationId}'=$2 ORDER BY kind`, [org, batch.operation])).rows
     const plan = (await owner.query('SELECT snapshot FROM production_order_versions WHERE id=$1', [batch.version])).rows[0].snapshot
     const replace = (value: object) => owner.query('UPDATE production_order_versions SET snapshot=$2 WHERE id=$1', [batch.version, value])
-    for (const change of [{ toleranceText: 'По методике' }, { qcRequired: undefined }, { mixType: 'Б' }]) {
+    const variants = [{ toleranceText: 'По методике' }, { qcRequired: undefined }, { mixType: 'Б' }].map(change => {
       const altered = structuredClone(plan)
       Object.assign(altered.plan.requirements.mixOutputs[0], change)
+      return altered
+    })
+    for (const preparationRequired of [true, undefined]) {
+      const altered = structuredClone(plan)
+      altered.plan.requirements.materials[0].preparationRequired = preparationRequired
+      variants.push(altered)
+    }
+    const multiple = structuredClone(plan)
+    multiple.plan.requirements.mixOutputs.push({ ...multiple.plan.requirements.mixOutputs[0], mixType: 'Б' })
+    multiple.plan.route.batches.push({ ...multiple.plan.route.batches[0], mixType: 'Б' })
+    for (const altered of [...variants, multiple]) {
       await replace(altered)
       try {
         expect(await review(), 409, 'invalid_request')

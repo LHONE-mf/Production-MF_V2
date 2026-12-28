@@ -6279,6 +6279,7 @@ components:
           properties:
             operationId: { type: string, format: uuid }
             workshopId: { type: string, format: uuid }
+            closed: { const: true, description: Закрытый замес исключён из активной очереди. Журнал сохраняется. }
     RouteOperation:
       type: object
       additionalProperties: false

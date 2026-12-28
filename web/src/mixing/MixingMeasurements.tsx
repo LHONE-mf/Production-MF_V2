@@ -1,7 +1,7 @@
 import { MixingClose } from './MixingClose'
 import { useLayoutEffect, useState } from 'react'
-import { request, RequestError } from './api'
-import { requireChiefSession } from './OperationAssignment'
+import { request, RequestError } from '../api'
+import { requireChiefSession } from '../OperationAssignment'
 
 const indicatorNames = {
   viscosity: 'Вязкость', density: 'Плотность', grind_fineness: 'Тонкость помола', dry_solids_fraction: 'Доля сухого остатка',
@@ -168,8 +168,8 @@ function IndicatorSummary({ result }: { result: Result }) {
   </>
 }
 
-export function MixingMeasurements({ csrf, operationId, versionId }: {
-  csrf: string; operationId: string; versionId: string
+export function MixingMeasurements({ csrf, operationId, versionId, onClosed }: {
+  csrf: string; operationId: string; versionId: string; onClosed: (movement: string) => void
 }) {
   const [attempt, setAttempt] = useState(0)
   const [result, setResult] = useState<Result | string>()
@@ -239,7 +239,10 @@ export function MixingMeasurements({ csrf, operationId, versionId }: {
         <IndicatorSummary result={result} />
         <MixingClose key={attempt} operation={operationId} version={versionId} csrf={csrf}
           submission={result.latestSubmission?.stale === false && result.balance && result.operationStatus === "Операция не закрыта"
-            ? result.latestSubmission.eventId : undefined} refresh={() => setAttempt(n => n + 1)} />
+            ? result.latestSubmission.eventId : undefined} refresh={movement => {
+              if (movement) onClosed(movement)
+              setAttempt(n => n + 1)
+            }} />
         {!result.measurements.length ? <p>Подтверждённых измерений пока нет.</p> : <>
           <h4>История подтверждённых измерений</h4>
           <ul className="records" style={{ overflowWrap: 'anywhere' }}>{result.measurements.map(row => <li key={row.measurementId}>

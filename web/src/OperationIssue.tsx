@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { MixingMeasurements } from './MixingMeasurements'
+import { MixingMeasurements } from './mixing/MixingMeasurements'
 import { request } from './api'
 import { requireChiefSession } from './OperationAssignment'
 
 export type ConfirmedRoute = {
   versionId: string
-  mixingOperation?: { operationId: string; workshopId: string }
+  mixingOperation?: { operationId: string; workshopId: string; closed?: true }
   operations: { operationId: string; workshopId: string; stage: string; predecessorIds: string[] }[]
 }
 
@@ -13,6 +13,7 @@ export function OperationIssue({ csrf, orderId, route, disabled, onIssued }: {
   csrf: string; orderId: string; route: ConfirmedRoute; disabled: boolean; onIssued: (workshopId: string) => void
 }) {
   const [scope, setScope] = useState<{ workshops: Map<string, string>; issued: Set<string> }>()
+  const [closed, setClosed] = useState(route.mixingOperation?.closed === true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [receipt, setReceipt] = useState('')
@@ -76,14 +77,20 @@ export function OperationIssue({ csrf, orderId, route, disabled, onIssued }: {
     {!scope && !error && <p role="status">Загрузка состояния выдачи…</p>}
     {scope && <ul className="records">{roots.map(operation => {
       const workshop = scope.workshops.get(operation.workshopId)
+      const mixing = route.mixingOperation?.operationId === operation.operationId &&
+        route.mixingOperation.workshopId === operation.workshopId
       return <li key={operation.operationId}>
         <p>{operation.stage}{workshop && ' · ' + workshop}</p>
-        {scope.issued.has(operation.operationId) ? <p>Выдано участку</p> : workshop
+        {mixing && closed ? <p>Замес закрыт</p> : scope.issued.has(operation.operationId) ? <p>Выдано участку</p> : workshop
           ? <button type="button" disabled={busy || disabled} onClick={() => void issue(operation.operationId)}>Выдать участку</button>
           : <p>Участок недоступен</p>}
-        {!disabled && workshop && scope.issued.has(operation.operationId) &&
-          route.mixingOperation?.operationId === operation.operationId && route.mixingOperation.workshopId === operation.workshopId &&
-          <MixingMeasurements csrf={csrf} operationId={operation.operationId} versionId={route.versionId} />}
+        {!disabled && workshop && mixing && (closed || scope.issued.has(operation.operationId)) &&
+          <MixingMeasurements csrf={csrf} operationId={operation.operationId} versionId={route.versionId}
+            onClosed={movement => {
+              setClosed(true)
+              setReceipt('Приход подтверждён сервером · ' + movement)
+              onIssued(operation.workshopId)
+            }} />}
       </li>
     })}</ul>}
   </section>
