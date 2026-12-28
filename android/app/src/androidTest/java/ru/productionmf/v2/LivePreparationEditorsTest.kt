@@ -74,6 +74,9 @@ class LivePreparationCardTest {
             tap("Техкарты")
             // Start from the published version (second), not the web draft whose last three items already changed.
             compose.onAllNodesWithText("Подготовить новую версию")[1].performScrollTo().performClick()
+            tap("Обязателен ОТК: Нет")
+            compose.onNodeWithText("Да").performClick()
+            compose.onNodeWithText("Допуск расхождения массы (дословно, если задан)").performScrollTo().performTextReplacement("Проверка допуска")
             repeat(3) { compose.onAllNodesWithText("100")[0].performScrollTo().performTextReplacement("102") }
             for (i in 3..5) {
                 tap("R$i · Сырьё $i")
@@ -96,6 +99,9 @@ class LivePreparationCardTest {
             val head = history.first()
             assertEquals(saved.getString("headVersionId"), head.getString("versionId"))
             assertEquals(card.getString("headVersionId"), head.getString("baseVersionId"))
+            val output = head.getJSONObject("requirements").getJSONArray("mixOutputs").getJSONObject(0)
+            assertEquals(true, output.getBoolean("qcRequired"))
+            assertEquals("Проверка допуска", output.getString("toleranceText"))
             assertEquals("draft", head.getString("status"))
             assertEquals(versions.first().getString("authorId"), head.getString("authorId"))
             expected.take(3).forEach { it.put("quantityPerBatch", "102") }

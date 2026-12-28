@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
 import { canonicalJson, uuidPattern } from '../db.js'
 import type { RouteAccess } from '../identity/route-access.js'
-import { orderPlanSchema, preparationChangesSchema, protectPreparation, stageGraphIssue } from './order-planning.js'
+import { mixOutputIssue, orderPlanSchema, preparationChangesSchema, protectPreparation, stageGraphIssue } from './order-planning.js'
 import type { OrderPlan, PreparationChange } from './order-planning.js'
 
 const readRoles = ['chief', 'technologist']
@@ -14,11 +14,11 @@ const text = (maxLength: number) => ({
 })
 const object = (properties: object, required = Object.keys(properties)) =>
   ({ type: 'object', properties, required, additionalProperties: false })
-const { construction, materials, targets, criteria, stageDependencies, recipeBasis } = orderPlanSchema.properties.requirements.properties
+const { construction, materials, targets, criteria, stageDependencies, mixOutputs, recipeBasis } = orderPlanSchema.properties.requirements.properties
 const versionFields = {
   reason: text(500),
   requirements: object({
-    construction, targets, criteria, stageDependencies, recipeBasis,
+    construction, targets, criteria, stageDependencies, mixOutputs, recipeBasis,
     applicability: object({
       product: text(160), format: text(80), resultKind: { enum: ['intermediate', 'finished'] }, itemId: uuid,
     }, ['product', 'format', 'resultKind']),
@@ -102,6 +102,13 @@ export function registerTechCards(api: FastifyInstance, { withAccess, command, f
       "SELECT 1 FROM items WHERE org_id=$1 AND id=ANY($2::uuid[]) AND kind IN ('raw','material','intermediate')", [org, materials],
     )
     if (returned.rowCount !== materials.length) fail(400, 'invalid_request', 'Выберите материалы своей организации')
+    if (requirements.mixOutputs?.length) {
+      const items = await tx.query<{ id: string; kind: string; unit: string }>(
+        'SELECT id,kind,unit FROM items WHERE org_id=$1 AND id=ANY($2::uuid[])',
+        [org, requirements.mixOutputs.map(row => row.itemId)])
+      const issue = mixOutputIssue(requirements.mixOutputs, new Map(items.rows.map(item => [item.id, item])))
+      if (issue) fail(400, 'invalid_request', issue)
+    }
     const target = requirements.applicability
     if (target?.itemId) {
       const item = await tx.query('SELECT 1 FROM items WHERE (org_id,id,kind)=($1,$2,$3)', [org, target.itemId, target.resultKind])
@@ -166,19 +173,21 @@ export function registerTechCards(api: FastifyInstance, { withAccess, command, f
         [card, base ?? null, input.reason.trim(), canonicalJson(input.requirements),
           ...(input.preparationChanges ? [canonicalJson(input.preparationChanges)] : [])], async () => {
           const versions = (await tx.query<{
-            id: string; version: number; proposal: boolean; recipeBasis?: Requirements['recipeBasis']; materials: Requirements['materials'] | null;
+            id: string; version: number; proposal: boolean; mixOutputs?: Requirements['mixOutputs']; recipeBasis?: Requirements['recipeBasis']; materials: Requirements['materials'] | null;
           }>(`
-            SELECT id,version,proposal,requirements->'recipeBasis' AS "recipeBasis",
+            SELECT id,version,proposal,requirements->'mixOutputs' AS "mixOutputs",requirements->'recipeBasis' AS "recipeBasis",
               CASE WHEN id=$3 THEN requirements->'materials' END AS materials
             FROM tech_card_versions WHERE (org_id,card_id)=($1,$2) ORDER BY version DESC`,
           [access.org_id, card, base ?? null])).rows
           if (!versions.length) return missing()
           const previous = versions.find(version => version.id === base)
           if (!base || !previous) return fail(400, 'invalid_request', 'Выберите базовую версию этой карты')
-          await validateItems(tx, access.org_id, input.requirements)
           const head = versions.find(version => !version.proposal)!
           const proposal = head.id !== base
-          const requirements = { ...input.requirements, recipeBasis: input.requirements.recipeBasis ?? previous.recipeBasis ?? undefined }
+          const requirements = { ...input.requirements,
+            mixOutputs: input.requirements.mixOutputs ?? previous.mixOutputs ?? undefined,
+            recipeBasis: input.requirements.recipeBasis ?? previous.recipeBasis ?? undefined }
+          await validateItems(tx, access.org_id, requirements)
           const rows = protectPreparation(previous.materials ?? [], requirements.materials, input.preparationChanges,
             message => fail(400, 'invalid_request', message))
           if (requirements.materials) requirements.materials = rows

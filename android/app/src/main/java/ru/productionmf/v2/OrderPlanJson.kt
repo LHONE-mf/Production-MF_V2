@@ -65,6 +65,13 @@ internal fun validateOrderDraftWire(plan: JSONObject) {
     for (stage in rows(requirements, "operations")) text(stage, mapOf("stage" to 80, "requirements" to 2500))
     require(rows(requirements, "stageDependencies").size <= 190) { "Слишком много зависимостей стадий" }
     for (edge in rows(requirements, "stageDependencies")) text(edge, mapOf("predecessor" to 80, "successor" to 80))
+    val outputs = rows(requirements, "mixOutputs")
+    require(outputs.size <= 32) { "Слишком много видов замеса" }
+    for (output in outputs) {
+        text(output, mapOf("mixType" to 80, "toleranceText" to 1000))
+        check(output, "itemId", ::validUuid)
+        require(!output.has("qcRequired") || output.opt("qcRequired") is Boolean) { "Проверьте обязательность ОТК" }
+    }
     for (material in rows(requirements, "materials")) {
         check(material, "itemId", ::validUuid)
         quantity(material, "quantityPerBatch")
@@ -76,7 +83,7 @@ internal fun validateOrderDraftWire(plan: JSONObject) {
     val route = plan.optJSONObject("route")
     for (batch in rows(route, "batches")) {
         if (batch.has("count")) require(batch.getInt("count") in 1..1_000_000) { "Проверьте число замесов" }
-        text(batch, mapOf("unit" to 32))
+        text(batch, mapOf("unit" to 32, "mixType" to 80))
         quantity(batch, "mass")
     }
     for (row in rows(route, "needs") + rows(route, "selections")) {

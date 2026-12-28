@@ -93,6 +93,7 @@ internal fun TechCardsScreen(snapshot: TechCardsSnapshot, materials: List<Catalo
             if (card.optString("defaultPublishedVersionId") == versionId) Text("По умолчанию для нового ПЗ")
             Text("${version.getString("reason")} · ${version.getString("at")} · ${version.getString("authorId")}")
             requirements.optJSONObject("applicability")?.let { Text("${it.getString("product")} · ${it.getString("format")}") }
+            MixOutputsSummary(requirements)
             StageDependenciesSummary(requirements.optJSONArray("stageDependencies"))
             requirements.optJSONArray("operations")?.objects()?.forEach {
                 Text("${it.getString("stage")} · ${it.getString("requirements")}")
@@ -155,6 +156,7 @@ internal fun TechCardEditor(edit: TechCardEdit, items: List<CatalogItem>, busy: 
         Stage(it.getString("stage"), it.getBoolean("critical"), it.getString("requirements"))
     }.orEmpty()) }
     var stageDependencies by remember { mutableStateOf(edit.requirements.optJSONArray("stageDependencies")) }
+    var outputs by remember { mutableStateOf(edit.requirements.optJSONArray("mixOutputs")) }
     var materials by remember { mutableStateOf(edit.requirements.optJSONArray("materials")?.objects()?.map {
         Material(it.getString("itemId"), (it.opt("quantityPerBatch") as? String).orEmpty(),
             it.opt("preparationRequired") as? Boolean)
@@ -180,6 +182,7 @@ internal fun TechCardEditor(edit: TechCardEdit, items: List<CatalogItem>, busy: 
     }
     if (stages.size < 20) TextButton(enabled = !busy, onClick = { stages = stages + Stage() }) { Text("Добавить операцию") }
     StageDependenciesEditor(stageDependencies, stages.map { it.stage.trim() }, !busy) { stageDependencies = it }
+    MixOutputsEditor(outputs, items, !busy) { outputs = it }
     materials.forEachIndexed { index, material ->
         HorizontalDivider()
         fun change(next: Material) { materials = materials.mapIndexed { i, previous -> if (i == index) next else previous } }
@@ -199,6 +202,7 @@ internal fun TechCardEditor(edit: TechCardEdit, items: List<CatalogItem>, busy: 
         val requirements = JSONObject(edit.requirements.toString())
             .put("operations", JSONArray(stages.map(Stage::json)))
             .put("stageDependencies", stageDependencies)
+            .put("mixOutputs", outputs)
             .put("materials", JSONArray(materials.map(Material::json)))
         requirements.remove("applicability")
         if (product.isNotBlank()) {

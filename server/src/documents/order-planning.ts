@@ -25,7 +25,9 @@ const criterion = object({ ...target.properties, comparison: { enum: ['min', 'ma
 export const massInMilligrams = { mg: 1n, g: 1000n, kg: 1000000n, t: 1000000000n,
   'мг': 1n, 'г': 1000n, 'кг': 1000000n, 'т': 1000000000n } as const
 export const recipeBasisSchema = object({ mass: quantity, unit: { enum: Object.keys(massInMilligrams) } })
-const batch = object({ count: { type: 'integer', minimum: 1, maximum: 1000000 }, mass: quantity, unit: text(32) })
+const mixOutput = object({ mixType: text(80), itemId: uuid, qcRequired: bool, toleranceText: text(1000) },
+  ['mixType', 'itemId', 'qcRequired'])
+const batch = object({ mixType: text(80), count: { type: 'integer', minimum: 1, maximum: 1000000 }, mass: quantity, unit: text(32) }, ['count', 'mass', 'unit'])
 const need = object({ itemId: uuid, quantity, unit: text(32) })
 const selection = object({ positionId: uuid, quantity, unit: text(32) })
 
@@ -41,7 +43,7 @@ export const orderPlanSchema = object({
   priority, dueDate: { type: 'string', format: 'date' },
   requirements: object({
     construction: text(1000), operations: list(stage, 20), stageDependencies: list(stageDependency, 190), materials: list(material, 30), targets: list(target, 32),
-    criteria: list(criterion, 32), recipeBasis: recipeBasisSchema,
+    mixOutputs: list(mixOutput, 32), criteria: list(criterion, 32), recipeBasis: recipeBasisSchema,
   }, []),
   route: object({ mixing: bool, mixingStage: stage.properties.stage, batches: list(batch, 32), needs: list(need, 32),
     selections: list(selection, 32) }, []),
@@ -59,7 +61,7 @@ export const draftPlanSchema = object({
   ] },
   requirements: object({
     construction: text(1000), operations: optionalRows(stage, 20), stageDependencies: optionalRows(stageDependency, 190), materials: optionalRows(draftMaterial, 30),
-    targets: optionalRows(target, 32), criteria: optionalRows(criterion, 32),
+    mixOutputs: optionalRows(mixOutput, 32), targets: optionalRows(target, 32), criteria: optionalRows(criterion, 32),
   }, []),
   route: object({ mixing: bool, batches: optionalRows(batch, 32), needs: optionalRows(need, 32),
     selections: optionalRows(selection, 32) }, []),
@@ -73,6 +75,7 @@ export function incompletePlanRows(plan: OrderPlan) {
     { label: 'Рецептура', entries: requirements?.materials, fields: material.required },
     { label: 'Целевые параметры', entries: requirements?.targets, fields: target.required },
     { label: 'Критерии качества', entries: requirements?.criteria, fields: criterion.required },
+    { label: 'Выходы замеса', entries: requirements?.mixOutputs, fields: mixOutput.required },
     { label: 'Замесы', entries: route?.batches, fields: batch.required },
     { label: 'Потребность в полуфабрикатах', entries: route?.needs, fields: need.required },
     { label: 'Выбранные полуфабрикаты', entries: route?.selections, fields: selection.required },
@@ -141,13 +144,29 @@ export function stageGraphIssue(stages: string[], dependencies: StageDependency[
   if (ready.length !== stages.length) return 'Зависимости стадий образуют цикл'
 }
 
+type MixOutput = { mixType: string; itemId: string; qcRequired: boolean; toleranceText?: string }
+
+export function mixOutputIssue(outputs: MixOutput[], catalog: Map<string, { kind: string; unit: string }>) {
+  const names = new Set<string>()
+  for (const output of outputs) {
+    const name = output.mixType.trim().toLowerCase()
+    if (names.has(name) || output.mixType !== output.mixType.trim()) return 'Укажите разные виды замеса без пробелов по краям'
+    names.add(name)
+    const item = catalog.get(output.itemId.toLowerCase())
+    if (item?.kind !== 'intermediate' || !Object.hasOwn(massInMilligrams, item.unit)) {
+      return 'Для суспензии выберите полуфабрикат своей организации с единицей массы'
+    }
+  }
+}
+
 export type Requirements = {
+  mixOutputs?: MixOutput[];
   construction?: string; operations?: Stage[]; stageDependencies?: StageDependency[]; materials?: Material[]; targets?: Target[];
   recipeBasis?: { mass: string; unit: keyof typeof massInMilligrams };
   criteria?: (Target & { comparison: 'min' | 'max' | 'equal'; method: string })[];
 }
 type Route = {
-  mixing?: boolean; mixingStage?: string; batches?: { count: number; mass: string; unit: string }[];
+  mixing?: boolean; mixingStage?: string; batches?: { mixType?: string; count: number; mass: string; unit: string }[];
   needs?: Need[]; selections?: { positionId: string; quantity: string; unit: string }[];
 }
 

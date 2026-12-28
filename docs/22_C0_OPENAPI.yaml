@@ -6283,6 +6283,22 @@ components:
         properties:
           itemId: { type: string, format: uuid }
           preparationRequired: { enum: [true, false, null] }
+    DraftMixOutput:
+      type: object
+      additionalProperties: false
+      properties:
+        mixType: { type: string, minLength: 1, maxLength: 80 }
+        itemId: { type: string, format: uuid, description: Опубликованный полуфабрикат организации с единицей массы }
+        qcRequired: { type: boolean, description: Отсутствие не означает отказ от ОТК }
+        toleranceText: { type: string, minLength: 1, maxLength: 1000, description: Дословный допуск расхождения массы без интерпретации }
+    MixOutputs:
+      type: array
+      maxItems: 32
+      description: Уникальные виды замеса в снимке версии. Для связанного ПЗ берутся из ТК.
+      items:
+        allOf:
+          - { $ref: '#/components/schemas/DraftMixOutput' }
+          - { type: object, required: [mixType, itemId, qcRequired] }
     RecipeBasis:
       type: object
       additionalProperties: false
@@ -6394,6 +6410,7 @@ components:
                   stage: { type: string, minLength: 1, maxLength: 80 }
                   critical: { type: boolean }
                   requirements: { type: string, minLength: 1, maxLength: 2500 }
+            mixOutputs: { $ref: '#/components/schemas/MixOutputs' }
             recipeBasis: { $ref: '#/components/schemas/RecipeBasis' }
             materials:
               type: array
@@ -6421,6 +6438,7 @@ components:
                 additionalProperties: false
                 required: [count, mass, unit]
                 properties:
+                  mixType: { type: string, minLength: 1, maxLength: 80, description: Обязательная для нового утверждения точная ссылка на вид замеса }
                   count: { type: integer, minimum: 1, maximum: 1000000 }
                   mass: { $ref: '#/components/schemas/OrderQuantity' }
                   unit: { type: string, minLength: 1, maxLength: 32 }
@@ -6492,6 +6510,7 @@ components:
                   predecessor: { type: string, minLength: 1, maxLength: 80 }
                   successor: { type: string, minLength: 1, maxLength: 80 }
             operations: { type: array, maxItems: 20, items: { type: object } }
+            mixOutputs: { type: array, maxItems: 32, items: { $ref: '#/components/schemas/DraftMixOutput' } }
             materials: { type: array, maxItems: 30, items: { type: object } }
             targets: { type: array, maxItems: 32, items: { type: object } }
             criteria: { type: array, maxItems: 32, items: { type: object } }
@@ -6552,6 +6571,7 @@ components:
               stage: { type: string, minLength: 1, maxLength: 80 }
               critical: { type: boolean }
               requirements: { type: string, minLength: 1, maxLength: 2500 }
+        mixOutputs: { $ref: '#/components/schemas/MixOutputs' }
         recipeBasis: { $ref: '#/components/schemas/RecipeBasis' }
         materials:
           type: array

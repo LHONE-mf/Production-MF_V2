@@ -180,7 +180,7 @@ export async function verifyRawMaterialDemand({
   const revised = expect(await request('POST', root + '/' + half.orderId + '/versions', {
     baseVersionId: half.currentVersionId, reason: 'План нескольких групп', title: 'Учебный замес', description: '',
     plan: { ...released.versions[0].snapshot.plan, requirements: legacyRequirements,
-      route: { mixing: true, batches: [{ count: 2, mass: '0.5', unit: 'кг' }, { count: 3, mass: '125', unit: 'g' }] } },
+      route: { mixing: true, batches: [{ mixType: 'А', count: 2, mass: '0.5', unit: 'кг' }, { mixType: 'А', count: 3, mass: '125', unit: 'g' }] } },
   }, header(tech)), 200)
   expect(await getDemand(half.orderId), 409, 'version_stale')
   expect(await decide(revised, 'approve'), 200)

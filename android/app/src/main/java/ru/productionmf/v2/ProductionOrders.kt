@@ -69,7 +69,8 @@ private val stageFields = listOf(PlanField("stage", "Стадия"), PlanField("
     PlanField("critical", "Критическая стадия", "boolean"))
 private val targetsFields = listOf(PlanField("field", "Показатель"), PlanField("value", "Значение", "decimal"), PlanField("unit", "Единица"))
 private val criteriaFields = targetsFields + listOf(PlanField("comparison", "Правило сравнения", "comparison"), PlanField("method", "Метод проверки"))
-private val batchesFields = listOf(PlanField("count", "Число замесов", "count"), PlanField("mass", "Масса одного замеса", "decimal"),
+private val batchesFields = listOf(PlanField("mixType", "Вид замеса из требований"),
+    PlanField("count", "Число замесов", "count"), PlanField("mass", "Масса одного замеса", "decimal"),
     PlanField("unit", "Единица массы"))
 private val needsFields = listOf(PlanField("itemId", "Полуфабрикат", "item"), PlanField("quantity", "Недостающее количество", "decimal"),
     PlanField("unit", "Единица учёта"))
@@ -107,6 +108,28 @@ private fun PlanRows(title: String, rows: List<JSONObject>, fields: List<PlanFie
             if (fields.any { it.name == "critical" }) empty.put("critical", false)
             change(JSONArray(rows + empty))
         }) { Text("Добавить строку") }
+    }
+}
+
+@Composable
+internal fun MixOutputsEditor(outputs: JSONArray?, items: List<CatalogItem>, enabled: Boolean, change: (JSONArray) -> Unit) {
+    val fields = listOf(PlanField("mixType", "Вид замеса"), PlanField("itemId", "Выходная суспензия", "item"),
+        PlanField("qcRequired", "Обязателен ОТК", "boolean"), PlanField("toleranceText", "Допуск расхождения массы (дословно, если задан)"))
+    PlanRows("Выходы замеса", outputs?.objects().orEmpty(), fields,
+        items.filter { it.kind == "intermediate" }.associate { it.itemId to "${it.name} · ${it.sku} · ${it.unit}" }, enabled, 32, change)
+}
+
+@Composable
+internal fun MixOutputsSummary(requirements: JSONObject) {
+    val outputs = requirements.rows("mixOutputs")
+    if (outputs.isEmpty()) Text("Выход суспензии и ОТК не указаны")
+    for (row in outputs) {
+        val qc = when (row.opt("qcRequired")) {
+            true -> "нужен"
+            false -> "не нужен"
+            else -> "не указан"
+        }
+        Text("${row.optString("mixType")} · Суспензия ${row.optString("itemId")} · ОТК $qc · Допуск ${row.optString("toleranceText", "не задан")}")
     }
 }
 
@@ -151,15 +174,21 @@ internal fun OrderPlanEditor(
         PlanChoice("Способ создания", type, mapOf("card" to "Техкарта", "experimental" to "Эксперимент", "copy" to "Копия ПЗ"), enabled) {
             change(revised(plan, "source", it.takeIf(String::isNotBlank)?.let { type -> JSONObject().put("type", type) }))
         }
+        if ((type == "card" || type == "copy") && requirements.rows("mixOutputs").isNotEmpty()) {
+            Text("Перед выбором карты или копии уберите экспериментальные выходы замеса в разделе «Эксперимент».")
+        }
         if (type == "card") {
             val code = source.optString("cardId")
             val published = cards?.cards.orEmpty().filter { !it.isNull("defaultPublishedVersionId") }
             PlanChoice("Действующая техкарта", code, published.associate { it.getString("cardId") to it.getString("code") }, enabled) {
                 change(revised(plan, "source", JSONObject().put("type", "card").put("cardId", it.ifBlank { null })))
             }
-            val versions = published.firstOrNull { it.getString("cardId") == code }?.rows("versions").orEmpty()
+            val card = published.firstOrNull { it.getString("cardId") == code }
+            val versions = card?.rows("versions").orEmpty()
                 .filter { it.getString("status") == "published" }
             if (versions.isNotEmpty()) {
+                val selected = source.optString("versionId", card?.optString("defaultPublishedVersionId").orEmpty())
+                versions.firstOrNull { it.getString("versionId") == selected }?.let { MixOutputsSummary(it.parts("requirements")) }
                 PlanChoice("Версия", source.optString("versionId"), mapOf("default" to "Последняя утверждённая") +
                     versions.associate { it.getString("versionId") to "Версия ${it.getInt("version")}" }, enabled) {
                     edit("source", "versionId", it.takeIf { version -> version.isNotEmpty() && version != "default" })
@@ -201,6 +230,8 @@ internal fun OrderPlanEditor(
             else StageDependenciesEditor(dependencies, requirements.rows("operations").map { it.optString("stage") }, enabled) {
                 edit("requirements", "stageDependencies", it)
             }
+            if (linkedCard) MixOutputsSummary(requirements)
+            else MixOutputsEditor(requirements.optJSONArray("mixOutputs"), items, enabled) { edit("requirements", "mixOutputs", it) }
             val materialFields = listOf(
                 PlanField("itemId", "Материал", "item"),
                 PlanField("quantityPerBatch", recipeNormLabel(requirements), "decimal"),
@@ -423,6 +454,7 @@ private fun OrderPlanSummary(snapshot: JSONObject) {
     for (criterion in requirements.rows("criteria")) Text(
         "${criterion.optString("field")} · ${comparisons[criterion.optString("comparison")]} ${criterion.optString("value")} ${criterion.optString("unit")} · ${criterion.optString("method")}")
     for (target in requirements.rows("targets")) Text("${target.optString("field")} · ${target.optString("value")} ${target.optString("unit")}")
-    for (batch in route.rows("batches")) Text("${batch.optString("count")} × ${batch.optString("mass")} ${batch.optString("unit")}")
+    if (route.optBoolean("mixing")) MixOutputsSummary(requirements)
+    for (batch in route.rows("batches")) Text("${batch.optString("mixType", "Вид не указан")} · ${batch.optString("count")} × ${batch.optString("mass")} ${batch.optString("unit")}")
     if (route.rows("needs").isNotEmpty() || route.rows("selections").isNotEmpty()) Text(missingProjection)
 }

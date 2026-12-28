@@ -35,8 +35,20 @@ export async function checkRecipeEditors(browser, fixture) {
   const cards = root + '/tech-cards'
   const cardId = randomUUID()
   const reason = 'Учебная рецептура'
+  const mixOutputs = [{ mixType: 'А', itemId: catalog.find(item => item.sku === 'S').itemId, qcRequired: false }]
+  await click('Личные черновики ПЗ')
+  await click('Новый черновик')
+  await page.getByLabel('Способ создания').selectOption('experimental')
+  await click('Добавить выход замеса')
+  await page.getByLabel('Вид замеса', { exact: true }).fill('А')
+  await page.getByLabel('Выходная суспензия').selectOption(mixOutputs[0].itemId)
+  await page.getByLabel('Обязателен ОТК').selectOption('false')
+  const savedDraft = page.waitForResponse(response => response.request().method() === 'PUT' && response.url().includes('/drafts/'))
+  await click('Сохранить черновик')
+  assert.deepEqual((await (await savedDraft).json()).spec.orderPlan.requirements.mixOutputs, mixOutputs)
+  await page.getByText('Подтверждённая ревизия 1').waitFor()
   const { versionId } = await api(cards, { cardId, code: 'TEST', reason, requirements: {
-    materials, stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
+    mixOutputs, materials, stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
     applicability: { product: 'Изделие', format: 'Образец', resultKind: 'finished',
       itemId: catalog.find(item => item.sku === 'F').itemId },
     operations: [{ stage: 'Замес', critical: true, requirements: 'Учебная стадия' }],
@@ -47,7 +59,7 @@ export async function checkRecipeEditors(browser, fixture) {
   const { revision } = await api(root + '/drafts/' + draftId, { baseRevision: 0, spec: {
     title: 'Проверка', description: '', orderPlan: {
       source: { type: 'card', cardId, versionId }, result: { quantity: '1', unit: 'шт' },
-      route: { mixing: true, batches: [{ count: 1, mass: '1', unit: 'kg' }] },
+      route: { mixing: true, batches: [{ mixType: 'А', count: 1, mass: '1', unit: 'kg' }] },
     },
   } }, 'PUT')
   const orderId = randomUUID()
@@ -71,6 +83,12 @@ export async function checkRecipeEditors(browser, fixture) {
     if (!isCard) await click(order.number + ' · Проверка')
     await click(isCard ? 'Подготовить новую версию' : 'Изменить требования')
     const rows = page.locator(isCard ? 'form.inline-form' : 'form.inline-form fieldset:has(legend:text-is("Рецептура"))')
+    if (isCard) {
+      await rows.getByLabel('Обязателен ОТК').selectOption('true')
+      await rows.getByLabel('Допуск расхождения массы').fill('По методике Т')
+    } else {
+      assert.equal(await page.getByLabel('Обязателен ОТК').count(), 0)
+    }
     const quantity = rows.getByLabel(isCard ? 'Количество материала на базовую массу' : 'Норма материала')
     const choice = rows.getByRole('combobox', { name: isCard ? 'Номенклатура' : 'Материал', exact: true })
     for (let i = 0; i < 3; i++) {
@@ -96,6 +114,8 @@ export async function checkRecipeEditors(browser, fixture) {
     assert.equal(isCard ? saved.defaultPublishedVersionId : saved.approvedVersionId, previous.versionId)
     assert.equal(current.versionId, isCard ? saved.headVersionId : saved.currentVersionId)
     assert.deepEqual((isCard ? current : current.snapshot.plan).requirements.materials, expected)
+    assert.deepEqual((isCard ? current : current.snapshot.plan).requirements.mixOutputs,
+      isCard ? [{ ...mixOutputs[0], qcRequired: true, toleranceText: 'По методике Т' }] : mixOutputs)
     assert.deepEqual(previous, isCard ? originalCard : originalOrder)
   }
   await page.close()

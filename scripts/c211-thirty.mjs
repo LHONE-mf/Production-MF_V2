@@ -25,7 +25,7 @@ const headersWithKey = headers => ({ ...headers, 'Idempotency-Key': randomUUID()
 async function seed(db) {
   const password = randomUUID()
   const passwordHash = await hashPassword(password)
-  const [org, source, empty, locationId, dest, itemId, finished] = Array.from({ length: 7 }, randomUUID)
+  const [org, source, empty, locationId, dest, itemId, finished, suspension] = Array.from({ length: 8 }, randomUUID)
   await transaction(db, async tx => {
     await tx.query("insert into organizations(id,name) values($1,'Synthetic route')", [org])
     await tx.query("insert into workshops(org_id,id,code) values($1,$2,'Замес'),($1,$3,'Склад')", [org, source, empty])
@@ -38,10 +38,10 @@ async function seed(db) {
       const id = randomUUID()
       await tx.query('insert into employees(org_id,id,name,login,role,password_hash,must_change_password) values($1,$2,$3,$3,$4,$5,false)', [org, id, 'test-' + account, role, passwordHash])
       if (['operator', 'supervisor', 'warehouse', 'qa'].includes(role)) await tx.query('insert into employee_workshops(org_id,employee_id,workshop_id) values($1,$2,$3)', [org, id, ['warehouse', 'qa'].includes(role) ? empty : source])
-      if (role === 'chief') await tx.query("insert into items(org_id,id,sku,name,kind,unit,created_by) values ($1,$2,'TEST-RAW','Сырьё','raw','kg',$4),($1,$3,'TEST-FIN','Изделие','finished','шт',$4)", [org, itemId, finished, id])
+      if (role === 'chief') await tx.query("insert into items(org_id,id,sku,name,kind,unit,created_by) values ($1,$2,'TEST-RAW','Сырьё','raw','kg',$4),($1,$3,'TEST-FIN','Изделие','finished','шт',$4),($1,$5,'TEST-SUSP','Суспензия','intermediate','kg',$4)", [org, itemId, finished, id, suspension])
     }
   })
-  return { organizationId: org, password, workshopId: source, locationId, dest, itemId, finished }
+  return { organizationId: org, password, workshopId: source, locationId, dest, itemId, finished, suspension }
 }
 
 let active = 0, peak = 0
@@ -141,7 +141,7 @@ async function secondShift(fixture) {
   return session
 }
 
-async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, tech, a, master, chief, teammate, crew }) {
+async function route({ locationId, dest, itemId, finished, suspension, workshopId, wh, qa, tech, a, master, chief, teammate, crew }) {
   const get = async (h, path) => (await rest('GET', path, 200, h)).body
   const send = async (h, path, data, status = 201, method = 'POST', key = randomUUID()) => (await rest(method, path, status, { ...h, 'Idempotency-Key': key }, data)).body
   chief['X-MF-Draft-Plan'] = '3'
@@ -185,6 +185,7 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
     applicability: { product: 'Учебное изделие', format: 'Образец', resultKind: 'finished', itemId: finished },
     operations: stages.map((stage, i) => ({ stage, critical: i === 0, requirements: 'Учебное' })),
     materials: [{ itemId, quantityPerBatch: '1' }],
+    mixOutputs: [{ mixType: 'А', itemId: suspension, qcRequired: true }],
     recipeBasis: { mass: '1', unit: 'kg' },
     criteria: [{ field: 'Учебный показатель', unit: 'шт', comparison: 'equal', value: '1', method: 'Учебный метод' }]
   }
@@ -207,7 +208,7 @@ async function route({ locationId, dest, itemId, finished, workshopId, wh, qa, t
       orderPlan: {
         source: { type: 'card', cardId, versionId: card.versionId },
         result: { quantity: '1', unit: 'шт' },
-        route: { mixing: true, batches: [{ count: 1, mass: '18', unit: 'kg' }] }
+        route: { mixing: true, batches: [{ mixType: 'А', count: 1, mass: '18', unit: 'kg' }] }
       }
     }
   }, 200, 'PUT')

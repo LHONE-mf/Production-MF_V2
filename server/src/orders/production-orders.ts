@@ -6,7 +6,7 @@ import type { CatalogItem } from '../catalog.js'
 import { audit, canonicalJson, uuidPattern } from '../db.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 import {
-  incompletePlanRows, massInMilligrams, orderPlanSchema, preparationChangesSchema, protectPreparation, stageGraphIssue,
+  incompletePlanRows, massInMilligrams, mixOutputIssue, orderPlanSchema, preparationChangesSchema, protectPreparation, stageGraphIssue,
 } from '../documents/order-planning.js'
 import type { OrderPlan, PreparationChange } from '../documents/order-planning.js'
 import { draftCardFromOrder, publishedCard } from '../documents/tech-cards.js'
@@ -156,7 +156,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       operations: requirements.operations,
       stageDependencies: requirements.stageDependencies,
       materials: requirements.materials,
-      recipeBasis: requirements.recipeBasis,
+      mixOutputs: requirements.mixOutputs, recipeBasis: requirements.recipeBasis,
     }
   }
 
@@ -173,6 +173,9 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     }
     const { source, ...plan } = found.spec.orderPlan ?? {}
     if (!source) return invalid('Выберите источник ПЗ', ['source'])
+    if (source.type !== 'experimental' && plan.requirements?.mixOutputs?.length) {
+      return invalid('Для карты и копии выходы замеса берутся из источника')
+    }
     let cardVersionId: string | null = null
     if (source.type === 'card') {
       if (!source.cardId) return invalid('Выберите действующую техкарту', ['Техкарта'])
@@ -192,7 +195,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
         construction: copiedRequirements?.construction, operations: copiedRequirements?.operations,
         stageDependencies: copiedRequirements?.stageDependencies,
         materials: copiedRequirements?.materials, targets: copiedRequirements?.targets, criteria: copiedRequirements?.criteria,
-        recipeBasis: copiedRequirements?.recipeBasis,
+        mixOutputs: copiedRequirements?.mixOutputs, recipeBasis: copiedRequirements?.recipeBasis,
       }
       plan.result = { kind: saved.result?.kind, itemId: saved.result?.itemId, format: saved.result?.format, ...plan.result }
       plan.route = { mixing: copiedRoute?.mixing, batches: copiedRoute?.batches, needs: copiedRoute?.needs, ...plan.route }
@@ -233,12 +236,18 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     const materials = requirements?.materials?.map(material => material.itemId.toLowerCase()) ?? []
     if (new Set(materials).size !== materials.length) return invalid('Материал рецептуры указан несколько раз')
     if (route?.mixing && !materials.length) return invalid('Укажите плановую рецептуру замесов', ['Рецептура'])
+    const outputs = requirements?.mixOutputs ?? []
     const needs = route?.needs ?? []
     const needIds = needs.map(need => need.itemId.toLowerCase())
     const { rows } = await tx.query<Pick<CatalogItem, 'itemId' | 'kind' | 'unit'>>(`
       SELECT id AS "itemId",kind,unit FROM items WHERE org_id=$1 AND id=ANY($2::uuid[])`,
-    [org, [result!.itemId, ...materials, ...needIds]])
+    [org, [result!.itemId, ...materials, ...needIds, ...outputs.map(row => row.itemId)]])
     const catalog = new Map(rows.map(item => [item.itemId, item]))
+    const issue = mixOutputIssue(outputs, catalog)
+    if (issue) return invalid(issue)
+    if (route?.batches?.some(batch => batch.mixType && !outputs.some(row => row.mixType === batch.mixType))) {
+      return invalid('Вид замеса отсутствует в требованиях')
+    }
     const projectIds = new Set(snapshot.proposedItems.map(item => item.itemId))
     if (projectIds.size !== snapshot.proposedItems.length ||
         new Set(snapshot.proposedItems.map(item => item.sku.toLowerCase())).size !== snapshot.proposedItems.length ||
@@ -259,7 +268,9 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     })) return invalid('Укажите разные полуфабрикаты организации в их единицах учёта')
     const unavailable = needIds.length > 0 || Boolean(route?.selections?.length) ||
       materials.some(id => catalog.get(id)?.kind === 'intermediate')
-    return unavailable ? ['Отсутствуют подтверждённые сведения о происхождении, производственном качестве и совместимости полуфабрикатов'] : []
+    const blockers = unavailable ? ['Отсутствуют подтверждённые сведения о происхождении, производственном качестве и совместимости полуфабрикатов'] : []
+    if (route?.batches?.some(batch => !batch.mixType)) blockers.push('Для каждой группы укажите вид замеса с выходом суспензии и решением об ОТК')
+    return blockers
   }
 
   async function appendVersion(tx: PoolClient, actor: AuthorizedActor, orderId: string, snapshot: Snapshot, settings: {
@@ -582,6 +593,19 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
         snapshot.plan.requirements = { ...snapshot.plan.requirements, stageDependencies, recipeBasis }
       } else if (basis.snapshot.plan.requirements?.recipeBasis && !snapshot.plan.requirements?.recipeBasis) {
         snapshot.plan.requirements = { ...snapshot.plan.requirements, recipeBasis: basis.snapshot.plan.requirements.recipeBasis }
+      }
+      if (!replacement) {
+        const previous = basis.snapshot.plan.requirements?.mixOutputs
+        const submitted = snapshot.plan.requirements?.mixOutputs
+        if (card && submitted !== undefined && canonicalJson(submitted) !== canonicalJson(previous ?? null)) {
+          return invalid('Измените выходы замеса в новой версии техкарты')
+        }
+        if (previous && submitted === undefined) snapshot.plan.requirements = { ...snapshot.plan.requirements, mixOutputs: previous }
+        const batches = snapshot.plan.route?.batches
+        const prior = basis.snapshot.plan.route?.batches
+        if (prior?.some(row => row.mixType) && batches?.some(row => !row.mixType)) {
+          return invalid('При изменении плана сохраните явный вид каждой группы замесов')
+        }
       }
       const route = snapshot.plan.route
       const requirements = snapshot.plan.requirements

@@ -1,3 +1,4 @@
+import { verifyExperimentalMixOutputs } from './documents/mix-output-scenario.js'
 import { verifySignals } from './sync/signals-scenario.js'
 import assert from 'node:assert/strict'
 import { createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
@@ -1220,59 +1221,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal(checkedNew.snapshot.plan.route.selections, undefined)
     assert.deepEqual(checkedNew.routeBlockers, [])
 
-    const accounting = `SELECT (SELECT count(*) FROM stock_movements) AS movements,
-      (SELECT count(*) FROM reservations) AS reservations, (SELECT count(*) FROM lots) AS lots,
-      (SELECT jsonb_object_agg(id,physical_quantity) FROM stock_positions) AS positions`
-    const stockBefore = await owner.query(accounting)
-    const massItem = (await owner.query("SELECT id FROM items WHERE org_id=$1 AND kind='raw' LIMIT 1", [organizationId])).rows[0].id
-    const batches = [{ count: 2, mass: '1.025', unit: 'kg' }, { count: 1, mass: '550.05', unit: 'g' }]
-    const rawPlan = { ...orderPlan,
-      requirements: { ...requirements, materials: [{ itemId: massItem, quantityPerBatch: '0.001' }] },
-      route: { mixing: true, batches },
-    }
-    // Incoming stock can be eligible and available without any production provenance.
-    const positions: { positionId: string; unit: string; availableQuantity: string; qualityState: string }[] =
-      expect(await request('GET', '/inventory', undefined, session, remote), 200)
-    const available = positions.find(row => row.qualityState === 'eligible' && Number(row.availableQuantity) >= 1)
-    assert.ok(available)
-    const unconfirmed = await save({ ...spec, proposedItems: [], orderPlan: { ...rawPlan,
-      route: { ...rawPlan.route, selections: [{ positionId: available.positionId, quantity: '1', unit: available.unit }] } } })
-    const unconfirmedOrder = expect(await request('POST', root, {
-      draftId: unconfirmed.draftId, draftRevision: 1, orderId: unconfirmed.orderId,
-    }, header(session), remote), 201)
-    const unconfirmedPath = root + '/' + unconfirmedOrder.orderId
-    expect(await request('GET', unconfirmedPath, undefined, foreign, remote), 404)
-    const attempts = await Promise.all([
-      request('POST', unconfirmedPath + '/decision', {
-        baseVersionId: unconfirmedOrder.currentVersionId, action: 'approve',
-      }, header(tech), remote),
-      request('POST', unconfirmedPath + '/decision', {
-        baseVersionId: unconfirmedOrder.currentVersionId, action: 'force_approve', reason: 'Проверка остатка',
-      }, header(session), remote),
-    ])
-    for (const attempt of attempts) {
-      const refusal = expect(attempt, 409, 'invalid_request')
-      assert.equal(refusal.routeBlockers.length, 1)
-      assert.match(refusal.message, /Отсутствуют подтверждённые сведения.*качестве.*полуфабрикатов/)
-    }
-    assert.deepEqual(expect(await request('GET', unconfirmedPath, undefined, session, remote), 200), unconfirmedOrder)
-    assert.deepEqual((await owner.query(accounting)).rows, stockBefore.rows)
-
-    const planned = await save({ ...spec, proposedItems: [], orderPlan: rawPlan })
-    const rawOrder = expect(await request('POST', root, {
-      draftId: planned.draftId, draftRevision: 1, orderId: planned.orderId,
-    }, header(session), remote), 201)
-    assert.equal(rawOrder.status, 'submitted')
-    const rawApproval = expect(await request('POST', root + '/' + rawOrder.orderId + '/decision', {
-      baseVersionId: rawOrder.currentVersionId, action: 'approve',
-    }, header(tech), remote), 200)
-    assert.equal(rawApproval.status, 'approved')
-    assert.equal(rawApproval.approvedVersionId, rawOrder.currentVersionId)
-    assert.deepEqual(rawApproval.versions[0].snapshot.plan, {
-      result: rawPlan.result, priority: rawPlan.priority, requirements: rawPlan.requirements, route: rawPlan.route,
-    })
-    assert.deepEqual((await owner.query(accounting)).rows, stockBefore.rows)
-    assert.equal((await db.query('SELECT 1 FROM operations')).rowCount, 0)
+    await verifyExperimentalMixOutputs({ owner, db, organizationId, spec, save, request, remote, session, tech, warehouse, foreign })
 
     const cardId = randomUUID()
     const cardPath = root + '/tech-cards'
@@ -1332,8 +1281,10 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const items = (await db.query("SELECT id, kind FROM items WHERE org_id=$1 AND kind IN ('raw','finished') ORDER BY sku", [organizationId])).rows
     const stages = ['Учебный замес', 'Контроль результата']
     const mandatory = { predecessor: stages[0], successor: stages[1] }
+    const suspension = (await db.query("SELECT id FROM items WHERE org_id=$1 AND sku='SUSP'", [organizationId])).rows[0].id
+    const mixOutputs = [{ mixType: 'А', itemId: suspension, qcRequired: true, toleranceText: 'По методике Т' }]
     const requirements = {
-      stageDependencies: [mandatory],
+      mixOutputs, stageDependencies: [mandatory],
       applicability: { product: 'Учебное изделие', format: 'Образец', resultKind: 'finished',
         itemId: items.find(item => item.kind === 'finished').id },
       operations: stages.map(stage => ({ stage, critical: false, requirements: 'Условные данные' })),
@@ -1353,7 +1304,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       const { revision } = expect(await request('PUT', root + '/drafts/' + draftId, { baseRevision: 0, spec: {
         title: 'Учебный маршрут из сырья', description: '', orderPlan: {
           source: { type: 'card', cardId: sourceCardId, versionId }, result: { quantity: '1', unit: 'шт' },
-          route: { mixing: true, batches },
+          route: { mixing: true, batches: batches.map(batch => ({ ...batch, mixType: 'А' })) },
         },
       } }, header(session), remote), 200)
       return expect(await request('POST', root, { draftId, draftRevision: revision, orderId: randomUUID() },
@@ -1765,10 +1716,17 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const parallelResult = expect(await apply({ baseVersionId: parallel.currentVersionId, selectedInputs: [], operations },
       header(session), root + '/' + parallel.orderId + '/route'), 200)
     assert.deepEqual(parallelResult.routeConfirmation.operations, operations.sort((left, right) => left.operationId.localeCompare(right.operationId)))
-    const updatedCard = expect(await request('POST', root + '/tech-cards/' + parallelCardId + '/versions', {
+    const newerOutputs = [{ mixType: 'А', itemId: suspension, qcRequired: false }]
+    const reviseCardPath = root + '/tech-cards/' + parallelCardId + '/versions'
+    const reviseKey = header(tech)
+    const updateCard = {
       baseVersionId: parallelCard.versionId, reason: 'Новое явно пустое множество связей',
-      requirements: { ...parallelRequirements, stageDependencies: [] },
-    }, header(tech), remote), 200)
+      requirements: { ...parallelRequirements, mixOutputs: newerOutputs, stageDependencies: [] },
+    }
+    const updatedCard = expect(await request('POST', reviseCardPath, updateCard, reviseKey, remote), 200)
+    assert.deepEqual(expect(await request('POST', reviseCardPath, updateCard, reviseKey, remote), 200), updatedCard)
+    expect(await request('POST', reviseCardPath, { ...updateCard, requirements: parallelRequirements },
+      reviseKey, remote), 409, 'idempotency_mismatch')
     expect(await request('POST', root + '/tech-cards/' + parallelCardId + '/versions/' + updatedCard.versionId + '/decision',
       { action: 'publish', reason: 'Учебное решение' }, header(tech), remote), 204)
     const parallelPath = root + '/' + parallel.orderId
@@ -1782,6 +1740,12 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       header(session), remote), 201)
     assert.equal(copied.versions[0].cardVersionId, parallelCard.versionId)
     assert.deepEqual(copied.versions[0].snapshot.plan.requirements.stageDependencies, parallelRequirements.stageDependencies)
+    assert.deepEqual(copied.versions[0].snapshot.plan.requirements.mixOutputs, mixOutputs)
+    const forged = { ...parallelResult.versions[0].snapshot.plan, requirements: {
+      ...parallelResult.versions[0].snapshot.plan.requirements, mixOutputs: [{ ...mixOutputs[0], qcRequired: false }] } }
+    expect(await request('POST', parallelPath + '/versions', {
+      baseVersionId: parallel.currentVersionId, reason: 'Подмена', title: 'Проверка', description: '', plan: forged,
+    }, header(tech), remote), 400)
     const updated = expect(await request('POST', parallelPath + '/versions', {
       baseVersionId: parallel.currentVersionId, reason: 'Выбрана новая версия карты', title: 'Новая карта', description: '',
       plan: parallelResult.versions[0].snapshot.plan, replacementCard: { cardId: parallelCardId, versionId: updatedCard.versionId },
@@ -1789,6 +1753,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const approvedWithReplacement = expect(await decide(updated, 'approve'), 200)
     assert.equal(approvedWithReplacement.versions[0].cardVersionId, updatedCard.versionId)
     assert.deepEqual(approvedWithReplacement.versions[0].snapshot.plan.requirements.stageDependencies, [])
+    assert.deepEqual(approvedWithReplacement.versions[0].snapshot.plan.requirements.mixOutputs, newerOutputs)
     assert.deepEqual(approvedWithReplacement.versions[1].snapshot, parallelResult.versions[0].snapshot)
     const cycle = { predecessor: stages[1], successor: stages[0] }
     expect(await request('POST', root + '/tech-cards', {
@@ -1798,7 +1763,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const legacyDraftId = randomUUID()
     const legacyEventId = randomUUID()
     const legacyOrderId = randomUUID()
-    const { stageDependencies: _omitted, applicability, ...legacyRequirements } = requirements
+    const { stageDependencies: _omitted, mixOutputs: _oldOutputs, applicability, ...legacyRequirements } = requirements
     const oldPlan = {
       source: { type: 'experimental' },
       result: { kind: 'finished', format: 'Образец', itemId: applicability.itemId, unit: 'шт', quantity: '1' },
@@ -1837,7 +1802,13 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       baseVersionId: legacy.currentVersionId, reason: 'Уточнение графа', title: oldSnapshot.title, description: '',
       plan: { ...oldSnapshot.plan, requirements: { ...legacyRequirements, stageDependencies: [] } },
     }, header(tech), remote), 200)
-    const approvedLegacy = expect(await decide(revisedLegacy, 'approve'), 200)
+    expect(await decide(revisedLegacy, 'approve'), 409)
+    const complete = expect(await request('POST', legacyPath + '/versions', {
+      baseVersionId: revisedLegacy.currentVersionId, reason: 'Выход замеса', title: oldSnapshot.title, description: '',
+      plan: { ...oldSnapshot.plan, route: { mixing: true, batches: [{ ...oldPlan.route.batches[0], mixType: 'А' }] },
+        requirements: { ...legacyRequirements, stageDependencies: [], mixOutputs } },
+    }, header(tech), remote), 200)
+    const approvedLegacy = expect(await decide(complete, 'approve'), 200)
     const emptyGraph = routeFor(approvedLegacy.currentVersionId)
     emptyGraph.operations[1].predecessorIds = []
     const progressed = expect(await apply(emptyGraph, header(session), legacyPath + '/route'), 200)
@@ -1867,7 +1838,8 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         const orderId = randomUUID()
         expect(await request('PUT', root + '/drafts/' + draftId, { baseRevision: 0, spec: {
           title: 'Проверка очереди', description: '',
-          orderPlan: { ...oldPlan, priority, requirements: { ...legacyRequirements, stageDependencies: [mandatory] } },
+          orderPlan: { ...oldPlan, priority, route: complete.versions[0].snapshot.plan.route,
+            requirements: { ...legacyRequirements, mixOutputs, stageDependencies: [mandatory] } },
         } }, header(session), remote), 200)
         const submitted = expect(await request('POST', root, { orderId, draftId, draftRevision: 1 },
           header(session), remote), 201)

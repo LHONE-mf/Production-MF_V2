@@ -1,3 +1,4 @@
+import { MixOutputs, type MixOutput } from './MixOutputs'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { CatalogItem } from './warehouse-model'
@@ -25,12 +26,12 @@ export type Planning = {
   result?: { kind?: string; itemId?: string; format?: string; quantity?: string; unit?: string }
   priority?: string
   dueDate?: string
-  requirements?: { recipeBasis?: { mass: string; unit: string }; construction?: string; operations?: Fields[]; stageDependencies?: StageDependency[]; materials?: Fields[]; targets?: Fields[]; criteria?: Fields[] }
+  requirements?: { mixOutputs?: MixOutput[]; recipeBasis?: { mass: string; unit: string }; construction?: string; operations?: Fields[]; stageDependencies?: StageDependency[]; materials?: Fields[]; targets?: Fields[]; criteria?: Fields[] }
   route?: { mixing?: boolean; mixingStage?: string; batches?: Fields[]; needs?: Fields[]; selections?: Fields[] }
 }
 type OrderSummary = { orderId: string; number: string; title: string; status: string; version: number; priority: string }
 type Card = { cardId: string; code: string; defaultPublishedVersionId: string | null;
-  versions: { versionId: string; version: number; status: string }[] }
+  versions: { versionId: string; version: number; status: string; requirements: { mixOutputs?: MixOutput[] } }[] }
 type Snapshot = { title: string; description: string; plan: Planning; proposedItems: CatalogItem[] }
 type Version = { versionId: string; version: number; reason: string; authorId: string; at: string; proposal: boolean;
   cardWithdrawn: boolean; cardVersionId: string | null; cardDraftVersionId: string | null; snapshot: Snapshot }
@@ -55,6 +56,7 @@ const qualityFields: Field[] = [
   ...targetFields, { key: 'comparison', label: 'Правило сравнения', kind: 'comparison' }, { key: 'method', label: 'Метод проверки' },
 ]
 const batchFields: Field[] = [
+  { key: 'mixType', label: 'Вид замеса из требований' },
   { key: 'count', label: 'Число замесов', kind: 'count' }, { key: 'mass', label: 'Масса одного замеса', kind: 'decimal' },
   { key: 'unit', label: 'Единица массы' },
 ]
@@ -129,6 +131,7 @@ export function OrderPlanFields({ plan, update, references, proposed = [], edita
   return <>
     {editableSource && <fieldset>
       <legend>Источник</legend>
+      {(source?.type === 'card' || source?.type === 'copy') && Boolean(requirements.mixOutputs?.length) && <p>Перед выбором карты или копии уберите экспериментальные выходы замеса в разделе «Эксперимент».</p>}
       <label>Способ создания<select value={source?.type ?? ''}
         onChange={event => update({ ...plan, source: event.target.value ? { type: event.target.value as Source['type'] } : undefined })}>
         <option value="">Выберите</option><option value="card">Техкарта</option><option value="experimental">Эксперимент</option>
@@ -147,6 +150,8 @@ export function OrderPlanFields({ plan, update, references, proposed = [], edita
           {card.versions.filter(version => version.status === 'published').map(version =>
             <option key={version.versionId} value={version.versionId}>Версия {version.version}</option>)}
         </select></label>}
+        {card && <MixOutputs rows={card.versions.find(version =>
+          version.versionId === (source.versionId ?? card.defaultPublishedVersionId))?.requirements.mixOutputs} items={references.items} />}
       </>}
       {source?.type === 'copy' && <label>Исходное ПЗ<select value={source.orderId ?? ''} onChange={event => update({ ...plan,
         source: { ...source, orderId: event.target.value || undefined } })}>
@@ -191,6 +196,8 @@ export function OrderPlanFields({ plan, update, references, proposed = [], edita
           <StageDependenciesEditor dependencies={requirements.stageDependencies}
             stages={(requirements.operations ?? []).map(stage => String(stage.stage ?? ''))}
             update={stageDependencies => update({ ...plan, requirements: { ...requirements, stageDependencies } })} />}
+        <MixOutputs rows={requirements.mixOutputs} items={references.items} update={linkedCard ? undefined :
+          mixOutputs => update({ ...plan, requirements: { ...requirements, mixOutputs } })} />
         <p>Норма {recipeBasisLabel(requirements.recipeBasis)}</p>
         <PlanRows label="Рецептура" fields={materialFields} rows={requirements.materials ?? []}
           items={references.items.filter(item => item.kind !== 'finished')} maximum={30}
@@ -271,7 +278,8 @@ function PlanSummary({ snapshot, items }: { snapshot: Snapshot; items: CatalogIt
     {requirements?.criteria?.map((criterion, i) => <p key={i}>
       {criterion.field} · {comparisonLabels[String(criterion.comparison)]} {criterion.value} {criterion.unit} · {criterion.method}
     </p>)}
-    {route?.batches?.map((batch, i) => <p key={i}>{batch.count} × {batch.mass} {batch.unit}</p>)}
+    {route?.mixing && <MixOutputs rows={requirements?.mixOutputs} items={items} />}
+    {route?.batches?.map((batch, i) => <p key={i}>{batch.mixType ?? 'Вид не указан'} · {batch.count} × {batch.mass} {batch.unit}</p>)}
   </>
 }
 

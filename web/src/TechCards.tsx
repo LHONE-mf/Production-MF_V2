@@ -1,3 +1,4 @@
+import { MixOutputs, type MixOutput } from './MixOutputs'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEventHandler } from 'react'
 import { StageDependenciesEditor, StageDependenciesSummary } from './StageDependencies'
@@ -8,6 +9,7 @@ type Material = { itemId: string; quantityPerBatch: string; preparationRequired?
 const massUnits = ['мг', 'г', 'кг', 'т', 'mg', 'g', 'kg', 't'] as const
 type MassUnit = typeof massUnits[number]
 type Requirements = {
+  mixOutputs?: MixOutput[];
   applicability?: { product: string; format: string; resultKind: 'intermediate' | 'finished'; itemId?: string };
   operations?: Stage[]; stageDependencies?: StageDependency[]; materials?: Material[];
   recipeBasis?: { mass: string; unit: MassUnit };
@@ -91,6 +93,7 @@ export function TechCards({ busy, read, write, run, submit }: Props) {
           {version.requirements.operations?.map(stage => <p key={stage.stage}>{stage.stage} · {stage.requirements}
             {stage.critical && ' · Критический старт'}</p>)}
           <StageDependenciesSummary dependencies={version.requirements.stageDependencies} />
+          <MixOutputs rows={version.requirements.mixOutputs} items={items} />
           {version.requirements.recipeBasis ? <p>Базовая масса рецептуры · {version.requirements.recipeBasis.mass} {version.requirements.recipeBasis.unit}</p>
             : Boolean(version.requirements.materials?.length) && <p>Базовая масса рецептуры не задана</p>}
           {version.requirements.materials?.map(material => {
@@ -140,6 +143,7 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
 }) {
   const [stages, setStages] = useState(edit.requirements.operations ?? [])
   const [stageDependencies, setStageDependencies] = useState(edit.requirements.stageDependencies)
+  const [mixOutputs, setMixOutputs] = useState(edit.requirements.mixOutputs)
   const [materials, setMaterials] = useState(edit.requirements.materials ?? [])
   const requiresRecipeBasis = Boolean(edit.requirements.recipeBasis || edit.requiresRecipeBasis)
   const changeStage = (index: number, stage: Stage) => setStages(stages.map((value, position) => position === index ? stage : value))
@@ -161,7 +165,7 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
       ...edit.requirements,
       applicability: product ? { product, format, resultKind, itemId } : undefined,
       operations: stages.map(stage => ({ ...stage, stage: stage.stage.trim(), requirements: stage.requirements.trim() })),
-      stageDependencies,
+      stageDependencies, mixOutputs,
       recipeBasis: mass && unit ? { mass, unit } : undefined,
       materials: materials.map(material => ({ ...material, quantityPerBatch: material.quantityPerBatch.trim().replace(',', '.') })),
     })
@@ -194,6 +198,7 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
         {massUnits.map(unit => <option key={unit} value={unit}>{unit}</option>)}
       </select></label>
     </fieldset>
+    <MixOutputs rows={mixOutputs} items={items} update={setMixOutputs} />
     {materials.map((material, index) => <fieldset key={index} disabled={busy}>
       <legend>Материал</legend>
       <label>Номенклатура<select value={material.itemId} required onChange={event => {
