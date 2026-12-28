@@ -2220,14 +2220,14 @@ paths:
       operationId: submitMixingForReview
       tags: [operations]
       description: >-
-        Назначенный оператор онлайн передаёт на проверку весь начатый замес один раз.
+        Назначенный оператор онлайн передаёт на проверку весь начатый замес по снимку GET измерений.
         Первая реализация поддерживает только утверждённые версии с явным preparationRequired=false
         у каждого компонента. Сервер проверяет наличие четырёх показателей, массы суспензии,
         применённого расхода каждого компонента и подтверждений по последним основаниям всех
         использованных упаковок. Частичный расход допустим. Передача не закрывает операцию,
         не проверяет допуски и не создаёт выпуска, движения или решения ОТК.
         Повтор исходного тела с тем же ключом при действующем доступе возвращает исходную квитанцию.
-        Смена тела под тем же ключом даёт idempotency_mismatch. Другая передача того же запуска
+        Смена тела под тем же ключом даёт idempotency_mismatch. Новый ключ для уже переданного снимка, устаревший или отсутствующий snapshot
         или несовпадение запуска и версии дают version_stale. Недостающие факты и неподдерживаемая
         подготовка дают 409 invalid_request. Источник автора и времени регистрации — сервер.
       security:
@@ -2252,6 +2252,10 @@ paths:
               properties:
                 versionId: { type: string, format: uuid }
                 startAuthorizationId: { type: string, format: uuid }
+                snapshot:
+                  type: string
+                  pattern: '^[a-f0-9]{64}$'
+                  description: Обязателен для новой передачи. Старые квитанции повторяются с исходным телом.
       responses:
         '201':
           description: Зарегистрирована передача на проверку или возвращена её исходная квитанция.
@@ -2346,6 +2350,35 @@ paths:
                             remainingConfirmed:
                               type: boolean
                               description: Есть применённое подтверждение остатка именно для этого расхода.
+                  snapshot:
+                    type: string
+                    pattern: '^[a-f0-9]{64}$'
+                    description: Оператору для передачи всего замеса по текущим фактам.
+                  submittedEventId: { type: string, format: uuid, description: Оператору при актуальной передаче. }
+                  resubmissionRequired: { type: boolean, description: Оператору при чтении журнала. }
+                  latestSubmission:
+                    type: object
+                    required: [eventId, authorId, receivedAt, revision, stale]
+                    properties:
+                      eventId: { type: string, format: uuid }
+                      authorId: { type: string, format: uuid }
+                      receivedAt: { type: string, format: date-time }
+                      revision: { type: integer, minimum: 1 }
+                      stale: { type: boolean, description: Требуется новая передача всего замеса. }
+                  balance:
+                    type: object
+                    required: [chargedMg, differenceMg]
+                    properties:
+                      chargedMg: { type: string, description: Сумма закладок в мг без потерь. }
+                      differenceMg: { type: string, description: Масса суспензии минус сумма закладок в мг. }
+                  tolerances:
+                    type: array
+                    items:
+                      type: object
+                      required: [mixType]
+                      properties:
+                        mixType: { type: string }
+                        toleranceText: { type: string }
                   submissionReview:
                     type: object
                     additionalProperties: false
@@ -2402,7 +2435,7 @@ paths:
                     type: string
                     format: uuid
                     description: >-
-                      Последний по времени наблюдения и measurementId явный замер массы суспензии
+                      Последний по времени наблюдения и measurementId проверенный положительный явный замер массы суспензии
                       этого запуска. Значение с правками, единица и автор доступны в measurements
                       по этому ID. Без такого замера поле отсутствует. Не входит в четыре показателя.
                   indicatorUnits:
@@ -2486,8 +2519,8 @@ paths:
         Назначенный оператор участка на одобренном устройстве вносит собственное наблюдение.
         Автор и время регистрации определяются сервером. Время факта находится между стартом
         и регистрацией. Если указан lotId, исходная партия должна входить в резерв замеса.
-        Для фактической массы полученной суспензии указывают measurementPurpose=suspension_mass
-        и единицу массы без lotId сырья и mixingIndicator. Название и единица сами по себе
+        Для фактической массы полученной суспензии указывают measurementPurpose=suspension_mass,
+        положительное значение и единицу массы без lotId сырья и mixingIndicator. Название и единица сами по себе
         не задают назначение. Результат не означает расход, закрытие, приёмку или допуск ОТК.
         Повтор того же ключа и тела возвращает прежнюю квитанцию. Новый ключ с занятым
         measurementId либо изменение тела при том же ключе дают 409 idempotency_mismatch.

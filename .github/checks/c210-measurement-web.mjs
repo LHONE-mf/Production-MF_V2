@@ -91,6 +91,7 @@ async function checkJournal() {
         : { consumptionEventId: id, remainingConfirmed: true }) })
     const { eventId, currentReadings, matchesSubmittedReadings, matchesSubmittedDraws } = journal.submissionReview
     assert.equal(eventId, submitted.eventId)
+    await panel.getByText('Проверка устарела. Оператор должен повторно передать весь замес.').waitFor()
     assert.equal(matchesSubmittedReadings, !changed)
     assert.equal(matchesSubmittedDraws, false)
     assert.equal(currentReadings.length, 5)
@@ -117,6 +118,8 @@ async function checkJournal() {
   }
   if (process.argv[4] === 'submitted') {
     assert.equal(latestDraws.length, 2)
+    await panel.getByText('Передача актуальна на момент чтения.').waitFor()
+    await panel.getByText('Масса минус закладки ' + data.balance.differenceMg + ' мг').waitFor()
     assert.equal(data.submissionReview.matchesSubmittedReadings, true)
     assert.equal(data.submissionReview.matchesSubmittedDraws, true)
     await panel.getByText('Замеры совпадают.').waitFor()

@@ -26,7 +26,7 @@ import java.util.UUID
 
 internal data class SubmissionView(
     val version: String, val start: String, val pending: String?, val event: String?,
-    val rejected: List<RejectedCommand>,
+    val rejected: List<RejectedCommand>, val snapshot: String, val stale: Boolean,
 )
 
 // The Vault address already scopes the original to this device, author and operation.
@@ -42,6 +42,8 @@ private fun JSONObject.rejectedSubmissions(version: String, start: String): List
         }
     }
 }
+
+private class SnapshotChanged : Exception()
 
 internal suspend fun mixingSubmission(
     wifi: WifiApi, vault: Vault, settings: ServerSettings, session: String, author: String,
@@ -62,16 +64,18 @@ internal suspend fun mixingSubmission(
     val address = "submission:$operation:$version:$start"
     val saved = vault.criticalStart(settings, author, address) ?: JSONObject()
     val command = saved.optJSONObject("pending")
-    val view = SubmissionView(version, start, command?.getString("key"), saved.optJSONObject("receipt")?.getString("eventId"),
-        saved.rejectedSubmissions(version, start))
+    val view = SubmissionView(version, start, command?.getString("key"),
+        if (command == null) batch.opt("submittedEventId") as? String else null,
+        saved.rejectedSubmissions(version, start), batch.getString("snapshot"), batch.getBoolean("resubmissionRequired"))
     if (confirmed == null || view.event != null) return view
-    check(confirmed == view)
+    if (command == null && confirmed.snapshot != view.snapshot) throw SnapshotChanged()
+    check(confirmed.copy(snapshot = view.snapshot, stale = view.stale) == view)
     fun store() {
         checkSession()
         vault.saveCriticalStart(settings, session, author, address, saved)
     }
     val original = command ?: JSONObject().put("key", UUID.randomUUID().toString())
-        .put("body", JSONObject().put("versionId", version).put("startAuthorizationId", start).toString())
+        .put("body", JSONObject().put("versionId", version).put("startAuthorizationId", start).put("snapshot", view.snapshot).toString())
     if (command == null) {
         saved.put("pending", original)
         store()
@@ -97,9 +101,14 @@ internal suspend fun mixingSubmission(
         UUID.fromString(event)
         Instant.parse(receipt.getString("receivedAt"))
         saved.remove("pending")
+        saved.optJSONObject("receipt")?.let { previous ->
+            val history = saved.optJSONArray("history") ?: JSONArray()
+            saved.put("history", history.put(JSONObject().put("receipt", previous).put("original", saved.getJSONObject("original"))))
+        }
         saved.put("original", original).put("receipt", receipt)
         store()
-        view.copy(pending = null, event = event)
+        if (command != null) mixingSubmission(wifi, vault, settings, session, author, operation, null)
+        else view.copy(pending = null, event = event, stale = false)
     }
 }
 
@@ -118,6 +127,9 @@ internal fun SubmissionControls(operation: String, stage: String, run: suspend (
                 view = run(operation, confirmed)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: SnapshotChanged) {
+                view = null
+                error = "Данные изменились. Проверьте весь замес и откройте передачу снова."
             } catch (failure: Exception) {
                 view = null
                 error = if (failure is ApiRejected) failure.message
@@ -138,6 +150,7 @@ internal fun SubmissionControls(operation: String, stage: String, run: suspend (
                 Text(when {
                     current.event != null -> "Замес передан на проверку. Квитанция ${current.event}"
                     current.pending != null -> "Ответ не получен. Повторить исходный запрос с тем же ключом?"
+                    current.stale -> "Проверка устарела. Проверьте данные и повторно передайте весь замес."
                     else -> "Проверьте, что все факты введены. Передача не закрывает операцию."
                 })
                 RejectedCommands(current.rejected)

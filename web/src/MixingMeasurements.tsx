@@ -14,6 +14,9 @@ type Reading = {
   sampleContext: Record<string, string>; authorId: string; lotId: string | null
 }
 type Result = {
+  latestSubmission?: { eventId: string; authorId: string; receivedAt: string; revision: number; stale: boolean }
+  balance?: { chargedMg: string; differenceMg: string }
+  tolerances?: { mixType: string; toleranceText?: string }[]
   consumptionReview?: { missingConsumptionItemIds?: unknown; latestDraws?: unknown }
   submissionReview?: { matchesSubmittedDraws?: unknown; matchesSubmittedReadings?: unknown }
   reviewGaps?: unknown
@@ -108,6 +111,9 @@ function ConsumptionDetails({ result }: { result: Result }) {
       typeof row.remainingConfirmed === 'boolean') &&
     new Set(draws.map(row => row.consumptionEventId)).size === draws.length &&
     draws.some(row => !row.remainingConfirmed) === gaps.includes('remaining_confirmations')
+  const { latestSubmission: last, balance, tolerances } = result
+  const mass = result.measurements.find(row => row.measurementPurpose === 'suspension_mass' &&
+    row.measurementId === result.suspensionMassMeasurementId)
   const comparison = submitted?.matchesSubmittedDraws
   const readings = submitted?.matchesSubmittedReadings
   return <>
@@ -119,6 +125,18 @@ function ConsumptionDetails({ result }: { result: Result }) {
       {row.remainingConfirmed ? 'Остаток подтверждён' : 'Остаток не подтверждён'} · расход {row.consumptionEventId}
     </p>) : <p>Нет сведений по отдельным расходам.</p>}
     <h4>Сверка с переданным замесом</h4>
+    {last && <>
+      <p>Передача №{last.revision} · {new Date(last.receivedAt).toLocaleString('ru-RU')} · Автор {last.authorId} · {last.eventId}</p>
+      <p><strong>{last.stale === false && readings === true && comparison === true
+        ? 'Передача актуальна на момент чтения.'
+        : 'Проверка устарела. Оператор должен повторно передать весь замес.'}</strong></p>
+    </>}
+    {mass && <>
+      <p>Фактическая масса суспензии {mass.value} {mass.unit} · Автор {mass.authorId}</p>
+      {balance ? <p>Закладки {balance.chargedMg} мг · Масса минус закладки {balance.differenceMg} мг</p>
+        : <p>Сверка массы недоступна.</p>}
+    </>}
+    {tolerances?.map(row => <p key={row.mixType}>{row.mixType} · Допуск {row.toleranceText ?? 'не задан, решает мастер'}</p>)}
     <p>{readings === true ? 'Замеры совпадают.' : readings === false ? 'Замеры изменились.' : 'Нет сведений о сверке замеров.'}</p>
     <p>{comparison === null ? 'Нельзя однозначно сравнить расход.' :
       available && comparison === true ? 'Расход совпадает.' :
@@ -223,7 +241,8 @@ export function MixingMeasurements({ csrf, operationId, versionId }: {
           <ul className="records" style={{ overflowWrap: 'anywhere' }}>{result.measurements.map(row => <li key={row.measurementId}>
             <strong>{row.parameter} — {row.value} {row.unit}</strong>
             <p><time dateTime={row.occurredAt}>{new Date(row.occurredAt).toLocaleString('ru-RU')}</time> · Автор {row.authorId}</p>
-            <p>{row.mixingIndicator ? indicatorNames[row.mixingIndicator] : 'Без привязки к показателю'}</p>
+            <p>{row.measurementPurpose === 'suspension_mass' ? 'Масса суспензии' :
+              row.mixingIndicator ? indicatorNames[row.mixingIndicator] : 'Без привязки к показателю'}</p>
             {row.corrections?.map(change => <p key={change.correctionId}>
               Исправление {change.oldValue} → {change.newValue} {row.unit} · {change.reason} · Автор {change.authorId}
               {' · '}<time dateTime={change.occurredAt}>{new Date(change.occurredAt).toLocaleString('ru-RU')}</time>

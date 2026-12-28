@@ -56,6 +56,7 @@ internal fun QueueDeviceUi.checkRemaining(
         await("$status · расход $latest")
         await(if (phase == "newReading") "Замеры изменились." else "Замеры совпадают.")
         await("Расход изменился после передачи.")
+        await("Проверка устарела. Оператор должен повторно передать весь замес.")
         val viscosity = if (phase == "newReading") "1.3500" else "1.2500"
         awaitContaining("Вязкость · Проба — $viscosity Па·с\nАвтор $author")
         if (phase == "newReading") {
@@ -95,6 +96,8 @@ internal fun QueueDeviceUi.checkRemaining(
         press(journal)
         await("Замеры совпадают.")
         await("Расход совпадает.")
+        await("Передача актуальна на момент чтения.")
+        awaitContaining("Масса минус закладки")
         press("Скрыть журнал")
         press("На главный экран")
         switchTo("queue-a")
@@ -466,12 +469,12 @@ private fun QueueDeviceUi.beginSubmission(
     runBlocking {
         WifiApi(app).use { api ->
             for ((code, unit) in listOf("density" to "г/см³", "grind_fineness" to "мкм",
-                    "dry_solids_fraction" to "%", "suspension_mass" to "kg")) {
+                    "dry_solids_fraction" to "%")) {
                 val input = JSONObject().put("measurementId", UUID.randomUUID().toString())
                     .put("versionId", draw.getString("versionId"))
                     .put("startAuthorizationId", draw.getString("startAuthorizationId"))
                     .put("parameter", "Проба").put("unit", unit).put("value", "1")
-                    .put(if (code == "suspension_mass") "measurementPurpose" else "mixingIndicator", code)
+                    .put("mixingIndicator", code)
                     .put("occurredAt", draw.getString("occurredAt")).put("sampleContext", JSONObject())
                 val result = api.request(origin, path, "POST", input, session, UUID.randomUUID().toString())
                 assertEquals(author, result.getString("authorId"))
@@ -480,6 +483,14 @@ private fun QueueDeviceUi.beginSubmission(
         }
     }
 
+    press("Измерение · " + fixture.getString("criticalStage"))
+    press("Новое измерение")
+    press("Без привязки к показателю")
+    press("Фактическая масса суспензии")
+    type("Числовое значение", "1")
+    press("Отправить измерение")
+    await("Измерение подтверждено сервером")
+    press("Закрыть")
     // Reassignment is forbidden after start. Withdraw workshop access with the assignment intact.
     val office = ServerFlowTest.Office(fixture.getString("officeOrigin"))
     val source = fixture.getString("source")

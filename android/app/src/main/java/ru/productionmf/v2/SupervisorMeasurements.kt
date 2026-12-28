@@ -116,6 +116,21 @@ private fun journal(data: JSONObject, operation: String, version: String): Journ
     val latest = data.optJSONObject("latestMeasurementIds")
     val missing = data.optJSONArray("missingMixingIndicators")
     val summary = buildList {
+        data.optJSONObject("latestSubmission")?.let {
+            add("Передача №${it.getInt("revision")} · ${it.getString("receivedAt")} · Автор ${it.getString("authorId")} · ${it.getString("eventId")}")
+            add(if (it.opt("stale") == false) "Передача актуальна на момент чтения."
+                else "Проверка устарела. Оператор должен повторно передать весь замес.")
+        }
+        rows.find { it.optString("measurementPurpose") == "suspension_mass" &&
+            it.getString("measurementId") == data.optString("suspensionMassMeasurementId") }?.let {
+            add("Фактическая масса суспензии · " + observation(it))
+            data.optJSONObject("balance")?.let { balance ->
+                add("Закладки ${balance.getString("chargedMg")} мг · Масса минус закладки ${balance.getString("differenceMg")} мг")
+            } ?: add("Сверка массы недоступна.")
+        }
+        for (output in data.optJSONArray("tolerances")?.objects().orEmpty()) {
+            add(output.getString("mixType") + " · Допуск " + output.optString("toleranceText", "не задан, решает мастер"))
+        }
         if (latest == null || missing == null || (latest.length() == 0 && missing.length() == 0)) {
             add("Сводка по показателям недоступна.")
         } else {
@@ -130,7 +145,8 @@ private fun journal(data: JSONObject, operation: String, version: String): Journ
     }
     val history = rows.map { row ->
         buildString {
-            appendLine(if (row.has("mixingIndicator")) indicatorName(row.getString("mixingIndicator")) else "Без привязки к показателю")
+            if (row.optString("measurementPurpose") == "suspension_mass") appendLine("Масса суспензии")
+            else appendLine(if (row.has("mixingIndicator")) indicatorName(row.getString("mixingIndicator")) else "Без привязки к показателю")
             append(observation(row))
             if (!row.isNull("lotId")) append("\nИсходная партия ${row.getString("lotId")}")
             val context = row.getJSONObject("sampleContext")

@@ -37,7 +37,7 @@ export function registerMeasurementCorrections(api: FastifyInstance, { withAcces
       }
       // withAccess holds the organization write lock. Check ownership even on replay.
       const { rows: [source] } = await tx.query(`
-        SELECT m.original_value, m.authorization_id, a.order_version_id, m.event_id,
+        SELECT e.original::jsonb#>>'{payload,measurementPurpose}' AS purpose, m.original_value, m.authorization_id, a.order_version_id, m.event_id,
           $5::timestamptz BETWEEN m.occurred_at AND clock_timestamp() AS in_range
         FROM measurements m
         JOIN server_events e USING (org_id,event_id)
@@ -58,7 +58,8 @@ export function registerMeasurementCorrections(api: FastifyInstance, { withAcces
           if (last?.id !== previousCorrectionId?.toLowerCase() || (last?.new_value ?? source.original_value) !== oldValue) {
             return fail(409, 'version_stale', 'Обновите историю исправлений измерения')
           }
-          if (!source.in_range || oldValue === newValue) {
+          if (!source.in_range || oldValue === newValue ||
+              (source.purpose === 'suspension_mass' && (newValue.startsWith('-') || !/[1-9]/.test(newValue)))) {
             return fail(400, 'invalid_request', 'Проверьте время исправления и новое значение')
           }
           const eventId = randomUUID()

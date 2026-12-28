@@ -1,12 +1,12 @@
 import type { PoolClient } from 'pg'
-import type { Requirements } from '../../documents/order-planning.js'
+import type { OrderPlan, Requirements } from '../../documents/order-planning.js'
 import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
 import { assignedOperator } from '../operation-assignments.js'
 
 export async function currentBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
   const org = actor.org_id
-  const { rows: [batch] } = await tx.query<{ id: string; version: string; requirements: Requirements | null }>(`
-    SELECT a.id, a.order_version_id AS version, v.snapshot #> '{plan,requirements}' AS requirements
+  const { rows: [batch] } = await tx.query<{ id: string; version: string; route: OrderPlan["route"]; requirements: Requirements | null }>(`
+    SELECT a.id, a.order_version_id AS version, v.snapshot #> '{plan,route}' AS route, v.snapshot #> '{plan,requirements}' AS requirements
     FROM start_authorizations a
     JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(a.org_id,a.order_id,a.order_version_id)
     JOIN operations o ON (o.org_id,o.id)=(a.org_id,a.operation_id)

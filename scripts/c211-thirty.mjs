@@ -190,6 +190,7 @@ async function route({ locationId, dest, itemId, finished, suspension, workshopI
     criteria: [{ field: 'Учебный показатель', unit: 'шт', comparison: 'equal', value: '1', method: 'Учебный метод' }]
   }
   if (singleBatch) {
+    requirements.mixOutputs[0].toleranceText = '± 0,10 кг по ТК'
     requirements.materials[0].preparationRequired = preparationRequired
     requirements.targets = [
       { mixingIndicator: 'viscosity', field: 'Вязкость', unit: 'Па·с', value: '1' },
@@ -338,7 +339,7 @@ async function route({ locationId, dest, itemId, finished, suspension, workshopI
   if (singleBatch) {
     for (const read of readers) await read()
     await handoff(await consume(), requirements.targets, t.transferId,
-      (path, body, status) => send(a, op + path, body, status), () => get(master, op + '/measurements'))
+      (path, body, status) => send(a, op + path, body, status), (operator = false) => get(operator ? a : master, op + '/measurements'))
     return
   }
   return { readers, inspect, consume }
@@ -381,6 +382,7 @@ async function handoff(draw, targets, transferId, post, readJournal) {
     [authorId, startAuthorizationId, draw.eventId])
   assert.deepEqual([confirmation.handlingUnitId, confirmation.actualRemaining, confirmation.remainingObserved,
     confirmation.lossObserved, confirmation.remeasured], [pack, '2', '2', draw.lossObserved, false])
+  context.snapshot = (await readJournal(true)).snapshot
   const receipt = await post('/mixing-submissions', context, preparationRequired ? 409 : 201)
   const journal = await readJournal()
   assert.deepEqual([journal.operationId, journal.versionId, journal.operationStatus],
@@ -388,6 +390,8 @@ async function handoff(draw, targets, transferId, post, readJournal) {
   assert.deepEqual(journal.latestMeasurementIds, Object.fromEntries(readings.map(r => [r.mixingIndicator, r.measurementId])))
   assert.equal(journal.suspensionMassMeasurementId, mass.measurementId)
   assert.equal(journal.measurements.length, 5)
+  assert.deepEqual(journal.tolerances, [{ mixType: 'А', toleranceText: '± 0,10 кг по ТК' }])
+  assert.deepEqual(journal.balance, { chargedMg: withLoss ? '16000000' : '18000000', differenceMg: '0' })
   assert.deepEqual(new Set(journal.measurements.map(r => [r.measurementId, r.authorId, r.value, r.unit])),
     new Set(facts.map(r => [r.measurementId, authorId, r.value, r.unit])))
   assert.deepEqual(journal.reviewGaps, [])
@@ -424,6 +428,22 @@ async function handoff(draw, targets, transferId, post, readJournal) {
     eventId: receipt.eventId, currentReadings: event.original.readings, matchesSubmittedReadings: true, matchesSubmittedDraws: true
   })
   // Fault injection is owner-only. Every journal read still uses the restricted HTTPS server.
+  const legacy = structuredClone(event.original)
+  delete legacy.snapshot
+  delete legacy.revision
+  delete legacy.payload.snapshot
+  const replaceOriginal = original => owner.query(
+    'UPDATE server_events SET original=$2,original_hash=$3 WHERE event_id=$1', [receipt.eventId, original, hashSecret(original)])
+  const saved = (await owner.query('SELECT original FROM server_events WHERE event_id=$1', [receipt.eventId])).rows[0].original
+  await replaceOriginal(JSON.stringify(legacy))
+  try {
+    const historical = await readJournal()
+    assert.deepEqual(historical.submissionReview, journal.submissionReview)
+    assert.equal(historical.latestSubmission.stale, true)
+    assert.equal(historical.latestSubmission.revision, 1)
+  } finally {
+    await replaceOriginal(saved)
+  }
   for (const id of [receipt.eventId, confirmation.eventId, draw.eventId]) {
     await owner.query('UPDATE server_events SET original_hash=$2 WHERE event_id=$1', [id, hashSecret('damaged')])
     try {

@@ -188,9 +188,16 @@ const latestDraws = `
 
 export async function remainingCoverage(tx: PoolClient, org: string, operationId: string, versionId: string) {
   const { rows } = await tx.query(`
-    SELECT id, handling_unit_id, event_id, balanced, observation->>'remainingObserved' AS remaining, observation->>'unit' AS unit,
-      NOT EXISTS (
-        SELECT 1 FROM server_events e JOIN event_processing p ON p.event_id=e.event_id
+    WITH draws AS (${latestDraws}), totals AS (
+      SELECT array_agg(event_id ORDER BY event_id) AS events,
+        CASE WHEN bool_and(balanced AND factor IS NOT NULL)
+          THEN trim_scale(sum((observation->>'quantity')::numeric * factor))::text END AS charged
+      FROM draws CROSS JOIN LATERAL
+        (SELECT ($4::jsonb->>(observation->>'unit'))::numeric AS factor) units
+    )
+    SELECT id, handling_unit_id, event_id, balanced, charged, events, observation->>'remainingObserved' AS remaining, observation->>'unit' AS unit,
+      ARRAY(
+        SELECT e.event_id FROM server_events e JOIN event_processing p ON p.event_id=e.event_id
         WHERE e.org_id=$1 AND e.kind='remaining_confirmed' AND p.status='applied'
           AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
           AND e.original::jsonb->>'eventId'=e.event_id::text AND e.original::jsonb->>'authorId'=e.author_id::text
@@ -199,22 +206,26 @@ export async function remainingCoverage(tx: PoolClient, org: string, operationId
           AND e.original::jsonb->>'startAuthorizationId'=draws.id::text
           AND lower(e.original::jsonb#>>'{payload,handlingUnitId}')=draws.handling_unit_id::text
           AND lower(e.original::jsonb#>>'{payload,consumptionEventId}')=draws.event_id::text
-      ) AS missing
-    FROM (${latestDraws}) draws WHERE recency=1 ORDER BY handling_unit_id`, [org, operationId, versionId])
+        ORDER BY e.event_id
+      ) AS confirmations
+    FROM draws CROSS JOIN totals WHERE recency=1 ORDER BY handling_unit_id`, [org, operationId, versionId,
+    JSON.stringify(massInMilligrams, (_, value) => typeof value === 'bigint' ? String(value) : value)])
   if (!rows.length) return 'no_consumption' as const
   if (new Set(rows.map(row => row.handling_unit_id)).size !== rows.length) return 'ambiguous_consumption' as const
   return { operationId, versionId, startAuthorizationId: rows[0].id, balanced: rows[0].balanced,
-    missingConfirmationHandlingUnitIds: rows.filter(row => row.missing).map(row => row.handling_unit_id),
+    chargedMg: rows[0].charged as string | null,
+    drawEvents: rows[0].events as string[], confirmations: rows.flatMap(row => row.confirmations as string[]),
+    missingConfirmationHandlingUnitIds: rows.filter(row => !row.confirmations.length).map(row => row.handling_unit_id),
     sources: rows.map(row => ({ handlingUnitId: row.handling_unit_id, eventId: row.event_id,
       remainingObserved: row.remaining, unit: row.unit })) }
 }
 
 // Called only after checking the current assignment. No supervisor data goes to the operator.
-export async function submissionDraws(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
+export async function submissionDraws(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail'],
+  coverage: Awaited<ReturnType<typeof remainingCoverage>>) {
   const facts = await componentFacts(tx, actor, operationId, fail)
   if (facts.missingConsumptionItemIds.length) return fail(409, 'invalid_request', 'Нет расхода по всем компонентам')
-  const coverage = await remainingCoverage(tx, actor.org_id, operationId, facts.versionId)
-  if (typeof coverage === 'string' || !coverage.balanced || coverage.missingConfirmationHandlingUnitIds.length) {
+  if (typeof coverage === 'string' || !coverage.chargedMg || coverage.missingConfirmationHandlingUnitIds.length) {
     return fail(409, 'invalid_request', 'Проверьте основания расхода и подтвердите остатки упаковок')
   }
   return coverage.sources.map(source => source.eventId)
@@ -227,7 +238,7 @@ export async function remainingBases(tx: PoolClient, org: string, operationId: s
   if (coverage === 'ambiguous_consumption') {
     return fail(409, 'version_stale', 'Не удалось однозначно определить последний расход упаковки')
   }
-  const { balanced, ...bases } = coverage
+  const { balanced, chargedMg, drawEvents, confirmations, ...bases } = coverage
   return bases
 }
 

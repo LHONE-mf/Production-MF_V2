@@ -303,8 +303,10 @@ export async function verifyCriticalStart({
   }
   const noIndicators = { latestMeasurementIds: {}, missingMixingIndicators: ['viscosity', 'density', 'grind_fineness', 'dry_solids_fraction'] }
   const open = { ...noIndicators, operationId: winner.operation, versionId: winner.version, operationStatus: 'Операция не закрыта' }
-  const operatorFields = { startAuthorizationId: authorization, indicatorUnits: { viscosity: 'Па·с', density: 'г/см³' } }
-  assert.deepEqual(expect(await read(operator), 200), { ...open, ...operatorFields, measurements: [] })
+  const operatorFields = { resubmissionRequired: false, startAuthorizationId: authorization, indicatorUnits: { viscosity: 'Па·с', density: 'г/см³' } }
+  const initialJournal = expect(await read(operator), 200)
+  assert.match(initialJournal.snapshot, /^[a-f0-9]{64}$/)
+  assert.deepEqual(initialJournal, { ...open, ...operatorFields, snapshot: initialJournal.snapshot, measurements: [] })
   reading.occurredAt = started.startedAt
   const measurementKey = randomUUID()
   expect(await record(reading, measurementKey, chief), 403, 'permission_denied')
@@ -444,7 +446,7 @@ export async function verifyCriticalStart({
     assert.equal(result.measurements.length, 1)
     result.measurements[0].occurredAt = new Date(result.measurements[0].occurredAt).toISOString()
     assert.deepEqual(result, access === operator || access === readers.teammate
-      ? { ...expected, ...operatorFields } : { ...expected, ...emptyReview })
+      ? { ...expected, ...operatorFields, snapshot: result.snapshot } : { ...expected, ...emptyReview })
   }
   expect(await read(), 401)
   for (const access of [operator, chief, readers.master]) await checkRead(access)
@@ -638,7 +640,7 @@ export async function verifyCriticalStart({
   expect(await record(unmarked), 201)
   assert.equal(expect(await read(chief), 200).suspensionMassMeasurementId, undefined)
   const mass = { ...unmarked, measurementId: randomUUID(), measurementPurpose: 'suspension_mass', value: '7.120000000000000001' }
-  for (const change of [{ unit: 'л' }, { lotId: fixture.lot }, { mixingIndicator: 'density' }, { measurementPurpose: 'other' }]) {
+  for (const change of [{ value: '-1' }, { value: '0.00' }, { unit: 'л' }, { lotId: fixture.lot }, { mixingIndicator: 'density' }, { measurementPurpose: 'other' }]) {
     expect(await record({ ...mass, ...change }), 400)
   }
   expect(await record(mass, randomUUID(), readers.master), 403)
@@ -1129,7 +1131,7 @@ export async function verifyCriticalStart({
     // Both lots already have applied consumption in other starts.
     const key = randomUUID()
     const start = expect(await confirm(twoInputs, key, expect(await send(twoInputs, key), 200)), 200)
-    const context = { versionId: twoInputs.version, startAuthorizationId: start.startAuthorizationId }
+    const context = { snapshot: undefined as string | undefined, versionId: twoInputs.version, startAuthorizationId: start.startAuthorizationId }
     const prepPath = '/operations/' + twoInputs.operation + '/mixing-preparations'
     expect(await request('POST', prepPath, { ...operator, 'idempotency-key': randomUUID() },
       preparationInput(twoInputs.version, start, fixture.lossItem)), 409, 'invalid_request')
@@ -1190,6 +1192,8 @@ export async function verifyCriticalStart({
     } finally {
       await setDebit('-1')
     }
+    const snapshot = async () => expect(await read(operator, twoInputs.operation), 200).snapshot
+    context.snapshot = await snapshot()
     const beforeSubmission = await effects()
     for (const access of [chief, readers.master, otherOperator]) {
       expect(await submitBatch(randomUUID(), access), 403, 'permission_denied')
@@ -1229,7 +1233,8 @@ export async function verifyCriticalStart({
     const rows = await submissions()
     assert.equal(rows.length, 1)
     const [event] = rows
-    assert.deepEqual(receipt, { ...context, operationId: twoInputs.operation, authorId: receiver,
+    assert.deepEqual(receipt, { versionId: context.versionId, startAuthorizationId: context.startAuthorizationId,
+      operationId: twoInputs.operation, authorId: receiver,
       eventId: event.event_id, receivedAt: event.received_at.toISOString() })
     assert.deepEqual([event.author_id, event.status, event.audits], [receiver, 'applied', 1])
     assert.deepEqual(event.original_hash, hashSecret(event.original))
@@ -1240,6 +1245,9 @@ export async function verifyCriticalStart({
       [newer, density, grind, solids, mass].map(row => row.measurementId).sort())
     await checkMaster(newer.measurementId, false, [])
     const initial = { eventId: receipt.eventId, matchesSubmittedReadings: true, matchesSubmittedDraws: true, currentReadings: saved.readings }
+    const masterJournal = async () => expect(await read(readers.master, twoInputs.operation), 200)
+    assert.deepEqual((await masterJournal()).balance, { chargedMg: '3000000', differenceMg: '-2000000' })
+    assert.equal((await masterJournal()).latestSubmission.stale, false)
     assert.deepEqual(await review(), initial)
     assert.deepEqual(await review(chief), initial)
     const replaceReceipt = (value: object) => owner.query(`
@@ -1300,6 +1308,7 @@ export async function verifyCriticalStart({
     const path = '/operations/' + twoInputs.operation + '/measurements'
     const record = (suffix: string, body: object) =>
       request('POST', path + suffix, { ...operator, 'idempotency-key': randomUUID() }, body)
+    const previous = await snapshot()
     const same = { ...newer, measurementId: randomUUID(), occurredAt: new Date().toISOString() }
     expect(await record('', same), 201)
     const unchanged = saved.readings.filter((r: { measurementId: string }) => r.measurementId !== newer.measurementId)
@@ -1316,8 +1325,36 @@ export async function verifyCriticalStart({
       oldValue: edit.newValue, newValue: same.value, reason: 'Сверено с исходной записью' }), 201)
     assert.notEqual(restored.correctionId, first.correctionId)
     assert.deepEqual(await review(chief), changed(restored.correctionId))
+    assert.equal((await masterJournal()).latestSubmission.stale, true)
+    expect(await submitBatch(randomUUID(), operator, { snapshot: previous }), 409, 'version_stale')
     assert.deepEqual(expect(await submitBatch(keys[won]), 201), receipt)
     assert.deepEqual(await submissions(), rows)
+    const updated = { snapshot: await snapshot() }
+    const retry = randomUUID()
+    const next = expect(await submitBatch(retry, operator, updated), 201)
+    assert.deepEqual(expect(await submitBatch(retry, operator, updated), 201), next)
+    expect(await submitBatch(randomUUID(), operator, updated), 409, 'version_stale')
+    assert.deepEqual(expect(await submitBatch(keys[won]), 201), receipt)
+    const latest = await masterJournal()
+    assert.equal(latest.latestSubmission.eventId, next.eventId)
+    assert.equal(latest.latestSubmission.revision, 2)
+    assert.equal(latest.latestSubmission.stale, false)
+    assert.deepEqual(latest.balance, { chargedMg: '4000000', differenceMg: '-3000000' })
+    assert.equal((await submissions()).length, 2)
+    const grams = { ...mass, measurementId: randomUUID(), unit: 'г', value: '4000.000000000000000001',
+      occurredAt: new Date().toISOString() }
+    expect(await record('', grams), 201)
+    const reweighed = await masterJournal()
+    assert.equal(reweighed.latestSubmission.stale, true)
+    assert.equal(reweighed.balance.differenceMg, '0.000000000000001')
+    const correctMass = (newValue: string) => record('/corrections', { measurementId: grams.measurementId,
+      oldValue: grams.value, newValue, reason: 'Повторная сверка', occurredAt: grams.occurredAt })
+    expect(await correctMass('-1'), 400)
+    const beforeEdit = await snapshot()
+    const edits = await Promise.all(['3999', '4001'].map(correctMass))
+    assert.deepEqual(edits.map(r => r.statusCode).sort(), [201, 409])
+    expect(await submitBatch(randomUUID(), operator, { snapshot: beforeEdit }), 409, 'version_stale')
+    assert.equal((await masterJournal()).balance.differenceMg, edits[0].statusCode === 201 ? '-1000' : '1000')
     assert.deepEqual(await effects(), afterExtraDraw)
     console.log('§10 submitted readings: same number, distinct observation and correction IDs, original preserved.')
 
@@ -1368,8 +1405,10 @@ export async function verifyCriticalStart({
         startAuthorizationId: start.startAuthorizationId, occurredAt: start.startedAt,
         parameter: 'Проба', unit, value: '1', sampleContext: {},
         ...(mixingIndicator ? { mixingIndicator } : { measurementPurpose: 'suspension_mass' }) }
+      const body = mixingIndicator ? input : { ...input, measurementId: input.measurementId.toUpperCase(),
+        versionId: input.versionId.toUpperCase(), startAuthorizationId: input.startAuthorizationId.toUpperCase() }
       expect(await request('POST', '/operations/' + batch.operation + '/measurements',
-        { ...operator, 'idempotency-key': randomUUID() }, input), 201)
+        { ...operator, 'idempotency-key': randomUUID() }, body), 201)
       readings.push(input)
       if (mixingIndicator === 'dry_solids_fraction') await checkReview(batch.operation, ['suspension_mass', 'remaining_confirmations'])
     }

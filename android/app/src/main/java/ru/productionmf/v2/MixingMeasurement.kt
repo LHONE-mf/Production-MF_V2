@@ -32,10 +32,12 @@ internal enum class MixingIndicator(val code: String, val label: String) {
 internal data class MeasurementInput(
     val version: String, val authorization: String, val pendingId: String? = null,
     val parameter: String = "", val value: String = "", val unit: String = "", val context: String = "",
-    val originalTime: String? = null, val mixingIndicator: MixingIndicator? = null,
+    val originalTime: String? = null, val mixingIndicator: MixingIndicator? = null, val suspension: Boolean = false,
 ) {
     fun valid() = parameter.isNotBlank() && parameter.length <= 160 && unit.isNotBlank() &&
         unit.length <= 32 && context.length <= 400 && value.length <= 36 &&
+        (!suspension || (mixingIndicator == null && !value.startsWith("-") && value.any { it in '1'..'9' } &&
+            unit in setOf("mg", "g", "kg", "t", "мг", "г", "кг", "т"))) &&
         value.matches(Regex("-?(0|[1-9][0-9]*)([.,][0-9]+)?"))
 
     fun body(id: String): String {
@@ -45,6 +47,7 @@ internal data class MeasurementInput(
         return JSONObject().put("versionId", version).put("startAuthorizationId", authorization)
             .put("measurementId", id).put("parameter", parameter).put("unit", unit)
             .put("value", value.replace(',', '.')).put("sampleContext", sample)
+            .put("measurementPurpose", if (suspension) "suspension_mass" else null)
             .put("mixingIndicator", mixingIndicator?.code)
             .put("occurredAt", Instant.now().toString()).toString()
     }
@@ -61,7 +64,8 @@ private fun JSONObject.observation(): MeasurementInput {
     return MeasurementInput(body.getString("versionId"), body.getString("startAuthorizationId"), getString("id"),
         body.getString("parameter"), body.getString("value"), body.getString("unit"),
         body.getJSONObject("sampleContext").optString("context"), body.getString("occurredAt"),
-        if (body.has("mixingIndicator")) MixingIndicator.entries.single { it.code == body.getString("mixingIndicator") } else null)
+        if (body.has("mixingIndicator")) MixingIndicator.entries.single { it.code == body.getString("mixingIndicator") } else null,
+        body.optString("measurementPurpose") == "suspension_mass")
 }
 
 private fun rejectedHistory(saved: JSONObject, author: String, batch: MeasurementInput): List<String> {
@@ -216,24 +220,31 @@ internal fun MeasurementControls(
                     if (!current.checking) Text("Нет квитанции. Повтор сохранит исходные данные и время.")
                     input.originalTime?.let { Text(it) }
                 } else Text("Укажите параметр, число и единицу. Время фиксируется при отправке.")
-                if (editable && current.units.isNotEmpty()) {
+                if (editable) {
                     OutlinedButton(onClick = { choosing = !choosing }) {
-                        Text(input.mixingIndicator?.label ?: "Без привязки к показателю")
+                        Text(if (input.suspension) "Масса суспензии" else input.mixingIndicator?.label ?: "Без привязки к показателю")
                     }
                     if (choosing) {
+                        OutlinedButton(onClick = {
+                            if (!input.suspension && input.mixingIndicator == null) freeUnit = input.unit
+                            edit { copy(suspension = true, mixingIndicator = null, unit = "kg",
+                                parameter = parameter.ifBlank { "Масса суспензии" }) }
+                            choosing = false
+                        }) { Text("Фактическая масса суспензии") }
                         current.units.forEach { (indicator, unit) ->
                             OutlinedButton(onClick = {
-                                if (input.mixingIndicator == null) freeUnit = input.unit
-                                edit { copy(mixingIndicator = indicator, unit = unit) }
+                                if (!input.suspension && input.mixingIndicator == null) freeUnit = input.unit
+                                edit { copy(suspension = false, mixingIndicator = indicator, unit = unit) }
                                 choosing = false
                             }) { Text("${indicator.label} · $unit") }
                         }
-                        if (input.mixingIndicator != null) OutlinedButton(onClick = {
-                            edit { copy(mixingIndicator = null, unit = freeUnit) }
+                        if (input.suspension || input.mixingIndicator != null) OutlinedButton(onClick = {
+                            edit { copy(suspension = false, mixingIndicator = null, unit = freeUnit) }
                             choosing = false
                         }) { Text("Без привязки к показателю") }
                     }
                 } else input.mixingIndicator?.let { Text(it.label) }
+                if (input.suspension) Text("Масса суспензии больше нуля · мг, г, кг, т / mg, g, kg, t")
                 OutlinedTextField(input.parameter, { text -> edit { copy(parameter = text) } },
                     enabled = editable, label = { Text("Параметр") })
                 OutlinedTextField(input.value, { text -> edit { copy(value = text) } },
