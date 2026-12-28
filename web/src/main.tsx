@@ -415,6 +415,11 @@ function PersonalDraft({ csrf, busy, submit, run, openOrders }: {
   const [references, setReferences] = useState<References>()
   const [personal, setPersonal] = useState<{ draftId: string; title: string; orderId: string | null }[]>([])
   const [planning, setPlanning] = useState<Planning>()
+  type Proposal = { stages: string[]; choices: {
+    positionId: string; quantity: string; unit: string; name: string; lotNumber: string; packageCode: string;
+    workshopCode: string; locationCode: string; availableQuantity: string
+  }[] }
+  const [proposal, setProposal] = useState<Proposal>()
   const [validation, setValidation] = useState<string>()
   const [dirty, setDirty] = useState(false)
   const [force, setForce] = useState(false)
@@ -430,6 +435,7 @@ function PersonalDraft({ csrf, busy, submit, run, openOrders }: {
     setDraft(next)
     setProposed(next.spec.proposedItems)
     setPlanning(next.spec.orderPlan)
+    setProposal(undefined)
     setValidation(undefined)
     setForce(false)
     setDirty(false)
@@ -496,11 +502,22 @@ function PersonalDraft({ csrf, busy, submit, run, openOrders }: {
     {completed && <p>Направлен в ПЗ <button className="secondary" onClick={openOrders}>Открыть список ПЗ</button></p>}
     {draft && draft.revision > 0 && !completed && <>
       <button className="secondary" disabled={busy || dirty} onClick={() => void run(async () => {
-        const checked = await request<{ routeBlockers: string[] }>(ordersPath + '/validate', { method: 'POST', csrf,
+        setProposal(undefined)
+        const checked = await request<{ routeBlockers: string[]; suspensionProposal?: Proposal }>(ordersPath + '/validate', { method: 'POST', csrf,
           body: { draftId: draft.draftId, draftRevision: draft.revision } })
+        setProposal(checked.suspensionProposal)
         setValidation(checked.routeBlockers.join('. ') || 'План прошёл проверку полноты.')
       })}>Проверить полноту</button>
-      {validation && <p role="status">{validation}</p>}
+      {!dirty && validation && <p role="status">{validation}</p>}
+      {!dirty && proposal && <fieldset disabled={busy}>
+        <legend>Суспензия для замеса · без резерва</legend>
+        <p>Стадии по требованиям · {proposal.stages.join(' · ')}</p>
+        {proposal.choices.map(row => <button type="button" className="secondary" key={row.positionId} onClick={() => {
+          const { positionId, quantity, unit } = row
+          setPlanning({ ...planning, route: { ...planning?.route, selections: [{ positionId, quantity, unit }] } })
+          setDirty(true)
+        }}>Выбрать {row.quantity} {row.unit} · {row.name} · партия {row.lotNumber} · {row.packageCode} · {row.workshopCode} / {row.locationCode} · свободно {row.availableQuantity} {row.unit}</button>)}
+      </fieldset>}
       <form className="inline-form" onSubmit={submit(async data => {
         const mode = data.get('mode') || (force ? 'force_approve' : 'submit')
         const body = { draftId: draft.draftId, draftRevision: draft.revision, action: mode, reason: data.get('reason') ?? undefined }

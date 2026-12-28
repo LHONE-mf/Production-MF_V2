@@ -4,7 +4,7 @@ import { audit, uuidPattern } from '../db.js'
 import { workshopMaterialShortfall } from '../inventory.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 
-type Material = { itemId: string; quantity: string; unit: string }
+type Material = { positionId?: string; itemId: string; quantity: string; unit: string }
 type Context = { orderId: string; versionId: string; operationId: string; workshopId: string; materials: Material[] }
 type Receipt = { authorId: string; at: Date; materials: Material[] }
 const uuid = { type: 'string', pattern: uuidPattern }
@@ -70,6 +70,9 @@ export function registerMaterialRequests(api: FastifyInstance, { withAccess, com
           return fail(409, 'material_request_exists', 'Первый запрос для этой операции уже отправлен')
         }
         const balance = await workshopMaterialShortfall(tx, org, workshopId, context.materials)
+        if (balance.some((row, index) => context.materials[index].positionId && row.shortfallQuantity !== '0')) {
+          return fail(409, 'invalid_request', 'Выбранная суспензия недоступна на участке замеса')
+        }
         const materials = balance.filter(row => row.shortfallQuantity !== '0').map(row =>
           ({ itemId: row.itemId, unit: row.unit, quantity: row.shortfallQuantity }))
         if (!materials.length) return fail(409, 'no_material_shortfall', 'Доступный остаток покрывает потребность')

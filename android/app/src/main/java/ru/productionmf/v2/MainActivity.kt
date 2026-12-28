@@ -961,7 +961,9 @@ private fun DraftScreen(drafts: List<DraftView>, recoveryNotice: String?, busy: 
             HorizontalDivider()
             Text(version.spec.title.ifBlank { "Без названия" }, style = MaterialTheme.typography.titleMedium)
             Text(version.spec.description)
-            DraftOrderActions(draft, busy, OrderRequest(model::orderRequest))
+            DraftOrderActions(draft, busy, OrderRequest(model::orderRequest)) { selected ->
+                form = DraftForm(version, draft.dependency, selected)
+            }
             version.spec.proposedItems.orEmpty().forEach { CatalogItemSummary(it) }
             version.spec.parameters?.optString("projectCode")?.takeIf { it.isNotBlank() }?.let { Text("Код проекта · $it") }
             Text("${draft.status} · ревизия ${version.revision}")

@@ -22,9 +22,9 @@ import { registerMixingMeasurements } from './mixing/mixing-measurements.js'
 import { registerCriticalStart } from './critical-start.js'
 import { registerMixingPreparations } from './mixing/mixing-preparations.js'
 import { assignedOperator, registerOperationAssignments } from './operation-assignments.js'
-import { reservedMixingInputs, workshopMaterialShortfall } from '../inventory.js'
+import { reservedMixingInputs, suspensionChoices, workshopMaterialShortfall } from '../inventory.js'
 import { issuedMixingOperations, registerMaterialRequests } from './material-requests.js'
-import { rawMaterialDemand } from './raw-material-demand.js'
+import { sameQuantity, rawMaterialDemand } from './raw-material-demand.js'
 import { queueEntry, queueRevision, swapQueuePositions, workshopQueue } from './workshop-queue.js'
 
 const root = '/production-orders'
@@ -212,7 +212,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       proposedItems: found.spec.proposedItems ?? [] }, source, cardVersionId }
   }
 
-  async function validatePlan(tx: PoolClient, org: string, snapshot: Snapshot) {
+  async function validatePlan(tx: PoolClient, org: string, snapshot: Snapshot, orderId?: string) {
     const { result, requirements, route } = snapshot.plan
     const absent = incompletePlanRows(snapshot.plan)
     if (!snapshot.title.trim()) absent.push('Название')
@@ -271,11 +271,32 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       const source = catalog.get(needIds[index])
       return source?.kind !== 'intermediate' || source.unit !== need.unit
     })) return invalid('Укажите разные полуфабрикаты организации в их единицах учёта')
-    const unavailable = needIds.length > 0 || Boolean(route?.selections?.length) ||
-      materials.some(id => catalog.get(id)?.kind === 'intermediate')
-    const blockers = unavailable ? ['Отсутствуют подтверждённые сведения о происхождении, производственном качестве и совместимости полуфабрикатов'] : []
+    const intermediates = materials.filter(id => catalog.get(id)?.kind === 'intermediate')
+    const blockers: string[] = []
+    let choices: Awaited<ReturnType<typeof suspensionChoices>> = []
+    if (intermediates.length || needs.length || route?.selections?.length) {
+      const [id] = intermediates
+      const demand = rawMaterialDemand(snapshot.plan)
+      const line = demand.lines?.find(row => row.itemId === id)
+      const batch = route?.batches?.[0]
+      const unit = catalog.get(id)?.unit
+      if (!line || line.quantity.length > 36 || intermediates.length !== 1 || route?.batches?.length !== 1 ||
+          batch?.count !== 1 || outputs.length !== 1 || batch.mixType !== outputs[0].mixType ||
+          (needs.length && (needs.length !== 1 || needIds[0] !== id || !sameQuantity(line.quantity, needs[0].quantity)))) {
+        blockers.push('Отсутствуют подтверждённые сведения о происхождении, производственном качестве и совместимости полуфабрикатов. Нужна точная потребность по рецептуре одного замеса')
+      } else {
+        choices = await suspensionChoices(tx, org, id, line.quantity, orderId)
+        const selected = route.selections?.[0]
+        if (!choices.length) blockers.push('Нет достаточного свободного выпуска с допуском. Проверьте остаток и ограничения ОТК')
+        else if (route.selections?.length !== 1 || !selected || selected.unit !== unit ||
+            !sameQuantity(line.quantity, selected.quantity) ||
+            !choices.some(row => row.positionId === selected.positionId.toLowerCase())) {
+          blockers.push('Выберите доступную упаковку суспензии по текущей рецептуре')
+        }
+      }
+    }
     if (route?.batches?.some(batch => !batch.mixType)) blockers.push('Для каждой группы укажите вид замеса с выходом суспензии и решением об ОТК')
-    return blockers
+    return { blockers, choices }
   }
 
   async function appendVersion(tx: PoolClient, actor: AuthorizedActor, orderId: string, snapshot: Snapshot, settings: {
@@ -378,13 +399,17 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     }
     const demand = rawMaterialDemand(order.approvedSnapshot.plan)
     if (demand.error !== undefined) return fail(409, 'invalid_request', demand.error)
-    const { rows } = await tx.query<{ itemId: string; unit: string }>(`
-      SELECT id AS "itemId",unit FROM items WHERE org_id=$1 AND id=ANY($2::uuid[]) AND kind IN ('raw','material')`,
+    const selection = order.approvedSnapshot.plan.route?.selections?.[0]
+    const { rows } = await tx.query<{ itemId: string; unit: string; kind: string }>(`
+      SELECT id AS "itemId",unit,kind FROM items WHERE org_id=$1 AND id=ANY($2::uuid[]) AND kind IN ('raw','material','intermediate')`,
     [org, demand.lines.map(line => line.itemId)])
     const units = new Map(rows.map(item => [item.itemId, item.unit]))
+    const intermediate = rows.find(item => item.kind === 'intermediate')
+    if (Boolean(intermediate) !== Boolean(selection)) return fail(409, 'invalid_request', 'Проверьте выбор суспензии')
     if (units.size !== demand.lines.length) return fail(409, 'invalid_request', 'Расчёт доступен для рецептуры из сырья и материалов организации')
     return { orderId: order.id, versionId: order.approvedVersionId,
-      materials: demand.lines.map(line => ({ ...line, unit: units.get(line.itemId)! })) }
+      materials: demand.lines.map(line => ({ ...line, unit: units.get(line.itemId)!,
+        ...(line.itemId === intermediate?.itemId && { positionId: selection!.positionId }) })) }
   }
 
   api.get<{ Params: { orderId: string } }>(root + '/:orderId/raw-material-demand', { schema: { params: orderParams } },
@@ -517,8 +542,8 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     const critical = plan.requirements?.operations?.some(stage => stage.stage === route?.mixingStage && stage.critical)
     const batch = route?.batches?.[0]
     if (!critical || !operation || operation.operationId !== operationId || !batch || batch.count !== 1 ||
-        route?.batches?.length !== 1 || route.needs?.length || route.selections?.length) {
-      return fail(409, 'invalid_request', 'Доступен критический замес одной утверждённой партии из сырья')
+        route?.batches?.length !== 1 || (route.needs?.length && !route.selections?.length)) {
+      return fail(409, 'invalid_request', 'Доступен критический замес одной утверждённой партии')
     }
     return { ...await approvedMaterialDemand(tx, org, order), workshopId: operation.workshopId, batch }
   })
@@ -526,7 +551,10 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   api.post<{ Body: DraftInput }>(root + '/validate', { schema: { body: object(draftInputs, ['draftId', 'draftRevision']) } },
     request => withAccess(request, 'read', 'chief', async (tx, actor) => {
       const { snapshot, cardVersionId } = await draftSnapshot(tx, actor, request.body)
-      return { snapshot, cardVersionId, routeBlockers: await validatePlan(tx, actor.org_id, snapshot) }
+      const { blockers, choices } = await validatePlan(tx, actor.org_id, snapshot)
+      return { snapshot, cardVersionId, routeBlockers: blockers, ...(choices.length && {
+        suspensionProposal: { choices, stages: snapshot.plan.requirements!.operations!.map(row => row.stage) },
+      }) }
     }))
 
   api.post<{ Body: Submission }>(root, { schema: { body: object({
@@ -538,7 +566,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       const reason = input.reason?.trim()
       if (forced && !reason) return invalid('Укажите причину форсированного утверждения', ['Причина'])
       const { snapshot, source, cardVersionId } = await draftSnapshot(tx, actor, input)
-      const blockers = await validatePlan(tx, actor.org_id, snapshot)
+      const { blockers } = await validatePlan(tx, actor.org_id, snapshot)
       const orderId = input.orderId.toLowerCase()
       const made = await tx.query(`
         INSERT INTO production_orders (org_id,id,number,draft_id,draft_revision,created_by,source,copied_from_id,status)
@@ -763,11 +791,11 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
           [actor.org_id, id, version])
         if (sameVersion.rowCount) return invalid('Сначала сохраните исправленную версию ПЗ')
         if (order.cardVersionId && !await publishedCard(tx, actor.org_id, undefined, order.cardVersionId)) return withdrawn()
-        await validatePlan(tx, actor.org_id, order.snapshot)
+        await validatePlan(tx, actor.org_id, order.snapshot, order.id)
         await tx.query("UPDATE production_orders SET status='submitted' WHERE (org_id,id)=($1,$2)", [actor.org_id, id])
       } else if (action === 'approve' || action === 'force_approve') {
         if (order.status !== 'submitted' && !(action === 'force_approve' && order.status === 'returned')) return stale()
-        await approve(tx, actor, order, await validatePlan(tx, actor.org_id, order.snapshot))
+        await approve(tx, actor, order, (await validatePlan(tx, actor.org_id, order.snapshot, order.id)).blockers)
       } else {
         if (order.status !== 'approved' || !order.cardVersionId ||
             await publishedCard(tx, actor.org_id, undefined, order.cardVersionId)) return stale()

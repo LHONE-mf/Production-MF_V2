@@ -231,7 +231,10 @@ export function OrderPlanFields({ plan, update, references, proposed = [], edita
     {chief && <PlanRows label="Потребность в полуфабрикатах" fields={needFields} rows={route.needs ?? []}
       items={references.items.filter(item => item.kind === 'intermediate')} maximum={32}
       update={needs => update({ ...plan, route: { ...route, needs } })} />}
-    <p className="muted">Подбор по подтверждённому происхождению, производственному качеству и грейдам пока недоступен.</p>
+    {editableSource && <p>Для подбора суспензии сохраните черновик и нажмите «Проверить полноту».</p>}
+    {route.selections?.map((row, i) => <p key={i}>Выбрано без резерва · {row.quantity} {row.unit} · {row.positionId}</p>)}
+    {chief && Boolean(route.selections?.length) && <button type="button" onClick={() =>
+      update({ ...plan, route: { ...route, selections: [] } })}>Снять выбор суспензии</button>}
   </>
 }
 
@@ -267,6 +270,7 @@ function PlanSummary({ snapshot, items }: { snapshot: Snapshot; items: CatalogIt
       {stage.stage} · {stage.requirements}{stage.critical && ' · Критическая стадия'}
     </li>)}</ol>
     <StageDependenciesSummary dependencies={requirements?.stageDependencies} />
+    {route?.selections?.map((row, i) => <p key={i}>Суспензия · {row.quantity} {row.unit} · {row.positionId}</p>)}
     {route?.mixingStage && <p>Стадия замеса · {route.mixingStage}</p>}
     {requirements?.materials?.map(material => {
       const item = items.find(row => row.itemId === material.itemId) ?? snapshot.proposedItems.find(row => row.itemId === material.itemId)

@@ -33,7 +33,8 @@ private val decisions = mapOf(
 private val resultKinds = mapOf("intermediate" to "Полуфабрикат", "finished" to "Готовое изделие")
 private val priorities = mapOf("low" to "Низкий", "normal" to "Обычный", "high" to "Высокий")
 private val comparisons = mapOf("min" to "Не меньше", "max" to "Не больше", "equal" to "Равно")
-private const val missingProjection = "Подбор по подтверждённому происхождению, производственному качеству и грейдам пока недоступен."
+private fun selectionLabel(row: JSONObject) =
+    "Суспензия · ${row.optString("quantity")} ${row.optString("unit")} · ${row.optString("positionId")}"
 
 internal fun interface OrderRequest {
     fun send(path: String, body: JSONObject?, key: String?, received: (JSONObject) -> Unit)
@@ -256,26 +257,50 @@ internal fun OrderPlanEditor(
         items.filter { it.kind == "intermediate" }.associate { it.itemId to "${it.name} · ${it.unit}" }, enabled, 32) {
         edit("route", "needs", it)
     }
-    Text(missingProjection)
+    if (editableSource) Text("Для подбора суспензии сохраните черновик и нажмите «Проверить полноту».")
+    for (row in route.rows("selections")) Text(selectionLabel(row))
+    if (chief && route.rows("selections").isNotEmpty()) {
+        TextButton(enabled = enabled, onClick = { edit("route", "selections", JSONArray()) }) { Text("Снять выбор суспензии") }
+    }
 }
 
 @Composable
-internal fun DraftOrderActions(draft: DraftView, busy: Boolean, request: OrderRequest) {
+internal fun DraftOrderActions(draft: DraftView, busy: Boolean, request: OrderRequest, edit: (DraftSpec) -> Unit) {
     if (draft.version.spec.orderPlan == null || draft.status != "Подтверждено сервером") return
     var force by remember(draft.version.id) { mutableStateOf(false) }
     var reason by remember(draft.version.id) { mutableStateOf("") }
     var feedback by remember(draft.version.id, draft.version.revision) { mutableStateOf<String?>(null) }
     var pending by remember(draft.version.id) { mutableStateOf<Attempt?>(null) }
     val orderId = remember(draft.version.id) { UUID.randomUUID().toString() }
+    var proposal by remember(draft.version.id, draft.version.revision) { mutableStateOf<JSONObject?>(null) }
     val body = { JSONObject().put("draftId", draft.version.id).put("draftRevision", draft.version.revision) }
     OutlinedButton(enabled = !busy, onClick = {
+        proposal = null
         request.send("$ordersPath/validate", body(), null) { result ->
+            proposal = result.optJSONObject("suspensionProposal")
             feedback = result.getJSONArray("routeBlockers").let { blockers ->
                 (0 until blockers.length()).joinToString(". ") { blockers.getString(it) }
                     .ifBlank { "План прошёл проверку полноты." }
             }
         }
     }) { Text("Проверить полноту") }
+    proposal?.let { offer ->
+        val stages = offer.getJSONArray("stages")
+        Text("Стадии по требованиям · " + (0 until stages.length()).joinToString(" · ") { stages.getString(it) })
+        for (row in offer.rows("choices")) {
+            val unit = row.getString("unit")
+            OutlinedButton(enabled = !busy, onClick = {
+                val selection = JSONObject(row, arrayOf("positionId", "quantity", "unit"))
+                val plan = JSONObject(draft.version.spec.orderPlan)
+                plan.put("route", plan.parts("route").put("selections", JSONArray().put(selection)))
+                edit(draft.version.spec.copy(orderPlan = canonicalOrderPlan(plan)))
+            }) {
+                Text("Выбрать ${row.getString("quantity")} $unit без резерва · ${row.getString("name")} · " +
+                    "партия ${row.getString("lotNumber")} · ${row.getString("packageCode")} · " +
+                    "${row.getString("workshopCode")} / ${row.getString("locationCode")} · свободно ${row.getString("availableQuantity")} $unit")
+            }
+        }
+    }
     fun submit(action: String) {
         val input = body().put("orderId", orderId).put("action", action).put("reason", reason.trim())
         val fingerprint = input.toString()
@@ -456,5 +481,5 @@ private fun OrderPlanSummary(snapshot: JSONObject) {
     for (target in requirements.rows("targets")) Text("${target.optString("field")} · ${target.optString("value")} ${target.optString("unit")}")
     if (route.optBoolean("mixing")) MixOutputsSummary(requirements)
     for (batch in route.rows("batches")) Text("${batch.optString("mixType", "Вид не указан")} · ${batch.optString("count")} × ${batch.optString("mass")} ${batch.optString("unit")}")
-    if (route.rows("needs").isNotEmpty() || route.rows("selections").isNotEmpty()) Text(missingProjection)
+    for (row in route.rows("selections")) Text(selectionLabel(row))
 }

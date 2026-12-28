@@ -1,5 +1,11 @@
 package ru.productionmf.v2
 
+import android.util.Base64
+import androidx.compose.ui.test.performClick
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assume.assumeNotNull
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -15,6 +21,41 @@ import org.junit.Test
 
 class OrderRecipeEditorTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun selectProducedSuspension() {
+        val value = InstrumentationRegistry.getArguments().getString("mfReuse")
+        assumeNotNull(value)
+        val fixture = JSONObject(String(Base64.decode(checkNotNull(value), Base64.DEFAULT), Charsets.UTF_8))
+        val office = ServerFlowTest.Office(fixture.getString("origin"))
+        val id = fixture.getString("draftId")
+        val draft = runBlocking {
+            office.request("/auth/login", JSONObject().put("organizationId", fixture.getString("organizationId"))
+                .put("login", "queue-chief").put("password", fixture.getString("password")))
+            office.request("/production-orders/drafts/$id")
+        }
+        val version = DraftVersion(id, draft.getInt("revision"), draft.getString("updatedAt"), DraftSpec.from(draft.getJSONObject("spec")))
+        val request = OrderRequest { path, body, _, receive ->
+            receive(runBlocking { office.request(path, body) })
+        }
+        val edited = mutableStateOf<DraftSpec?>(null)
+        compose.setContent {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                val plan = edited.value?.orderPlan
+                if (plan == null) DraftOrderActions(DraftView(version, null), false, request) { edited.value = it }
+                else OrderPlanEditor(JSONObject(plan), {}, emptyList(), emptyList(), null,
+                    editableSource = true, chief = true, enabled = true)
+            }
+        }
+        compose.onNodeWithText("Проверить полноту").performScrollTo().performClick()
+        compose.onNodeWithText("Стадии по требованиям · Замес").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("партия web-1 · web-pack", substring = true).performScrollTo().performClick()
+        compose.onNodeWithText("Суспензия · 1 kg · " + fixture.getString("positionId")).performScrollTo().assertIsDisplayed()
+        compose.runOnIdle {
+            val selected = checkNotNull(edited.value)
+            selected.validate()
+            assertEquals(version.spec.orderPlan, selected.orderPlan)
+        }
+    }
 
     @Test fun changingVersionDoesNotCarryThePreviousBasisIntoALegacyOrder() {
         val legacy = JSONObject("""{"materials":[{"itemId":"x","quantityPerBatch":"100"}]}""")

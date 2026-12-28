@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { chromium } from 'playwright-core'
-import { checkRecipeEditors } from './c210-recipe-editors.mjs'
+import { checkRecipeEditors, checkSuspensionChoice } from './c210-recipe-editors.mjs'
 
 const fixture = JSON.parse(readFileSync(process.argv[2], 'utf8'))
 assert.equal(process.env.APP_ENV, 'test')
@@ -167,6 +167,7 @@ async function checkJournal() {
     assert.equal(await button('Закрыть замес').count(), 0)
     assert.equal(await button('Производственный контроль').count(), 0)
     await checkQuality(endpoint.replace(/measurements$/, 'production-quality'), receipt)
+    writeFileSync(process.argv[5], JSON.stringify(await checkSuspensionChoice(page, receipt)))
     return
   }
   const { missingConsumptionItemIds, latestDraws } = data.consumptionReview

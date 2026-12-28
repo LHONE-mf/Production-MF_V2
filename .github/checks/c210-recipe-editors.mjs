@@ -14,18 +14,7 @@ export async function checkRecipeEditors(browser, fixture) {
   }
   await login('queue-chief')
 
-  // Use the browser's authenticated HTTPS session for setup and independent reads.
-  let csrf
-  const api = (path, body, method = body ? 'POST' : 'GET') => page.evaluate(async ({ path, method, body, csrf }) => {
-    const headers = { 'X-MF-Draft-Plan': '3' }
-    if (body) Object.assign(headers, {
-      'Content-Type': 'application/json', 'X-CSRF-Token': csrf, 'Idempotency-Key': crypto.randomUUID(),
-    })
-    const response = await fetch('/api/v1' + path, { method, headers, body: JSON.stringify(body), cache: 'no-store' })
-    if (!response.ok) throw Error(path + ' ' + response.status + ' ' + (await response.json()).message)
-    if (response.status !== 204) return response.json()
-  }, { path, method, body, csrf })
-  csrf = (await api('/auth/session')).csrfToken
+  const api = await office(page)
   const catalog = (await api('/items')).items
   const items = Array.from({ length: 9 }, (_, i) => catalog.find(item => item.sku === 'R' + i))
   const materials = [true, false, undefined, true, false, undefined].map((flag, i) => ({
@@ -129,4 +118,57 @@ export async function checkRecipeEditors(browser, fixture) {
   }
   await page.close()
   console.log('Chromium HTTPS: recipe editors preserve true/false/absent on unchanged items, clear replacements and retain both original versions')
+}
+
+async function office(page) {
+  // Use the browser's authenticated HTTPS session for setup and independent reads.
+  let csrf
+  const api = (path, body, method = body ? 'POST' : 'GET') => page.evaluate(async ({ path, method, body, csrf }) => {
+    const headers = { 'X-MF-Draft-Plan': '3' }
+    if (body) Object.assign(headers, {
+      'Content-Type': 'application/json', 'X-CSRF-Token': csrf, 'Idempotency-Key': crypto.randomUUID(),
+    })
+    const response = await fetch('/api/v1' + path, { method, headers, body: JSON.stringify(body), cache: 'no-store' })
+    if (!response.ok) throw Error(path + ' ' + response.status + ' ' + (await response.json()).message)
+    if (response.status !== 204) return response.json()
+  }, { path, method, body, csrf })
+  csrf = (await api('/auth/session')).csrfToken
+  return api
+}
+
+export async function checkSuspensionChoice(page, receipt) {
+  const api = await office(page)
+  const root = '/production-orders'
+  const cardId = randomUUID()
+  const reason = 'Повторное использование'
+  const { versionId } = await api(root + '/tech-cards', { cardId, code: 'REUSE', reason, requirements: {
+    applicability: { product: 'Проба', resultKind: 'intermediate', format: 'Образец', itemId: receipt.itemId },
+    operations: [{ stage: 'Замес', critical: true, requirements: reason }], stageDependencies: [],
+    recipeBasis: { mass: '1', unit: 'kg' },
+    materials: [{ itemId: receipt.itemId, quantityPerBatch: '1', preparationRequired: false }],
+    mixOutputs: [{ mixType: 'Б', itemId: receipt.itemId, qcRequired: false }],
+    criteria: [{ field: 'Проба', unit: 'шт', comparison: 'equal', value: '1', method: 'Учебный метод' }],
+  } })
+  await api(root + '/tech-cards/' + cardId + '/versions/' + versionId + '/decision', { action: 'publish', reason })
+  const draftId = randomUUID()
+  const path = root + '/drafts/' + draftId
+  await api(path, { baseRevision: 0, spec: { title: reason, description: '', orderPlan: {
+    source: { type: 'card', cardId, versionId }, result: { quantity: '1', unit: 'kg' },
+    route: { mixing: true, batches: [{ mixType: 'Б', count: 1, mass: '1', unit: 'kg' }] },
+  } } }, 'PUT')
+  const click = name => page.getByRole('button', { name, exact: true }).click()
+  await click('Личные черновики ПЗ')
+  await click(reason)
+  await click('Проверить полноту')
+  await page.getByText('Стадии по требованиям · Замес').waitFor()
+  await page.getByRole('button', { name: /Выбрать 1 kg .*web-1.*web-pack.*Android mix.*свободно 1 kg/ }).click()
+  const saved = page.waitForResponse(response => response.request().method() === 'PUT' && response.url().endsWith(path))
+  await click('Сохранить черновик')
+  assert.equal((await saved).status(), 200)
+  const draft = await api(path)
+  assert.deepEqual(draft.spec.orderPlan.route.selections, [{ positionId: receipt.positionId, quantity: '1', unit: 'kg' }])
+  await page.getByText('Подтверждённая ревизия 2').waitFor()
+  await click('Проверить полноту')
+  await page.getByText('План прошёл проверку полноты.').waitFor()
+  return { draftId, positionId: receipt.positionId }
 }

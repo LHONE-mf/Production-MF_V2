@@ -157,6 +157,50 @@ const stockProjection = `
     WHEN h.reason IS NOT NULL THEN 'restricted' ELSE 'eligible' END AS state,
     CASE WHEN lot.original_expires_at <= statement_timestamp() THEN 'expired' ELSE h.reason END AS reason) q`
 
+// A catalog item or even a free inbound lot is not evidence of a closed production run.
+const produced = (excludeOrder = 'NULL') => `EXISTS (
+  SELECT FROM server_events r
+  JOIN event_processing rp ON rp.event_id=r.event_id AND rp.status='applied'
+  JOIN physical_actions a ON (a.org_id,a.event_id,a.input_hash)=(r.org_id,r.event_id,r.original_hash)
+  JOIN stock_movements m ON (m.org_id,m.action_id,m.position_id)=(a.org_id,a.action_id,p.id) AND m.kind='output'
+  JOIN operations o ON o.org_id=r.org_id AND o.id::text=r.original::jsonb#>>'{payload,operationId}'
+  JOIN closed_operations c ON (c.org_id,c.operation_id)=(o.org_id,o.id)
+  JOIN server_events e ON e.org_id=c.org_id AND e.event_id=c.event_id
+  JOIN event_processing ep ON ep.event_id=e.event_id AND ep.status='applied'
+  WHERE (r.org_id,r.event_id)=(lot.org_id,lot.created_event_id) AND r.kind='operation_result'
+    AND o.workshop_id=l.workshop_id AND i.kind='intermediate' AND o.order_id IS DISTINCT FROM ${excludeOrder}::uuid
+    AND r.original_hash=sha256(convert_to(r.original,'UTF8')) AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+    AND e.original::jsonb @> jsonb_build_object('resultEventId',r.event_id,'decision','close','versionId',o.order_version_id)
+    AND lower(r.original::jsonb#>>'{payload,parameters,itemId}')=i.id::text
+    AND r.original::jsonb @> jsonb_build_object('versionId',o.order_version_id,'physicalActionId',a.action_id,
+      'payload',jsonb_build_object('outputLotId',lot.id,'unit',i.unit,'quantity',m.quantity::text,
+        'parameters',jsonb_build_object('positionId',p.id,'handlingUnitId',hu.id,'movementId',m.id)))
+    AND (r.original::jsonb#>'{payload,parameters,qcRequired}'='false'::jsonb OR
+      (r.original::jsonb#>'{payload,parameters,qcRequired}'='true'::jsonb AND EXISTS (
+        SELECT FROM server_events d JOIN event_processing dp ON dp.event_id=d.event_id AND dp.status='applied'
+        JOIN quality_holds hold ON (hold.org_id,hold.position_id)=(p.org_id,p.id) AND hold.reason='production_pending'
+        WHERE d.org_id=r.org_id AND d.kind='production_quality_decided'
+          AND d.original_hash=sha256(convert_to(d.original,'UTF8'))
+          AND d.original::jsonb @> jsonb_build_object('resultEventId',r.event_id,'closeEventId',e.event_id,
+            'positionId',p.id,'holdId',hold.id,'conclusion','positive'))))
+)`
+
+export async function suspensionChoices(tx: PoolClient, org: string, item: string, quantity: string, orderId?: string) {
+  const { rows } = await tx.query<{
+    positionId: string; lotNumber: string; packageCode: string; locationCode: string; workshopCode: string;
+    name: string; quantity: string; unit: string; availableQuantity: string;
+  }>(`SELECT p.id AS "positionId",lot.number AS "lotNumber",hu.code AS "packageCode",l.code AS "locationCode",
+      w.code AS "workshopCode",i.name,$3::numeric::text AS quantity,i.unit,(${availableQuantity})::text AS "availableQuantity"
+    ${stockProjection}
+    JOIN workshops w ON (w.org_id,w.id)=(l.org_id,l.workshop_id)
+    WHERE i.org_id=$1 AND i.id=$2 AND (${availableQuantity}) >= $3 AND ${produced('$4')}
+    ORDER BY lot.number,hu.code,p.id`, [org, item, quantity, orderId ?? null])
+  return rows
+}
+
+const matchesSource = `CASE WHEN i.kind='intermediate' THEN p.id=d."positionId" AND ${produced()}
+  ELSE d."positionId" IS NULL END`
+
 export async function criticalMaterialReservation(
   tx: PoolClient, org: string, workshop: string, materials: { itemId: string; quantity: string; unit: string }[],
   authorizationId?: string,
@@ -165,16 +209,16 @@ export async function criticalMaterialReservation(
     complete: boolean; lines: { positionId: string; reservationId: string | null; quantity: string }[];
   }>(`
     WITH demand AS (
-      SELECT "itemId" AS item_id,unit,sum(quantity) AS quantity
-      FROM jsonb_to_recordset($3) AS d("itemId" uuid,unit text,quantity numeric)
-      GROUP BY "itemId",unit
+      SELECT "itemId" AS item_id,unit,"positionId",sum(quantity) AS quantity
+      FROM jsonb_to_recordset($3) AS d("itemId" uuid,unit text,quantity numeric,"positionId" uuid)
+      GROUP BY "itemId",unit,"positionId"
     ), positions AS (
       SELECT p.id AS position_id,i.id AS item_id,mine.id AS reservation_id,d.quantity AS needed,
         CASE WHEN $4::uuid IS NULL THEN ${availableQuantity} ELSE mine.remaining END AS capacity
       ${stockProjection}
       JOIN demand d ON (d.item_id,d.unit)=(i.id,i.unit)
       LEFT JOIN reservations mine ON (mine.org_id,mine.position_id,mine.authorization_id)=(p.org_id,p.id,$4)
-      WHERE (l.org_id,l.workshop_id)=($1,$2) AND q.state='eligible'
+      WHERE (l.org_id,l.workshop_id)=($1,$2) AND q.state='eligible' AND ${matchesSource}
         AND ($4 IS NULL OR (mine.remaining=mine.quantity AND p.physical_quantity>=reserved.quantity))
     ), distribution AS (
       SELECT *,CASE WHEN $4::uuid IS NOT NULL THEN capacity ELSE least(capacity,greatest(needed-COALESCE(
@@ -216,18 +260,21 @@ export async function workshopMaterialShortfall(tx: PoolClient, org: string, wor
   materials: { itemId: string; quantity: string; unit: string }[],
 ) {
   const { rows } = await tx.query<{ itemId: string; unit: string; quantity: string; creditedQuantity: string; shortfallQuantity: string }>(`
-    WITH available AS (
+    WITH demand AS (
+      SELECT * FROM ROWS FROM (jsonb_to_recordset($3) AS ("itemId" uuid, quantity numeric, unit text, "positionId" uuid)) WITH ORDINALITY
+    ), available AS (
       SELECT i.id AS item_id, SUM(${availableQuantity}) AS quantity
       ${stockProjection}
-      WHERE l.org_id=$1 AND l.workshop_id=$2 AND i.id=ANY($3::uuid[])
+      JOIN demand d ON d."itemId"=i.id
+      WHERE l.org_id=$1 AND l.workshop_id=$2 AND ${matchesSource}
       GROUP BY i.id
     )
     SELECT d."itemId", d.unit, d.quantity::text AS quantity,
       trim_scale(LEAST(d.quantity, COALESCE(a.quantity,0)))::text AS "creditedQuantity",
       trim_scale(GREATEST(d.quantity-COALESCE(a.quantity,0),0))::text AS "shortfallQuantity"
-    FROM ROWS FROM (jsonb_to_recordset($4) AS ("itemId" uuid, quantity numeric, unit text)) WITH ORDINALITY d
+    FROM demand d
     LEFT JOIN available a ON a.item_id=d."itemId" ORDER BY d.ordinality`,
-  [org, workshop, materials.map(material => material.itemId), JSON.stringify(materials)])
+  [org, workshop, JSON.stringify(materials)])
   return rows
 }
 

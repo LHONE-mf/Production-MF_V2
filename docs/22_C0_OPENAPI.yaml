@@ -818,6 +818,30 @@ paths:
                     - string
                     - 'null'
                     format: uuid
+                  suspensionProposal:
+                    description: Для одного замеса и одной строки суспензии по точной рецептуре. Только свободные упаковки с подтверждённым выпуском и применимым допуском. Начальник явно переносит positionId, quantity и unit в route.selections. Утверждение заново проверяет выбор без резерва.
+                    type: object
+                    additionalProperties: false
+                    required: [stages, choices]
+                    properties:
+                      stages: {type: array, items: {type: string}}
+                      choices:
+                        type: array
+                        minItems: 1
+                        items:
+                          type: object
+                          additionalProperties: false
+                          required: [positionId, lotNumber, packageCode, locationCode, workshopCode, name, quantity, unit, availableQuantity]
+                          properties:
+                            positionId: {type: string, format: uuid}
+                            lotNumber: {type: string}
+                            packageCode: {type: string}
+                            locationCode: {type: string}
+                            workshopCode: {type: string}
+                            name: {type: string}
+                            quantity: {type: string}
+                            unit: {type: string}
+                            availableQuantity: {type: string}
                   routeBlockers:
                     type: array
                     items:
@@ -973,6 +997,7 @@ paths:
                       required: [itemId, quantity, unit]
                       properties:
                         itemId: { type: string, format: uuid }
+                        positionId: { type: string, format: uuid, description: Выбранная позиция выпущенной суспензии }
                         quantity: { type: string, pattern: '^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$' }
                         unit: { type: string }
         '400': { $ref: '#/components/responses/E400' }
@@ -1006,7 +1031,7 @@ paths:
       operationId: createMaterialRequest
       x-delivery: C2.1.7
       tags: [operations]
-      description: Мастер участка явно отправляет первый запрос при подготовке выданной операции замеса. Сервер фиксирует положительные строки точного дефицита без выдачи и резерва.
+      description: Мастер участка явно отправляет первый запрос при подготовке выданной операции замеса. Сервер фиксирует положительные строки точного дефицита без выдачи и резерва. При нехватке выбранной суспензии на участке возвращает 409 без запроса замены.
       parameters:
       - {name: orderId, in: path, required: true, schema: {type: string, format: uuid}}
       - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
@@ -1040,7 +1065,7 @@ paths:
       description: >-
         Начальник и технолог читают предварительный дефицит ПЗ своей организации.
         Учитываются только доступные количества нужного материала на подтверждённом участке замеса
-        текущей утверждённой версии. Зачёт ограничен потребностью. Все количества точны и выражены
+        текущей утверждённой версии. Для суспензии учитывается только выбранная позиция. Зачёт ограничен потребностью. Все количества точны и выражены
         в единице материала. При отсутствии необходимых исходных данных возвращается 409.
       parameters:
       - {name: orderId, in: path, required: true, schema: {type: string, format: uuid}}
@@ -1791,7 +1816,7 @@ paths:
       - operations
       description: Свежая онлайн-проверка авторизованного исполнителя, назначения, версии, зависимостей, качества и доступности
         с атомарным резервом. Реализованный серверный срез принимает выданный критический замес одной утверждённой партии
-        из сырья от назначенного оператора на одобренном устройстве. Запрошенный объём равен массе этой партии. Повтор ключа возвращает квитанцию replayed=true без разрешения на новый физический старт.
+        от назначенного оператора на одобренном устройстве. Для суспензии резервируется только выбранная позиция на участке замеса. Запрошенный объём равен массе этой партии. Повтор ключа возвращает квитанцию replayed=true без разрешения на новый физический старт.
         Если старт ещё не состоялся, новый запрос с новым ключом и existingAuthorizationId заново проверяет текущие права,
         версию, качество и сохранённый резерв того же запуска, без второго резерва. При несовпадении контекста или недостаточном
         резерве сервер отказывает. Только живой успешный ответ replayed=false выдаёт токен отдельного онлайн-подтверждения старта.
@@ -5193,7 +5218,7 @@ paths:
       tags:
       - production-orders
       description: >-
-        Начальник подтверждает маршрут из сырья для текущей утверждённой версии ПЗ.
+        Начальник подтверждает маршрут для текущей утверждённой версии ПЗ.
         Сервер сверяет полный состав утверждённых стадий, ацикличность графа,
         участки организации и ограничения закреплённой техкарты.
         Граф должен содержать каждое обязательное ребро утверждённого снимка.
@@ -5262,7 +5287,7 @@ paths:
                 selectedInputs:
                   type: array
                   maxItems: 0
-                  description: Подтверждение маршрута с выбранными полуфабрикатами относится к положительной приёмке.
+                  description: Пустой массив. Выбор уже зафиксирован в route.selections утверждённой версии.
   /production-orders/{orderId}/operations/{operationId}/issue:
     put:
       x-delivery: C2.1.6

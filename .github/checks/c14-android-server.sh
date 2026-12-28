@@ -494,7 +494,11 @@ check_qc() {
   trap 'if [[ -n $server_pid ]]; then kill "$server_pid"; wait "$server_pid"; fi' EXIT
   start_server
   inputs_before_close=$(close_inputs)
-  check_web_journal close
+  check_web_journal close "$state/reuse.json"
+  timeout -k 5s 45s adb shell am instrument -w -r -e class "$package.OrderRecipeEditorTest#selectProducedSuspension" \
+    -e mfReuse "$(jq -sc 'add' "$state/operator-queue.json" "$state/reuse.json" | base64 -w 0)" \
+    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/reuse.txt"
+  grep -Fxq 'OK (1 test)' "$state/reuse.txt"
   check_close queue-chief web-pack
   check_qc positive 1.2500
 )
