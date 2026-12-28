@@ -26,7 +26,7 @@ async function loseReceipt(page, endpoint) {
   }, endpoint)
   const attempts = []
   page.on('request', request => {
-    if (request.url() === endpoint) attempts.push([request.headers()['idempotency-key'], request.postData()])
+    if (request.url() === endpoint && request.method() !== 'GET') attempts.push([request.headers()['idempotency-key'], request.postData()])
   })
   return attempts
 }
@@ -463,6 +463,10 @@ try {
     const ids = await checkInitialOrder(openOrders, fixture)
     delete fixture.initialCard
     writeFileSync(process.argv[2], JSON.stringify({ ...fixture, ...ids }))
+  } else if (process.argv[4] === 'inputs') {
+    const { dispatchInputs } = await import('./c2111-dispatch.mjs')
+    const inputs = await dispatchInputs(browser, fixture, loseReceipt)
+    writeFileSync(process.argv[2], JSON.stringify({ ...fixture, inputs }))
   } else if (process.argv[4] === 'dispatch') {
     const { checkDispatch } = await import('./c2111-dispatch.mjs')
     writeFileSync(process.argv[5], JSON.stringify(await checkDispatch(browser, fixture)))

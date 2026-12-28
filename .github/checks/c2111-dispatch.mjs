@@ -1,19 +1,21 @@
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto'
+import { office } from './c210-recipe-editors.mjs'
 import assert from 'node:assert/strict'
-import { connect, required } from '../../server/dist/db.js'
+import { canonicalJson, connect, hashSecret, required } from '../../server/dist/db.js'
 
-async function receivePackages(page, origin) {
+async function receivePackages(page, origin, item, lot, packages) {
   await page.getByRole('button', { name: 'Оформить поступление' }).click()
   const form = page.locator('form').filter({ hasText: 'Номер партии производителя' })
-  await form.locator('select:not([name])').selectOption({ label: 'R3 · Сырьё 3' })
+  await form.locator('select:not([name])').selectOption({ label: item })
   await form.locator('[name=locationId]').selectOption({ label: 'Полка отправки' })
-  await form.locator('[name=lotNumber]').fill('R3-v4')
+  await form.locator('[name=lotNumber]').fill(lot)
   await form.locator('[name=supplier]').fill('Test')
-  await form.getByText('Добавить упаковку', { exact: true }).click()
-  for (const [i, grams] of ['60', '50'].entries()) {
+  if (packages.length === 2) await form.getByText('Добавить упаковку', { exact: true }).click()
+  for (const [i, [code, quantity]] of packages.entries()) {
     const row = form.locator('fieldset').nth(i)
-    await row.getByLabel('Код').fill('R3-' + grams)
+    await row.getByLabel('Код').fill(code)
     await row.getByLabel('Вид').fill('Пакет')
-    await row.getByLabel('Количество').fill(grams)
+    await row.getByLabel('Количество').fill(quantity)
   }
   const inbound = page.waitForResponse(origin + '/api/v1/inventory/receipts')
   await form.getByText('Сохранить поступление', { exact: true }).click()
@@ -24,13 +26,14 @@ async function receivePackages(page, origin) {
   return response.request().postDataJSON()
 }
 
-async function openWarehouse(browser, fixture) {
+async function openInventory(browser, fixture, login = 'queue-store') {
   const page = await browser.newPage()
   await page.goto(fixture.origin)
   await page.locator('[name=organizationId]').fill(fixture.organizationId)
-  await page.locator('[name=login]').fill('queue-store')
+  await page.locator('[name=login]').fill(login)
   await page.locator('[name=password]').fill(fixture.password)
   await page.getByRole('button', { name: 'Войти', exact: true }).click()
+  await page.getByText('Выйти', { exact: true }).waitFor()
   return page
 }
 
@@ -47,8 +50,8 @@ export async function checkDispatch(browser, fixture) {
     const catalog = await db.query("SELECT id FROM items WHERE org_id=$1 AND sku='R3'", [org])
     assert.equal(catalog.rowCount, 1)
     const material = { item_id: catalog.rows[0].id, sku: 'R3', unit: 'г' }
-    const page = await openWarehouse(browser, fixture)
-    const inbound = await receivePackages(page, origin)
+    const page = await openInventory(browser, fixture)
+    const inbound = await receivePackages(page, origin, 'R3 · Сырьё 3', 'R3-v4', [['R3-60', '60'], ['R3-50', '50']])
     assert.equal(inbound.itemId, material.item_id)
     const arrival = await db.query(`SELECT e.original::jsonb->'payload' AS payload
       FROM lots l JOIN server_events e ON (e.org_id,e.event_id)=(l.org_id,l.created_event_id)
@@ -123,7 +126,7 @@ export async function checkDispatch(browser, fixture) {
 }
 
 export async function checkAfterReceipt(browser, fixture, dispatch) {
-  const page = await openWarehouse(browser, fixture)
+  const page = await openInventory(browser, fixture)
   const card = page.locator('details').filter({ hasText: 'ПЗ №' + dispatch.number + ' · А · Выдано' })
   const path = fixture.origin + '/api/v1/inventory/material-requests/' + dispatch.operationId
   const history = page.waitForResponse(path + '/dispatches')
@@ -147,4 +150,120 @@ export async function checkAfterReceipt(browser, fixture, dispatch) {
   assert.equal(await card.getByRole('checkbox').count(), 1)
   assert.equal(await choice.isChecked(), false)
   console.log('Chromium HTTPS: original R3-60 receipt restored, only R3-50 offered and unselected')
+}
+
+export async function dispatchInputs(browser, fixture, loseReceipt) {
+  const { origin, initialOrder: orderId, initialVersion: versionId, criticalOperation: operationId, source } = fixture
+  const chief = await openInventory(browser, fixture, 'queue-chief')
+  const api = await office(chief)
+  // Supervisors need an approved device. Use the same signed challenge as assignment recovery.
+  const { organizationId, password } = fixture
+  const deviceId = randomUUID()
+  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  await api('/devices', { organizationId, deviceId, publicKey: publicKey.export({ type: 'spki', format: 'der' }).toString('base64') })
+  await api('/devices/' + deviceId + '/decision', { status: 'approved', reason: 'T15 Test' })
+  const { challengeId, nonce } = await api('/devices/' + deviceId + '/challenge', {})
+  const { sessionToken } = await api('/auth/login', { organizationId, deviceId, challengeId, login: 'queue-master', password,
+    deviceSignature: sign('sha256', Buffer.from(nonce, 'base64url'), privateKey).toString('base64') })
+  const request = await chief.evaluate(async ({ sessionToken, orderId, versionId }) => {
+    const response = await fetch('/api/v1/production-orders/' + orderId + '/material-request', {
+      method: 'POST', credentials: 'omit', body: JSON.stringify({ baseVersionId: versionId }),
+      headers: { Authorization: 'Bearer ' + sessionToken, 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+    })
+    if (response.status !== 201) throw Error('Material request ' + response.status)
+    return response.json()
+  }, { sessionToken, orderId, versionId })
+  assert.deepEqual([request.orderId, request.versionId, request.operationId, request.workshopId, request.authorId],
+    [orderId, versionId, operationId, source, fixture.supervisor])
+  const path = '/api/v1/inventory/material-requests/' + operationId
+  assert.equal(await chief.evaluate(async url => (await fetch(url)).status, path + '/package-options'), 403)
+  const page = await openInventory(browser, fixture)
+  const a = await receivePackages(page, origin, 'android-mix · Учебное сырьё', 'Android mix', [['Android mix', '0.4']])
+  const b = await receivePackages(page, origin, 'android-mix-b · Учебное сырьё Б', 'Android mix B', [['Android mix B', '1.6']])
+  assert.deepEqual(request.materials, [
+    { itemId: a.itemId, quantity: '0.4', unit: 'kg' }, { itemId: b.itemId, quantity: '0.6', unit: 'kg' },
+  ])
+  const card = page.locator('details').filter({ hasText: 'ПЗ №3 · А · Выдано' })
+  const endpoint = origin + path + '/dispatches'
+  const history = page.waitForResponse(endpoint)
+  await card.locator('summary').click()
+  assert.deepEqual(await (await history).json(), { receipts: [] })
+  await card.getByText('Подобрать упаковки', { exact: true }).click()
+  for (const input of [a, b]) await card.getByRole('checkbox', { name: new RegExp('^' + input.lotNumber + ' ·') }).check()
+  const attempts = await loseReceipt(page, endpoint)
+  const confirm = card.getByText('Подтвердить отправку', { exact: true })
+  const sent = page.waitForResponse(endpoint)
+  await confirm.click()
+  const first = await sent
+  assert.equal(first.status(), 201)
+  const receipt = await first.json()
+  assert.deepEqual([receipt.operationId, receipt.destinationWorkshopId, receipt.transfers.length], [operationId, source, 2])
+  await card.getByText('Ответ об отправке не получен.', { exact: false }).waitFor()
+  await card.getByText(/^Отправлено на участок А · Выдано/).waitFor()
+  const inputs = [a, b].map(input => {
+    const [{ code, handlingUnitId, quantity }] = input.packaging
+    const transfer = receipt.transfers.find(t => t.handlingUnitId === handlingUnitId)
+    assert.deepEqual(transfer, { transferId: transfer.transferId, handlingUnitId, packageCode: code,
+      lotId: input.lotId, quantity, unit: 'kg' })
+    return { ...transfer, positionId: input.positionId, itemId: input.itemId }
+  })
+  const before = await inputEvents(fixture, inputs)
+  const retry = page.waitForResponse(r => r.url() === endpoint && r.request().method() === 'POST')
+  await confirm.click()
+  const replay = await retry
+  assert.equal(replay.status(), 201)
+  assert.deepEqual(await replay.json(), receipt)
+  assert.ok(attempts[0][0])
+  assert.deepEqual(attempts, [attempts[0], attempts[0]])
+  assert.deepEqual(await inputEvents(fixture, inputs), before)
+  return inputs
+}
+
+// Read the application's own movements, including their immutable sources, across retries.
+export async function inputEvents(fixture, inputs, received = false) {
+  const db = connect(required('DATABASE_URL'))
+  try {
+    const { rows } = await db.query(`SELECT h.id, p.id AS position, l.item_id, p.lot_id, m.id AS movement,
+        m.kind, trim_scale(m.quantity)::text AS quantity, m.action_id, e.event_id, e.author_id, e.device_id,
+        e.original, e.original_hash, e.dependency_id, a.login
+      FROM handling_units h JOIN lots l ON (l.org_id,l.id)=(h.org_id,h.lot_id)
+      JOIN stock_positions p ON (p.org_id,p.lot_id,p.handling_unit_id)=(h.org_id,l.id,h.id)
+      JOIN stock_movements m ON (m.org_id,m.position_id)=(p.org_id,p.id)
+      JOIN physical_actions f ON (f.org_id,f.action_id)=(m.org_id,m.action_id)
+      JOIN server_events e ON (e.org_id,e.event_id,e.kind)=(f.org_id,f.event_id,m.kind)
+      JOIN employees a ON (a.org_id,a.id)=(e.org_id,e.author_id)
+      JOIN event_processing ep ON ep.event_id=e.event_id
+      WHERE h.org_id=$1 AND h.id=ANY($2) AND ep.status='applied' AND m.kind<>'consumption'
+      ORDER BY m.id`, [fixture.organizationId, inputs.map(i => i.handlingUnitId)])
+    assert.equal(rows.length, received ? 6 : 4)
+    for (const input of inputs) {
+      const events = rows.filter(r => r.id === input.handlingUnitId)
+      for (const row of events) {
+        const original = JSON.parse(row.original)
+        const mobile = row.kind === 'warehouse_transfer_receipt'
+        assert.deepEqual([row.item_id, row.lot_id, original.type, original.authorId, original.eventId],
+          [input.itemId, input.lotId, row.kind, row.author_id, row.event_id])
+        assert.equal(row.login, mobile ? 'queue-a' : 'queue-store')
+        assert.equal(row.device_id, mobile ? original.deviceId : null)
+        assert.deepEqual(row.original_hash, hashSecret(row.kind === 'warehouse_dispatch' ? row.original : canonicalJson(original)))
+      }
+      const arrival = events.find(r => r.kind === 'inventory_inbound')
+      const sent = events.find(r => r.kind === 'warehouse_dispatch')
+      assert.deepEqual([arrival.position, arrival.quantity, sent.position, sent.quantity, sent.action_id],
+        [input.positionId, input.quantity, input.positionId, '-' + input.quantity, input.transferId])
+      assert.deepEqual(JSON.parse(sent.original).payload, { transferId: input.transferId, operationId: fixture.criticalOperation,
+        orderId: fixture.initialOrder, versionId: fixture.initialVersion, sourcePositionId: input.positionId,
+        destinationWorkshopId: fixture.source, lotId: input.lotId, handlingUnitId: input.handlingUnitId,
+        quantity: input.quantity, unit: 'kg' })
+      if (received) {
+        const credit = events.find(r => r.kind === 'warehouse_transfer_receipt')
+        const event = JSON.parse(credit.original)
+        assert.deepEqual([credit.dependency_id, event.dependencies, credit.quantity, credit.author_id, event.payload.transferId,
+          event.payload.operationId], [sent.event_id, [sent.event_id], input.quantity, fixture.first, input.transferId, fixture.criticalOperation])
+      }
+    }
+    return rows
+  } finally {
+    await db.end()
+  }
 }

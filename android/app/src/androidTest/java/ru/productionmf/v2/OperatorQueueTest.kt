@@ -101,9 +101,44 @@ class OperatorQueueTest {
                         assertEquals(404, rejection.status)
                     }
                 }
+                val inputs = fixture.getJSONArray("inputs")
+                fun transfers() = runBlocking {
+                    WifiApi(application).use { api ->
+                        loadTransferReceipts(api, checkNotNull(vault.settings()), checkNotNull(vault.session())).transfers
+                    }
+                }
+                assertTrue(transfers().none { it.operationId == fixture.getString("criticalOperation") })
                 scope(source, empty)
                 press("Обновить очередь")
                 await("Назначено вам")
+
+                val incoming = transfers()
+                press("На главный экран")
+                press("Приёмка упаковок")
+                assertEquals(2, inputs.length())
+                repeat(inputs.length()) { index ->
+                    val input = inputs.getJSONObject(index)
+                    val sent = incoming.single { it.id == input.getString("transferId") }
+                    assertEquals(fixture.getString("criticalOperation"), sent.operationId)
+                    assertEquals(source, sent.workshopId)
+                    assertEquals(input.getString("packageCode"), sent.packageCode)
+                    assertEquals(input.getString("quantity") + " kg", sent.amount)
+                    assertEquals(null, sent.receivedLocation)
+                    val accept = "Принять · ${sent.packageCode}"
+                    press(accept)
+                    await("Место фактической приёмки")
+                    press("Android mix")
+                    await("Выбрано · Android mix")
+                    press("Подтвердить приёмку упаковки")
+                    // The proxy loses the first committed reply. The screen reloads from the server.
+                    awaitGone("Место фактической приёмки")
+                    await("Принята · Android mix")
+                    awaitGone(accept)
+                    assertEquals(sent.copy(receivedLocation = "Android mix"), transfers().single { it.id == sent.id })
+                }
+                press("На главный экран")
+                press("Очередь участка")
+                await(stage)
 
                 wifi(false)
                 await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
@@ -542,6 +577,7 @@ class OperatorQueueTest {
                 press("Подтвердить приёмку упаковки")
                 await("Принята · Android mix")
                 await("Принять · Учебная упаковка B")
+                awaitGone("Принять · Учебная упаковка A")
                 assertMissing("Принять · Учебная упаковка A")
                 mark("operator received one whole package")
 

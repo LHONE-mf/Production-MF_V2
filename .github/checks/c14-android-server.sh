@@ -244,7 +244,13 @@ initial_draft=$(jq -er .initialDraft "$state/operator-queue.json")
 [[ $(queue_database "SELECT count(*) FROM reservations WHERE org_id='$queue_org'") == 0 ]]
 [[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 0 ]]
 echo 'T15 Chromium HTTPS: private draft v3 rev1, 403, chief submit, technologist v2 approval, route and issue, unchanged stock'
-node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 "$state/receipt-keys" > "$state/queue-proxy.log" 2>&1 &
+check_web_journal inputs
+[[ $(queue_database "SELECT count(*) FROM transfers WHERE org_id='$queue_org' AND operation_id='$critical_operation'") == 2 ]]
+[[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts WHERE org_id='$queue_org'") == 0 ]]
+[[ $(queue_database "SELECT count(*) FROM stock_positions WHERE org_id='$queue_org' AND physical_quantity<>0") == 0 ]]
+stock_before=$(queue_stock_digest)
+lost_input=$(jq -er '.inputs[0].transferId' "$state/operator-queue.json")
+node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 "$state/receipt-keys" "$lost_input" > "$state/queue-proxy.log" 2>&1 &
 proxy_pid=$!
 curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
   --cacert "$debug_ca" --connect-to '10.0.2.2:3444:127.0.0.1:3444' 'https://10.0.2.2:3444/api/v1/environment' |
@@ -344,9 +350,9 @@ echo 'A5.8 held/released WSS, personal queue gained and lost, missed removal rec
 check_web_journal
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM workshop_queue_reorders') == 3 ]]
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM security_audit WHERE action = 'workshop_queue_reordered' AND reason = 'Проверка порядка'") == 1 ]]
-[[ $(queue_database "SELECT count(*) FROM material_requests WHERE org_id='$queue_org'") == 2 ]]
+[[ $(queue_database "SELECT count(*) FROM material_requests WHERE org_id='$queue_org'") == 3 ]]
 [[ $(queue_database "SELECT count(*) FROM material_requests WHERE org_id='$queue_org' AND operation_id='$queue_operation'") == 1 ]]
-[[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='material_request_created'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='material_request_created'") == 2 ]]
 stock_after=$(queue_stock_digest)
 [[ "$stock_before" == "$stock_after" ]]
 echo "Material request SQL: one new request, one audit entry, unchanged stock outside the tested receipt"
@@ -380,8 +386,8 @@ echo "Material request SQL: one new request, one audit entry, unchanged stock ou
     AND m.original_value IN ('0.0100','-2.500')") == 2 ]]
 echo "Measurement SQL: two originals, two applied events, two audit entries after replay"
 echo "Critical start SQL: one confirmation, 1 kg reserved, 2 kg physically present, no consumption"
-[[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts WHERE org_id='$queue_org'") == 1 ]]
-[[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='warehouse_transfer_receipt'") == 1 ]]
+[[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts WHERE org_id='$queue_org'") == 3 ]]
+[[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='warehouse_transfer_receipt'") == 3 ]]
 [[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts r
   JOIN transfers t ON (t.org_id,t.id)=(r.org_id,r.transfer_id)
   JOIN stock_positions sent ON (sent.org_id,sent.id)=(t.org_id,t.source_position_id)
@@ -450,7 +456,44 @@ check_remaining() {
       AND e.original_hash=sha256(convert_to(e.original,'UTF8')) AND s.action=e.kind AND s.actor_id=e.author_id") == "$expected" ]]
 }
 
+grep -Fxq 'T15 input receipt 200 dropped' "$state/queue-proxy.log"
+input_keys() {
+  jq -Rn --slurpfile fixture "$state/operator-queue.json" '
+    ($fixture[0].inputs | map(.transferId)) as $ids |
+    [inputs | split(" ") | select(.[0] as $id | $ids | index($id))] | sort'
+}
+keys=$(input_keys < "$state/receipt-keys")
+jq --argjson keys "$keys" '.inputReceiptKeys = ($keys | map({key: .[0], value: .[1]}) | from_entries)' \
+  "$state/proxy-queue.json" > "$state/with-keys.json"
+mv "$state/with-keys.json" "$state/proxy-queue.json"
+input_sources() {
+  node --input-type=module - "$state/proxy-queue.json" <<'JS'
+import { readFileSync } from 'node:fs'
+import { inputEvents } from './.github/checks/c2111-dispatch.mjs'
+import { hashSecret } from './server/dist/db.js'
+const fixture = JSON.parse(readFileSync(process.argv[2]))
+const rows = await inputEvents(fixture, fixture.inputs, true)
+console.log(hashSecret(JSON.stringify(rows)).toString('hex'))
+JS
+}
+[[ $(queue_database "SELECT count(*) FROM transfers t
+  JOIN warehouse_transfer_receipts w ON (w.org_id,w.transfer_id)=(t.org_id,t.id)
+  JOIN stock_positions p ON (p.org_id,p.id)=(w.org_id,w.position_id)
+  JOIN stock_positions src ON (src.org_id,src.id)=(t.org_id,t.source_position_id)
+  JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id)
+  JOIN reservations r ON (r.org_id,r.position_id)=(p.org_id,p.id)
+  JOIN start_authorizations a ON (a.org_id,a.id,a.operation_id)=(r.org_id,r.authorization_id,t.operation_id)
+  JOIN server_events e ON (e.org_id,e.event_id,e.device_id,e.author_id)=(w.org_id,w.action_id,a.device_id,a.employee_id)
+  WHERE t.org_id='$queue_org' AND t.operation_id='$critical_operation' AND l.code='Android mix'
+    AND l.workshop_id=t.destination_workshop_id AND e.original::jsonb#>>'{payload,locationId}'=l.id::text
+    AND (src.lot_id,src.handling_unit_id)=(p.lot_id,p.handling_unit_id) AND src.physical_quantity=0
+    AND p.physical_quantity=t.sent_quantity AND (r.quantity,t.sent_quantity) IN ((0.4,0.4),(0.6,1.6))") == 2 ]]
+original_inputs=$(input_sources)
+[[ $original_inputs =~ ^[0-9a-f]{64}$ && $(jq length <<< "$keys") == 2 ]]
 check_consumption false 1 'Android mix' 0.4 0.4 0 0
+[[ $(input_keys < "$state/receipt-keys") == "$(jq '(. + .) | sort' <<< "$keys")" ]]
+[[ $(input_sources) == "$original_inputs" ]]
+echo "T15 two exact Android receipt replays, unchanged sources, one debit and credit per input"
 check_remaining zero
 check_web_journal first
 [[ $(queue_database "SELECT count(*) FROM reservations r
@@ -525,7 +568,7 @@ submission_digest() {
   queue_database "SELECT encode(sha256(convert_to(jsonb_build_array(
     (SELECT jsonb_agg(jsonb_build_array(e,ep) ORDER BY e.event_id)
       FROM server_events e JOIN event_processing ep USING(event_id)
-      WHERE e.org_id='$queue_org' AND e.kind IN ('mixing_submitted','measurement_recorded',
+      WHERE e.org_id='$queue_org' AND e.kind IN ('inventory_inbound','warehouse_dispatch','warehouse_transfer_receipt','mixing_submitted','measurement_recorded',
         'critical_start_authorized','material_consumed','remaining_confirmed')),
     (SELECT jsonb_agg(c ORDER BY request_id) FROM command_idempotency c
       WHERE org_id='$queue_org' AND operation='mixing_submitted'),
@@ -693,6 +736,7 @@ journal_state() {
       AND NOT (position_id='$position_b' AND kind='consumption' AND quantity=-0.1) ORDER BY id"
 }
 position_b=$(queue_database "SELECT p.id FROM stock_positions p JOIN handling_units u ON (u.org_id,u.id)=(p.org_id,p.handling_unit_id)
+  JOIN warehouse_transfer_receipts w ON (w.org_id,w.position_id)=(p.org_id,p.id)
   WHERE p.org_id='$queue_org' AND u.code='Android mix B'")
 queue_database "SELECT original FROM server_events WHERE org_id='$queue_org' AND kind='mixing_submitted'" > "$state/submitted.json"
 previous_b=$(queue_database "SELECT a.event_id FROM stock_movements m JOIN physical_actions a USING(org_id,action_id)

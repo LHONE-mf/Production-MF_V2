@@ -368,16 +368,16 @@ class LiveTransferReceiptTest {
             tap("Приёмка упаковок")
             await("R3-60 · Сырьё 3")
             await("ПЗ ${sent.orderNumber} · А · Выдано · партия R3-v4 · 60 г")
-            // Package A was already received at this location. B must remain waiting.
+            // Both mix inputs and training package A are here. Training package B is still waiting.
             val accepted = "Принята · ${place.code}"
-            await(accepted)
+            await(accepted, 3)
             tap("Принять · R3-60")
             await("Место фактической приёмки")
             compose.onNodeWithText(place.code).performClick()
             await("Выбрано · ${place.code}")
             compose.onNodeWithText("Подтвердить приёмку упаковки").performClick()
             await("Приёмка подтверждена.")
-            await(accepted, 2)
+            await(accepted, 4)
             await("R3-60 · Сырьё 3")
             await("Принять · Учебная упаковка B")
             assertEquals(0, compose.onAllNodesWithText("Принять · R3-60").fetchSemanticsNodes().size)

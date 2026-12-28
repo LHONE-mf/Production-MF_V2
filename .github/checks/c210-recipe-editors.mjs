@@ -123,7 +123,7 @@ export async function checkRecipeEditors(browser, fixture) {
   console.log('Chromium HTTPS: recipe editors preserve true/false/absent on unchanged items, clear replacements and retain both original versions')
 }
 
-async function office(page) {
+export async function office(page) {
   // Use the browser's authenticated HTTPS session for setup and independent reads.
   let csrf
   const api = (path, body, method = body ? 'POST' : 'GET') => page.evaluate(async ({ path, method, body, csrf }) => {

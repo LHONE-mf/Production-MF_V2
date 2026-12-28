@@ -159,7 +159,25 @@ class MixingConsumptionTest {
                         before + 4
                     }
                     partial -> { press("Очередь участка"); 4 }
-                    else -> { switchTo("queue-a"); 0 }
+                    else -> {
+                        switchTo("queue-a")
+                        val keys = fixture.getJSONObject("inputReceiptKeys")
+                        runBlocking {
+                            WifiApi(app).use { wifi ->
+                                val token = checkNotNull(Vault(app).session())
+                                val queue = loadTransferReceipts(wifi, settings, token)
+                                assertEquals(2, keys.length())
+                                for (id in keys.keys()) {
+                                    val sent = queue.transfers.single { it.id == id && it.operationId == operation }
+                                    val place = queue.locations.single { it.workshopId == sent.workshopId && it.code == "Android mix" }
+                                    assertEquals(place.code, sent.receivedLocation)
+                                    val command = TransferReceiptCommand(sent, place, keys.getString(id))
+                                    assertEquals("applied", sendTransferReceipt(wifi, settings, token, command))
+                                }
+                            }
+                        }
+                        0
+                    }
                 }
                 if (!resume) {
                     press(open)
