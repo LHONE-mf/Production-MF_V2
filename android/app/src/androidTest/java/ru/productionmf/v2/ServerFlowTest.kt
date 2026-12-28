@@ -8,6 +8,14 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Base64
 import android.util.Log
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.test.core.app.ActivityScenario
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
@@ -1148,6 +1156,96 @@ class ServerFlowTest {
         assertEquals(DraftOutbox(eventId, "queued", "pending"), outbox)
         assertEquals(listOf(eventId), pending)
         assertEquals("Ожидает отправки", store.draftViews().single().status)
+    }
+
+    @Test fun livePersonalMarkAndMissedRemoval() {
+        val encoded = InstrumentationRegistry.getArguments().getString("mfAssignment")
+        assumeNotNull(encoded)
+        val fixture = JSONObject(String(Base64.decode(checkNotNull(encoded), Base64.DEFAULT), Charsets.UTF_8))
+        val app = application
+        val ui = QueueDeviceUi(instrumentation.uiAutomation, app.packageName)
+        val vault = Vault(app)
+        val saved = checkNotNull(vault.settings())
+        val direct = saved.copy(origin = fixture.getString("origin"))
+        val office = Office(direct.origin)
+        val operation = fixture.getString("operation")
+        val password = fixture.getString("password")
+        val stage = fixture.getString("stage")
+        val action = "Параметры запуска · $stage"
+        val store = ViewModelStore()
+        suspend fun create(factory: SignalModel) = withContext(Dispatchers.Main) {
+            ViewModelProvider(store, factory)[FoundationModel::class.java]
+        }
+        suspend fun replace(revision: Int, employee: String) {
+            office.request("/operations/$operation/assignment", JSONObject()
+                .put("baseRevision", revision).put("employeeId", fixture.getString(employee)), method = "PATCH")
+        }
+        runBlocking {
+            try {
+                WifiApi(app).use { api ->
+                    val master = FoundationSession(app, api, vault)
+                    master.restore()
+                    master.logout(saved) {}
+                }
+                vault.saveSettings(direct)
+                office.request("/auth/login", JSONObject().put("organizationId", direct.organizationId)
+                    .put("login", "queue-chief").put("password", password))
+                val watched = SignalModel(app)
+                val model = create(watched)
+                withTimeout(45_000) {
+                    model.state.first { !it.busy && it.page == Page.Device }
+                    withContext(Dispatchers.Main) { model.login("queue-b", password) }
+                    watched.connected.await()
+                    model.state.first { it.receiptNetwork != null && it.profile?.assignmentIds == emptySet<String>() }
+                    withContext(Dispatchers.Main) { model.openWorkshopQueue() }
+                }
+                ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+                    scenario.onActivity { activity ->
+                        activity.setContent {
+                            val state = model.state.collectAsStateWithLifecycle().value
+                            Column(Modifier.verticalScroll(rememberScrollState())) {
+                                WorkshopQueueScreen(state.profile, model.queueNetworkChanges, start = model::workshopCriticalStart,
+                                    pollMillis = 300_000, read = model::readWorkshopQueue)
+                            }
+                        }
+                    }
+                    ui.await(stage)
+                    replace(1, "second")
+                    withTimeout(30_000) { assertEquals(SyncSignal.Critical, watched.frame.await()) }
+                    assertEquals(emptySet<String>(), model.state.value.profile?.assignmentIds)
+                    ui.assertMissing("Назначено вам")
+                    ui.assertMissing(action)
+                    watched.releaseCritical.complete(Unit)
+                    withTimeout(30_000) { model.state.first { it.profile?.assignmentIds == setOf(operation) } }
+                    ui.await("Назначено вам")
+                    ui.await(action)
+                    replace(2, "first")
+                    withTimeout(30_000) {
+                        assertEquals(SyncSignal.Critical, watched.nextFrame.await())
+                        model.state.first { it.profile?.assignmentIds == emptySet<String>() }
+                    }
+                    ui.awaitGone(action)
+                    ui.await(stage)
+                    ui.assertMissing("Назначено вам")
+                    ui.assertMissing(action)
+                    replace(3, "second")
+                    withTimeout(30_000) { model.state.first { it.profile?.assignmentIds == setOf(operation) } }
+                    ui.await(action)
+                }
+                withContext(Dispatchers.Main) { store.clear() }
+                replace(4, "first")
+                val restored = create(SignalModel(app))
+                withTimeout(45_000) {
+                    restored.state.first { it.receiptNetwork != null && it.profile?.assignmentIds == emptySet<String>() }
+                    withContext(Dispatchers.Main) { restored.openWorkshopQueue() }
+                    val row = restored.readWorkshopQueue(fixture.getString("source")).operations.single { it.operationId == operation }
+                    assertEquals(false, row.assignedToMe)
+                }
+            } finally {
+                withContext(Dispatchers.Main) { store.clear() }
+                vault.saveSettings(saved)
+            }
+        }
     }
 
     @Test fun delayedDispatch() {

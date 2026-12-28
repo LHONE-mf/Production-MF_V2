@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
 import java.util.UUID
@@ -100,6 +101,12 @@ internal data class CriticalAccess(
                 change.get("action") == "upsert" && data.whole("scopeRevision") >= 0 && data.whole("approvalEpoch") >= 0 &&
                 data.get("canWriteDrafts") == (employee.get("role") == "chief"))
             val role = profileView(profile).role
+            if (data.has("assignmentIds")) {
+                require(role == "operator")
+                val ids = data.getJSONArray("assignmentIds")
+                ids.operationIds()
+                profile.put("assignmentIds", ids)
+            }
             val inventory = if (role in inventoryRoles && data.has("inventory")) data.getJSONObject("inventory").also {
                 require(it.whole("scopeRevision") == data.whole("scopeRevision"))
                 InventorySnapshot.from(it)
@@ -112,7 +119,12 @@ internal data class CriticalAccess(
     }
 }
 
-data class Profile(val name: String, val role: String, val workshops: List<String>)
+internal fun JSONArray.operationIds(): Set<String> =
+    List(length()) { get(it) as String }.toSet().also { ids ->
+        require(ids.size == length() && ids.all(::validUuid))
+    }
+
+data class Profile(val name: String, val role: String, val workshops: List<String>, val assignmentIds: Set<String>? = null)
 
 internal fun profileView(json: JSONObject): Profile {
     val employee = json.getJSONObject("employee")
@@ -122,7 +134,7 @@ internal fun profileView(json: JSONObject): Profile {
     return Profile(name, role, json.getJSONArray("workshops").objects().map {
         require(validUuid(it.get("workshopId") as String))
         it.get("code") as String
-    })
+    }, json.optJSONArray("assignmentIds")?.operationIds())
 }
 
 internal class SyncPackage(json: JSONObject, val stream: String) {
@@ -175,7 +187,7 @@ internal class DraftSync(
         val (access, cursor) = critical(known)
         if (known != null) {
             if (!known.matches(access)) discardPermit()
-            else if (access.inventory != null) localChanged() // Renewal can lose Wi-Fi after this commit.
+            else if (access.inventory != null || profileView(access.profile).role == "operator") localChanged() // Renewal can lose Wi-Fi after this commit.
         }
         withContext(Dispatchers.IO) { vault.bindQueueOwner(sessionToken, access.author) }
 
@@ -247,7 +259,24 @@ internal class DraftSync(
 
     private suspend fun SyncPackage.confirmedAccess(): CriticalAccess {
         val access = checkNotNull(access())
-        if (access.inventory != null || profileView(access.profile).role !in inventoryRoles) return access
+        val role = profileView(access.profile).role
+        if (role == "operator" && !access.profile.has("assignmentIds")) {
+            // Servers before assignment hints may still support the personal queue.
+            val ids = JSONArray()
+            for (workshop in access.profile.getJSONArray("workshops").objects()) {
+                val personal = try {
+                    readPersonalOperations(api, settings, sessionToken, workshop.getString("workshopId"))
+                } catch (error: ApiRejected) {
+                    // A scoped not_found means access changed. Only the archived missing route is optional.
+                    if (error.status != 404 || error.code.isNotEmpty()) throw error
+                    return access
+                }
+                personal.forEach { ids.put(it) }
+            }
+            ids.operationIds()
+            access.profile.put("assignmentIds", ids)
+        }
+        if (access.inventory != null || role !in inventoryRoles) return access
         // Rollback servers expose the same authorized view only through a separate HTTPS read.
         val inventory = api.request(settings.origin, "/inventory/snapshot", token = sessionToken)
         require(inventory.whole("scopeRevision") == access.scopeRevision)

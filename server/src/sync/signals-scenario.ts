@@ -85,6 +85,27 @@ export function verifySignals(origin: string | undefined,
   }
   return {
     verifySignals: critical,
+    verifyAssignments: async (previous: Headers, next: Headers, others: Headers[], operation: string,
+      change: () => Promise<void>) => {
+      async function read(actor: Headers, cursor = '') {
+        const response = await request('GET', '/sync/critical' + cursor, actor)
+        assert.equal(response.statusCode, 200, response.body)
+        const pkg = response.json()
+        return { ids: pkg.changes[0].data.assignmentIds as string[] | undefined, cursor: '?cursor=' + encodeURIComponent(pkg.cursor) }
+      }
+      const before = await read(previous)
+      assert.ok(before.ids?.includes(operation))
+      const replacement = await read(next)
+      assert.deepEqual(replacement.ids, [])
+      const verify = async () => {
+        assert.deepEqual((await read(previous, before.cursor)).ids, before.ids?.filter(id => id !== operation))
+        assert.deepEqual((await read(next, replacement.cursor)).ids, [operation])
+        for (const other of others) assert.ok(!(await read(other)).ids?.includes(operation))
+        console.log('A5.8 personal assignment moved via critical HTTPS, outside peers silent')
+      }
+      await checkSignals(origin, process.env.C218_TEST_TLS_DIR, previous, others, change, { critical: verify })
+      if (!process.env.C218_TEST_TLS_DIR) await verify()
+    },
     verifyQuality: async (actor: Headers, others: Headers[], position: string, before: string | null, after: string,
       change: () => Promise<void>) => {
       const read = async (headers: Headers) => {

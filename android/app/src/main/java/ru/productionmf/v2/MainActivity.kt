@@ -839,7 +839,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                         WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::reorderWorkshopQueue,
                             model::requestWorkshopMaterials, model::workshopCriticalStart, model::workshopMeasurement,
                             model::workshopConsumption, model::workshopRemaining, model::workshopSubmission,
-                            model::supervisorReadings, model::workshopPreparation, model::workshopClose, model::readWorkshopQueue)
+                            model::supervisorReadings, model::workshopPreparation, model::workshopClose, read = model::readWorkshopQueue)
                     }
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }

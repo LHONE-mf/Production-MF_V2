@@ -106,6 +106,10 @@ export async function verifyCrewAssignment({
 
   const keys = [command(master.access), command(master.access)]
   const replies = await Promise.all(keys.map(key => replace(replacement, key)))
+  for (const actor of [lead.access, memberAccess, outsider.access, master.access]) {
+    const data = expect(await read('/sync/critical', actor), 200).changes[0].data
+    assert.deepEqual(data.assignmentIds, actor === master.access ? undefined : actor === memberAccess ? [] : [operationId])
+  }
   const winner = replies.findIndex(response => response.statusCode === 200)
   assert.notEqual(winner, -1)
   const changed = expect(replies[winner], 200)

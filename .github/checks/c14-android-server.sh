@@ -220,6 +220,24 @@ if (( queue_status != 0 )) || ! grep -Fxq 'OK (4 tests)' "$state/operator-queue.
     "$state/queue-proxy.log" | tail -30 >&2 || true
   exit 1
 fi
+assignment_state() {
+  queue_database "SELECT md5(string_agg(data, ',' ORDER BY data)) FROM (
+    SELECT to_jsonb(e)::text AS data FROM server_events e WHERE org_id='$queue_org'
+    UNION ALL SELECT to_jsonb(p)::text FROM event_processing p JOIN server_events e USING (event_id) WHERE e.org_id='$queue_org'
+    UNION ALL SELECT to_jsonb(r)::text FROM reservations r WHERE org_id='$queue_org'
+    UNION ALL SELECT to_jsonb(a)::text FROM start_authorizations a WHERE org_id='$queue_org'
+    UNION ALL SELECT to_jsonb(m)::text FROM stock_movements m WHERE org_id='$queue_org'
+    UNION ALL SELECT to_jsonb(s)::text FROM stock_positions s WHERE org_id='$queue_org'
+    UNION ALL SELECT to_jsonb(o)::text FROM operation_assignments o WHERE org_id='$queue_org' AND revision=1
+  ) facts"
+}
+before_assignment=$(assignment_state)
+timeout -k 5s 150s adb shell am instrument -w -r -e class "$package.ServerFlowTest#livePersonalMarkAndMissedRemoval" \
+  -e mfAssignment "$(base64 -w 0 "$state/operator-queue.json")" \
+  "$package.test/androidx.test.runner.AndroidJUnitRunner" | tr -d '\r' | tee "$state/assignment.txt"
+grep -Fxq 'OK (1 test)' "$state/assignment.txt"
+[[ -n $before_assignment && $before_assignment == "$(assignment_state)" ]]
+echo 'A5.8 held/released WSS, personal queue gained and lost, missed removal recovered, originals/statuses/reserve/stock unchanged'
 # Read the same Android operation before checking the stock digest. Trust only this run's CA in a disposable browser home.
 if ! command -v certutil >/dev/null; then
   sudo apt-get -qq update

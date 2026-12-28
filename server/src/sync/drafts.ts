@@ -1,3 +1,4 @@
+import { personalAssignments } from '../orders/workshop-queue.js'
 import { randomUUID, timingSafeEqual, verify } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
@@ -587,9 +588,10 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     const deviceId = device(access)
     if (stream === 'critical') {
       const inventory = canReadInventory(access) ? await inventorySnapshot(tx, access) : undefined
-      if (!cursor || snapshot || inventory) changes.push({
+      const assignmentIds = (await personalAssignments(tx, [access])).get(access.id)
+      if (!cursor || snapshot || inventory || assignmentIds) changes.push({
         kind: 'permission', action: 'upsert', id: access.employee_id,
-        data: { inventory, profile: await profile(tx, access), scopeRevision: Number(access.access_revision),
+        data: { assignmentIds, inventory, profile: await profile(tx, access), scopeRevision: Number(access.access_revision),
           approvalEpoch: Number(access.approval_epoch), canWriteDrafts: access.role === 'chief',
           canRecordInbound: access.role === 'warehouse' },
       })

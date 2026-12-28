@@ -1,3 +1,4 @@
+import { personalAssignments } from '../orders/workshop-queue.js'
 import { TLSSocket } from 'node:tls'
 import type { Server } from 'node:https'
 import type { Pool } from 'pg'
@@ -8,7 +9,7 @@ import { activeDevices, bearerSecret } from '../identity/session-read.js'
 
 type Peer = {
   org: string; author: string; device: string; receiptPending: boolean
-  quality: string | undefined; socket: WebSocket; hash: Buffer; revision: string; epoch: string | null; alive: boolean
+  assignments: string | undefined; quality: string | undefined; socket: WebSocket; hash: Buffer; revision: string; epoch: string | null; alive: boolean
 }
 
 export function registerSignals(server: Server, db: Pool) {
@@ -18,7 +19,10 @@ export function registerSignals(server: Server, db: Pool) {
     return transaction(db, async tx => {
       const devices = await activeDevices(tx, hashes)
       const revisions = await qualityRevisions(tx, devices)
-      return devices.map(device => ({ ...device, quality: revisions.get(device.id) }))
+      const assignments = await personalAssignments(tx, devices)
+      return devices.map(device => ({
+        ...device, quality: revisions.get(device.id), assignments: assignments.get(device.id)?.join(),
+      }))
     }, 'read-only')
   }
   let pending = 0
@@ -43,7 +47,7 @@ export function registerSignals(server: Server, db: Pool) {
       wss.handleUpgrade(request, socket, head, ws => {
         const peer = {
           org: access.org_id, author: access.employee_id, device: access.device_id!, receiptPending: false,
-          socket: ws, hash, quality: access.quality, revision: access.access_revision, epoch: access.approval_epoch, alive: true,
+          assignments: access.assignments, socket: ws, hash, quality: access.quality, revision: access.access_revision, epoch: access.approval_epoch, alive: true,
         }
         peers.set(access.id, peer)
         ws.on('close', () => peers.delete(access.id))
@@ -72,9 +76,11 @@ export function registerSignals(server: Server, db: Pool) {
     for (const { id, peer, receipt } of batch) {
       if (peers.get(id) !== peer || peer.socket.readyState !== WebSocket.OPEN) continue
       const access = current.get(id)
-      if (!access || access.approval_epoch !== peer.epoch || peer.socket.bufferedAmount) {
+      if (!access || access.org_id !== peer.org || access.employee_id !== peer.author || access.device_id !== peer.device ||
+          access.approval_epoch !== peer.epoch || peer.socket.bufferedAmount) {
         peer.socket.terminate()
-      } else if (access.access_revision !== peer.revision || access.quality !== peer.quality) {
+      } else if (access.access_revision !== peer.revision || access.quality !== peer.quality || access.assignments !== peer.assignments) {
+        peer.assignments = access.assignments
         peer.quality = access.quality
         peer.revision = access.access_revision
         peer.socket.send('critical')

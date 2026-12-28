@@ -25,7 +25,7 @@ import { assignedOperator, registerOperationAssignments } from './operation-assi
 import { reservedMixingInputs, suspensionChoices, workshopMaterialShortfall } from '../inventory.js'
 import { issuedMixingOperations, registerMaterialRequests } from './material-requests.js'
 import { sameQuantity, rawMaterialDemand } from './raw-material-demand.js'
-import { queueEntry, queueRevision, swapQueuePositions, workshopQueue } from './workshop-queue.js'
+import { personalAssignments, requireWorkshop, queueEntry, queueRevision, swapQueuePositions, workshopQueue } from './workshop-queue.js'
 
 const root = '/production-orders'
 const uuid = { type: 'string', pattern: uuidPattern }
@@ -373,8 +373,9 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     if (actor.role !== 'operator') {
       return fail(403, 'permission_denied', 'Личные назначения доступны оператору')
     }
-    const rows = await workshopQueue(tx, actor, request.query.workshopId.toLowerCase(), { own: true }, fail)
-    return rows.map(({ operationId }) => operationId)
+    const workshop = request.query.workshopId.toLowerCase()
+    await requireWorkshop(tx, actor, workshop, fail)
+    return (await personalAssignments(tx, [actor], workshop)).get(actor.id)
   }))
 
   api.get(root, request => withAccess(request, 'read', 'engineering', async (tx, actor) => {

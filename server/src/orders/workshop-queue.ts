@@ -18,8 +18,35 @@ export function queueRevision(workshop: string, rows: QueueRow[]) {
   ])).digest('hex')
 }
 
-export async function workshopQueue(tx: PoolClient, actor: AuthorizedActor, workshop: string,
-  filter: { orderId?: string; own?: true }, fail: RouteAccess['fail'],
+const issuedOperations = `FROM operations o
+    JOIN operation_issues i ON (i.org_id,i.order_id,i.order_version_id,i.operation_id)=(o.org_id,o.order_id,o.order_version_id,o.id)
+    JOIN production_orders p ON (p.org_id,p.id,p.current_version_id,p.approved_version_id)=
+      (o.org_id,o.order_id,o.order_version_id,o.order_version_id)
+    JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(p.org_id,p.id,p.approved_version_id)
+      AND p.status='approved' AND NOT EXISTS (SELECT 1 FROM closed_operations c WHERE (c.org_id,c.operation_id)=(o.org_id,o.id))`
+
+// Same membership projection for the personal endpoint, critical pull and one batch of connected sessions.
+export async function personalAssignments(tx: PoolClient, actors: AuthorizedActor[], workshop?: string) {
+  const operators = actors.filter(actor => actor.role === 'operator')
+  const result = new Map(operators.map(actor => [actor.id, [] as string[]]))
+  if (!operators.length) return result
+  const { rows } = await tx.query<{ session: string; operation: string }>(`
+    SELECT viewer.session, o.id AS operation
+    ${issuedOperations}
+    JOIN current_operation_assignments a ON (a.org_id,a.order_id,a.order_version_id,a.operation_id)=
+      (o.org_id,o.order_id,o.order_version_id,o.id)
+    JOIN employee_workshops ew ON (ew.org_id,ew.workshop_id)=(o.org_id,o.workshop_id)
+    JOIN unnest($1::uuid[], $2::uuid[], $3::uuid[]) viewer(session,org,employee)
+      ON (viewer.org,viewer.employee)=(ew.org_id,ew.employee_id)
+    WHERE ($4::uuid IS NULL OR o.workshop_id=$4)
+      AND (a.employee_id=viewer.employee OR viewer.employee=ANY(a.crew_employee_ids))
+    ORDER BY o.id`, [operators.map(a => a.id), operators.map(a => a.org_id), operators.map(a => a.employee_id), workshop])
+  for (const row of rows) result.get(row.session)!.push(row.operation)
+  return result
+}
+
+export async function requireWorkshop(tx: PoolClient, actor: AuthorizedActor, workshop: string,
+  fail: RouteAccess['fail'],
 ) {
   const visible = await tx.query(`
     SELECT 1 FROM workshops w WHERE (w.org_id,w.id)=($1,$2)
@@ -27,35 +54,28 @@ export async function workshopQueue(tx: PoolClient, actor: AuthorizedActor, work
         WHERE (ew.org_id,ew.workshop_id,ew.employee_id)=(w.org_id,w.id,$4)))`,
   [actor.org_id, workshop, actor.role === 'chief', actor.employee_id])
   if (!visible.rowCount) return fail(404, 'not_found', 'Участок не найден')
+}
 
+export async function workshopQueue(tx: PoolClient, actor: AuthorizedActor, workshop: string,
+  filter: { orderId?: string }, fail: RouteAccess['fail'],
+) {
+  await requireWorkshop(tx, actor, workshop, fail)
   const { rows } = await tx.query<QueueRow>(`
     SELECT o.id AS "operationId", o.order_id AS "orderId", o.order_version_id AS "versionId",
       o.workshop_id AS "workshopId", o.stage, 'planned' AS status,
-      CASE WHEN $4::uuid IS NULL THEN
-        CASE v.snapshot #>> '{plan,priority}' WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END
-      END AS priority,
+      CASE v.snapshot #>> '{plan,priority}' WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END AS priority,
       COALESCE(r.position, o.id) AS position, r.revision
-    FROM operations o
-    JOIN operation_issues i ON (i.org_id,i.order_id,i.order_version_id,i.operation_id)=(o.org_id,o.order_id,o.order_version_id,o.id)
-    JOIN production_orders p ON (p.org_id,p.id,p.current_version_id,p.approved_version_id)=
-      (o.org_id,o.order_id,o.order_version_id,o.order_version_id)
-    JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(p.org_id,p.id,p.approved_version_id)
+    ${issuedOperations}
     LEFT JOIN LATERAL (
       SELECT CASE WHEN r.first_operation_id=o.id THEN r.first_position ELSE r.second_position END AS position, r.revision
       FROM workshop_queue_reorders r
       WHERE (r.org_id,r.workshop_id)=(o.org_id,o.workshop_id)
         AND o.id IN (r.first_operation_id,r.second_operation_id)
       ORDER BY r.revision DESC LIMIT 1
-    ) r ON $4::uuid IS NULL
-    WHERE (o.org_id,o.workshop_id)=($1,$2) AND p.status='approved' AND ($3::uuid IS NULL OR o.order_id=$3)
-      AND NOT EXISTS (SELECT 1 FROM closed_operations c WHERE (c.org_id,c.operation_id)=(o.org_id,o.id))
-      AND ($4::uuid IS NULL OR EXISTS (SELECT 1 FROM current_operation_assignments a
-        WHERE (a.org_id,a.order_id,a.order_version_id,a.operation_id)=
-          (o.org_id,o.order_id,o.order_version_id,o.id)
-          AND (a.employee_id=$4 OR $4=ANY(a.crew_employee_ids))))
-    ORDER BY priority,
-      CASE WHEN $4::uuid IS NULL THEN COALESCE(r.position, o.id) ELSE o.id END`,
-  [actor.org_id, workshop, filter.orderId ?? null, filter.own ? actor.employee_id : null])
+    ) r ON true
+    WHERE (o.org_id,o.workshop_id)=($1,$2) AND ($3::uuid IS NULL OR o.order_id=$3)
+    ORDER BY priority, COALESCE(r.position, o.id)`,
+  [actor.org_id, workshop, filter.orderId ?? null])
   return rows
 }
 

@@ -51,6 +51,9 @@ internal data class OperatorQueueSnapshot(
 
 internal fun canReadWorkshopQueue(role: String?) = role == "operator" || role == "supervisor"
 
+internal suspend fun readPersonalOperations(wifi: WifiApi, settings: ServerSettings, token: String, workshop: String) =
+    wifi.readArray(settings.origin, "/operations/my-assignments?workshopId=$workshop", token).operationIds()
+
 internal suspend fun readWorkshopQueue(
     wifi: WifiApi, settings: ServerSettings, token: String, selected: String?, expectedRole: String,
 ): OperatorQueueSnapshot {
@@ -70,8 +73,7 @@ internal suspend fun readWorkshopQueue(
     if (workshop == null) return OperatorQueueSnapshot(workshops, null, emptyList())
     if (workshops.none { it.id == workshop }) return OperatorQueueSnapshot(workshops, workshop, emptyList(), denied = true)
     val assignedIds = if (role == "operator") {
-        val personal = wifi.readArray(settings.origin, "/operations/my-assignments?workshopId=$workshop", token)
-        (0 until personal.length()).map(personal::getString).toSet()
+        readPersonalOperations(wifi, settings, token, workshop)
     } else emptySet()
     val (rows, queueRevision) = wifi.readQueue(settings.origin, workshop, token)
     if (role == "supervisor") {
@@ -107,6 +109,7 @@ internal fun WorkshopQueueScreen(
     readings: (suspend (String, JournalSection) -> JSONObject)? = null,
     prepare: (suspend (String, PreparationAction) -> PreparationView)? = null,
     closeMix: (suspend (String, CloseCommand?) -> CloseState)? = null,
+    pollMillis: Long = 15_000,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
     // Keep only the explicit selection while this session refreshes its access.
@@ -175,8 +178,16 @@ internal fun WorkshopQueueScreen(
 
     var refresh by remember { mutableStateOf(0) }
     // The default workshop comes from this read. Publishing it must not restart the load.
-    LaunchedEffect(viewer, network, visible, selected, attempt) {
+    LaunchedEffect(viewer, network, visible, selected, attempt, profile.assignmentIds) {
         if (!visible) return@LaunchedEffect
+        // Withdraw stale controls immediately, keeping forms for unaffected operations.
+        // Only a new online queue read can add a personal mark.
+        val ids = profile.assignmentIds
+        result = result?.let { previous ->
+            previous.copy(operations = previous.operations.map {
+                if (it.assignedToMe && ids?.contains(it.operationId) != true) it.copy(assignedToMe = false) else it
+            })
+        }
         while (true) {
             // Polling an unchanged queue must not dispose an open start form.
             try {
@@ -237,7 +248,7 @@ internal fun WorkshopQueueScreen(
                 error = "Не удалось прочитать список операций."
             }
             if (error != null) result = null
-            delay(15_000)
+            delay(pollMillis)
         }
     }
 

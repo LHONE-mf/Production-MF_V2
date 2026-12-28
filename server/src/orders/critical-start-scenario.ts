@@ -12,13 +12,14 @@ function oneMicrosecondBefore(startedAt: string) {
 }
 
 export async function verifyCriticalStart({
-  owner, org, workshop, author, receiver, replacement, operator, otherOperator, chief, request, readers, delivery, localQa, receiveRaw, operatorDevice, verifyQuality,
+  owner, org, workshop, author, receiver, replacement, operator, otherOperator, chief, request, readers, delivery, localQa, receiveRaw, operatorDevice, verifyAssignments, verifyQuality,
 }: {
   owner: Pool; org: string; workshop: string; author: string; receiver: string; replacement: string;
   delivery: {
     itemId: string; lotId: string; existingUnit: string; incomingUnit: string; transferId: string; receive: () => Promise<string>
   }
   receiveRaw: (itemId: string, locationId: string) => Promise<RawReceipt>
+  verifyAssignments: (operation: string, change: () => Promise<void>) => Promise<void>
   verifyQuality: (position: string, before: string | null, after: string, change: () => Promise<void>) => Promise<void>
   operatorDevice: string
   localQa: { author: string; device: string }
@@ -436,7 +437,9 @@ export async function verifyCriticalStart({
   const preReplacementKey = randomUUID()
   const preReplacementGrant = expect(await send(losingOperation, preReplacementKey), 200)
   const beforeReplacement = await effects()
-  expect(await reassign(losingOperation), 200)
+  await verifyAssignments(losingOperation.operation, async () => {
+    expect(await reassign(losingOperation), 200)
+  })
   expect(await confirm(losingOperation, preReplacementKey, preReplacementGrant), 403, 'permission_denied')
   assert.deepEqual(await effects(), beforeReplacement)
   const { measurementId, parameter, value, unit, sampleContext, lotId } = reading

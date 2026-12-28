@@ -4201,6 +4201,10 @@ paths:
         readIndependentInventorySnapshot той же scopeRevision, включая Position. В том числе при переданном курсоре.
         Курсор подтверждает область прав. Состояние ограничений перечитывается при каждом запросе.
         Начальнику доступна организация, кладовщику и ОТК только назначенные участки.
+        Только оператору permission.data.assignmentIds возвращает полный набор UUID операций из
+        listMyOperationAssignments по всем его участкам, включая пустой набор и запросы с курсором.
+        Порядок задаёт общая очередь. Состав бригады, ответственный и причины в пакет не входят.
+        У прежних серверов поле может отсутствовать. Назначение не разрешает запуск.
         WSS /sync/signals передаёт только подсказку critical. До отправки очереди нужен свежий HTTPS-пакет.
       responses:
         '200':
@@ -8525,7 +8529,12 @@ components:
           format: uuid
         data:
           type: object
-          properties: {}
+          properties:
+            assignmentIds:
+              type: array
+              uniqueItems: true
+              items: { type: string, format: uuid }
+              description: Только для permission оператора. Личные идентификаторы операций без порядка очереди.
       required:
       - kind
       - action
