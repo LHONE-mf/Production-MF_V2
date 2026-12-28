@@ -71,7 +71,6 @@ try {
 }
 JS
 }
-bootstrap_android "$fixture"
 start_server() {
   node server/dist/main.js >> "$state/server.log" 2>&1 &
   server_pid=$!
@@ -79,8 +78,88 @@ start_server() {
     --cacert "$debug_ca" --connect-to "10.0.2.2:$PORT:127.0.0.1:$PORT" "$WEB_ORIGIN/api/v1/environment" |
     jq -e '.environment == "test"' >/dev/null
 }
-start_server
+queue_database() {
+  docker exec "$database" psql -XAt -U postgres -d "$queue_db" -v ON_ERROR_STOP=1 -c "$1"
+}
+
+run_recovery() {
+  bash .github/checks/c216-android-room-rollback.sh "$database" "$state" "$debug_ca"
+
+  # Rollback finished with a clean emulator. Run T13 against the current build in a fresh database.
+  queue_db=mf_android_pull
+  docker exec "$database" createdb -U postgres "$queue_db"
+  export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
+  export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
+  bootstrap_android "$state/pull.json"
+  start_server
+  MF_T13=1 node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 &
+  proxy_pid=$!
+  curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
+    --cacert "$debug_ca" --connect-to '10.0.2.2:3444:127.0.0.1:3444' 'https://10.0.2.2:3444/api/v1/environment' |
+    jq -e '.environment == "test"' >/dev/null
+  adb shell am instrument -w -e class 'ru.productionmf.v2.ServerFlowTest#interruptedRegularPull' \
+    -e mfPullFixture "$(base64 -w 0 "$state/pull.json")" ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner |
+    tr -d '\r' | tee "$state/pull.txt"
+  grep -Fxq 'OK (1 test)' "$state/pull.txt"
+  expected=$(adb shell run-as ru.productionmf.v2 cat files/t13-originals | tr -d '\r')
+  actual=$(queue_database "SELECT event_id,author_id,encode(sha256(convert_to(original,'UTF8')),'hex')
+    FROM server_events ORDER BY event_id")
+  [[ -n "$expected" && "$actual" == "$expected" ]]
+  [[ $(queue_database "SELECT (SELECT count(*) FROM server_events),
+    (SELECT count(*) FROM event_processing WHERE status='applied'),
+    (SELECT count(*) FROM server_changes), (SELECT count(DISTINCT draft_id) FROM server_changes),
+    (SELECT sequence FROM device_sync_state WHERE stream='regular')") == '2|2|2|2|2' ]]
+  echo 'T13: truncated regular, no ACK, retry 2 drafts, one ACK 204, SQL sequence 2, replay preserved authors and SHA-256'
+
+  # Keep the two confirmed drafts, credentials and proxy from the pull test. No refresh
+  # can race the SQL checkpoint: the instrumentation process has exited.
+  ack_phase() {
+    local phase=$1 events=$2 sequence=$3
+    adb shell am instrument -w -e class 'ru.productionmf.v2.ServerFlowTest#regularAckRecovery' \
+      -e mfAckPhase "$phase" ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner |
+      tr -d '\r' | tee "$state/ack-$phase.txt"
+    grep -Fxq 'OK (1 test)' "$state/ack-$phase.txt"
+    expected=$(adb shell run-as ru.productionmf.v2 cat files/t13-originals | tr -d '\r' | LC_ALL=C sort)
+    actual=$(queue_database "SELECT event_id,author_id,encode(sha256(convert_to(original,'UTF8')),'hex')
+      FROM server_events ORDER BY event_id")
+    [[ -n "$expected" && "$actual" == "$expected" ]]
+    [[ $(queue_database "SELECT
+      (SELECT sequence FROM device_sync_state WHERE stream='regular'),
+      (SELECT max(sequence) FROM server_changes), (SELECT count(*) FROM server_changes),
+      (SELECT count(*) FROM server_events), (SELECT count(*) FROM event_processing WHERE status='applied'),
+      (SELECT count(*) FROM security_audit WHERE action='draft_event_applied'),
+      (SELECT count(DISTINCT detail->>'eventId') FROM security_audit WHERE action='draft_event_applied'),
+      (SELECT count(*) FROM event_variants), (SELECT count(*) FROM stock_movements),
+      (SELECT count(*) FROM stock_positions), (SELECT count(*) FROM reservations)") == \
+      "$sequence|$events|$events|$events|$events|$events|$events|0|0|0|0" ]]
+    [[ $(queue_database "SELECT (SELECT count(*) FROM draft_devices), count(*)
+      FROM server_events e JOIN draft_devices d
+        ON (d.org_id,d.owner_id,d.device_id,d.draft_id)=(e.org_id,e.author_id,e.device_id,e.draft_id)
+      JOIN device_sync_state s ON (s.org_id,s.owner_id,s.device_id)=(d.org_id,d.owner_id,d.device_id)
+      WHERE s.stream='regular'") == "2|$events" ]]
+    echo "T13 ACK $phase: Room and originals verified, SQL applied=$events regular=$sequence, private device links=2, no stock effects"
+  }
+  ack_phase request 3 2
+  ack_phase retry 3 3
+  ack_phase response 4 4
+  ack_phase retry 4 4
+  ack_phase next 5 5
+  adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
+}
+
+readonly ci_phase=${1:-all}
 adb shell svc wifi enable
+case "$ci_phase" in
+  android-recovery)
+    (cd android && ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest)
+    run_recovery
+    exit 0
+    ;;
+  android|all) ;;
+  *) exit 2 ;;
+esac
+bootstrap_android "$fixture"
+start_server
 connected_status=0
 (cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest) || connected_status=$?
 # Only the fixed-format diagnostics from the synthetic inbound test, including on failure.
@@ -102,9 +181,6 @@ queue_org=$(jq -er .organizationId "$state/operator-queue.json")
 queue_operation=$(jq -er .operation "$state/operator-queue.json")
 queue_operator=$(jq -er .first "$state/operator-queue.json")
 queue_db=mf_android
-queue_database() {
-  docker exec "$database" psql -XAt -U postgres -d "$queue_db" -v ON_ERROR_STOP=1 -c "$1"
-}
 # The preparation fixture switches queue_org before the second backup.
 readonly request_org="$queue_org"
 request_snapshot() {
@@ -798,6 +874,7 @@ master_warning() {
     -e mfDirect "$WEB_ORIGIN" -e mfWarning "$1" \
     ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/warning-$1.txt"
   grep -Fxq 'OK (1 test)' "$state/warning-$1.txt"
+  echo "A5.12 $1: initial and refreshed queue checked, Activity closed before WifiApi"
 }
 master_warning pending
 # No model running. A different dispatch identity cannot satisfy the third transfer.
@@ -1027,65 +1104,6 @@ proxy_pid=
 kill "$server_pid"
 wait "$server_pid" || true
 server_pid=
-bash .github/checks/c216-android-room-rollback.sh "$database" "$state" "$debug_ca"
-
-# Rollback finished with a clean emulator. Run T13 against the current build in a fresh database.
-queue_db=mf_android_pull
-docker exec "$database" createdb -U postgres "$queue_db"
-export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
-export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
-bootstrap_android "$state/pull.json"
-start_server
-MF_T13=1 node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 &
-proxy_pid=$!
-curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
-  --cacert "$debug_ca" --connect-to '10.0.2.2:3444:127.0.0.1:3444' 'https://10.0.2.2:3444/api/v1/environment' |
-  jq -e '.environment == "test"' >/dev/null
-adb shell am instrument -w -e class 'ru.productionmf.v2.ServerFlowTest#interruptedRegularPull' \
-  -e mfPullFixture "$(base64 -w 0 "$state/pull.json")" ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner |
-  tr -d '\r' | tee "$state/pull.txt"
-grep -Fxq 'OK (1 test)' "$state/pull.txt"
-expected=$(adb shell run-as ru.productionmf.v2 cat files/t13-originals | tr -d '\r')
-actual=$(queue_database "SELECT event_id,author_id,encode(sha256(convert_to(original,'UTF8')),'hex')
-  FROM server_events ORDER BY event_id")
-[[ -n "$expected" && "$actual" == "$expected" ]]
-[[ $(queue_database "SELECT (SELECT count(*) FROM server_events),
-  (SELECT count(*) FROM event_processing WHERE status='applied'),
-  (SELECT count(*) FROM server_changes), (SELECT count(DISTINCT draft_id) FROM server_changes),
-  (SELECT sequence FROM device_sync_state WHERE stream='regular')") == '2|2|2|2|2' ]]
-echo 'T13: truncated regular, no ACK, retry 2 drafts, one ACK 204, SQL sequence 2, replay preserved authors and SHA-256'
-
-# Keep the two confirmed drafts, credentials and proxy from the pull test. No refresh
-# can race the SQL checkpoint: the instrumentation process has exited.
-ack_phase() {
-  local phase=$1 events=$2 sequence=$3
-  adb shell am instrument -w -e class 'ru.productionmf.v2.ServerFlowTest#regularAckRecovery' \
-    -e mfAckPhase "$phase" ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner |
-    tr -d '\r' | tee "$state/ack-$phase.txt"
-  grep -Fxq 'OK (1 test)' "$state/ack-$phase.txt"
-  expected=$(adb shell run-as ru.productionmf.v2 cat files/t13-originals | tr -d '\r' | LC_ALL=C sort)
-  actual=$(queue_database "SELECT event_id,author_id,encode(sha256(convert_to(original,'UTF8')),'hex')
-    FROM server_events ORDER BY event_id")
-  [[ -n "$expected" && "$actual" == "$expected" ]]
-  [[ $(queue_database "SELECT
-    (SELECT sequence FROM device_sync_state WHERE stream='regular'),
-    (SELECT max(sequence) FROM server_changes), (SELECT count(*) FROM server_changes),
-    (SELECT count(*) FROM server_events), (SELECT count(*) FROM event_processing WHERE status='applied'),
-    (SELECT count(*) FROM security_audit WHERE action='draft_event_applied'),
-    (SELECT count(DISTINCT detail->>'eventId') FROM security_audit WHERE action='draft_event_applied'),
-    (SELECT count(*) FROM event_variants), (SELECT count(*) FROM stock_movements),
-    (SELECT count(*) FROM stock_positions), (SELECT count(*) FROM reservations)") == \
-    "$sequence|$events|$events|$events|$events|$events|$events|0|0|0|0" ]]
-  [[ $(queue_database "SELECT (SELECT count(*) FROM draft_devices), count(*)
-    FROM server_events e JOIN draft_devices d
-      ON (d.org_id,d.owner_id,d.device_id,d.draft_id)=(e.org_id,e.author_id,e.device_id,e.draft_id)
-    JOIN device_sync_state s ON (s.org_id,s.owner_id,s.device_id)=(d.org_id,d.owner_id,d.device_id)
-    WHERE s.stream='regular'") == "2|$events" ]]
-  echo "T13 ACK $phase: Room and originals verified, SQL applied=$events regular=$sequence, private device links=2, no stock effects"
-}
-ack_phase request 3 2
-ack_phase retry 3 3
-ack_phase response 4 4
-ack_phase retry 4 4
-ack_phase next 5 5
-adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
+if [[ $ci_phase == all ]]; then
+  run_recovery
+fi

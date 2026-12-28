@@ -1,10 +1,12 @@
 package ru.productionmf.v2
 
 import android.os.Bundle
+import android.os.Looper
 import android.util.Base64
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.ui.test.assertCountEquals
-import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
@@ -21,8 +23,10 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
@@ -413,7 +417,8 @@ class LiveTransferReceiptTest {
 }
 
 class ReceiptWarningTest {
-    @get:Rule val compose = createComposeRule()
+    @OptIn(ExperimentalTestApi::class)
+    @get:Rule val compose = createEmptyComposeRule(effectContext = StandardTestDispatcher())
 
     @Test fun masterQueue() {
         val args = InstrumentationRegistry.getArguments()
@@ -423,25 +428,41 @@ class ReceiptWarningTest {
         val vault = Vault(context)
         val settings = checkNotNull(vault.settings()).copy(origin = checkNotNull(args.getString("mfDirect")))
         val token = checkNotNull(vault.session())
+        val allowRefresh = CompletableDeferred<Unit>()
+        var refreshing = false
         WifiApi(context).use { api ->
-            compose.setContent {
-                Column {
-                    TransferReceiptScreen(emptyList(), api.networkChanges,
-                        { loadTransferReceipts(api, settings, token) }, { error("Read only") })
+            ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+                scenario.onActivity { activity ->
+                    activity.setContent {
+                        Column {
+                            TransferReceiptScreen(emptyList(), api.networkChanges, {
+                                if (refreshing) allowRefresh.await()
+                                val queue = loadTransferReceipts(api, settings, token)
+                                assertEquals(Looper.getMainLooper(), Looper.myLooper())
+                                queue
+                            }, { error("Read only") })
+                        }
+                    }
                 }
-            }
-            fun checkQueue() {
+                fun checkQueue() {
+                    compose.waitUntil(40_000) {
+                        compose.onAllNodesWithText("партия", substring = true).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    val expected = if (phase == "pending") 1 else 0
+                    compose.onAllNodesWithText("превышен срок ожидания", substring = true).assertCountEquals(expected)
+                    compose.onAllNodesWithText("Участок А · Выдано · превышен срок ожидания отправки: 1. Приёмки не применены.")
+                        .assertCountEquals(expected)
+                }
+                checkQueue()
+                // The two responses can be identical. Hold the next read until the old rows disappear.
+                compose.runOnIdle { refreshing = true }
+                compose.onNodeWithText("Обновить отправки").performClick()
                 compose.waitUntil(40_000) {
-                    compose.onAllNodesWithText("партия", substring = true).fetchSemanticsNodes().isNotEmpty()
+                    compose.onAllNodesWithText("Загрузка отправок…").fetchSemanticsNodes().isNotEmpty()
                 }
-                val expected = if (phase == "pending") 1 else 0
-                compose.onAllNodesWithText("превышен срок ожидания", substring = true).assertCountEquals(expected)
-                compose.onAllNodesWithText("Участок А · Выдано · превышен срок ожидания отправки: 1. Приёмки не применены.")
-                    .assertCountEquals(expected)
+                allowRefresh.complete(Unit)
+                checkQueue()
             }
-            checkQueue()
-            compose.onNodeWithText("Обновить отправки").performClick()
-            checkQueue()
         }
     }
 }

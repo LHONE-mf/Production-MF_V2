@@ -145,7 +145,12 @@ jobs:
 
   android:
     runs-on: ubuntu-24.04
-    # #145 took 24m14s on one emulator. Keep the per-invocation watchdogs in c14-android-server.sh.
+    # #179 reached the last ACK after 32m07s. Rollback and T13 start with clean databases and app data.
+    strategy:
+      fail-fast: false
+      matrix:
+        phase: ${{ fromJSON(github.event_name == 'pull_request' && '["android","android-recovery"]' || '["android"]') }}
+    name: ${{ matrix.phase }}
     timeout-minutes: 32
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -173,9 +178,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/c14-android-user"
           printf 'ANDROID_USER_HOME=%s\n' "$RUNNER_TEMP/c14-android-user" >> "$GITHUB_ENV"
       - name: Build and test Android
+        if: matrix.phase == 'android'
         working-directory: android
         run: ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest :app:assembleDebugAndroidTest
       - name: Verify APK and record metadata
+        if: matrix.phase == 'android'
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         shell: bash
@@ -201,14 +208,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Run Android instrumentation on the emulator when KVM is available
+      - name: Run Android instrumentation on API 35
+        env:
+          PHASE: ${{ github.event_name == 'workflow_dispatch' && 'all' || matrix.phase }}
         id: instrumentation
         working-directory: android
         shell: bash
         run: |
           if [[ ! -c /dev/kvm ]]; then
             printf '%s\n' 'Android instrumentation unavailable on this runner (no KVM).' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+            exit 1
           fi
           sudo chgrp "$(id -gn)" /dev/kvm
           sudo chmod g+rw /dev/kvm
@@ -238,9 +247,11 @@ jobs:
             exit 1
           fi
           adb shell input keyevent 82
-          bash "$GITHUB_WORKSPACE/.github/checks/c14-android-server.sh"
-          adb install -r "$RUNNER_TEMP/c14-debug/app-debug.apk"
-          adb shell am start -W -n ru.productionmf.v2/.MainActivity | grep -qx 'Status: ok'
+          bash "$GITHUB_WORKSPACE/.github/checks/c14-android-server.sh" "$PHASE"
+          if [[ $PHASE != android-recovery ]]; then
+            adb install -r "$RUNNER_TEMP/c14-debug/app-debug.apk"
+            adb shell am start -W -n ru.productionmf.v2/.MainActivity | grep -qx 'Status: ok'
+          fi
           echo 'passed=true' >> "$GITHUB_OUTPUT"
       - name: Require instrumentation for requested APK
         if: github.event_name == 'workflow_dispatch'
