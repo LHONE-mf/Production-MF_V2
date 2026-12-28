@@ -388,9 +388,7 @@ export async function inventorySnapshot(tx: PoolClient, access: AuthorizedActor)
     JOIN server_events e ON (e.org_id,e.event_id)=(a.org_id,a.event_id)
     LEFT JOIN incoming_quality_cases c ON (c.org_id,c.action_id)=(a.org_id,a.action_id)
     WHERE m.kind='inventory_inbound' AND ${allowedLocation} ORDER BY m.arrived_at DESC, m.id LIMIT 200`, [...locationScope(access)])).rows
-  const { rows: [{ asOf }] } = await tx.query(`SELECT to_char(transaction_timestamp() AT TIME ZONE 'UTC',
-    'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "asOf"`)
-  return { scopeRevision: Number(access.access_revision), asOf,
+  return { scopeRevision: Number(access.access_revision), asOf: new Date().toISOString(),
     locations: await locations(tx, access), positions: await stock(tx, access, {
       warehouseId: access.role === 'warehouse' && !access.device_id ? await singleWarehouse(tx, access.org_id) : null,
     }), movements }

@@ -5,6 +5,8 @@ import android.os.SystemClock
 import android.provider.Settings
 import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.time.Instant
@@ -148,6 +150,12 @@ internal class SyncPackage(json: JSONObject, val stream: String) {
     }
 }
 
+// Foreground and WorkManager share the process. Order the read through its Room commit,
+// never by server timestamps. Keep event delivery, ACKs and file transfers outside the lock.
+private val inventoryLock = Mutex()
+internal suspend fun <T> withInventorySync(readAndCommit: suspend () -> T): T =
+    inventoryLock.withLock { readAndCommit() }
+
 internal class DraftSync(
     private val context: Context, private val api: WifiApi, private val vault: Vault, private val settings: ServerSettings,
     private val sessionToken: String,
@@ -165,8 +173,11 @@ internal class DraftSync(
         }
         confirm()
         val (access, cursor) = critical(known)
+        if (known != null) {
+            if (!known.matches(access)) discardPermit()
+            else if (access.inventory != null) localChanged() // Renewal can lose Wi-Fi after this commit.
+        }
         withContext(Dispatchers.IO) { vault.bindQueueOwner(sessionToken, access.author) }
-        if (known != null && !known.matches(access)) discardPermit()
 
         val current = permit(known, access, reconnected)
         val profile = profileView(access.profile)
@@ -186,9 +197,12 @@ internal class DraftSync(
         }
         if (current.canQueue || known?.canQueue == true || store.use { it.drafts().pendingCount() > 0 }) {
             push(store, deliveryOnly = !current.canQueue, changed = localChanged)
-            if (role in inventoryRoles) refreshInventory(store, current)
+            if (role in inventoryRoles) {
+                refreshInventory(store, current)
+                localChanged()
+            }
         }
-        regular(store, cursor, current)
+        regular(store, cursor, current, localChanged)
         if (role in catalogRoles) refreshCatalog(store, current)
         if (role in techCardRoles) refreshCards(store, current)
         localChanged()
@@ -223,7 +237,6 @@ internal class DraftSync(
                 old.optLong("approvalEpoch", -1) <= access.approvalEpoch)
             if (old.optLong("scopeRevision", -1) == access.scopeRevision &&
                 old.optLong("approvalEpoch", -1) == access.approvalEpoch) {
-                access.inventory?.let { old.checkInventoryTime(it) }
                 for (view in listOf("catalog", "cards", "transferReceipts")) {
                     old.optJSONObject(view)?.let { confirmed.put(view, it) }
                 }
@@ -232,12 +245,12 @@ internal class DraftSync(
         save(LocalProfile(access.author, confirmed.toString()))
     }
 
-    private suspend fun critical(known: OfflinePermit?): Pair<CriticalAccess, String> {
+    private suspend fun critical(known: OfflinePermit?) = withInventorySync {
         val pkg = pull("critical", null)
         val access = checkNotNull(pkg.access())
         require(known == null || known.author == access.author)
         commitCritical(access, pkg.cursor)
-        return access to pkg.cursor
+        access to pkg.cursor
     }
 
     private suspend fun commitCritical(access: CriticalAccess, cursor: String) {
@@ -252,16 +265,14 @@ internal class DraftSync(
     // A single existing delivery window gets a head start. Never drain a growing outbox here.
     suspend fun prepareUpload(permit: OfflinePermit, eligible: () -> Boolean): String? {
         if (!eligible()) return null
-        val pkg = pull("critical", null)
-        val access = pkg.access() ?: return null
-        if (!permit.matches(access)) return null
+        val (access, cursor) = critical(permit)
+        if (!permit.matches(access) || !eligible()) return null
         val source = uploadSource(profileView(access.profile).role) ?: return null
         if (permit.canInbound && eligible()) {
             val store = store(permit.author)
             if (store.use { it.drafts().pendingCount() } > 0) {
-                commitCritical(access, pkg.cursor)
                 compatibility()
-                ack("critical", pkg.cursor)
+                ack("critical", cursor)
                 try {
                     pushDraftOriginals(store, api, settings, sessionToken, maySend = eligible)
                 } catch (error: ApiRejected) {
@@ -296,31 +307,16 @@ internal class DraftSync(
     suspend fun push(store: ProfileStore, deliveryOnly: Boolean = false, changed: suspend () -> Unit) =
         pushDraftOriginals(store, api, settings, sessionToken.takeUnless { deliveryOnly }, changed = changed)
 
-    private suspend fun regular(store: ProfileStore, criticalCursor: String, permit: OfflinePermit) {
+    private suspend fun regular(store: ProfileStore, criticalCursor: String, permit: OfflinePermit, localChanged: suspend () -> Unit) {
         repeat(5) {
             val last = store.use { it.drafts().cursor("regular") }
             val pkg = try {
                 pull("regular", last)
             } catch (error: ApiRejected) {
                 if (error.code != "snapshot_required") throw error
-                val snapshot = api.request(settings.origin, "/sync/snapshot", token = sessionToken)
-                val critical = SyncPackage(snapshot.getJSONObject("critical"), "critical")
-                val regular = SyncPackage(snapshot.getJSONObject("regular"), "regular")
-                val access = checkNotNull(critical.access())
-                require(access.author == permit.author && !regular.more && critical.asOf == regular.asOf)
-                if (critical.cursor != criticalCursor || !permit.matches(access)) {
-                    throw ApiRejected(409, "snapshot_required", "Права изменились. Повторите синхронизацию.")
-                }
-                val rows = regular.drafts(store.employeeId)
-                require(rows.map { it.id }.distinct().size == rows.size)
-                store.use { db -> db.withTransaction {
-                    db.profiles().saveAccess(access)
-                    db.drafts().cursor(LocalCursor("critical", critical.cursor))
-                    db.drafts().clearConfirmed()
-                    for (draft in rows) db.drafts().saveConfirmed(draft)
-                    db.drafts().cursor(LocalCursor("regular", regular.cursor))
-                } }
-                ack("regular", regular.cursor)
+                val cursor = restoreSnapshot(store, criticalCursor, permit)
+                localChanged()
+                ack("regular", cursor)
                 return
             }
             val rows = pkg.drafts(store.employeeId)
@@ -329,6 +325,27 @@ internal class DraftSync(
             ack("regular", pkg.cursor)
             if (!pkg.more) return
         }
+    }
+
+    private suspend fun restoreSnapshot(store: ProfileStore, criticalCursor: String, permit: OfflinePermit) = withInventorySync {
+        val snapshot = api.request(settings.origin, "/sync/snapshot", token = sessionToken)
+        val critical = SyncPackage(snapshot.getJSONObject("critical"), "critical")
+        val regular = SyncPackage(snapshot.getJSONObject("regular"), "regular")
+        val access = checkNotNull(critical.access())
+        require(access.author == permit.author && !regular.more && critical.asOf == regular.asOf)
+        if (critical.cursor != criticalCursor || !permit.matches(access)) {
+            throw ApiRejected(409, "snapshot_required", "Права изменились. Повторите синхронизацию.")
+        }
+        val rows = regular.drafts(store.employeeId)
+        require(rows.map { it.id }.distinct().size == rows.size)
+        store.use { db -> db.withTransaction {
+            db.profiles().saveAccess(access)
+            db.drafts().cursor(LocalCursor("critical", critical.cursor))
+            db.drafts().clearConfirmed()
+            for (draft in rows) db.drafts().saveConfirmed(draft)
+            db.drafts().cursor(LocalCursor("regular", regular.cursor))
+        } }
+        regular.cursor
     }
 
     suspend fun restoreDraft(store: ProfileStore, id: String) {
@@ -341,14 +358,9 @@ internal class DraftSync(
     private suspend fun refreshCatalog(store: ProfileStore, permit: OfflinePermit) =
         refreshView(store, permit, "catalog", "/items") { CatalogSnapshot.from(it) }
 
-    // A worker and the foreground can finish HTTPS reads in reverse order.
-    private fun JSONObject.checkInventoryTime(next: JSONObject) {
-        val prior = optJSONObject("inventory") ?: return
-        require(!Instant.parse(next.getString("asOf")).isBefore(Instant.parse(prior.getString("asOf"))))
-    }
-
-    private suspend fun refreshInventory(store: ProfileStore, permit: OfflinePermit) =
+    private suspend fun refreshInventory(store: ProfileStore, permit: OfflinePermit) = withInventorySync {
         refreshView(store, permit, "inventory", "/inventory/snapshot") { InventorySnapshot.from(it) }
+    }
 
     private suspend fun refreshCards(store: ProfileStore, permit: OfflinePermit) =
         refreshView(store, permit, "cards", techCardsPath) { TechCardsSnapshot.from(it) }
@@ -372,7 +384,6 @@ internal class DraftSync(
             val profile = JSONObject(row.confirmedJson)
             if (profile.optLong("scopeRevision", -1) == permit.scopeRevision &&
                 profile.optLong("approvalEpoch", -1) == permit.approvalEpoch) {
-                if (key == "inventory") profile.checkInventoryTime(checkNotNull(view))
                 if (view == null) profile.remove(key) else profile.put(key, view)
                 dao.save(row.copy(confirmedJson = profile.toString()))
             }
