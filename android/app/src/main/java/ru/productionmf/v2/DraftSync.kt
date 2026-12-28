@@ -86,7 +86,7 @@ internal class OfflinePermit private constructor(
 
 internal data class CriticalAccess(
     val author: String, val profile: JSONObject, val scopeRevision: Long, val approvalEpoch: Long, val canWrite: Boolean,
-    val canInbound: Boolean,
+    val canInbound: Boolean, val inventory: JSONObject?,
 ) {
     companion object {
         fun from(change: JSONObject): CriticalAccess {
@@ -97,11 +97,15 @@ internal data class CriticalAccess(
             require(validUuid(author) && change.get("id") == author && change.get("kind") == "permission" &&
                 change.get("action") == "upsert" && data.whole("scopeRevision") >= 0 && data.whole("approvalEpoch") >= 0 &&
                 data.get("canWriteDrafts") == (employee.get("role") == "chief"))
-            profileView(profile)
+            val role = profileView(profile).role
+            val inventory = if (role in inventoryRoles) data.getJSONObject("inventory").also {
+                require(it.whole("scopeRevision") == data.whole("scopeRevision"))
+                InventorySnapshot.from(it)
+            } else null
             val inbound = data.optBoolean("canRecordInbound")
             require(!inbound || employee.get("role") == "warehouse")
             return CriticalAccess(author, profile, data.whole("scopeRevision"), data.whole("approvalEpoch"),
-                data.get("canWriteDrafts") as Boolean, inbound)
+                data.get("canWriteDrafts") as Boolean, inbound, inventory)
         }
     }
 }
@@ -176,7 +180,6 @@ internal class DraftSync(
         if (canReadWorkshopQueue(role)) {
             refreshView(store, current, "transferReceipts", "/sync/transfer-receipts") { transferStatuses(it) }
         }
-        if (role in inventoryRoles) refreshInventory(store, current)
         if (current.canQueue) {
             withContext(Dispatchers.IO) { vault.registerQueue(settings, current.author) }
             PrivateBackup(api, settings, sessionToken).upload(store)
@@ -213,11 +216,15 @@ internal class DraftSync(
     private suspend fun ProfileDao.saveAccess(access: CriticalAccess) {
         val confirmed = JSONObject(access.profile.toString()).put("scopeRevision", access.scopeRevision)
             .put("approvalEpoch", access.approvalEpoch)
+        access.inventory?.let { confirmed.put("inventory", it) }
         get(access.author)?.let {
             val old = JSONObject(it.confirmedJson)
+            require(old.optLong("scopeRevision", -1) <= access.scopeRevision &&
+                old.optLong("approvalEpoch", -1) <= access.approvalEpoch)
             if (old.optLong("scopeRevision", -1) == access.scopeRevision &&
                 old.optLong("approvalEpoch", -1) == access.approvalEpoch) {
-                for (view in listOf("catalog", "inventory", "cards", "transferReceipts")) {
+                access.inventory?.let { old.checkInventoryTime(it) }
+                for (view in listOf("catalog", "cards", "transferReceipts")) {
                     old.optJSONObject(view)?.let { confirmed.put(view, it) }
                 }
             }
@@ -255,7 +262,6 @@ internal class DraftSync(
                 commitCritical(access, pkg.cursor)
                 compatibility()
                 ack("critical", pkg.cursor)
-                refreshInventory(store, permit)
                 try {
                     pushDraftOriginals(store, api, settings, sessionToken, maySend = eligible)
                 } catch (error: ApiRejected) {
@@ -335,6 +341,12 @@ internal class DraftSync(
     private suspend fun refreshCatalog(store: ProfileStore, permit: OfflinePermit) =
         refreshView(store, permit, "catalog", "/items") { CatalogSnapshot.from(it) }
 
+    // A worker and the foreground can finish HTTPS reads in reverse order.
+    private fun JSONObject.checkInventoryTime(next: JSONObject) {
+        val prior = optJSONObject("inventory") ?: return
+        require(!Instant.parse(next.getString("asOf")).isBefore(Instant.parse(prior.getString("asOf"))))
+    }
+
     private suspend fun refreshInventory(store: ProfileStore, permit: OfflinePermit) =
         refreshView(store, permit, "inventory", "/inventory/snapshot") { InventorySnapshot.from(it) }
 
@@ -345,7 +357,7 @@ internal class DraftSync(
         val view = try {
             api.request(settings.origin, path, token = sessionToken)
         } catch (error: ApiRejected) {
-            if (error.status != 404) throw error
+            if (error.status != 404 || key == "inventory") throw error
             null // Older servers have no endpoint for this view.
         }
         if (view != null) {
@@ -360,6 +372,7 @@ internal class DraftSync(
             val profile = JSONObject(row.confirmedJson)
             if (profile.optLong("scopeRevision", -1) == permit.scopeRevision &&
                 profile.optLong("approvalEpoch", -1) == permit.approvalEpoch) {
+                if (key == "inventory") profile.checkInventoryTime(checkNotNull(view))
                 if (view == null) profile.remove(key) else profile.put(key, view)
                 dao.save(row.copy(confirmedJson = profile.toString()))
             }

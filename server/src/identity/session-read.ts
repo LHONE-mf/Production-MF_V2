@@ -21,7 +21,7 @@ export async function sessions(db: Pool | PoolClient, hashes: Buffer[]) {
   return rows
 }
 
-export async function activeDevices(db: Pool, hashes: Buffer[]) {
+export async function activeDevices(db: PoolClient, hashes: Buffer[]) {
   return (await sessions(db, hashes)).filter(row =>
     row.device_id && row.device_status === 'approved' && !row.blocked_at && !row.must_change_password)
 }

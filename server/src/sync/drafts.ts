@@ -8,7 +8,7 @@ import type { TransferReceiptEvent } from '../orders/warehouse-transfer-receipts
 import { registerPrivateBackups } from './private-backups.js'
 import type { PrivateBackupOptions } from './private-backups.js'
 import { normalizeItem } from '../catalog.js'
-import { applyInbound, webInboundSchema } from '../inventory.js'
+import { applyInbound, webInboundSchema, canReadInventory, inventorySnapshot } from '../inventory.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 import { bootMarkerSchema, editSchema, eventSchema, orderDraftEnvelope, signedEventFields, supportsEventVersion } from './sync-event.js'
 import type { DraftEvent, Edit, Event, InboundEvent, Spec } from './sync-event.js'
@@ -586,9 +586,10 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     const changes: Change[] = []
     const deviceId = device(access)
     if (stream === 'critical') {
-      if (!cursor || snapshot) changes.push({
+      const inventory = canReadInventory(access) ? await inventorySnapshot(tx, access) : undefined
+      if (!cursor || snapshot || inventory) changes.push({
         kind: 'permission', action: 'upsert', id: access.employee_id,
-        data: { profile: await profile(tx, access), scopeRevision: Number(access.access_revision),
+        data: { inventory, profile: await profile(tx, access), scopeRevision: Number(access.access_revision),
           approvalEpoch: Number(access.approval_epoch), canWriteDrafts: access.role === 'chief',
           canRecordInbound: access.role === 'warehouse' },
       })

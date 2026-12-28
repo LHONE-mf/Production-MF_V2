@@ -73,13 +73,14 @@ function scenarioRequests(app: FastifyInstance, ca?: Buffer) {
 }
 
 export async function verifyWarehouseMaterialRequests({
-  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, foreignChief, tech, browserOrigin, freshQueue, verifyReceiptSignal, request, productionRequest, verifySignals, receiveRaw,
+  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, foreignChief, tech, browserOrigin, freshQueue, verifyReceiptSignal, request, productionRequest, verifySignals, verifyQuality, receiveRaw,
 }: {
   owner: Pool; organizationId: string; otherOrg: string; firstOperation: string; secondOperation: string;
   firstSite: string; secondSite: string; materialId: string; chief: Headers; foreignChief: Headers; tech: Headers;
   browserOrigin: string;
   freshQueue: (headers: Headers, seconds?: string) => Promise<{ overdueReceipts?: unknown[] }>;
   verifyReceiptSignal: (actor: Headers, others: Headers[], change: () => Promise<void>, resolved: () => Promise<boolean>) => Promise<void>;
+  verifyQuality: ReturnType<typeof import('../sync/signals-scenario.js').verifySignals>['verifyQuality'];
   verifySignals: (actor: { author: string; access: Headers }, others: Headers[]) => Promise<void>;
   receiveRaw: (stockkeeper: Stockkeeper, itemId: string, locationId: string) => Promise<RawReceipt>;
   productionRequest: ReturnType<typeof scenarioRequests>;
@@ -543,7 +544,10 @@ export async function verifyWarehouseMaterialRequests({
   const localQa = await loginRecipient(organizationId, 'qa', secondSite, undefined, productionRequest)
   const foreignQa = await loginRecipient(otherOrg, 'qa', undefined, undefined, productionRequest)
   const stockkeeper = await loginRecipient(organizationId, 'warehouse', secondSite, undefined, productionRequest)
+  const outsideQa = await loginRecipient(organizationId, 'qa', firstSite, undefined, productionRequest)
   await verifyCriticalStart({ localQa, operatorDevice: operator.device,
+    verifyQuality: (position, before, after, change) =>
+      verifyQuality(localQa.access, [outsideQa.access, foreignQa.access, operator.access], position, before, after, change),
     receiveRaw: (itemId, locationId) => receiveRaw(stockkeeper, itemId, locationId),
     readers: { localQa: localQa.access, foreignQa: foreignQa.access, master: supervisor.access, outsideMaster: outsideMaster.access,
     foreignChief, teammate: replacement.access, tech, qa, warehouse },

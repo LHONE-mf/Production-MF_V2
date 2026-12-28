@@ -62,9 +62,10 @@ export function signedInboundFields(payload: Inbound, version: number) {
   ]
 }
 
-const allowedLocation = `l.org_id=$1 AND ($2::boolean OR EXISTS (
-  SELECT 1 FROM employee_workshops ew WHERE ew.org_id=l.org_id AND ew.workshop_id=l.workshop_id AND ew.employee_id=$3
+const locationAccess = (org: string, chief: string, employee: string) => `l.org_id=${org} AND (${chief} OR EXISTS (
+  SELECT 1 FROM employee_workshops ew WHERE ew.org_id=l.org_id AND ew.workshop_id=l.workshop_id AND ew.employee_id=${employee}
 ))`
+const allowedLocation = locationAccess('$1', '$2::boolean', '$3')
 const locationScope = (access: AuthorizedActor) => [access.org_id, access.role === 'chief', access.employee_id] as const
 
 export async function applyInbound(
@@ -345,39 +346,78 @@ async function dispatchWarehousePackages(
     destinationWorkshopCode: target.workshopCode, dispatchedAt: at.toISOString(), transfers }
 }
 
+const columns = 'l.id AS "locationId", l.code, l.workshop_id AS "workshopId"'
+async function locations(tx: PoolClient, access: AuthorizedActor) {
+  return (await tx.query(`SELECT ${columns} FROM locations l WHERE ${allowedLocation} ORDER BY l.code, l.id`,
+    [...locationScope(access)])).rows
+}
+async function stock(tx: PoolClient, access: AuthorizedActor, filter: { lotId?: string; locationId?: string; warehouseId?: string | null } = {}) {
+  const { rows } = await tx.query(`
+    SELECT p.id AS "positionId", p.lot_id AS "lotId", p.handling_unit_id AS "handlingUnitId", p.location_id AS "locationId",
+      p.physical_quantity::text AS "physicalQuantity", reserved.quantity::text AS "reservedQuantity",
+      (${availableQuantity})::text AS "availableQuantity",
+      q.state AS "qualityState", i.unit, i.sku, i.name, i.id AS "itemId", l.code AS "locationCode",
+      hu.code AS "packageCode", lot.number AS "lotNumber", lot.manufacturer,
+      lot.manufactured_on::text AS "manufacturedOn", lot.original_expires_at AS "originalExpiresAt",
+      q.reason IS NOT NULL AND q.reason LIKE 'incoming_%' AS "inputCheckRequired", q.reason AS "qualityReason",
+      statement_timestamp() AS "asOf",
+      (COALESCE(l.workshop_id=$6::uuid,false) AND p.physical_quantity>0 AND NOT damage.marked) AS "canMarkWarehouseDamage",
+      damage.marked AS "warehouseDamaged"
+    ${stockProjection}
+    CROSS JOIN LATERAL (SELECT EXISTS (SELECT 1 FROM quality_holds d
+      WHERE (d.org_id,d.position_id,d.reason)=(p.org_id,p.id,'${warehouseDamage}')) AS marked) damage
+    WHERE (${allowedLocation} OR (l.org_id=$1 AND l.workshop_id=$6))
+      AND ($4::uuid IS NULL OR p.lot_id=$4) AND ($5::uuid IS NULL OR p.location_id=$5)
+    ORDER BY i.sku, lot.number, hu.code, p.id`, [...locationScope(access), filter.lotId ?? null, filter.locationId ?? null, filter.warehouseId ?? null])
+  return rows
+}
+export function canReadInventory(access: AuthorizedActor) {
+  return ['chief', 'warehouse', 'qa'].includes(access.role)
+}
+
+export async function inventorySnapshot(tx: PoolClient, access: AuthorizedActor) {
+  const movements = (await tx.query(`
+    SELECT m.id AS "movementId", m.kind, m.quantity::text, m.supplier, m.arrived_at AS "arrivedAt",
+      e.author_id AS "authorId", e.event_id AS "eventId", m.action_id AS "physicalActionId",
+      l.code AS "locationCode", hu.code AS "packageCode", c.id AS "incomingCaseId",
+      e.original::jsonb #> '{payload,supplierCharacteristics}' AS "supplierCharacteristics"
+    FROM stock_movements m JOIN stock_positions p ON (p.org_id,p.id)=(m.org_id,m.position_id)
+    JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id)
+    JOIN handling_units hu ON (hu.org_id,hu.lot_id,hu.id)=(p.org_id,p.lot_id,p.handling_unit_id)
+    JOIN physical_actions a ON (a.org_id,a.action_id)=(m.org_id,m.action_id)
+    JOIN server_events e ON (e.org_id,e.event_id)=(a.org_id,a.event_id)
+    LEFT JOIN incoming_quality_cases c ON (c.org_id,c.action_id)=(a.org_id,a.action_id)
+    WHERE m.kind='inventory_inbound' AND ${allowedLocation} ORDER BY m.arrived_at DESC, m.id LIMIT 200`, [...locationScope(access)])).rows
+  const { rows: [{ asOf }] } = await tx.query(`SELECT to_char(transaction_timestamp() AT TIME ZONE 'UTC',
+    'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "asOf"`)
+  return { scopeRevision: Number(access.access_revision), asOf,
+    locations: await locations(tx, access), positions: await stock(tx, access, {
+      warehouseId: access.role === 'warehouse' && !access.device_id ? await singleWarehouse(tx, access.org_id) : null,
+    }), movements }
+}
+
+// Same effective holds and expiry as stock(). Only the server compares these fingerprints.
+export async function qualityRevisions(tx: PoolClient, devices: AuthorizedActor[]) {
+  const readers = devices.filter(canReadInventory).map(({ id, org_id, employee_id, role }) =>
+    ({ id, org_id, employee_id, chief: role === 'chief' }))
+  if (!readers.length) return new Map<string, string>()
+  const { rows } = await tx.query<{ id: string; revision: string }>(`
+    SELECT reader.id, encode(sha256(convert_to(string_agg(p.id::text || ':' || q.reason, ',' ORDER BY p.id),'UTF8')),'hex') AS revision
+    ${stockProjection}
+    JOIN jsonb_to_recordset($1::jsonb) AS reader(id uuid, org_id uuid, employee_id uuid, chief boolean)
+      ON ${locationAccess('reader.org_id', 'reader.chief', 'reader.employee_id')}
+    WHERE q.state <> 'eligible' GROUP BY reader.id`, [JSON.stringify(readers)])
+  return new Map(rows.map(row => [row.id, row.revision]))
+}
+
 export function registerInventory(api: FastifyInstance, { withAccess, command, fail }: RouteAccess) {
   function canRead(access: AuthorizedActor) {
-    if (!['chief', 'warehouse', 'qa'].includes(access.role)) fail(403, 'permission_denied', 'Недостаточно полномочий')
+    if (!canReadInventory(access)) fail(403, 'permission_denied', 'Недостаточно полномочий')
   }
   function requireWarehouseWeb(access: AuthorizedActor) {
     if (access.role !== 'warehouse' || access.device_id !== null) {
       fail(403, 'permission_denied', 'Запросы материалов доступны кладовщику в веб-приложении')
     }
-  }
-  const columns = 'l.id AS "locationId", l.code, l.workshop_id AS "workshopId"'
-  async function locations(tx: PoolClient, access: AuthorizedActor) {
-    return (await tx.query(`SELECT ${columns} FROM locations l WHERE ${allowedLocation} ORDER BY l.code, l.id`,
-      [...locationScope(access)])).rows
-  }
-  async function stock(tx: PoolClient, access: AuthorizedActor, filter: { lotId?: string; locationId?: string; warehouseId?: string | null } = {}) {
-    const { rows } = await tx.query(`
-      SELECT p.id AS "positionId", p.lot_id AS "lotId", p.handling_unit_id AS "handlingUnitId", p.location_id AS "locationId",
-        p.physical_quantity::text AS "physicalQuantity", reserved.quantity::text AS "reservedQuantity",
-        (${availableQuantity})::text AS "availableQuantity",
-        q.state AS "qualityState", i.unit, i.sku, i.name, i.id AS "itemId", l.code AS "locationCode",
-        hu.code AS "packageCode", lot.number AS "lotNumber", lot.manufacturer,
-        lot.manufactured_on::text AS "manufacturedOn", lot.original_expires_at AS "originalExpiresAt",
-        q.reason IS NOT NULL AND q.reason LIKE 'incoming_%' AS "inputCheckRequired", q.reason AS "qualityReason",
-        statement_timestamp() AS "asOf",
-        (COALESCE(l.workshop_id=$6::uuid,false) AND p.physical_quantity>0 AND NOT damage.marked) AS "canMarkWarehouseDamage",
-        damage.marked AS "warehouseDamaged"
-      ${stockProjection}
-      CROSS JOIN LATERAL (SELECT EXISTS (SELECT 1 FROM quality_holds d
-        WHERE (d.org_id,d.position_id,d.reason)=(p.org_id,p.id,'${warehouseDamage}')) AS marked) damage
-      WHERE (${allowedLocation} OR (l.org_id=$1 AND l.workshop_id=$6))
-        AND ($4::uuid IS NULL OR p.lot_id=$4) AND ($5::uuid IS NULL OR p.location_id=$5)
-      ORDER BY i.sku, lot.number, hu.code, p.id`, [...locationScope(access), filter.lotId ?? null, filter.locationId ?? null, filter.warehouseId ?? null])
-    return rows
   }
   api.get<{ Querystring: { lotId?: string; locationId?: string } }>('/inventory', {
     schema: { querystring: object({ lotId: uuid, locationId: uuid }, []) },
@@ -512,22 +552,7 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
   })
   api.get('/inventory/snapshot', request => withAccess(request, 'read', 'inventory', async (tx, access) => {
     canRead(access)
-    const movements = (await tx.query(`
-      SELECT m.id AS "movementId", m.kind, m.quantity::text, m.supplier, m.arrived_at AS "arrivedAt",
-        e.author_id AS "authorId", e.event_id AS "eventId", m.action_id AS "physicalActionId",
-        l.code AS "locationCode", hu.code AS "packageCode", c.id AS "incomingCaseId",
-        e.original::jsonb #> '{payload,supplierCharacteristics}' AS "supplierCharacteristics"
-      FROM stock_movements m JOIN stock_positions p ON (p.org_id,p.id)=(m.org_id,m.position_id)
-      JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id)
-      JOIN handling_units hu ON (hu.org_id,hu.lot_id,hu.id)=(p.org_id,p.lot_id,p.handling_unit_id)
-      JOIN physical_actions a ON (a.org_id,a.action_id)=(m.org_id,m.action_id)
-      JOIN server_events e ON (e.org_id,e.event_id)=(a.org_id,a.event_id)
-      LEFT JOIN incoming_quality_cases c ON (c.org_id,c.action_id)=(a.org_id,a.action_id)
-      WHERE m.kind='inventory_inbound' AND ${allowedLocation} ORDER BY m.arrived_at DESC, m.id LIMIT 200`, [...locationScope(access)])).rows
-    return { scopeRevision: Number(access.access_revision), asOf: new Date().toISOString(),
-      locations: await locations(tx, access), positions: await stock(tx, access, {
-        warehouseId: access.role === 'warehouse' && !access.device_id ? await singleWarehouse(tx, access.org_id) : null,
-      }), movements }
+    return inventorySnapshot(tx, access)
   }))
   api.post<{ Body: { workshopId: string; code: string } }>('/inventory/locations', {
     schema: { body: object({ workshopId: uuid, code: text(120) }) },

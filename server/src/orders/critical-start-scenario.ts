@@ -12,13 +12,14 @@ function oneMicrosecondBefore(startedAt: string) {
 }
 
 export async function verifyCriticalStart({
-  owner, org, workshop, author, receiver, replacement, operator, otherOperator, chief, request, readers, delivery, localQa, receiveRaw, operatorDevice,
+  owner, org, workshop, author, receiver, replacement, operator, otherOperator, chief, request, readers, delivery, localQa, receiveRaw, operatorDevice, verifyQuality,
 }: {
   owner: Pool; org: string; workshop: string; author: string; receiver: string; replacement: string;
   delivery: {
     itemId: string; lotId: string; existingUnit: string; incomingUnit: string; transferId: string; receive: () => Promise<string>
   }
   receiveRaw: (itemId: string, locationId: string) => Promise<RawReceipt>
+  verifyQuality: (position: string, before: string | null, after: string, change: () => Promise<void>) => Promise<void>
   operatorDevice: string
   localQa: { author: string; device: string }
   readers: Record<'localQa' | 'foreignQa' | 'master' | 'outsideMaster' | 'foreignChief' | 'teammate' | 'tech' | 'qa' | 'warehouse', Headers>;
@@ -177,7 +178,9 @@ export async function verifyCriticalStart({
   assert.deepEqual(await totals(), unchanged)
 
   const hold = randomUUID()
-  await owner.query("INSERT INTO quality_holds (org_id,id,position_id,reason) VALUES ($1,$2,$3,'isolation')", [org, hold, fixture.position])
+  await verifyQuality(fixture.position, null, 'isolation', async () => {
+    await owner.query("INSERT INTO quality_holds (org_id,id,position_id,reason) VALUES ($1,$2,$3,'isolation')", [org, hold, fixture.position])
+  })
   expect(await send(winner, randomUUID(), authorization), 409, 'quality_restricted')
   expect(await confirm(winner, freshKey, fresh), 409, 'quality_restricted')
   assert.deepEqual(expect(await send(winner, key), 200), { ...historical, replayed: true })
@@ -1307,8 +1310,10 @@ export async function verifyCriticalStart({
       await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'isolation')", [org, receipt.positionId])
     }
     if (negative && process.env.C218_TEST_TLS_DIR) {
-      await assert.rejects(request('POST', root + '/production-quality',
-        { ...readers.localQa, 'idempotency-key': retryKey }, input, true), /Receipt lost after commit/)
+      await verifyQuality(receipt.positionId, 'production_pending', 'production_negative', async () => {
+        await assert.rejects(request('POST', root + '/production-quality',
+          { ...readers.localQa, 'idempotency-key': retryKey }, input, true), /Receipt lost after commit/)
+      })
       assert.equal((await decisions()).length, 1)
     }
     const keys = [retryKey, batch === isolatedBatch ? randomUUID() : retryKey]

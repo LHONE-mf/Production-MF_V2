@@ -2,17 +2,25 @@ import { TLSSocket } from 'node:tls'
 import type { Server } from 'node:https'
 import type { Pool } from 'pg'
 import { WebSocket, WebSocketServer } from 'ws'
-import { hashSecret } from '../db.js'
+import { qualityRevisions } from '../inventory.js'
+import { hashSecret, transaction } from '../db.js'
 import { activeDevices, bearerSecret } from '../identity/session-read.js'
 
 type Peer = {
   org: string; author: string; device: string; receiptPending: boolean
-  socket: WebSocket; hash: Buffer; revision: string; epoch: string | null; alive: boolean
+  quality: string | undefined; socket: WebSocket; hash: Buffer; revision: string; epoch: string | null; alive: boolean
 }
 
 export function registerSignals(server: Server, db: Pool) {
   const wss = new WebSocketServer({ noServer: true, clientTracking: false, maxPayload: 64, perMessageDeflate: false })
   const peers = new Map<string, Peer>()
+  function snapshot(hashes: Buffer[]) {
+    return transaction(db, async tx => {
+      const devices = await activeDevices(tx, hashes)
+      const revisions = await qualityRevisions(tx, devices)
+      return devices.map(device => ({ ...device, quality: revisions.get(device.id) }))
+    }, 'read-only')
+  }
   let pending = 0
   let stopping = false
   server.on('upgrade', async (request, socket, head) => {
@@ -27,7 +35,7 @@ export function registerSignals(server: Server, db: Pool) {
     pending++
     try {
       const hash = hashSecret(token)
-      const [access] = await activeDevices(db, [hash])
+      const [access] = await snapshot([hash])
       if (!access) return reject('401 Unauthorized')
       if (stopping || peers.size >= 128) return reject('503 Service Unavailable')
       if (peers.has(access.id)) return reject('409 Conflict')
@@ -35,7 +43,7 @@ export function registerSignals(server: Server, db: Pool) {
       wss.handleUpgrade(request, socket, head, ws => {
         const peer = {
           org: access.org_id, author: access.employee_id, device: access.device_id!, receiptPending: false,
-          socket: ws, hash, revision: access.access_revision, epoch: access.approval_epoch, alive: true,
+          socket: ws, hash, quality: access.quality, revision: access.access_revision, epoch: access.approval_epoch, alive: true,
         }
         peers.set(access.id, peer)
         ws.on('close', () => peers.delete(access.id))
@@ -59,14 +67,15 @@ export function registerSignals(server: Server, db: Pool) {
       peer.receiptPending = false
       return { id, peer, receipt }
     })
-    const rows = await activeDevices(db, batch.map(({ peer }) => peer.hash))
+    const rows = await snapshot(batch.map(({ peer }) => peer.hash))
     const current = new Map(rows.map(row => [row.id, row]))
     for (const { id, peer, receipt } of batch) {
       if (peers.get(id) !== peer || peer.socket.readyState !== WebSocket.OPEN) continue
       const access = current.get(id)
       if (!access || access.approval_epoch !== peer.epoch || peer.socket.bufferedAmount) {
         peer.socket.terminate()
-      } else if (access.access_revision !== peer.revision) {
+      } else if (access.access_revision !== peer.revision || access.quality !== peer.quality) {
+        peer.quality = access.quality
         peer.revision = access.access_revision
         peer.socket.send('critical')
       } else if (receipt) {

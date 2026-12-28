@@ -9,7 +9,7 @@ import { WebSocket } from 'ws'
 type Headers = Record<string, string>
 
 async function checkSignals(origin: string | undefined, directory: string | undefined, mobile: Headers, others: Headers[],
-  change: () => Promise<void>, check: { logout: () => Promise<void> } | { resolved: () => Promise<boolean> }) {
+  change: () => Promise<void>, check: { logout: () => Promise<void> } | { critical: () => Promise<void> } | { resolved: () => Promise<boolean> }) {
   if (!directory) return change()
   assert.ok(origin)
   const ca = await readFile(join(directory, 'cert.pem'))
@@ -35,10 +35,11 @@ async function checkSignals(origin: string | undefined, directory: string | unde
     await change()
     for await (const [frame, binary] of frames) {
       assert.equal(binary, false)
-      assert.equal(String(frame), 'logout' in check ? 'critical' : 'receipt')
+      assert.equal(String(frame), 'resolved' in check ? 'receipt' : 'critical')
       // The sweep commits each receipt separately. One frame can cover either or both.
-      if ('logout' in check || await check.resolved()) break
+      if (!('resolved' in check) || await check.resolved()) break
     }
+    if ('critical' in check) await check.critical()
     if ('logout' in check) {
       const closed = once(socket, 'close', { signal: timeout })
       await check.logout()
@@ -84,6 +85,27 @@ export function verifySignals(origin: string | undefined,
   }
   return {
     verifySignals: critical,
+    verifyQuality: async (actor: Headers, others: Headers[], position: string, before: string | null, after: string,
+      change: () => Promise<void>) => {
+      const read = async (headers: Headers) => {
+        const response = await request('GET', '/sync/critical', headers)
+        assert.equal(response.statusCode, 200, response.body)
+        const inventory = response.json().changes[0].data.inventory
+        return inventory?.positions.find((row: { positionId: string }) => row.positionId === position)
+      }
+      const initial = await read(actor)
+      assert.equal(initial.qualityReason, before)
+      const verify = async () => {
+        const current = await read(actor)
+        assert.deepEqual([current.qualityReason, current.qualityState, current.availableQuantity], [after, 'restricted', '0'])
+        assert.equal(current.physicalQuantity, initial.physicalQuantity)
+        assert.equal(current.reservedQuantity, initial.reservedQuantity)
+        for (const other of others) assert.equal(await read(other), undefined)
+        console.log('A5.8 scoped critical GET, unchanged stock and reserve:', before, '→', after)
+      }
+      await checkSignals(origin, process.env.C218_TEST_TLS_DIR, actor, others, change, { critical: verify })
+      if (!process.env.C218_TEST_TLS_DIR) await verify()
+    },
     verifyReceiptSignal: (actor: Headers, others: Headers[], change: () => Promise<void>, resolved: () => Promise<boolean>) =>
       checkSignals(origin, process.env.C218_TEST_TLS_DIR, actor, others, change, { resolved }),
   }

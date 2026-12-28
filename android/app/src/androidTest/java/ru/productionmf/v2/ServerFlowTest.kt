@@ -48,10 +48,14 @@ import javax.net.ssl.SSLException
 private class SignalModel(private val app: Application) : ViewModelProvider.Factory {
     val connected = CompletableDeferred<Unit>()
     val frame = CompletableDeferred<SyncSignal>()
+    val nextFrame = CompletableDeferred<SyncSignal>()
+    val releaseCritical = CompletableDeferred<Unit>()
     override fun <T : ViewModel> create(modelClass: Class<T>): T =
         modelClass.cast(FoundationModel(app, 300_000) { api, settings, token ->
             api.signals(settings, token).onEach {
-                if (it == SyncSignal.Connected) connected.complete(Unit) else frame.complete(it)
+                if (it == SyncSignal.Connected) connected.complete(Unit)
+                else if (!frame.complete(it)) nextFrame.complete(it)
+                else if (it == SyncSignal.Critical) releaseCritical.await()
             }
         })!!
 }
@@ -407,7 +411,7 @@ class ServerFlowTest {
             verifySnapshot(after, "availableQuantity")
             assertEquals(1, qaOffice.request(qaPath).getJSONArray("reports").length())
 
-            phase = "A5.8 · смена участков ОТК"
+            phase = "A5.8 · назначение повторного контроля"
             withContext(Dispatchers.Main) { store.clear() }
             val watched = SignalModel(application)
             model = withContext(Dispatchers.Main) { ViewModelProvider(store, watched)[FoundationModel::class.java] }
@@ -415,6 +419,10 @@ class ServerFlowTest {
                 watched.connected.await()
                 model.state.first { it.receiptNetwork != null && it.profile?.workshops == listOf("Test") }
             }
+            val reassessment = verifyQualitySignal(model, watched, qaOffice, after, qaVersion)
+            trace("A5.8 critical held then released, fresh HTTPS zero availability on both packages")
+            assertEquals(signedOriginal, warehouseStore.use { it.drafts().original(received.eventId)?.original })
+            phase = "A5.8 · смена участков ОТК"
             val employeePath = "/employees/" + qaEmployee.getString("employeeId")
             suspend fun changeSites(ids: List<String>) {
                 office.request(employeePath, JSONObject().put("workshopIds", JSONArray(ids)), method = "PATCH")
@@ -426,10 +434,11 @@ class ServerFlowTest {
                         if (signal == SyncSignal.Connected) changeSites(emptyList())
                         signal == SyncSignal.Critical
                     }
-                    assertEquals(SyncSignal.Critical, watched.frame.await())
+                    assertEquals(SyncSignal.Critical, watched.nextFrame.await())
                     val access = checkNotNull(SyncPackage(api.request(origin, "/sync/critical", token = observer), "critical").access())
                     assertEquals(qaEmployee.getString("employeeId"), access.author)
                     assertTrue(profileView(access.profile).workshops.isEmpty())
+                    assertEquals(0, checkNotNull(access.inventory).getJSONArray("positions").length())
                     model.state.first { it.profile?.role == "qa" && it.profile?.workshops?.isEmpty() == true }
                     api.revoke(activeSettings, observer)
                     assertNull(api.signals(activeSettings, observer).firstOrNull())
@@ -437,9 +446,15 @@ class ServerFlowTest {
             }
             withContext(Dispatchers.Main) { store.clear() }
             changeSites(listOf(workshop)) // No connected client can receive this change.
+            recordMissedRestriction(qaOffice, reassessment, after.getString("asOf"))
             model = createModel()
             val recovered = awaitState { it.profile?.workshops == listOf("Test") && it.profile?.role == "qa" }
             assertTrue(recovered.pendingInbound.isEmpty())
+            val restricted = awaitState {
+                it.inventory?.positions?.count { row -> row.optString("qualityReason") == "incoming_negative" } == 2
+            }
+            assertTrue(checkNotNull(restricted.inventory).positions.all { it.getString("availableQuantity") == "0" })
+            trace("A5.8 missed negative decision recovered with restored workshop")
             trace("A5.8 WSS critical GET confirmed, revoked observer denied, missed workshop recovered")
             office.request("/devices/$deviceId/decision", JSONObject().put("status", "revoked").put("reason", "Android CI"))
             val revoked = withTimeout(90_000) {
@@ -1231,6 +1246,38 @@ class ServerFlowTest {
                 }
             }
         }
+    }
+
+    private suspend fun verifyQualitySignal(
+        model: FoundationModel, watched: SignalModel, qa: Office, before: JSONObject, version: JSONObject,
+    ) = withTimeout(30_000) {
+        val positions = before.getJSONArray("positions").objects()
+        val lot = positions.first().getString("lotId")
+        val initial = checkNotNull(model.state.value.inventory)
+        assertEquals(listOf("1.5", "2"), initial.positions.map { it.getString("availableQuantity") })
+        val assigned = qa.request("/incoming-quality/lots/$lot/assign", JSONObject().put("versionId", version.getString("versionId"))
+            .put("reason", "CI synthetic reassessment"), expected = 201)
+        assertEquals(SyncSignal.Critical, watched.frame.await())
+        assertEquals(initial.asOf, model.state.value.inventory?.asOf)
+        watched.releaseCritical.complete(Unit)
+        val fresh = checkNotNull(model.state.first { state ->
+            state.inventory?.positions?.count { it.optString("qualityReason") == "incoming_pending" } == 2
+        }.inventory)
+        assertTrue(fresh.asOf > initial.asOf)
+        assertEquals(positions.map { it.getString("positionId") }, fresh.positions.map { it.getString("positionId") })
+        assertEquals(listOf("1.5", "2"), fresh.positions.map { it.getString("physicalQuantity") })
+        assertTrue(fresh.positions.all { it.getString("qualityState") == "unknown" && it.getString("availableQuantity") == "0" })
+        assertEquals(2, fresh.movements.size)
+        assigned.getString("caseId")
+    }
+
+    private suspend fun recordMissedRestriction(qa: Office, caseId: String, at: String) {
+        val field = "Synthetic observation"
+        val payload = JSONObject().put("number", "ANDROID-QA-MISSED").put("inspectedOn", at.take(10))
+            .put("expectedAttempt", 0).put("conclusion", "negative").put("reason", "CI synthetic")
+            .put("observations", JSONArray(listOf(JSONObject().put("field", field).put("value", "CI").put("observedAt", at))))
+            .put("results", JSONArray(listOf(JSONObject().put("field", field).put("result", "does_not_conform"))))
+        qa.request("/incoming-quality/cases/$caseId/reports", payload, expected = 201)
     }
 
     internal class Office(private val origin: String) {
