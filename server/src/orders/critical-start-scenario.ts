@@ -80,7 +80,7 @@ export async function verifyCriticalStart({
       pending, free, pending, pending,
     ]) {
       const mixOutputs = materials === pending || materials === free
-        ? [{ mixType: 'А', itemId: suspension, qcRequired: materials === pending }] : undefined
+        ? [{ mixType: 'А', itemId: suspension.toUpperCase(), qcRequired: materials === pending }] : undefined
       const mass = !mixOutputs && materials[0].itemId === lossItem && materials.length === 1 ? '18' : '8'
       // Keep both competing versions as legacy snapshots without indicator codes.
       const legacy = materials.length > 1 && materials[0].itemId === item

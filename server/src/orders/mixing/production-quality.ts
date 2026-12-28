@@ -39,6 +39,7 @@ async function inspectOutput(tx: PoolClient, actor: AuthorizedActor, operationId
       AND h.reason='production_pending' AND h.incoming_case_id IS NULL
     WHERE (r.org_id,r.event_id,l.id,p.handling_unit_id,i.id)=($1,$3,$5,$6,$7) AND r.kind='operation_result'
       AND p.physical_quantity=m.quantity
+      AND lower(r.original::jsonb#>>'{payload,parameters,itemId}')=i.id::text
       AND c.original_hash=sha256(convert_to(c.original,'UTF8')) AND r.original_hash=sha256(convert_to(r.original,'UTF8'))
       AND c.original::jsonb @> jsonb_build_object('type',c.kind,'eventId',c.event_id,'resultEventId',r.event_id,
         'versionId',$8::uuid,'submissionEventId',$9::uuid,'startAuthorizationId',$10::uuid,
@@ -46,7 +47,7 @@ async function inspectOutput(tx: PoolClient, actor: AuthorizedActor, operationId
       AND r.original::jsonb @> jsonb_build_object('type',r.kind,'eventId',r.event_id,'physicalActionId',a.action_id,
         'versionId',$8::uuid,'submissionEventId',$9::uuid,'startAuthorizationId',$10::uuid,
         'payload',jsonb_build_object('operationId',$2::uuid,'outputLotId',l.id,'quantity',m.quantity::text,'unit',i.unit,
-          'parameters',jsonb_build_object('itemId',i.id,'qcRequired',true,'snapshot',$11::text,
+          'parameters',jsonb_build_object('qcRequired',true,'snapshot',$11::text,
             'handlingUnitId',p.handling_unit_id,'positionId',p.id,'movementId',m.id)))
       AND NOT EXISTS (SELECT FROM server_events d WHERE d.org_id=r.org_id AND d.kind='production_quality_decided'
         AND (d.original::jsonb->>'resultEventId')::uuid=r.event_id)
