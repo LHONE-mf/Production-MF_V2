@@ -1,4 +1,5 @@
 import { verifyExperimentalMixOutputs } from './documents/mix-output-scenario.js'
+import { receiveSignedRaw } from './sync/raw-receipt-scenario.js'
 import { verifySignals } from './sync/signals-scenario.js'
 import assert from 'node:assert/strict'
 import { createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
@@ -1946,6 +1947,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         owner, organizationId, otherOrg, firstOperation: first.operationId, secondOperation: planned[0].operationId,
         firstSite: workshopId, secondSite: site, materialId: requirements.materials[0].itemId, chief: session, foreignChief: foreign, tech,
         browserOrigin, request: warehouseScenarioRequest, productionRequest, freshQueue,
+        receiveRaw: (stockkeeper, item, location) => receiveSignedRaw(owner, organizationId, productionRequest, stockkeeper, item, location),
         ...verifySignals(process.env.C218_TEST_TLS_DIR ? app.listeningOrigin : undefined, warehouseScenarioRequest, session),
       }))
     })

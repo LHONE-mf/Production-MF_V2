@@ -6,6 +6,7 @@ import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 import type { Pool } from 'pg'
 import { canonicalJson, hashPassword, hashSecret, transaction } from '../db.js'
+import type { RawReceipt, Stockkeeper } from './production-chain-scenario.js'
 import { verifyCriticalStart } from './critical-start-scenario.js'
 
 type Headers = Record<string, string>
@@ -72,7 +73,7 @@ function scenarioRequests(app: FastifyInstance, ca?: Buffer) {
 }
 
 export async function verifyWarehouseMaterialRequests({
-  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, foreignChief, tech, browserOrigin, freshQueue, verifyReceiptSignal, request, productionRequest, verifySignals,
+  owner, organizationId, otherOrg, firstOperation, secondOperation, firstSite, secondSite, materialId, chief, foreignChief, tech, browserOrigin, freshQueue, verifyReceiptSignal, request, productionRequest, verifySignals, receiveRaw,
 }: {
   owner: Pool; organizationId: string; otherOrg: string; firstOperation: string; secondOperation: string;
   firstSite: string; secondSite: string; materialId: string; chief: Headers; foreignChief: Headers; tech: Headers;
@@ -80,6 +81,7 @@ export async function verifyWarehouseMaterialRequests({
   freshQueue: (headers: Headers, seconds?: string) => Promise<{ overdueReceipts?: unknown[] }>;
   verifyReceiptSignal: (actor: Headers, others: Headers[], change: () => Promise<void>, resolved: () => Promise<boolean>) => Promise<void>;
   verifySignals: (actor: { author: string; access: Headers }, others: Headers[]) => Promise<void>;
+  receiveRaw: (stockkeeper: Stockkeeper, itemId: string, locationId: string) => Promise<RawReceipt>;
   productionRequest: ReturnType<typeof scenarioRequests>;
   request: (method: 'GET' | 'POST' | 'PATCH', path: string, access?: Headers, body?: object) => Promise<Response>;
 }) {
@@ -107,7 +109,8 @@ export async function verifyWarehouseMaterialRequests({
       organizationId: org, login, password, deviceId: id, challengeId: nonce.challengeId,
       deviceSignature: sign('sha256', Buffer.from(nonce.nonce, 'base64url'), pair.privateKey).toString('base64'),
     }), 200)
-    return { access: { authorization: 'Bearer ' + result.sessionToken }, author, device: id }
+    return { access: { authorization: 'Bearer ' + result.sessionToken }, author, device: id,
+      sign: (fields: Buffer) => sign('sha256', fields, pair.privateKey).toString('base64') }
   }
 
   const warehouse = await login(organizationId, 'test-warehouse', 'Synthetic-Role-warehouse-Changed')
@@ -539,7 +542,10 @@ export async function verifyWarehouseMaterialRequests({
   const replacement = await loginRecipient(organizationId, 'operator', secondSite)
   const localQa = await loginRecipient(organizationId, 'qa', secondSite, undefined, productionRequest)
   const foreignQa = await loginRecipient(otherOrg, 'qa', undefined, undefined, productionRequest)
-  await verifyCriticalStart({ localQa, readers: { localQa: localQa.access, foreignQa: foreignQa.access, master: supervisor.access, outsideMaster: outsideMaster.access,
+  const stockkeeper = await loginRecipient(organizationId, 'warehouse', secondSite, undefined, productionRequest)
+  await verifyCriticalStart({ localQa, operatorDevice: operator.device,
+    receiveRaw: (itemId, locationId) => receiveRaw(stockkeeper, itemId, locationId),
+    readers: { localQa: localQa.access, foreignQa: foreignQa.access, master: supervisor.access, outsideMaster: outsideMaster.access,
     foreignChief, teammate: replacement.access, tech, qa, warehouse },
     owner, org: organizationId, workshop: secondSite, author: author.author_id,
     delivery: {
