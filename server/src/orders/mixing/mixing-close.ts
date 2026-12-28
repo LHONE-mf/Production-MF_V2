@@ -63,7 +63,8 @@ async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationI
     JOIN items i ON (i.org_id,i.id)=(l.org_id,l.item_id)
     JOIN server_events e ON (e.org_id,e.event_id)=(a.org_id,a.event_id)
     WHERE a.org_id=$1 AND a.event_id=ANY($2::uuid[]) AND m.kind='consumption'
-      AND e.original::jsonb @> jsonb_build_object('physicalActionId',a.action_id,'versionId',$3::text,
+      AND lower(e.original::jsonb->>'physicalActionId')=a.action_id::text
+      AND e.original::jsonb @> jsonb_build_object('versionId',$3::text,
         'payload',jsonb_build_object('operationId',$4::text,'itemId',i.id,'unit',i.unit))
       AND lower(e.original::jsonb#>>'{payload,reservationId}')=m.reservation_id::text
       AND lower(e.original::jsonb#>>'{payload,positionId}')=p.id::text

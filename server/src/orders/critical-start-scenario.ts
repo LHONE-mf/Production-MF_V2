@@ -1015,7 +1015,7 @@ export async function verifyCriticalStart({
     const path = '/mixing-inputs'
     const [source] = expect(await request('GET', root + path, operator), 200).sources
     const draw = { versionId: batch.version, reservationId: source.reservationId, positionId: source.positionId,
-      handlingUnitId: source.handlingUnitId, lotId: fixture.lossLot, physicalActionId: randomUUID(), unit: 'kg',
+      handlingUnitId: source.handlingUnitId, lotId: fixture.lossLot, physicalActionId: randomUUID().toUpperCase(), unit: 'kg',
       quantity: '8', remainingObserved: '0', lossObserved: '0', occurredAt: start.startedAt }
     const debit = expect(await post(path + '/consume', draw), 201)
     const [reading] = await recordReviewReadings(batch, start)
@@ -1083,7 +1083,7 @@ export async function verifyCriticalStart({
       assert.equal(JSON.parse(row.original).versionId, batch.version)
     }
     const result = JSON.parse(events[1].original).payload
-    assert.deepEqual(result.consumptionActionIds, [draw.physicalActionId])
+    assert.deepEqual(result.consumptionActionIds, [draw.physicalActionId.toLowerCase()])
     assert.equal(result.parameters.inputs[0].lotId, fixture.lossLot)
     const inventory = async () => expect(await request('GET', '/inventory?lotId=' + receipt.outputLotId, chief), 200)
     const [position] = await inventory()
