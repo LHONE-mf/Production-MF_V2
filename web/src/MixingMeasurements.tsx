@@ -1,3 +1,4 @@
+import { MixingClose } from './MixingClose'
 import { useLayoutEffect, useState } from 'react'
 import { request, RequestError } from './api'
 import { requireChiefSession } from './OperationAssignment'
@@ -236,6 +237,9 @@ export function MixingMeasurements({ csrf, operationId, versionId }: {
         <h4>Расход по компонентам</h4>
         <div style={{ overflowWrap: 'anywhere' }}><ConsumptionDetails result={result} /></div>
         <IndicatorSummary result={result} />
+        <MixingClose key={attempt} operation={operationId} version={versionId} csrf={csrf}
+          submission={result.latestSubmission?.stale === false && result.balance && result.operationStatus === "Операция не закрыта"
+            ? result.latestSubmission.eventId : undefined} refresh={() => setAttempt(n => n + 1)} />
         {!result.measurements.length ? <p>Подтверждённых измерений пока нет.</p> : <>
           <h4>История подтверждённых измерений</h4>
           <ul className="records" style={{ overflowWrap: 'anywhere' }}>{result.measurements.map(row => <li key={row.measurementId}>

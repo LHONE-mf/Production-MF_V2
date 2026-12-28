@@ -38,6 +38,53 @@ internal fun QueueDeviceUi.checkRemaining(
     }
     val receipt = JSONObject(draw.getString("receipt"))
     assertEquals(operation, receipt.getString("operationId"))
+    if (phase == "close" || phase == "replayClose") {
+        val stage = fixture.getString("criticalStage")
+        press("Очередь участка")
+        if (phase == "close") {
+            press("На проверку · $stage")
+            await("Проверка устарела. Проверьте данные и повторно передайте весь замес.")
+            press("Передать весь замес на проверку")
+            awaitContaining("Замес передан на проверку. Квитанция")
+            press("Закрыть")
+            press("На главный экран")
+            switchTo("queue-master")
+            press("Журнал замеса · $stage")
+            awaitContaining("Передача №2")
+            awaitContaining("Масса минус закладки")
+            await("До допуска ОТК остаток недоступен.")
+            press("Место прихода · Android mix")
+            type("Номер партии", "master-1")
+            type("Код упаковки", "master-pack")
+            type("Вид упаковки", "Бак")
+            press("Закрыть замес")
+            assertEquals(0, probe().getJSONArray("closing").length())
+            press("Подтвердить закрытие")
+            await("Нет квитанции. Проверьте Wi-Fi и сеанс.")
+            await("Повторить исходное закрытие")
+            assertEquals(1, probe().getJSONArray("closing").length())
+        } else {
+            await("Повторить исходное закрытие")
+            assertMissing(stage)
+            press("Повторить исходное закрытие")
+            awaitContaining("Приход подтверждён сервером")
+            val attempts = probe().getJSONArray("closing").objects()
+            assertEquals(2, attempts.size)
+            for (field in listOf("key", "body", "receipt")) {
+                if (field == "receipt") {
+                    val first = JSONObject(attempts.first().getString(field))
+                    val next = JSONObject(attempts.last().getString(field))
+                    for (name in first.keys()) assertEquals(first.get(name), next.get(name))
+                    assertEquals(fixture.getString("supervisor"), first.getString("authorId"))
+                } else assertEquals(attempts.first().getString(field), attempts.last().getString(field))
+            }
+            press("Обновить очередь")
+            await(fixture.getString("stage"))
+            assertMissing(stage)
+            assertMissing("Повторить исходное закрытие")
+        }
+        return
+    }
     if (phase.startsWith("post:")) {
         val submission = JSONObject(probe().getJSONArray("submission").objects().last().getString("receipt"))
         postAfterSubmission(app, fixture, phase.substringAfter(":"), receipt, submission) { probe() }

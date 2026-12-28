@@ -2278,6 +2278,56 @@ paths:
         '404': { $ref: '#/components/responses/E404' }
         '409': { $ref: '#/components/responses/E409' }
         '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/close-review:
+    get:
+      operationId: reviewMixingClose
+      tags: [operations]
+      description: >-
+        Только мастер своего участка или начальник. Проверка последней передачи без записи.
+        Для открытого замеса клиент сверяет версию и передачу с журналом. Для закрытого
+        доступны только идентификаторы операции и проверяющего для восстановления квитанции.
+        POST повторяет проверку под блокировкой.
+      parameters:
+      - { name: operationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Состояние операции и при возможности закрытия выход ПЗ и места участка.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [operationId, authorId, closed]
+                if:
+                  properties:
+                    closed: { const: false }
+                then:
+                  required: [versionId, submissionEventId, itemId, mixType, name, sku, quantity, unit, qcRequired, locations]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  authorId: { type: string, format: uuid }
+                  closed: { type: boolean }
+                  versionId: { type: string, format: uuid }
+                  submissionEventId: { type: string, format: uuid }
+                  itemId: { type: string, format: uuid }
+                  mixType: { type: string }
+                  name: { type: string }
+                  sku: { type: string }
+                  quantity: { type: string }
+                  unit: { type: string }
+                  qcRequired: { type: boolean }
+                  locations:
+                    type: array
+                    minItems: 1
+                    items:
+                      type: object
+                      required: [id, code]
+                      properties:
+                        id: { type: string, format: uuid }
+                        code: { type: string }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
   /operations/{operationId}/close:
     post:
       operationId: closeMixingOperation

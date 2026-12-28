@@ -1035,6 +1035,14 @@ export async function verifyCriticalStart({
       decision.submissionEventId = receipt.eventId
     }
     await submit()
+    const review = (who = access) => request('GET', root + '/close-review', who)
+    expect(await review(operator), 403)
+    expect(await review(readers.outsideMaster), 404)
+    expect(await review(readers.foreignChief), 404)
+    const preview = expect(await review(), 200)
+    assert.deepEqual([preview.closed, preview.versionId, preview.submissionEventId, preview.qcRequired, preview.quantity],
+      [false, batch.version, decision.submissionEventId, qcRequired, '1000'])
+    assert.ok(preview.locations.some((l: { id: string }) => l.id === fixture.location))
     expect(await close(randomUUID(), {}, operator), 403)
     for (const who of [readers.foreignChief, readers.outsideMaster]) expect(await close(randomUUID(), {}, who), 404)
     expect(await close(randomUUID(), { versionId: randomUUID() }), 409)
@@ -1048,7 +1056,10 @@ export async function verifyCriticalStart({
       const altered = structuredClone(plan)
       Object.assign(altered.plan.requirements.mixOutputs[0], change)
       await replace(altered)
-      try { expect(await close(), 409, 'invalid_request') } finally { await replace(plan) }
+      try {
+        expect(await review(), 409, 'invalid_request')
+        expect(await close(), 409, 'invalid_request')
+      } finally { await replace(plan) }
     }
     const before = await effects()
     expect(await close(randomUUID(), { packageCode: 'T03-10' }), 409)
@@ -1056,6 +1067,7 @@ export async function verifyCriticalStart({
     assert.deepEqual(await effects(), before)
     const edit = () => post('/measurements', { ...reading, measurementId: randomUUID() })
     expect(await edit(), 201)
+    expect(await review(), 409, 'version_stale')
     expect(await close(), 409, 'version_stale')
     await submit()
     const ids = [randomUUID(), randomUUID()]
@@ -1070,6 +1082,7 @@ export async function verifyCriticalStart({
     const won = race[0].statusCode === 201 ? 0 : 1
     const receipt = expect(race[won], 201)
     expect(race[1 - won], 409)
+    assert.deepEqual(expect(await review(), 200), { closed: true, operationId: batch.operation, authorId: receipt.authorId })
     assert.deepEqual(expect(await close(ids[won]), 201), receipt)
     expect(await close(ids[won], { packageCode: 'changed' }), 409, 'idempotency_mismatch')
     expect(await close(), 409)

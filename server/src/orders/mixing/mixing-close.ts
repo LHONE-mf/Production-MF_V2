@@ -16,36 +16,49 @@ const label = { type: 'string', maxLength: 120, pattern: '^[^\\s\\u0000-\\u001f]
 const properties = { versionId: uuid, submissionEventId: uuid, decision: { const: 'close' },
   locationId: uuid, lotNumber: label, packageCode: label, packageKind: label }
 
-async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Decision,
+async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Decision | null,
   fail: RouteAccess['fail']) {
   const { batch, journal, current, submission, coverage, snapshot } = await readBatch(tx, actor, operationId, fail)
-  if (batch.closed || !current || submission.eventId !== input.submissionEventId.toLowerCase() ||
-      batch.version !== input.versionId.toLowerCase()) {
+  if (batch.closed && !input) return { closed: true as const }
+  if (batch.closed || (input && (!current || submission.eventId !== input.submissionEventId.toLowerCase() ||
+      batch.version !== input.versionId.toLowerCase()))) {
     return fail(409, 'version_stale', 'Обновите журнал и проверьте последнюю передачу открытого замеса')
   }
   const { requirements, route } = batch
   const output = requirements?.mixOutputs?.[0]
+  if (!requirements?.materials?.length || requirements.materials.some(row => typeof row.preparationRequired !== 'boolean')) {
+    return fail(409, 'invalid_request', 'В ПЗ не определена необходимость подготовки сырья')
+  }
+  if (requirements.materials.some(row => row.preparationRequired)) {
+    return fail(409, 'invalid_request', 'Закрытие с подготовкой сырья пока не поддерживается')
+  }
+  if (requirements.mixOutputs?.some(row => row.toleranceText !== undefined)) {
+    return fail(409, 'invalid_request', 'Задан текстовый допуск. Закрытие по нему пока не поддерживается')
+  }
   if (!output?.mixType?.trim() || requirements?.mixOutputs?.length !== 1 || typeof output.qcRequired !== 'boolean' ||
-      output.toleranceText !== undefined || route?.mixing !== true || route.mixingStage !== batch.stage ||
+      route?.mixing !== true || route.mixingStage !== batch.stage ||
       route.batches?.length !== 1 || route.batches[0].count !== 1 || route.batches[0].mixType !== output.mixType) {
     return fail(409, 'invalid_request', 'Нужен однозначный выход одного вида замеса без заданного допуска')
   }
   const mass = journal.measurements.find(row => row.measurementId === journal.suspensionMassMeasurementId)
-  if (!requirements.materials?.length || requirements.materials.some(row => row.preparationRequired !== false) ||
-      journal.missingMixingIndicators.length || !mass || typeof coverage === 'string' ||
+  if (!current) return fail(409, 'version_stale', submission
+    ? 'Проверка устарела. Повторно передайте весь замес' : 'Нет передачи замеса на проверку')
+  if (journal.missingMixingIndicators.length || !mass || typeof coverage === 'string' ||
       [...requirements.targets ?? [], ...requirements.criteria ?? []].some(row => !row.mixingIndicator)) {
-    return fail(409, 'invalid_request', 'Не подтверждены обязательные записи или требуется подготовка')
+    return fail(409, 'invalid_request', 'Не подтверждены обязательные записи ПЗ')
   }
   await submissionDraws(tx, actor, operationId, fail, coverage)
   const org = actor.org_id
-  const { rows: [destination] } = await tx.query<{ unit: keyof typeof massInMilligrams; manufacturer: string; workshopId: string; orderId: string }>(`
-    SELECT i.unit, g.name AS manufacturer, o.workshop_id AS "workshopId", o.order_id AS "orderId"
+  const { rows: destinations } = await tx.query<{ id: string; code: string; sku: string; name: string; unit: keyof typeof massInMilligrams; manufacturer: string; workshopId: string; orderId: string }>(`
+    SELECT l.id, l.code, i.sku, i.name, i.unit, g.name AS manufacturer, o.workshop_id AS "workshopId", o.order_id AS "orderId"
     FROM operations o JOIN organizations g ON g.id=o.org_id
     JOIN locations l ON (l.org_id,l.workshop_id)=(o.org_id,o.workshop_id)
     JOIN items i ON i.org_id=o.org_id AND i.kind='intermediate'
     JOIN order_decisions d ON (d.org_id,d.order_id,d.version_id)=(o.org_id,o.order_id,o.order_version_id)
-    WHERE (o.org_id,o.id,l.id,i.id)=($1,$2,$3,$4) AND d.action IN ('approve','force_approve')`,
-  [org, operationId, input.locationId, output.itemId])
+    WHERE (o.org_id,o.id,i.id)=($1,$2,$4) AND ($3::uuid IS NULL OR l.id=$3)
+      AND d.action IN ('approve','force_approve') ORDER BY l.code`,
+  [org, operationId, input?.locationId, output.itemId])
+  const destination = destinations[0]
   if (!destination || !Object.hasOwn(massInMilligrams, destination.unit)) {
     return fail(409, 'invalid_request', 'Проверьте утверждение ПЗ, единицу выхода и место на участке изготовления')
   }
@@ -71,11 +84,26 @@ async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationI
     ORDER BY a.event_id`,
   [org, coverage.drawEvents, batch.version, operationId])
   if (inputs.length !== coverage.drawEvents.length || inputs.some((row, i) => row.eventId !== coverage.drawEvents[i])) return fail(409, 'invalid_request', 'Проверьте партии расхода')
-  return { ...destination, ...output, quantity: weight.quantity, inputs, snapshot, startAuthorizationId: batch.id,
+  const { unit, manufacturer, workshopId, orderId, name, sku } = destination
+  if (!input) return { closed: false as const, versionId: batch.version, submissionEventId: submission.eventId,
+    itemId: output.itemId, mixType: output.mixType, qcRequired: output.qcRequired, name, sku, unit,
+    quantity: weight.quantity, locations: destinations.map(({ id, code }) => ({ id, code })) }
+  return { unit, manufacturer, workshopId, orderId, ...output, quantity: weight.quantity, inputs, snapshot, startAuthorizationId: batch.id,
     measurementId: mass.measurementId, chargedMg: coverage.chargedMg, confirmations: coverage.confirmations }
 }
 
 export function registerMixingClose(api: FastifyInstance, { withAccess, fail, command }: RouteAccess) {
+  api.get<{ Params: { operationId: string } }>('/operations/:operationId/close-review', {
+    schema: { params: { type: 'object', required: ['operationId'], properties: { operationId: uuid } } },
+  }, request => withAccess(request, 'read', 'active', async (tx, actor) => {
+    if (actor.role !== 'chief' && actor.role !== 'supervisor') {
+      return fail(403, 'permission_denied', 'Замес закрывает мастер участка или начальник')
+    }
+    const operationId = request.params.operationId.toLowerCase()
+    const review = await verifiedOutput(tx, actor, operationId, null, fail)
+    return { operationId, authorId: actor.employee_id, ...review }
+  }))
+
   api.post<{ Params: { operationId: string }; Body: Decision }>('/operations/:operationId/close', {
     schema: { params: { type: 'object', required: ['operationId'], properties: { operationId: uuid } },
       body: { type: 'object', additionalProperties: false, required: Object.keys(properties), properties } },
@@ -94,6 +122,7 @@ export function registerMixingClose(api: FastifyInstance, { withAccess, fail, co
       return command(tx, request, org, authorId + ':' + deviceId, 'operation_closed',
         [operationId, canonicalJson(input)], async () => {
           const output = await verifiedOutput(tx, actor, operationId, input, fail)
+          if (output.closed !== undefined) throw new Error('Expected verified output')
           const { quantity, unit, manufacturer, itemId, qcRequired, inputs, startAuthorizationId } = output
           const [eventId, resultEventId, outputLotId, handlingUnitId, positionId, physicalActionId, movementId] =
             Array.from({ length: 7 }, randomUUID)

@@ -258,7 +258,15 @@ class FoundationModel internal constructor(
             confirmRemaining(wifi, vault, settings, secret, author, operationId, action)
         }
 
-    private suspend fun <T> operatorCommand(action: suspend (ServerSettings, String, String) -> T): T {
+    internal suspend fun workshopClose(workshop: String, command: CloseCommand?) =
+        workshopCommand("supervisor") { settings, secret, author ->
+            closeMix(wifi, vault, settings, secret, author, workshop, command)
+        }
+
+    private suspend fun <T> operatorCommand(action: suspend (ServerSettings, String, String) -> T) =
+        workshopCommand("operator", action)
+
+    private suspend fun <T> workshopCommand(role: String, action: suspend (ServerSettings, String, String) -> T): T {
         val identity = session.identity
         return criticalStartLock.withLock {
             if (session.identity !== identity) throw CancellationException()
@@ -266,7 +274,7 @@ class FoundationModel internal constructor(
             val network = wifi.networkChanges.value
             val settings = checkNotNull(ui.value.settings)
             val author = checkNotNull(permit).author
-            check(ui.value.page == Page.WorkshopQueue && ui.value.profile?.role == "operator")
+            check(ui.value.page == Page.WorkshopQueue && ui.value.profile?.role == role)
             try {
                 withContext(Dispatchers.IO) { action(settings, secret, author) }
             } finally {
@@ -813,7 +821,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                         WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::reorderWorkshopQueue,
                             model::requestWorkshopMaterials, model::workshopCriticalStart, model::workshopMeasurement,
                             model::workshopConsumption, model::workshopRemaining, model::workshopSubmission,
-                            model::supervisorReadings, model::workshopPreparation, model::readWorkshopQueue)
+                            model::supervisorReadings, model::workshopPreparation, model::workshopClose, model::readWorkshopQueue)
                     }
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }

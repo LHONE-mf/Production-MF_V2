@@ -175,12 +175,13 @@ private fun journal(data: JSONObject, operation: String, version: String): Journ
 }
 
 internal enum class JournalSection(val path: String) {
-    Measurements("measurements"), Preparations("mixing-preparations")
+    Close("close-review"), Measurements("measurements"), Preparations("mixing-preparations")
 }
 
 @Composable
 internal fun SupervisorMeasurements(
     operation: String, version: String, stage: String,
+    close: (@Composable (JSONObject, () -> Unit) -> Unit)? = null,
     readPreparations: (suspend (String) -> JSONObject)? = null,
     read: suspend (String) -> JSONObject,
 ) {
@@ -188,12 +189,14 @@ internal fun SupervisorMeasurements(
     OutlinedButton(onClick = { attempt++ }) { Text("Журнал замеса · $stage") }
     if (attempt == 0) return
     var result by remember(attempt) { mutableStateOf<Journal?>(null) }
+    var source by remember(attempt) { mutableStateOf<JSONObject?>(null) }
     var message by remember(attempt) { mutableStateOf("Загрузка измерений…") }
     LaunchedEffect(attempt) {
         try {
             val data = read(operation)
             currentCoroutineContext().ensureActive()
             result = journal(data, operation, version)
+            source = data
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: ApiRejected) {
@@ -223,6 +226,9 @@ internal fun SupervisorMeasurements(
                     Text("Последние замеры на момент запроса")
                     data.summary.forEach { Text(it) }
                     HorizontalDivider()
+                    if (close != null && data.status == "Операция не закрыта") {
+                        close(checkNotNull(source)) { attempt = 0 }
+                    }
                     Text("История измерений", style = MaterialTheme.typography.titleMedium)
                     if (data.history.isEmpty()) Text("Подтверждённых измерений пока нет.")
                     data.history.forEach { Text(it); HorizontalDivider() }

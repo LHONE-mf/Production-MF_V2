@@ -446,6 +446,44 @@ node server/dist/admin.js migrate
 [[ $(submission_digest) == "$submitted" ]]
 [[ $(request_snapshot) == "$saved_requests" ]]
 echo "Material requests: existing receipts unchanged across cluster restore (before R3-R8 request)"
+close_inputs() {
+  queue_database "SELECT to_jsonb(p) FROM stock_positions p JOIN handling_units u ON u.id=p.handling_unit_id
+      WHERE p.org_id='$queue_org' AND u.code IN ('Android mix','Android mix B') ORDER BY p.id;
+    SELECT to_jsonb(r) FROM reservations r WHERE r.org_id='$queue_org' ORDER BY r.id;
+    SELECT original,original_hash FROM server_events WHERE org_id='$queue_org'
+      AND kind IN ('material_consumed','remaining_confirmed','measurement_recorded') ORDER BY event_id"
+}
+check_close() {
+  local login=$1 pack=$2
+  [[ $(queue_database "SELECT count(*) FROM stock_movements WHERE org_id='$queue_org' AND kind='output'") == 1 ]]
+  [[ $(queue_database "SELECT count(*) FROM command_idempotency c
+    JOIN employees e ON e.org_id=c.org_id AND e.id::text=c.response->>'authorId'
+    JOIN server_events a ON a.org_id=e.org_id AND a.author_id=e.id AND a.event_id::text=c.response->>'eventId'
+    JOIN server_events b ON b.org_id=e.org_id AND b.author_id=e.id AND b.event_id::text=c.response->>'resultEventId'
+    JOIN stock_movements m ON m.org_id=e.org_id AND m.id::text=c.response->>'movementId'
+    JOIN stock_positions p ON p.org_id=e.org_id AND p.id=m.position_id
+    JOIN handling_units u ON u.id=p.handling_unit_id
+    JOIN locations l ON l.id=p.location_id
+    JOIN quality_holds h ON h.position_id=p.id AND h.reason='production_pending'
+    WHERE e.org_id='$queue_org' AND e.login='$login' AND c.operation='operation_closed' AND c.status_code=201
+      AND c.response->>'operationId'='$critical_operation' AND a.kind='operation_closed' AND b.kind='operation_result'
+      AND a.original_hash=sha256(convert_to(a.original,'UTF8')) AND b.original_hash=sha256(convert_to(b.original,'UTF8'))
+      AND m.kind='output' AND m.quantity=1 AND p.physical_quantity=1 AND u.code='$pack' AND l.code='Android mix'") == 1 ]]
+  [[ $(close_inputs) == "$inputs_before_close" ]]
+  echo "HTTPS $login: original close + result, one 1 kg output held for QC, inputs and reservations unchanged"
+}
+# The browser closes a disposable copy. The restored Android timeline continues with the stale handoff.
+(
+  queue_db=mf_web_close
+  docker exec "$database" createdb -U postgres -T mf_android "$queue_db"
+  export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
+  export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
+  trap 'if [[ -n $server_pid ]]; then kill "$server_pid"; wait "$server_pid"; fi' EXIT
+  start_server
+  inputs_before_close=$(close_inputs)
+  check_web_journal close
+  check_close queue-chief web-pack
+)
 rotate_epoch
 start_server
 echo "T09 submission: source stopped, verified restore on a distinct cluster, original events and accounting preserved, new epoch"
@@ -514,6 +552,11 @@ for phase in extraDraw reconfirm newReading; do
   [[ $(batch_state) == "$after_draw" && $(queue_stock_digest) == "$stock_after_draw" ]]
   echo "T09 HTTPS $phase: API 35 + Chromium refreshed, original submission/receipt/audit, one B debit -0.1 kg, physical 1.374999999999999999, reserved 0.374999999999999999"
 done
+inputs_before_close=$(close_inputs)
+run_remaining_ui close
+check_close queue-master master-pack
+run_remaining_ui replayClose
+check_close queue-master master-pack
 # Reuse the approved device and the published card + draft saved by Chromium.
 timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.LivePreparationCardTest \
   -e mfRecipeFixture "$(base64 -w 0 "$state/proxy-queue.json")" \

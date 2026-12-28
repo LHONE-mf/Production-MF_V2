@@ -106,6 +106,7 @@ internal fun WorkshopQueueScreen(
     submit: (suspend (String, SubmissionView?) -> SubmissionView)? = null,
     readings: (suspend (String, JournalSection) -> JSONObject)? = null,
     prepare: (suspend (String, PreparationAction) -> PreparationView)? = null,
+    closeMix: (suspend (String, CloseCommand?) -> CloseState)? = null,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
     // Keep only the explicit selection while this session refreshes its access.
@@ -262,6 +263,33 @@ internal fun WorkshopQueueScreen(
     val snapshot = result
     val canSubmit = visible && pending == null && error == null && snapshot?.denied == false &&
         snapshot.selected == workshopContext && snapshot.revision != null
+    var closing by remember(viewer, workshopContext, network, visible) { mutableStateOf<CloseCommand?>(null) }
+    var closure by remember(viewer, workshopContext, network, visible) { mutableStateOf<CloseState?>(null) }
+    if (closeMix != null && profile.role == "supervisor" && workshopContext != null && visible) {
+        LaunchedEffect(closing, workshopContext, network) {
+            val command = closing
+            if (command == null && closure != null) return@LaunchedEffect
+            try {
+                closure = closeMix(workshopContext, command)
+                if (command != null) attempt++
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                closure = CloseState(command, "Нет квитанции. Проверьте Wi-Fi и сеанс.")
+            } finally {
+                closing = null
+            }
+        }
+        if (canSubmit) {
+            closure?.message?.takeIf { it.isNotEmpty() }?.let { Text(it) }
+            closure?.pending?.let { original ->
+                Text("Закрытие без квитанции · ${original.operation} · ${original.key}")
+                OutlinedButton(enabled = closing == null, onClick = { closing = original }) {
+                    Text("Повторить исходное закрытие")
+                }
+            }
+        }
+    }
     if (canSubmit) {
         unresolved?.let { command ->
             Text("Квитанция не получена. Можно повторить тот же запрос.")
@@ -335,6 +363,14 @@ internal fun WorkshopQueueScreen(
                 if (profile.role == "supervisor" && readings != null && materialVersion != null && workshopContext != null) {
                     key(viewer, workshopContext, operation.operationId, materialVersion, network) {
                         SupervisorMeasurements(operation.operationId, materialVersion, operation.stage,
+                            close = { journal, dismiss ->
+                                if (canSubmit && closeMix != null && closure != null && closure?.pending == null && closing == null) {
+                                    CloseForm(journal, { readings(it, JournalSection.Close) }) {
+                                        closing = it
+                                        dismiss()
+                                    }
+                                }
+                            },
                             readPreparations = { readings(it, JournalSection.Preparations) },
                             read = { readings(it, JournalSection.Measurements) })
                     }

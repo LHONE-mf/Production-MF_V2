@@ -86,6 +86,10 @@ try {
           VALUES ($1,$2,$3,$4,$5,$6)`, [org, adjacent, split ? lot : lotB, adjacentUnit, location, split ? '9' : crew ? '10' : '1.6'])
       }
       if (critical) {
+        if (!preparation) {
+          const { rows: [output] } = await tx.query("SELECT id FROM items WHERE org_id=$1 AND sku='S'", [org])
+          plan.requirements.mixOutputs = [{ mixType: 'А', itemId: output.id, qcRequired: true }]
+        }
         if (!preparation) plan.requirements.targets = [
           { field: 'Вязкость', mixingIndicator: 'viscosity', unit: 'Па·с', value: '1' },
           { field: 'Плотность', mixingIndicator: 'density', unit: 'г/см³', value: '1' },
@@ -94,6 +98,7 @@ try {
         ]
         plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: preparation ? '18' : '1', unit: 'kg', count: 1 }] }
         plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
+        if (!preparation) plan.route.batches[0].mixType = 'А'
         plan.requirements.materials = preparation ? (crew ? [item, itemB] : [item]).map(itemId => ({
           itemId, quantityPerBatch: crew ? '0.5' : '1', preparationRequired: true,
         })) : [

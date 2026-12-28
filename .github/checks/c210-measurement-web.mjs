@@ -65,6 +65,37 @@ async function checkJournal() {
     await refresh()
   }
   const data = await (await response).json()
+  if (process.argv[4] === 'close') {
+    await panel.getByText('До допуска ОТК остаток недоступен.').waitFor()
+    await panel.getByText('Версия ПЗ ' + data.versionId).waitFor()
+    await panel.getByText('Масса минус закладки ' + data.balance.differenceMg + ' мг').waitFor()
+    await panel.getByLabel('Место прихода').selectOption({ label: 'Android mix' })
+    await panel.getByLabel('Номер партии').fill('web-1')
+    await panel.getByLabel('Код упаковки').fill('web-pack')
+    await panel.getByLabel('Вид упаковки').fill('Бак')
+    const attempts = []
+    await page.route(endpoint.replace(/measurements$/, 'close'), async route => {
+      const response = await route.fetch()
+      assert.equal(response.status(), 201)
+      attempts.push([route.request().headers()['idempotency-key'], route.request().postData(), await response.json()])
+      if (attempts.length === 1) await route.abort()
+      else await route.fulfill({ response })
+    })
+    page.once('dialog', dialog => dialog.accept())
+    await button('Закрыть замес').click()
+    await panel.getByText('Нет квитанции.', { exact: false }).waitFor()
+    assert.equal(attempts.length, 1)
+    await button('Обновить измерения').click()
+    await panel.getByText('Операция закрыта', { exact: true }).waitFor()
+    await button('Повторить исходное закрытие').click()
+    await button('Повторить исходное закрытие').waitFor({ state: 'detached' })
+    await panel.getByText('Операция закрыта', { exact: true }).waitFor()
+    assert.equal(attempts.length, 2)
+    assert.deepEqual(attempts[1], attempts[0])
+    assert.equal(attempts[0][2].submissionEventId, data.latestSubmission.eventId)
+    assert.equal(await button('Закрыть замес').count(), 0)
+    return
+  }
   const { missingConsumptionItemIds, latestDraws } = data.consumptionReview
   for (const id of missingConsumptionItemIds) await panel.getByText('Нет расхода по компоненту ' + id).waitFor()
   for (const { consumptionEventId, remainingConfirmed } of latestDraws ?? []) {
@@ -113,6 +144,8 @@ async function checkJournal() {
     await panel.getByText(status + ' · расход ' + extra).waitFor()
     assert.equal(await panel.getByText('Расход совпадает.').count(), 0)
     assert.equal(await panel.getByText('Остаток подтверждён · расход ' + previous).count(), 0)
+    await panel.getByText('Проверка устарела. Повторно передайте весь замес', { exact: true }).waitFor()
+    assert.equal(await button('Закрыть замес').count(), 0)
     console.log('Chromium HTTPS', phase, { matchesSubmittedReadings, matchesSubmittedDraws, remainingConfirmed: !pending })
     return
   }
