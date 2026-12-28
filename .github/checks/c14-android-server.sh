@@ -100,7 +100,6 @@ if (( connected_status != 0 )); then exit "$connected_status"; fi
 node .github/checks/c216-android-queue-fixture.mjs > "$state/operator-queue.json"
 queue_org=$(jq -er .organizationId "$state/operator-queue.json")
 queue_operation=$(jq -er .operation "$state/operator-queue.json")
-critical_operation=$(jq -er .criticalOperation "$state/operator-queue.json")
 queue_operator=$(jq -er .first "$state/operator-queue.json")
 queue_db=mf_android
 queue_database() {
@@ -141,6 +140,34 @@ queue_stock_digest() {
   JOIN stock_positions sent ON (sent.org_id,sent.id)=(t.org_id,t.source_position_id)
   WHERE placed.org_id='$queue_org' AND placed.handling_unit_id=sent.handling_unit_id") == 0 ]]
 stock_before=$(queue_stock_digest)
+if ! command -v certutil >/dev/null; then
+  sudo apt-get -qq update
+  sudo apt-get -y install --no-install-recommends libnss3-tools
+fi
+for nss in "$state/browser/.pki/nssdb" "$state/browser/.local/share/pki/nssdb"; do
+  mkdir -p "$nss"
+  certutil -N --empty-password -d "sql:$nss"
+  certutil -A -d "sql:$nss" -n mf-test -t 'C,,' -i "$debug_ca"
+done
+check_web_journal() {
+  HOME="$state/browser" node .github/checks/c210-measurement-web.mjs "$state/operator-queue.json" "$(command -v google-chrome)" "$@"
+}
+check_web_journal initial
+critical_operation=$(jq -er .criticalOperation "$state/operator-queue.json")
+initial_order=$(jq -er .initialOrder "$state/operator-queue.json")
+initial_version=$(jq -er .initialVersion "$state/operator-queue.json")
+initial_draft=$(jq -er .initialDraft "$state/operator-queue.json")
+[[ $(queue_database "SELECT count(*) FROM production_orders o
+  JOIN production_order_drafts d ON (d.org_id,d.id,d.revision,d.owner_id)=(o.org_id,o.draft_id,o.draft_revision,o.created_by)
+  JOIN route_confirmations c ON (c.org_id,c.order_id,c.version_id,c.author_id)=(o.org_id,o.id,o.approved_version_id,o.created_by)
+  JOIN operation_issues i ON (i.org_id,i.order_id,i.order_version_id,i.author_id)=(c.org_id,c.order_id,c.version_id,c.author_id)
+  WHERE o.org_id='$queue_org' AND o.id='$initial_order' AND d.id='$initial_draft' AND d.revision=1
+    AND o.status='approved' AND o.current_version_id='$initial_version' AND o.approved_version_id='$initial_version'
+    AND i.operation_id='$critical_operation'") == 1 ]]
+[[ "$stock_before" == "$(queue_stock_digest)" ]]
+[[ $(queue_database "SELECT count(*) FROM reservations WHERE org_id='$queue_org'") == 0 ]]
+[[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 0 ]]
+echo 'T15 Chromium HTTPS: private draft v3 rev1, 403, chief submit, technologist v2 approval, route and issue, unchanged stock'
 node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 "$state/receipt-keys" > "$state/queue-proxy.log" 2>&1 &
 proxy_pid=$!
 curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
@@ -238,19 +265,6 @@ timeout -k 5s 150s adb shell am instrument -w -r -e class "$package.ServerFlowTe
 grep -Fxq 'OK (1 test)' "$state/assignment.txt"
 [[ -n $before_assignment && $before_assignment == "$(assignment_state)" ]]
 echo 'A5.8 held/released WSS, personal queue gained and lost, missed removal recovered, originals/statuses/reserve/stock unchanged'
-# Read the same Android operation before checking the stock digest. Trust only this run's CA in a disposable browser home.
-if ! command -v certutil >/dev/null; then
-  sudo apt-get -qq update
-  sudo apt-get -y install --no-install-recommends libnss3-tools
-fi
-for nss in "$state/browser/.pki/nssdb" "$state/browser/.local/share/pki/nssdb"; do
-  mkdir -p "$nss"
-  certutil -N --empty-password -d "sql:$nss"
-  certutil -A -d "sql:$nss" -n mf-test -t 'C,,' -i "$debug_ca"
-done
-check_web_journal() {
-  HOME="$state/browser" node .github/checks/c210-measurement-web.mjs "$state/operator-queue.json" "$(command -v google-chrome)" "$@"
-}
 check_web_journal
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c 'SELECT count(*) FROM workshop_queue_reorders') == 3 ]]
 [[ $(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM security_audit WHERE action = 'workshop_queue_reordered' AND reason = 'Проверка порядка'") == 1 ]]
@@ -264,10 +278,15 @@ echo "Material request SQL: one new request, one audit entry, unchanged stock ou
 [[ $(queue_database "SELECT count(*) FROM reservations WHERE org_id='$queue_org'") == 2 ]]
 [[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='critical_start_confirmed'") == 1 ]]
 [[ $(queue_database "SELECT count(*) FROM start_authorizations a
+  JOIN operation_assignments x ON (x.org_id,x.operation_id,x.revision,x.employee_id)=
+    (a.org_id,a.operation_id,a.assignment_revision,a.employee_id)
+  JOIN production_orders o ON (o.org_id,o.id,o.current_version_id,o.approved_version_id)=
+    (a.org_id,a.order_id,a.order_version_id,a.order_version_id)
   JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
   JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
   JOIN security_audit s ON (s.org_id,s.actor_id,s.device_id)=(a.org_id,a.employee_id,a.device_id)
   WHERE a.org_id='$queue_org' AND a.operation_id='$critical_operation' AND a.employee_id='$queue_operator'
+    AND a.order_id='$initial_order' AND a.order_version_id='$initial_version'
     AND a.used_at IS NOT NULL AND a.max_quantity=1 AND a.unit='kg'
     AND r.quantity=r.remaining AND (r.quantity,p.physical_quantity) IN ((0.4,0.4),(0.6,1.6))
     AND s.action='critical_start_confirmed' AND s.detail->>'startAuthorizationId'=a.id::text") == 2 ]]

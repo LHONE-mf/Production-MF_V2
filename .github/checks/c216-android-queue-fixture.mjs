@@ -18,6 +18,7 @@ try {
   const [itemB, lotB] = [randomUUID(), randomUUID()]
   const [position, adjacent] = [randomUUID(), randomUUID()].sort()
   const stage = 'Учебная выданная операция'
+  let initialCard
   const cases = [
     { order, version, operation, event, draft, stage, priority: 'normal', critical: false },
     ...['normal', 'high'].map(priority => {
@@ -51,6 +52,37 @@ try {
     }
     for (const [index, entry] of cases.entries()) {
       const { order, version, operation, event, draft, stage, priority, critical } = entry
+      const plan = { priority, requirements: { operations: [{ stage, ...(critical && { critical: true }) }], stageDependencies: [] } }
+      if (critical && !preparation) {
+        const { rows: [output] } = await tx.query("SELECT id FROM items WHERE org_id=$1 AND sku='S'", [org])
+        const { rows: [product] } = await tx.query("SELECT id FROM items WHERE org_id=$1 AND sku='F'", [org])
+        initialCard = {
+          applicability: { product: 'Изделие', resultKind: 'finished', format: 'Образец', itemId: product.id },
+          operations: [{ stage, critical, requirements: 'Учебный замес' }], stageDependencies: [],
+          recipeBasis: { mass: '1', unit: 'kg' },
+          materials: [
+            { itemId: item, quantityPerBatch: '0.4', preparationRequired: false },
+            { itemId: itemB, quantityPerBatch: '0.6', preparationRequired: false },
+          ],
+          criteria: [{ field: 'Вязкость', mixingIndicator: 'viscosity', unit: 'Па·с',
+            method: 'QC-17', comparison: 'max', value: '1.3000' }],
+          mixOutputs: [{ mixType: 'А', itemId: output.id, qcRequired: true }],
+          targets: [
+            { field: 'Вязкость', mixingIndicator: 'viscosity', unit: 'Па·с', value: '1' },
+            { field: 'Плотность', mixingIndicator: 'density', unit: 'г/см³', value: '1' },
+            { field: 'Помол', mixingIndicator: 'grind_fineness', unit: 'мкм', value: '1' },
+            { field: 'Сухой остаток', mixingIndicator: 'dry_solids_fraction', unit: '%', value: '1' },
+          ],
+        }
+        continue
+      }
+      if (critical) {
+        plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: '18', unit: 'kg', count: 1 }] }
+        plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
+        plan.requirements.materials = (crew ? [item, itemB] : [item]).map(itemId => ({
+          itemId, quantityPerBatch: crew ? '0.5' : '1', preparationRequired: true,
+        }))
+      }
       const spec = { title: 'Учебное ПЗ', description: '' }
       const original = JSON.stringify({ envelopeVersion: 1, eventId: event, type: 'draft_saved',
         authorId: chief, payload: { draftId: draft, baseRevision: 0, spec } })
@@ -62,7 +94,6 @@ try {
       await tx.query('INSERT INTO server_changes VALUES ($1,$2,$5,$3,1,$4)', [org, chief, draft, spec, index + 1])
       await tx.query(`INSERT INTO production_orders (org_id,id,number,draft_id,draft_revision,created_by,source,status)
         VALUES ($1,$2,$5,$3,1,$4,'experimental','submitted')`, [org, order, draft, chief, index + 1])
-      const plan = { priority, requirements: { operations: [{ stage, ...(critical && { critical: true }) }], stageDependencies: [] } }
       if (index === 0) {
         plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: '5', unit: 'kg', count: 2 }] }
         plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
@@ -88,29 +119,6 @@ try {
           VALUES ($1,$2,$3,$4,$5,$6)`, [org, position, lot, unit, location, split ? '9' : preparation ? '20' : '0.4'])
         if (twoItems || split) await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
           VALUES ($1,$2,$3,$4,$5,$6)`, [org, adjacent, split ? lot : lotB, adjacentUnit, location, split ? '9' : crew ? '10' : '1.6'])
-      }
-      if (critical) {
-        if (!preparation) {
-          const { rows: [output] } = await tx.query("SELECT id FROM items WHERE org_id=$1 AND sku='S'", [org])
-          plan.requirements.criteria = [{ field: 'Вязкость', mixingIndicator: 'viscosity', unit: 'Па·с',
-            method: 'QC-17', comparison: 'max', value: '1.3000' }]
-          plan.requirements.mixOutputs = [{ mixType: 'А', itemId: output.id, qcRequired: true }]
-        }
-        if (!preparation) plan.requirements.targets = [
-          { field: 'Вязкость', mixingIndicator: 'viscosity', unit: 'Па·с', value: '1' },
-          { field: 'Плотность', mixingIndicator: 'density', unit: 'г/см³', value: '1' },
-          { field: 'Помол', mixingIndicator: 'grind_fineness', unit: 'мкм', value: '1' },
-          { field: 'Сухой остаток', mixingIndicator: 'dry_solids_fraction', unit: '%', value: '1' },
-        ]
-        plan.route = { mixing: true, mixingStage: stage, batches: [{ mass: preparation ? '18' : '1', unit: 'kg', count: 1 }] }
-        plan.requirements.recipeBasis = { mass: '1', unit: 'kg' }
-        if (!preparation) plan.route.batches[0].mixType = 'А'
-        plan.requirements.materials = preparation ? (crew ? [item, itemB] : [item]).map(itemId => ({
-          itemId, quantityPerBatch: crew ? '0.5' : '1', preparationRequired: true,
-        })) : [
-          { itemId: item, quantityPerBatch: '0.4', preparationRequired: false },
-          { itemId: itemB, quantityPerBatch: '0.6', preparationRequired: false },
-        ]
       }
       await tx.query(`INSERT INTO production_order_versions (org_id,order_id,id,version,proposal,author_id,reason,snapshot)
         VALUES ($1,$2,$3,1,false,$4,'Учебная версия',$5)`, [org, order, version, chief,
@@ -158,7 +166,7 @@ try {
     }
   })
   process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, second, operation, password, stage, supervisor, item,
-    ...(crew && { itemB }), criticalOperation: cases[2].operation, criticalStage: cases[2].stage }))
+    ...(crew && { itemB }), ...(preparation ? { criticalOperation: cases[2].operation } : { initialCard }), criticalStage: cases[2].stage }))
 } finally {
   await db.end()
 }

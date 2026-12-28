@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { chromium } from 'playwright-core'
-import { checkRecipeEditors, checkSuspensionChoice } from './c210-recipe-editors.mjs'
+import { checkInitialOrder, checkRecipeEditors, checkSuspensionChoice } from './c210-recipe-editors.mjs'
 
 const fixture = JSON.parse(readFileSync(process.argv[2], 'utf8'))
 assert.equal(process.env.APP_ENV, 'test')
@@ -99,7 +99,7 @@ async function openOrders(login = 'queue-chief') {
   await page.locator('[name=login]').fill(login)
   await page.locator('[name=password]').fill(fixture.password)
   await button('Войти').click()
-  await button(login === 'queue-chief' ? 'ПЗ' : 'Производственный контроль').click()
+  await button(login === 'queue-qa' ? 'Производственный контроль' : 'ПЗ').click()
   return { page, button }
 }
 
@@ -146,6 +146,7 @@ async function checkJournal() {
   const data = await (await response).json()
   if (process.argv[4] === 'close') {
     const handoff = JSON.parse(readFileSync(process.argv[6], 'utf8'))
+    assert.equal(data.versionId, fixture.initialVersion)
     assert.deepEqual([handoff.operationId, handoff.versionId, handoff.authorId, handoff.snapshot],
       [fixture.criticalOperation, data.versionId, fixture.first, handoff.payload.snapshot])
     assert.equal(data.latestSubmission.stale, false)
@@ -458,7 +459,11 @@ async function checkJournal() {
 }
 
 try {
-  if (process.argv[4] === 'dispatch') {
+  if (process.argv[4] === 'initial') {
+    const ids = await checkInitialOrder(openOrders, fixture)
+    delete fixture.initialCard
+    writeFileSync(process.argv[2], JSON.stringify({ ...fixture, ...ids }))
+  } else if (process.argv[4] === 'dispatch') {
     const { checkDispatch } = await import('./c2111-dispatch.mjs')
     writeFileSync(process.argv[5], JSON.stringify(await checkDispatch(browser, fixture)))
   } else if (process.argv[4] === 'repick') {

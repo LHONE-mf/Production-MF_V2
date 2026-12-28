@@ -57,7 +57,10 @@ class LivePreparationCardTest {
             scenario.onActivity { model.login("queue-tech", fixture.getString("password")) }
             val home = ready(Page.Home) { it.techCards != null && it.catalog != null }
             assertEquals("technologist", home.profile?.role)
-            val card = checkNotNull(home.techCards).cards.single()
+            val cards = checkNotNull(home.techCards).cards
+            assertEquals(listOf("T15", "TEST"), cards.map { it.getString("code") }.sorted())
+            val card = cards.single { it.getString("code") == "TEST" }
+            val cardId = card.getString("cardId")
             val versions = card.getJSONArray("versions").objects()
             assertEquals(listOf("draft", "published"), versions.map { it.getString("status") })
             val original = canonicalOrderPlan(card.getJSONArray("versions"))
@@ -73,7 +76,9 @@ class LivePreparationCardTest {
             fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
             tap("Техкарты")
             // Start from the published version (second), not the web draft whose last three items already changed.
-            compose.onAllNodesWithText("Подготовить новую версию")[1].performScrollTo().performClick()
+            val publishedIndex = cards.flatMap { it.getJSONArray("versions").objects() }
+                .indexOfFirst { it.getString("versionId") == card.getString("defaultPublishedVersionId") }
+            compose.onAllNodesWithText("Подготовить новую версию")[publishedIndex].performScrollTo().performClick()
             tap("Обязателен ОТК: Нет")
             compose.onNodeWithText("Да").performClick()
             compose.onNodeWithText("Допуск расхождения массы (дословно, если задан)").performScrollTo().performTextReplacement("Проверка допуска")
@@ -88,10 +93,10 @@ class LivePreparationCardTest {
             tap("Сохранить черновик по Wi-Fi")
 
             // Only the normal server refresh supplies a new head to the local snapshot.
-            val refreshed = ready(Page.TechCards) { it.techCards?.cards?.singleOrNull()?.let { current ->
+            val refreshed = ready(Page.TechCards) { it.techCards?.cards?.singleOrNull { row -> row.getString("cardId") == cardId }?.let { current ->
                 current.getString("headVersionId") != card.getString("headVersionId")
             } == true }
-            val saved = checkNotNull(refreshed.techCards).cards.single()
+            val saved = checkNotNull(refreshed.techCards).cards.single { it.getString("cardId") == cardId }
             assertEquals(card.getString("cardId"), saved.getString("cardId"))
             assertEquals(versions.last().getString("versionId"), saved.getString("defaultPublishedVersionId"))
             val history = saved.getJSONArray("versions").objects()

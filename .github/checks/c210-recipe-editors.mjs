@@ -1,3 +1,4 @@
+import { canonicalJson, connect, hashSecret, required } from '../../server/dist/db.js'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 
@@ -71,7 +72,9 @@ export async function checkRecipeEditors(browser, fixture) {
   for (const isCard of [true, false]) {
     await click(isCard ? 'Техкарты' : 'ПЗ')
     if (!isCard) await click(order.number + ' · Проверка')
-    await click(isCard ? 'Подготовить новую версию' : 'Изменить требования')
+    const testCard = page.locator('li').filter({ has: page.getByRole('heading', { name: 'TEST', exact: true }) })
+    if (isCard) await testCard.getByText('Подготовить новую версию').click()
+    else await click('Изменить требования')
     const rows = page.locator(isCard ? 'form.inline-form' : 'form.inline-form fieldset:has(legend:text-is("Рецептура"))')
     if (isCard) {
       await rows.getByLabel('Выходная суспензия').selectOption(otherSuspension)
@@ -110,7 +113,7 @@ export async function checkRecipeEditors(browser, fixture) {
     assert.deepEqual(previous, isCard ? originalCard : originalOrder)
     if (isCard) {
       for (const [index, sku] of ['S2', 'S'].entries()) {
-        const version = page.locator('li').filter({ has: page.locator('strong', { hasText: 'Версия ' + (2 - index) + ' ·' }) }).last()
+        const version = testCard.locator('li').filter({ has: page.locator('strong', { hasText: 'Версия ' + (2 - index) + ' ·' }) }).last()
         await version.locator('summary').click()
         await version.getByText('Суспензия Проба · ' + sku + ' · ОТК').waitFor()
       }
@@ -175,4 +178,116 @@ export async function checkSuspensionChoice(page, receipt) {
   await click('Сохранить черновик')
   await page.getByText('Подтверждённая ревизия 3').waitFor()
   return { draftId, positionId: receipt.positionId }
+}
+
+export async function checkInitialOrder(openOrders, fixture) {
+  const { page, button } = await openOrders()
+  const api = await office(page)
+  const root = '/production-orders'
+  const cardId = randomUUID()
+  const reason = 'Учебный замес'
+  const { applicability, ...requirements } = fixture.initialCard
+  const { versionId } = await api(root + '/tech-cards', { cardId, code: 'T15', reason, requirements: fixture.initialCard })
+  await api(root + '/tech-cards/' + cardId + '/versions/' + versionId + '/decision', { action: 'publish', reason })
+  await button('Личные черновики ПЗ').click()
+  await button('Новый черновик').click()
+  await page.getByLabel('Название', { exact: true }).fill('Учебное ПЗ')
+  await page.getByLabel('Способ создания').selectOption('card')
+  await page.getByLabel('Действующая техкарта').selectOption(cardId)
+  await page.getByRole('combobox', { name: 'Версия', exact: true }).selectOption(versionId)
+  await page.getByLabel('Количество', { exact: true }).fill('1')
+  await page.getByLabel('Единица', { exact: true }).fill('шт')
+  await page.getByLabel('Приоритет').selectOption('high')
+  await page.getByLabel('Применимость замеса').selectOption('true')
+  await page.getByRole('group', { name: 'Замесы', exact: true }).getByText('Добавить строку').click()
+  await page.getByLabel('Вид замеса из требований').fill('А')
+  await page.getByLabel('Число замесов').fill('1')
+  await page.getByLabel('Масса одного замеса').fill('1')
+  await page.getByLabel('Единица массы').fill('kg')
+  const saving = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().includes('/drafts/'))
+  await button('Сохранить черновик').click()
+  const saved = await saving
+  const draft = await saved.json()
+  await page.getByText('Подтверждённая ревизия 1').waitFor()
+  const tech = await openOrders('queue-tech')
+  const denied = await tech.page.evaluate(async id => (await fetch('/api/v1/production-orders/drafts/' + id,
+    { headers: { 'X-MF-Draft-Plan': '3' } })).status, draft.draftId)
+  assert.equal(denied, 403)
+  let technologist
+  const db = connect(required('DATABASE_URL'))
+  try {
+    const { rows } = await db.query(`SELECT e.original,e.original_hash,e.author_id,t.id AS tech
+      FROM server_events e JOIN event_processing p USING(event_id)
+      JOIN employees c ON (c.org_id,c.id)=(e.org_id,e.author_id)
+      JOIN employees t ON t.org_id=e.org_id AND t.login='queue-tech' AND t.role='technologist'
+      WHERE e.org_id=$1 AND e.draft_id=$2 AND e.device_id IS NULL AND e.kind='draft_saved'
+        AND c.login='queue-chief' AND c.role='chief' AND p.status='applied'
+        AND NOT EXISTS (SELECT FROM reservations WHERE org_id=$1)
+        AND NOT EXISTS (SELECT FROM production_orders WHERE org_id=$1 AND draft_id=$2)`,
+    [fixture.organizationId, draft.draftId])
+    assert.equal(rows.length, 1)
+    const event = JSON.parse(rows[0].original)
+    assert.equal(rows[0].author_id, draft.ownerId)
+    assert.deepEqual(rows[0].original_hash, hashSecret(canonicalJson(event)))
+    assert.deepEqual([event.envelopeVersion, event.authorId, event.eventId, draft.revision],
+      [3, draft.ownerId, saved.request().headers()['idempotency-key'], 1])
+    assert.deepEqual(event.payload, { draftId: draft.draftId, baseRevision: 0, spec: draft.spec })
+    assert.deepEqual(draft.spec.orderPlan.source, { type: 'card', cardId, versionId })
+    technologist = rows[0].tech
+  } finally {
+    await db.end()
+  }
+  await button('Проверить полноту').click()
+  await page.getByText('План прошёл проверку полноты.').waitFor()
+  const creating = page.waitForResponse(r => r.url().endsWith(root) && r.request().method() === 'POST')
+  await button('Направить технологу').click()
+  const created = await creating
+  assert.equal(created.status(), 201)
+  const submitted = await created.json()
+  assert.equal(submitted.orderId, created.request().postDataJSON().orderId)
+  assert.equal(submitted.versions.length, 1)
+  assert.equal(submitted.approvedVersionId, null)
+  const { orderId, currentVersionId: base } = submitted
+  assert.deepEqual([submitted.number, submitted.status, submitted.createdBy], ['ПЗ-3', 'submitted', draft.ownerId])
+  const path = root + '/' + orderId
+  const title = 'ПЗ-3 · Учебное ПЗ'
+  await tech.button('Обновить ПЗ').click()
+  await tech.button(title).click()
+  await tech.button('Изменить требования').click()
+  await tech.page.getByLabel('Стадия замеса').selectOption(fixture.criticalStage)
+  await tech.page.getByLabel('Причина изменения').fill('Указана стадия замеса')
+  const editing = tech.page.waitForResponse(r => r.url().endsWith(path + '/versions'))
+  await tech.button('Сохранить версию').click()
+  const edited = await (await editing).json()
+  await tech.button('Утвердить').click()
+  const deciding = tech.page.waitForResponse(r => r.url().endsWith(path + '/decision'))
+  await tech.button('Подтвердить решение').click()
+  const approved = await (await deciding).json()
+  const version = approved.approvedVersionId
+  assert.notEqual(version, base)
+  assert.equal(approved.orderId, orderId)
+  assert.deepEqual([approved.status, approved.currentVersionId, version], ['approved', edited.currentVersionId, edited.currentVersionId])
+  assert.deepEqual(approved.versions.slice(1), submitted.versions)
+  const [current, original] = approved.versions
+  assert.deepEqual([current.authorId, current.version, original.version, current.snapshot.plan.result.itemId],
+    [technologist, 2, 1, applicability.itemId])
+  assert.deepEqual([original.versionId, original.authorId, current.baseVersionId, current.cardVersionId],
+    [base, draft.ownerId, base, versionId])
+  assert.deepEqual(current.snapshot.plan.requirements, requirements)
+  assert.deepEqual(current.snapshot.plan.route, { mixing: true, mixingStage: fixture.criticalStage,
+    batches: [{ mixType: 'А', count: 1, mass: '1', unit: 'kg' }] })
+  assert.deepEqual(approved.decisions.map(d => [d.action, d.authorId, d.versionId]),
+    [['submit', draft.ownerId, base], ['approve', current.authorId, version]])
+  await button('Обновить ПЗ').click()
+  await button(title).click()
+  await page.getByLabel(fixture.criticalStage).selectOption(fixture.source)
+  await button('Подтвердить маршрут').click()
+  await button('Выдать участку').click()
+  await page.getByText('Выдано участку', { exact: true }).waitFor()
+  const { routeConfirmation } = await api(path)
+  assert.equal(routeConfirmation.versionId, version)
+  assert.equal(routeConfirmation.operations.length, 1)
+  const { operationId, workshopId } = routeConfirmation.mixingOperation
+  assert.equal(workshopId, fixture.source)
+  return { initialDraft: draft.draftId, initialOrder: orderId, initialVersion: version, criticalOperation: operationId }
 }
