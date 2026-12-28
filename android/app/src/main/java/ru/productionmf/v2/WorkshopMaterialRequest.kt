@@ -55,7 +55,7 @@ internal suspend fun workshopMaterialRequest(
 internal fun MaterialRequestDialog(
     target: MaterialRequestTarget, networkChanges: StateFlow<Long>, network: Long, available: Boolean,
     request: suspend (MaterialRequestTarget, String?) -> MaterialRequestReceipt?,
-    unresolvedKey: String?, updateKey: (String?) -> Unit, close: () -> Unit,
+    unresolvedKey: () -> String?, updateKey: (String?) -> Unit, close: () -> Unit,
 ) {
     var pending by remember(target, network) { mutableStateOf<String?>(null) }
     var receipt by remember(target, network) { mutableStateOf<MaterialRequestReceipt?>(null) }
@@ -64,7 +64,7 @@ internal fun MaterialRequestDialog(
     var reading by remember(target, network) { mutableStateOf(true) }
 
     LaunchedEffect(target, network, pending, reading) {
-        if (networkChanges.value != network || (pending == null && (!reading || unresolvedKey != null))) {
+        if (networkChanges.value != network || (pending == null && (!reading || unresolvedKey() != null))) {
             return@LaunchedEffect
         }
         val key = pending
@@ -107,7 +107,6 @@ internal fun MaterialRequestDialog(
         pending = null
     }
 
-    val uncertain = unresolvedKey != null
     AlertDialog(
         onDismissRequest = close,
         title = { Text("Запрос материалов для замеса") },
@@ -116,7 +115,8 @@ internal fun MaterialRequestDialog(
                 if (!available) Text("Ожидание актуальной очереди участка…")
                 else {
                     if (message.isNotEmpty()) Text(message)
-                    if (uncertain && pending == null) Text("Квитанция не получена. Повтор использует исходный ключ.")
+                    // Read the key in the same dialog snapshot as pending and receipt.
+                    if (unresolvedKey() != null && pending == null) Text("Квитанция не получена. Повтор использует исходный ключ.")
                     receipt?.let { saved ->
                         Text("Запрос принят · ${saved.at}")
                         saved.materials.forEach { Text("${it.itemId} · ${it.quantity} ${it.unit}") }
@@ -125,11 +125,13 @@ internal fun MaterialRequestDialog(
             }
         },
         confirmButton = {
+            val retryKey = unresolvedKey()
+            val uncertain = retryKey != null
             if (available && pending == null && receipt == null && (!reading || uncertain)) {
                 OutlinedButton(onClick = {
                     if (networkChanges.value == network) {
                         if (canSend || uncertain) {
-                            val key = unresolvedKey ?: UUID.randomUUID().toString()
+                            val key = retryKey ?: UUID.randomUUID().toString()
                             updateKey(key)
                             pending = key
                         } else reading = true

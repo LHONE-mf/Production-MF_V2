@@ -276,7 +276,7 @@ internal fun WorkshopQueueScreen(
         } == true
         if (requestMaterials != null) {
             MaterialRequestDialog(target, networkChanges, network, visible && currentOperation, requestMaterials,
-                unresolvedKey = materialRetry?.takeIf { it.first == target }?.second,
+                unresolvedKey = { materialRetry?.takeIf { it.first == target }?.second },
                 updateKey = { key ->
                     if (materialTarget == target) materialRetry = key?.let { target to it }
                 },

@@ -34,6 +34,37 @@ import org.junit.Test
 class MaterialRetryTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun receiptAndRetryReadTheSameKeyWithoutParentRecomposition() {
+        val revision = NetworkRoutes().changes
+        val target = MaterialRequestTarget("order", "version", "operation", "workshop")
+        // Hold the caller composition still while the dialog processes both replies.
+        var key: String? = "original"
+        val posts = mutableListOf<String?>()
+        val warning = "Квитанция не получена. Повтор использует исходный ключ."
+        compose.setContent {
+            MaterialRequestDialog(target, revision, revision.value, available = true,
+                request = { _, retry ->
+                    posts += retry
+                    if (posts.size == 1) throw java.io.IOException()
+                    MaterialRequestReceipt("test", (3..8).map { RequestedMaterial("R$it", "8", "kg") })
+                },
+                unresolvedKey = { key }, updateKey = { key = it }, close = {})
+        }
+        compose.onNodeWithText("Повторить отправку").performClick()
+        compose.onNodeWithText("Не удалось получить ответ по Wi-Fi.").assertIsDisplayed()
+        compose.onNodeWithText(warning).assertIsDisplayed()
+        compose.onNodeWithText("Запрос принят · test").assertDoesNotExist()
+        compose.onNodeWithText("Повторить отправку").performClick()
+        compose.onNodeWithText("Запрос принят · test").assertIsDisplayed()
+        for (i in 3..8) compose.onNodeWithText("R$i · 8 kg").assertExists()
+        compose.onNodeWithText(warning).assertDoesNotExist()
+        compose.onNodeWithText("Повторить отправку").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(listOf("original", "original"), posts)
+            assertEquals(null, key)
+        }
+    }
+
     @Test fun repeatedCapabilitiesBetweenCommitAndDisplayKeepTheReceipt() {
         val routes = NetworkRoutes()
         val revision = routes.changes
@@ -51,7 +82,7 @@ class MaterialRetryTest {
                         reply.await()
                     }
                 },
-                unresolvedKey = key, updateKey = { key = it }, close = {})
+                unresolvedKey = { key }, updateKey = { key = it }, close = {})
         }
         compose.onNodeWithText("Повторить отправку").performClick()
         compose.runOnIdle { assertEquals(listOf("original"), posts) }
