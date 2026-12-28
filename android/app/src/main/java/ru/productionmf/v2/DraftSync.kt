@@ -100,7 +100,7 @@ internal data class CriticalAccess(
                 change.get("action") == "upsert" && data.whole("scopeRevision") >= 0 && data.whole("approvalEpoch") >= 0 &&
                 data.get("canWriteDrafts") == (employee.get("role") == "chief"))
             val role = profileView(profile).role
-            val inventory = if (role in inventoryRoles) data.getJSONObject("inventory").also {
+            val inventory = if (role in inventoryRoles && data.has("inventory")) data.getJSONObject("inventory").also {
                 require(it.whole("scopeRevision") == data.whole("scopeRevision"))
                 InventorySnapshot.from(it)
             } else null
@@ -245,9 +245,19 @@ internal class DraftSync(
         save(LocalProfile(access.author, confirmed.toString()))
     }
 
+    private suspend fun SyncPackage.confirmedAccess(): CriticalAccess {
+        val access = checkNotNull(access())
+        if (access.inventory != null || profileView(access.profile).role !in inventoryRoles) return access
+        // Rollback servers expose the same authorized view only through a separate HTTPS read.
+        val inventory = api.request(settings.origin, "/inventory/snapshot", token = sessionToken)
+        require(inventory.whole("scopeRevision") == access.scopeRevision)
+        InventorySnapshot.from(inventory)
+        return access.copy(inventory = inventory)
+    }
+
     private suspend fun critical(known: OfflinePermit?) = withInventorySync {
         val pkg = pull("critical", null)
-        val access = checkNotNull(pkg.access())
+        val access = pkg.confirmedAccess()
         require(known == null || known.author == access.author)
         commitCritical(access, pkg.cursor)
         access to pkg.cursor
@@ -331,7 +341,7 @@ internal class DraftSync(
         val snapshot = api.request(settings.origin, "/sync/snapshot", token = sessionToken)
         val critical = SyncPackage(snapshot.getJSONObject("critical"), "critical")
         val regular = SyncPackage(snapshot.getJSONObject("regular"), "regular")
-        val access = checkNotNull(critical.access())
+        val access = critical.confirmedAccess()
         require(access.author == permit.author && !regular.more && critical.asOf == regular.asOf)
         if (critical.cursor != criticalCursor || !permit.matches(access)) {
             throw ApiRejected(409, "snapshot_required", "Права изменились. Повторите синхронизацию.")
