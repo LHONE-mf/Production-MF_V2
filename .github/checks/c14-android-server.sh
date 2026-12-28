@@ -455,8 +455,8 @@ close_inputs() {
       WHERE p.org_id='$queue_org' AND u.code IN ('Android mix','Android mix B') ORDER BY p.id;
     SELECT to_jsonb(r) FROM reservations r WHERE r.org_id='$queue_org' ORDER BY r.id;
     SELECT original,original_hash FROM server_events WHERE org_id='$queue_org'
-      AND kind IN ('material_consumed','remaining_confirmed','measurement_recorded',
-        'critical_start_authorized','mixing_submitted') ORDER BY event_id"
+      AND (kind IN ('material_consumed','remaining_confirmed','measurement_recorded','critical_start_authorized')
+        OR (kind='mixing_submitted' AND original::jsonb->>'revision'='1')) ORDER BY event_id"
 }
 check_close() {
   local login=$1 pack=$2
@@ -521,6 +521,7 @@ queue_database "SELECT e.original FROM server_events e
     -e mfReuse "$(jq -sc 'add' "$state/operator-queue.json" "$state/reuse.json" | base64 -w 0)" \
     ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/reuse.txt"
   grep -Fxq 'OK (1 test)' "$state/reuse.txt"
+  [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='mixing_submitted'") == 1 ]]
   check_close queue-chief web-pack
   check_qc positive 1.2500
   [[ $(queue_database "SELECT count(*) FROM server_events q
@@ -624,7 +625,14 @@ for phase in extraDraw reconfirm newReading; do
   echo "T09 HTTPS $phase: API 35 + Chromium refreshed, original submission/receipt/audit, one B debit -0.1 kg, physical 1.374999999999999999, reserved 0.374999999999999999"
 done
 inputs_before_close=$(close_inputs)
+# This UI phase resubmits the edited batch before the master closes it. Keep revision 1 immutable.
 run_remaining_ui close
+[[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='mixing_submitted'") == 2 ]]
+[[ $(queue_database "SELECT count(*) FROM server_events h JOIN server_events c
+    ON c.org_id=h.org_id AND c.original::jsonb->>'submissionEventId'=h.event_id::text
+    WHERE h.org_id='$queue_org' AND h.kind='mixing_submitted' AND h.original::jsonb->>'revision'='2'
+      AND h.original::jsonb->>'operationId'='$critical_operation' AND h.author_id='$queue_operator'
+      AND h.original_hash=sha256(convert_to(h.original,'UTF8')) AND c.kind='operation_closed'") == 1 ]]
 check_close queue-master master-pack
 run_remaining_ui replayClose
 check_close queue-master master-pack
