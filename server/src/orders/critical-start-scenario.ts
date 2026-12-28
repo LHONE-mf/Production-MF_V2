@@ -1122,11 +1122,19 @@ export async function verifyCriticalStart({
       conclusion: negative ? 'negative' : 'positive', reason: negative ? 'Плотность ниже минимума' : 'Критерии выполнены' }
     const decide = (id = randomUUID(), change = {}, who = readers.localQa) =>
       post('/production-quality', { ...input, ...change }, who, id)
+    const queue = async (who = readers.localQa) => expect(await request('GET', '/production-quality', who), 200).outputs
     if (!qcRequired) {
+      assert.deepEqual(await queue(), [])
       expect(await decide(), 409)
       return
     }
     assert.equal(position.qualityReason, 'production_pending')
+    for (const who of [operator, chief, readers.master]) expect(await request('GET', '/production-quality', who), 403)
+    for (const who of [readers.qa, readers.foreignQa]) assert.deepEqual(await queue(who), [])
+    const [reviewed] = await queue()
+    assert.equal(reviewed.source.resultEventId, receipt.resultEventId)
+    assert.equal(reviewed.checks[0].passed, !negative)
+    assert.deepEqual(reviewed.checks[0].criterion, plan.plan.requirements.criteria[0])
     for (const who of [operator, chief, readers.master]) expect(await decide(randomUUID(), {}, who), 403)
     for (const who of [readers.qa, readers.foreignQa]) expect(await decide(randomUUID(), {}, who), 404)
     for (const field of ['versionId', 'resultEventId', 'closeEventId', 'outputLotId', 'handlingUnitId']) {
@@ -1144,7 +1152,7 @@ export async function verifyCriticalStart({
         const altered = structuredClone(plan)
         Object.assign(altered.plan.requirements.criteria[0], change)
         await replace(altered)
-        try { expect(await decide(), 409) } finally { await replace(plan) }
+        try { assert.deepEqual(await queue(), []); expect(await decide(), 409) } finally { await replace(plan) }
       }
       await owner.query("ALTER TABLE security_audit ADD CONSTRAINT fail_qc CHECK(action <> 'production_quality_decided') NOT VALID")
       try { expect(await decide(retryKey), 503) } finally { await owner.query('ALTER TABLE security_audit DROP CONSTRAINT fail_qc') }
@@ -1168,6 +1176,8 @@ export async function verifyCriticalStart({
     assert.deepEqual(expect(await decide(keys[winner]), 201), accepted)
     expect(await decide(keys[winner], { reason: 'Замена' }), 409, 'idempotency_mismatch')
     expect(await decide(randomUUID(), { conclusion: negative ? 'positive' : 'negative', reason: 'Замена' }), 409)
+    assert.equal(accepted.requestId, keys[winner])
+    assert.deepEqual(await queue(), [])
     const rows = await decisions()
     assert.equal(rows.length, 1)
     const [event] = rows

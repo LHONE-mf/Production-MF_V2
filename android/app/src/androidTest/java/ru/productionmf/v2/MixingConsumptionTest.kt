@@ -85,6 +85,7 @@ class MixingConsumptionTest {
                     instrumentation.uiAutomation.waitForIdle(100, 5_000)
                     press("Войти")
                     val home = ready(Page.Home).queueSummary()
+                    if (login == "queue-qa") return
                     try {
                         press("Очередь участка")
                     } catch (failure: AssertionError) {

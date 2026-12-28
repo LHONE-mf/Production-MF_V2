@@ -37,6 +37,10 @@ try {
     await tx.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$4),($1,$2,$5),($1,$3,$4),($1,$6,$4)',
       [org, first, second, source, empty, supervisor])
     if (!preparation) {
+      const qa = randomUUID()
+      await tx.query(`INSERT INTO employees (org_id,id,name,login,role,password_hash,must_change_password)
+        VALUES ($1,$2,'Учебный ОТК','queue-qa','qa',$3,false)`, [org, qa, passwordHash])
+      await tx.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$3)', [org, qa, source])
       await tx.query(`INSERT INTO employees (org_id,id,name,login,role,password_hash,must_change_password)
         VALUES ($1,$2,'Учебный технолог','queue-tech','technologist',$3,false)`, [org, randomUUID(), passwordHash])
       await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
@@ -88,6 +92,8 @@ try {
       if (critical) {
         if (!preparation) {
           const { rows: [output] } = await tx.query("SELECT id FROM items WHERE org_id=$1 AND sku='S'", [org])
+          plan.requirements.criteria = [{ field: 'Вязкость', mixingIndicator: 'viscosity', unit: 'Па·с',
+            method: 'QC-17', comparison: 'max', value: '1.3000' }]
           plan.requirements.mixOutputs = [{ mixType: 'А', itemId: output.id, qcRequired: true }]
         }
         if (!preparation) plan.requirements.targets = [

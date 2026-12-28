@@ -32,10 +32,10 @@ internal enum class MixingIndicator(val code: String, val label: String) {
 internal data class MeasurementInput(
     val version: String, val authorization: String, val pendingId: String? = null,
     val parameter: String = "", val value: String = "", val unit: String = "", val context: String = "",
-    val originalTime: String? = null, val mixingIndicator: MixingIndicator? = null, val suspension: Boolean = false,
+    val originalTime: String? = null, val mixingIndicator: MixingIndicator? = null, val suspension: Boolean = false, val method: String = "",
 ) {
     fun valid() = parameter.isNotBlank() && parameter.length <= 160 && unit.isNotBlank() &&
-        unit.length <= 32 && context.length <= 400 && value.length <= 36 &&
+        unit.length <= 32 && method.length <= 400 && context.length <= 400 && value.length <= 36 &&
         (!suspension || (mixingIndicator == null && !value.startsWith("-") && value.any { it in '1'..'9' } &&
             unit in setOf("mg", "g", "kg", "t", "мг", "г", "кг", "т"))) &&
         value.matches(Regex("-?(0|[1-9][0-9]*)([.,][0-9]+)?"))
@@ -43,6 +43,7 @@ internal data class MeasurementInput(
     fun body(id: String): String {
         require(valid())
         val sample = JSONObject()
+        if (mixingIndicator != null && method.isNotBlank()) sample.put("method", method)
         if (context.isNotBlank()) sample.put("context", context)
         return JSONObject().put("versionId", version).put("startAuthorizationId", authorization)
             .put("measurementId", id).put("parameter", parameter).put("unit", unit)
@@ -65,7 +66,7 @@ private fun JSONObject.observation(): MeasurementInput {
         body.getString("parameter"), body.getString("value"), body.getString("unit"),
         body.getJSONObject("sampleContext").optString("context"), body.getString("occurredAt"),
         if (body.has("mixingIndicator")) MixingIndicator.entries.single { it.code == body.getString("mixingIndicator") } else null,
-        body.optString("measurementPurpose") == "suspension_mass")
+        body.optString("measurementPurpose") == "suspension_mass", body.getJSONObject("sampleContext").optString("method"))
 }
 
 private fun rejectedHistory(saved: JSONObject, author: String, batch: MeasurementInput): List<String> {
@@ -234,7 +235,7 @@ internal fun MeasurementControls(
                         current.units.forEach { (indicator, unit) ->
                             OutlinedButton(onClick = {
                                 if (!input.suspension && input.mixingIndicator == null) freeUnit = input.unit
-                                edit { copy(suspension = false, mixingIndicator = indicator, unit = unit) }
+                                edit { copy(suspension = false, mixingIndicator = indicator, method = "", unit = unit) }
                                 choosing = false
                             }) { Text("${indicator.label} · $unit") }
                         }
@@ -251,6 +252,8 @@ internal fun MeasurementControls(
                     enabled = editable, label = { Text("Числовое значение") })
                 OutlinedTextField(input.unit, { text -> edit { copy(unit = text) } },
                     enabled = editable && input.mixingIndicator == null, label = { Text("Единица") })
+                if (input.mixingIndicator != null) OutlinedTextField(input.method, { text -> edit { copy(method = text) } },
+                    enabled = editable, label = { Text("Метод измерения") })
                 OutlinedTextField(input.context, { text -> edit { copy(context = text) } },
                     enabled = editable, label = { Text("Контекст пробы") })
             }

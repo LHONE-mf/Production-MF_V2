@@ -472,6 +472,19 @@ check_close() {
   [[ $(close_inputs) == "$inputs_before_close" ]]
   echo "HTTPS $login: original close + result, one 1 kg output held for QC, inputs and reservations unchanged"
 }
+check_qc() {
+  [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='production_quality_decided'") == 1 ]]
+  [[ $(queue_database "SELECT count(*) FROM server_events q JOIN employees e ON e.org_id=q.org_id AND e.id=q.author_id
+    JOIN stock_movements m ON m.org_id=q.org_id AND m.id::text=q.original::jsonb->>'movementId'
+    JOIN command_idempotency c ON c.org_id=q.org_id AND c.response->>'eventId'=q.event_id::text
+    WHERE q.org_id='$queue_org' AND q.kind='production_quality_decided' AND e.login='queue-qa'
+      AND q.original_hash=sha256(convert_to(q.original,'UTF8')) AND q.original::jsonb->>'conclusion'='$1'
+      AND q.original::jsonb#>>'{checks,0,authorId}'='$queue_operator' AND q.original::jsonb#>>'{checks,0,value}'='$2'
+      AND q.original::jsonb#>>'{checks,0,criterion,method}'='QC-17' AND m.kind='output' AND m.quantity=1
+      AND c.operation=q.kind AND c.status_code=201") == 1 ]]
+  [[ $(close_inputs) == "$inputs_before_close" ]]
+  echo "HTTPS production QC $1: signed method and author, one original decision, inputs unchanged"
+}
 # The browser closes a disposable copy. The restored Android timeline continues with the stale handoff.
 (
   queue_db=mf_web_close
@@ -483,6 +496,7 @@ check_close() {
   inputs_before_close=$(close_inputs)
   check_web_journal close
   check_close queue-chief web-pack
+  check_qc positive 1.2500
 )
 rotate_epoch
 start_server
@@ -557,6 +571,10 @@ run_remaining_ui close
 check_close queue-master master-pack
 run_remaining_ui replayClose
 check_close queue-master master-pack
+run_remaining_ui qc
+run_remaining_ui replayQc
+check_close queue-master master-pack
+check_qc negative 1.3500
 # Reuse the approved device and the published card + draft saved by Chromium.
 timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.LivePreparationCardTest \
   -e mfRecipeFixture "$(base64 -w 0 "$state/proxy-queue.json")" \

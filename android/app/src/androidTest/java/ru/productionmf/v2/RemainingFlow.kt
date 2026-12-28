@@ -38,6 +38,43 @@ internal fun QueueDeviceUi.checkRemaining(
     }
     val receipt = JSONObject(draw.getString("receipt"))
     assertEquals(operation, receipt.getString("operationId"))
+    if (phase == "qc" || phase == "replayQc") {
+        if (phase == "qc") {
+            await("Главный экран")
+            assertMissing("Производственный контроль")
+            switchTo("queue-qa")
+        }
+        press("Производственный контроль")
+        if (phase == "qc") {
+            awaitContaining("Партия master-1")
+            awaitContaining("QC-17 · max 1.3000 Па·с")
+            awaitContaining("Факт 1.3500 Па·с · Не соответствует")
+            awaitContaining("Автор $author")
+            type("Основание решения", "QC-17 max")
+            press("Отклонить")
+            assertEquals(0, probe().getJSONArray("qc").length())
+            press("Подтвердить решение")
+            await("Нет квитанции ОТК. Проверьте Wi-Fi и сеанс.")
+            await("Повторить исходное решение")
+            assertEquals(1, probe().getJSONArray("qc").length())
+        } else {
+            press("Повторить исходное решение")
+            awaitContaining("Решение подтверждено сервером")
+            val attempts = probe().getJSONArray("qc").objects()
+            assertEquals(2, attempts.size)
+            for (field in listOf("key", "body")) assertEquals(attempts.first().getString(field), attempts.last().getString(field))
+            val ack = JSONObject(attempts.last().getString("receipt"))
+            assertEquals(JSONObject(attempts.first().getString("receipt")).getString("eventId"), ack.getString("eventId"))
+            assertEquals("negative", ack.getString("conclusion"))
+            val stock = runBlocking {
+                WifiApi(app).use { it.readArray(settings.origin, "/inventory?lotId=" + ack.getString("outputLotId"),
+                    checkNotNull(Vault(app).session())).objects().single() }
+            }
+            assertEquals("production_negative", stock.getString("qualityReason"))
+            assertEquals("0", stock.getString("availableQuantity"))
+        }
+        return
+    }
     if (phase == "close" || phase == "replayClose") {
         val stage = fixture.getString("criticalStage")
         press("Очередь участка")
@@ -385,6 +422,7 @@ private fun QueueDeviceUi.recordViscosity(
     press("Без привязки к показателю")
     press("Вязкость · Па·с")
     type("Параметр", "Проба")
+    type("Метод измерения", "QC-17")
     type("Числовое значение", value.replace('.', ','))
     press("Отправить измерение")
     if (retry) {
@@ -428,7 +466,7 @@ private fun QueueDeviceUi.recordViscosity(
     assertEquals("Проба", body.getString("parameter"))
     assertEquals("Па·с", body.getString("unit"))
     assertEquals(value, body.getString("value"))
-    assertEquals(0, body.getJSONObject("sampleContext").length())
+    assertEquals("QC-17", body.getJSONObject("sampleContext").getString("method"))
     assertFalse(receipt.getBoolean("replayed"))
     UUID.fromString(receipt.getString("eventId"))
     Instant.parse(receipt.getString("receivedAt"))

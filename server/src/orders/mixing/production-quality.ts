@@ -3,6 +3,8 @@ import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../../db.js'
 import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
+import { singleOutput } from './mixing-close.js'
+import { mixingIndicator } from '../../documents/order-planning.js'
 import { readBatch } from './mixing-measurements.js'
 
 type Decision = {
@@ -14,18 +16,19 @@ const properties = { versionId: uuid, resultEventId: uuid, closeEventId: uuid, o
   conclusion: { enum: ['positive', 'negative'] },
   reason: { type: 'string', maxLength: 800, pattern: '^(?=[\\s\\S]*\\S)[^\\u0000]+$' } }
 
-async function inspectOutput(tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Decision,
+async function inspectOutput(tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Omit<Decision, 'reason' | 'conclusion'> & Partial<Pick<Decision, 'conclusion'>>,
   fail: RouteAccess['fail']) {
   const { batch, journal, current, submission, snapshot } = await readBatch(tx, actor, operationId, fail)
-  const { criteria, mixOutputs } = batch.requirements ?? {}
-  const output = mixOutputs?.[0]
+  const { requirements: { criteria }, output } = singleOutput(batch, fail)
   if (!current || !batch.closed || batch.version !== input.versionId.toLowerCase() ||
-      mixOutputs?.length !== 1 || output?.qcRequired !== true || output.toleranceText !== undefined ||
+      output.qcRequired !== true ||
       !criteria?.length || journal.missingMixingIndicators.length) {
     return fail(409, 'version_stale', 'Проверьте версию, закрытие замеса и требования ОТК')
   }
   const { rows: [stock] } = await tx.query(`
-    SELECT h.id AS "holdId",p.id AS "positionId",m.id AS "movementId",m.quantity::text AS quantity,i.unit,
+    SELECT i.sku,i.name,l.number AS "lotNumber",u.code AS "packageCode",u.kind AS "packageKind",
+      ARRAY(SELECT reason FROM active_quality_holds WHERE org_id=p.org_id AND position_id=p.id ORDER BY reason) AS holds,
+      h.id AS "holdId",p.id AS "positionId",m.id AS "movementId",m.quantity::text AS quantity,i.unit,
       encode(r.original_hash,'hex') AS "resultHash",encode(c.original_hash,'hex') AS "closeHash"
     FROM server_events r JOIN event_processing rp ON rp.event_id=r.event_id AND rp.status='applied'
     JOIN server_events c ON c.org_id=r.org_id AND c.kind='operation_closed' AND c.event_id=$4
@@ -33,6 +36,7 @@ async function inspectOutput(tx: PoolClient, actor: AuthorizedActor, operationId
     JOIN lots l ON (l.org_id,l.created_event_id)=(r.org_id,r.event_id)
     JOIN items i ON (i.org_id,i.id)=(l.org_id,l.item_id) AND i.kind='intermediate'
     JOIN stock_positions p ON (p.org_id,p.lot_id)=(l.org_id,l.id)
+    JOIN handling_units u ON (u.org_id,u.lot_id,u.id)=(l.org_id,l.id,p.handling_unit_id)
     JOIN physical_actions a ON (a.org_id,a.event_id,a.input_hash)=(r.org_id,r.event_id,r.original_hash)
     JOIN stock_movements m ON (m.org_id,m.action_id,m.position_id)=(a.org_id,a.action_id,p.id) AND m.kind='output'
     JOIN quality_holds h ON (h.org_id,h.position_id)=(p.org_id,p.id)
@@ -51,7 +55,7 @@ async function inspectOutput(tx: PoolClient, actor: AuthorizedActor, operationId
             'handlingUnitId',p.handling_unit_id,'positionId',p.id,'movementId',m.id)))
       AND NOT EXISTS (SELECT FROM server_events d WHERE d.org_id=r.org_id AND d.kind='production_quality_decided'
         AND (d.original::jsonb->>'resultEventId')::uuid=r.event_id)
-    FOR UPDATE OF p`, [actor.org_id, operationId, input.resultEventId, input.closeEventId, input.outputLotId,
+    ${input.conclusion ? 'FOR UPDATE OF p' : ''}`, [actor.org_id, operationId, input.resultEventId, input.closeEventId, input.outputLotId,
     input.handlingUnitId, output.itemId, batch.version, submission.eventId, batch.id, snapshot])
   if (!stock) return fail(409, 'version_stale', 'Нет ожидающего решения полного выхода замеса')
 
@@ -59,7 +63,7 @@ async function inspectOutput(tx: PoolClient, actor: AuthorizedActor, operationId
   for (const criterion of criteria) {
     const code = criterion.mixingIndicator
     const reading = code && journal.measurements.find(row => row.measurementId === journal.latestMeasurementIds[code])
-    if (!reading || reading.lotId || reading.unit !== criterion.unit || !criterion.method?.trim() ||
+    if (!code || !mixingIndicator.enum.includes(code) || !reading || reading.lotId || reading.unit !== criterion.unit || !criterion.method?.trim() ||
         reading.sampleContext.method !== criterion.method || !criterion.field?.trim() ||
         !['min', 'max', 'equal'].includes(criterion.comparison) || !/^-?\d+(\.\d+)?$/.test(criterion.value)) {
       return fail(409, 'invalid_request', 'Нужен явный показатель с совпадающими единицей и методом')
@@ -69,12 +73,41 @@ async function inspectOutput(tx: PoolClient, actor: AuthorizedActor, operationId
       WHEN 'equal' THEN $2::numeric = $3::numeric END AS passed`, [criterion.comparison, reading.value, criterion.value])
     if (input.conclusion === 'positive' && passed !== true) return fail(409, 'invalid_request', 'Критерий ОТК не выполнен')
     checks.push({ criterion, measurementId: reading.measurementId, correctionId: reading.corrections.at(-1)?.correctionId ?? null,
-      value: reading.value, passed })
+      authorId: reading.authorId, value: reading.value, passed })
   }
   return { ...stock, checks, snapshot, submissionEventId: submission.eventId, startAuthorizationId: batch.id }
 }
 
 export function registerProductionQuality(api: FastifyInstance, { withAccess, fail, command }: RouteAccess) {
+  api.get('/production-quality', (request, reply) => withAccess(request, 'read', 'inventory', async (tx, actor) => {
+    if (actor.role !== 'qa') return fail(403, 'permission_denied', 'Требуется сотрудник ОТК')
+    reply.header('Cache-Control', 'no-store')
+    const { rows } = await tx.query(`
+      SELECT o.id AS "operationId", c.event_id AS "closeEventId", r.response->>'versionId' AS "versionId",
+        r.response->>'resultEventId' AS "resultEventId", r.response->>'outputLotId' AS "outputLotId",
+        r.response->>'handlingUnitId' AS "handlingUnitId"
+      FROM operations o JOIN employee_workshops w USING(org_id,workshop_id)
+      JOIN closed_operations c ON (c.org_id,c.operation_id)=(o.org_id,o.id)
+      JOIN command_idempotency r ON r.org_id=o.org_id AND r.operation='operation_closed'
+        AND r.status_code=201 AND r.response->>'eventId'=c.event_id::text
+      JOIN active_quality_holds h ON h.org_id=o.org_id AND h.position_id::text=r.response->>'positionId'
+        AND h.reason='production_pending'
+      WHERE o.org_id=$1 AND w.employee_id=$2 ORDER BY o.id`, [actor.org_id, actor.employee_id])
+    const outputs = []
+    const unavailable = new Error()
+    for (const { operationId, ...source } of rows) {
+      try {
+        const { sku, name, lotNumber, packageCode, packageKind, holds, quantity, unit, positionId, checks } =
+          await inspectOutput(tx, actor, operationId, source, () => { throw unavailable })
+        outputs.push({ operationId, source, sku, name, lotNumber, packageCode, packageKind, holds,
+          quantity, unit, positionId, checks })
+      } catch (error) {
+        if (error !== unavailable) throw error
+      }
+    }
+    return { authorId: actor.employee_id, deviceId: actor.device_id, outputs }
+  }, { bindWebSession: !request.headers.authorization }))
+
   api.post<{ Params: { operationId: string }; Body: Decision }>('/operations/:operationId/production-quality', {
     schema: { params: { type: 'object', required: ['operationId'], properties: { operationId: uuid } },
       body: { type: 'object', additionalProperties: false, required: Object.keys(properties), properties } },
@@ -92,7 +125,7 @@ export function registerProductionQuality(api: FastifyInstance, { withAccess, fa
       return command(tx, request, org, authorId + ':' + deviceId, type, [operationId, canonicalJson(input)], async () => {
         const evidence = await inspectOutput(tx, actor, operationId, input, fail)
         const eventId = randomUUID()
-        const receipt = { eventId, operationId, ...input, authorId, deviceId, positionId: evidence.positionId,
+        const receipt = { requestId: request.headers['idempotency-key'], eventId, operationId, ...input, authorId, deviceId, positionId: evidence.positionId,
           quantity: evidence.quantity, unit: evidence.unit }
         const original = canonicalJson({ type, ...receipt, ...evidence, requestId: request.headers['idempotency-key'] })
         await tx.query(`INSERT INTO server_events (org_id,event_id,author_id,device_id,kind,original,original_hash,scope_revision)

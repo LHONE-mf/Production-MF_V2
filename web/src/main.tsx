@@ -1,3 +1,4 @@
+import { ProductionQuality } from './mixing/ProductionQuality'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -43,7 +44,7 @@ function App() {
   const [devices, setDevices] = useState<Device[]>([])
   const [catalog, setCatalog] = useState<CatalogItem[]>()
   const [inventory, setInventory] = useState<Inventory>()
-  const [tab, setTab] = useState<'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory' | 'cards' | 'quality' | 'orders'>('employees')
+  const [tab, setTab] = useState<'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory' | 'cards' | 'quality' | 'productionQuality' | 'orders'>('employees')
   const [receiptFiles, setReceiptFiles] = useState<string>()
   const [damagePosition, setDamagePosition] = useState<string>()
   const [edit, setEdit] = useState<string>()
@@ -213,8 +214,9 @@ function App() {
                 setTab('quality')
                 void run(async () => Promise.all([loadCatalog(), loadInventory()]))
               }}>Входной контроль</button>}
+          {session.role === 'qa' && <button aria-pressed={tab === 'productionQuality'} disabled={busy} onClick={() => setTab('productionQuality')}>Производственный контроль</button>}
           </nav>
-          {tab !== 'drafts' && tab !== 'cards' && tab !== 'quality' && tab !== 'orders' && session.role !== 'technologist' && <button className="secondary" onClick={() => void run(
+          {tab !== 'productionQuality' && tab !== 'drafts' && tab !== 'cards' && tab !== 'quality' && tab !== 'orders' && session.role !== 'technologist' && <button className="secondary" onClick={() => void run(
             tab === 'catalog' ? loadCatalog : tab === 'inventory' ? loadInventory : refresh,
           )} disabled={busy}>Обновить</button>}
         </div>
@@ -232,6 +234,7 @@ function App() {
             <p className="muted">{item.sku} · {itemKinds[item.kind]} · {item.unit}</p>
           </li>)}</ul>}
         </Card>}
+        {tab === 'productionQuality' && session.role === 'qa' && <ProductionQuality key={session.csrfToken} csrf={session.csrfToken} />}
         {tab === 'quality' && <IncomingQuality key={session.role} isQa={session.role === 'qa'} busy={busy} read={request}
           run={run} submit={submit} items={catalog ?? []} positions={inventory?.positions ?? []}
           send={(method, path, body) => request(path, { method, body, csrf: session.csrfToken })}

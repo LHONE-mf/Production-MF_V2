@@ -2395,6 +2395,65 @@ paths:
         '404': { $ref: '#/components/responses/E404' }
         '409': { $ref: '#/components/responses/E409' }
         '503': { $ref: '#/components/responses/E503' }
+  /production-quality:
+    get:
+      operationId: reviewProductionQuality
+      tags: [operations]
+      description: ОТК своих участков. Только полные закрытые выходы с production_pending и проверяемыми критериями. Без кеширования.
+      parameters:
+      - { name: X-CSRF-Token, in: header, description: Обязателен для веб-сессии, schema: { type: string } }
+      responses:
+        '200':
+          description: Проверенные замеры по утверждённой версии. Недоступные записи исключены.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authorId, deviceId, outputs]
+                properties:
+                  authorId: { type: string, format: uuid }
+                  deviceId: { type: [string, 'null'], format: uuid }
+                  outputs:
+                    type: array
+                    items:
+                      type: object
+                      required: [operationId, positionId, source, sku, name, lotNumber, packageCode, packageKind, holds, quantity, unit, checks]
+                      properties:
+                        operationId: { type: string, format: uuid }
+                        positionId: { type: string, format: uuid }
+                        source:
+                          type: object
+                          required: [versionId, resultEventId, closeEventId, outputLotId, handlingUnitId]
+                          properties:
+                            versionId: { type: string, format: uuid }
+                            resultEventId: { type: string, format: uuid }
+                            closeEventId: { type: string, format: uuid }
+                            outputLotId: { type: string, format: uuid }
+                            handlingUnitId: { type: string, format: uuid }
+                        sku: { type: string }
+                        name: { type: string }
+                        lotNumber: { type: string }
+                        packageCode: { type: string }
+                        packageKind: { type: string }
+                        quantity: { type: string }
+                        unit: { type: string }
+                        holds: { type: array, items: { type: string } }
+                        checks:
+                          type: array
+                          minItems: 1
+                          items:
+                            type: object
+                            required: [criterion, measurementId, correctionId, authorId, value, passed]
+                            properties:
+                              criterion: { $ref: '#/components/schemas/OrderCriterion' }
+                              measurementId: { type: string, format: uuid }
+                              correctionId: { type: [string, 'null'], format: uuid }
+                              authorId: { type: string, format: uuid }
+                              value: { type: string }
+                              passed: { type: boolean }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '503': { $ref: '#/components/responses/E503' }
   /operations/{operationId}/production-quality:
     post:
       operationId: decideProductionQuality
@@ -2432,9 +2491,10 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [eventId, operationId, versionId, resultEventId, closeEventId, outputLotId, handlingUnitId,
+                required: [requestId, eventId, operationId, versionId, resultEventId, closeEventId, outputLotId, handlingUnitId,
                   conclusion, reason, authorId, deviceId, positionId, quantity, unit]
                 properties:
+                  requestId: { type: string, format: uuid }
                   eventId: { type: string, format: uuid }
                   operationId: { type: string, format: uuid }
                   versionId: { type: string, format: uuid }

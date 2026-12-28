@@ -73,7 +73,7 @@ private val roleLabels = mapOf(
 )
 private val uuidPattern = Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 
-enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards, IncomingQuality, Orders, WorkshopQueue, TransferReceipts }
+enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards, ProductionQuality, IncomingQuality, Orders, WorkshopQueue, TransferReceipts }
 data class UiState(
     val page: Page = Page.Loading, val settings: ServerSettings? = null, val profile: Profile? = null,
     val status: String? = null, val busy: Boolean = false, val error: String? = null,
@@ -264,9 +264,18 @@ class FoundationModel internal constructor(
         }
 
     private suspend fun <T> operatorCommand(action: suspend (ServerSettings, String, String) -> T) =
-        workshopCommand("operator", action)
+        workshopCommand("operator", action = action)
 
-    private suspend fun <T> workshopCommand(role: String, action: suspend (ServerSettings, String, String) -> T): T {
+    fun openProductionQuality() {
+        if (!ui.value.busy && ui.value.profile?.role == "qa") ui.update { it.copy(page = Page.ProductionQuality) }
+    }
+
+    internal suspend fun reviewProduction(command: QualityCommand?) =
+        workshopCommand("qa", Page.ProductionQuality) { settings, secret, author ->
+            productionQuality(wifi, vault, settings, secret, author, command)
+        }
+
+    private suspend fun <T> workshopCommand(role: String, page: Page = Page.WorkshopQueue, action: suspend (ServerSettings, String, String) -> T): T {
         val identity = session.identity
         return criticalStartLock.withLock {
             if (session.identity !== identity) throw CancellationException()
@@ -274,11 +283,11 @@ class FoundationModel internal constructor(
             val network = wifi.networkChanges.value
             val settings = checkNotNull(ui.value.settings)
             val author = checkNotNull(permit).author
-            check(ui.value.page == Page.WorkshopQueue && ui.value.profile?.role == role)
+            check(ui.value.page == page && ui.value.profile?.role == role)
             try {
                 withContext(Dispatchers.IO) { action(settings, secret, author) }
             } finally {
-                if (session.identity !== identity || ui.value.page != Page.WorkshopQueue || wifi.networkChanges.value != network) {
+                if (session.identity !== identity || ui.value.page != page || wifi.networkChanges.value != network) {
                     throw CancellationException()
                 }
             }
@@ -529,7 +538,7 @@ class FoundationModel internal constructor(
     }
 
     private fun startSync() {
-        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.IncomingQuality, Page.Orders, Page.WorkshopQueue, Page.TransferReceipts)) return
+        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.ProductionQuality, Page.IncomingQuality, Page.Orders, Page.WorkshopQueue, Page.TransferReceipts)) return
         val secret = token ?: return
         val settings = ui.value.settings ?: return
         val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
@@ -780,6 +789,9 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     if (ui.profile?.role in techCardRoles) Button(enabled = !ui.busy, onClick = model::openOrders) { Text("ПЗ") }
                     if (ui.draftAccess) Button(enabled = !ui.busy, onClick = model::openDrafts) { Text("Личные черновики ПЗ") }
                     if (ui.catalog != null) Button(enabled = !ui.busy, onClick = model::openCatalog) { Text("Номенклатура") }
+                    if (ui.profile?.role == "qa") Button(enabled = !ui.busy, onClick = model::openProductionQuality) {
+                        Text("Производственный контроль")
+                    }
                     if (ui.inventory != null) Button(enabled = !ui.busy, onClick = model::openInventory) { Text("Склад") }
                     if (ui.profile?.role in setOf("qa", "chief") && ui.inventory != null) {
                         Button(enabled = !ui.busy, onClick = model::openIncomingQuality) { Text("Входной контроль") }
@@ -800,6 +812,12 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                             ui.busy, ui.recoveryNotice, model)
                     } ?: Text("Подтвердите допуск по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
+                }
+                Page.ProductionQuality -> {
+                    if (ui.profile?.role == "qa") key(model.queueSessionIdentity) {
+                        ProductionQualityScreen(model::reviewProduction)
+                    }
+                    OutlinedButton(onClick = model::openHome) { Text("На главный экран") }
                 }
                 Page.IncomingQuality -> {
                     val inventory = ui.inventory

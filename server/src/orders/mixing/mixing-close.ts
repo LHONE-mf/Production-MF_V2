@@ -16,14 +16,7 @@ const label = { type: 'string', maxLength: 120, pattern: '^[^\\s\\u0000-\\u001f]
 const properties = { versionId: uuid, submissionEventId: uuid, decision: { const: 'close' },
   locationId: uuid, lotNumber: label, packageCode: label, packageKind: label }
 
-async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Decision | null,
-  fail: RouteAccess['fail']) {
-  const { batch, journal, current, submission, coverage, snapshot } = await readBatch(tx, actor, operationId, fail)
-  if (batch.closed && !input) return { closed: true as const }
-  if (batch.closed || (input && (!current || submission.eventId !== input.submissionEventId.toLowerCase() ||
-      batch.version !== input.versionId.toLowerCase()))) {
-    return fail(409, 'version_stale', 'Обновите журнал и проверьте последнюю передачу открытого замеса')
-  }
+export function singleOutput(batch: Awaited<ReturnType<typeof readBatch>>['batch'], fail: RouteAccess['fail']) {
   const { requirements, route } = batch
   const output = requirements?.mixOutputs?.[0]
   if (!requirements?.materials?.length || requirements.materials.some(row => typeof row.preparationRequired !== 'boolean')) {
@@ -40,6 +33,18 @@ async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationI
       route.batches?.length !== 1 || route.batches[0].count !== 1 || route.batches[0].mixType !== output.mixType) {
     return fail(409, 'invalid_request', 'Нужен однозначный выход одного вида замеса без заданного допуска')
   }
+  return { requirements, output }
+}
+
+async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Decision | null,
+  fail: RouteAccess['fail']) {
+  const { batch, journal, current, submission, coverage, snapshot } = await readBatch(tx, actor, operationId, fail)
+  if (batch.closed && !input) return { closed: true as const }
+  if (batch.closed || (input && (!current || submission.eventId !== input.submissionEventId.toLowerCase() ||
+      batch.version !== input.versionId.toLowerCase()))) {
+    return fail(409, 'version_stale', 'Обновите журнал и проверьте последнюю передачу открытого замеса')
+  }
+  const { requirements, output } = singleOutput(batch, fail)
   const mass = journal.measurements.find(row => row.measurementId === journal.suspensionMassMeasurementId)
   if (!current) return fail(409, 'version_stale', submission
     ? 'Проверка устарела. Повторно передайте весь замес' : 'Нет передачи замеса на проверку')
