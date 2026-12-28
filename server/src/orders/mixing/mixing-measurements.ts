@@ -104,12 +104,25 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         consumptionEventId: source.eventId, remainingConfirmed: !unconfirmed.has(source.handlingUnitId),
       }))
       // remainingCoverage orders by package, exactly as in the immutable submission.
-      const drawIds = latestDraws?.map(draw => draw.consumptionEventId)
+      const drawIds = typeof coverage !== 'string' && coverage.balanced
+        ? latestDraws?.map(draw => draw.consumptionEventId) : undefined
       const { rows: [submission] } = await tx.query(`
         SELECT e.event_id AS "eventId", (e.original::jsonb->'readings')=$5::jsonb AS "matchesSubmittedReadings",
           (e.original::jsonb->'latestDrawIds')=$6::jsonb AS "matchesSubmittedDraws"
         FROM server_events e JOIN event_processing p USING(event_id)
-        WHERE e.org_id=$1 AND e.kind='mixing_submitted' AND p.status='applied'
+        JOIN command_idempotency c ON (c.org_id,c.operation,c.actor_scope)=
+          (e.org_id,e.kind,e.author_id::text||':'||e.device_id::text)
+          AND c.request_id::text=lower(e.original::jsonb->>'requestId')
+        WHERE c.status_code=201 AND c.response @> jsonb_build_object('eventId',e.event_id,'authorId',e.author_id,
+            'operationId',$3::text,'versionId',$4::text,'startAuthorizationId',$2::uuid)
+          AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+          AND e.original::jsonb @> jsonb_build_object('type',e.kind,'eventId',e.event_id,
+            'authorId',e.author_id,'deviceId',e.device_id)
+          AND lower(e.original::jsonb#>>'{payload,startAuthorizationId}')=$2::uuid::text
+          AND lower(e.original::jsonb#>>'{payload,versionId}')=$4::text
+          AND jsonb_typeof(e.original::jsonb->'readings')='array'
+          AND jsonb_typeof(e.original::jsonb->'latestDrawIds')='array'
+          AND e.org_id=$1 AND e.kind='mixing_submitted' AND p.status='applied'
           AND (e.original::jsonb->>'startAuthorizationId')::uuid=$2
           AND e.original::jsonb->>'operationId'=$3 AND e.original::jsonb->>'versionId'=$4`,
       [org, batch.id, operationId, batch.version, JSON.stringify(readings), JSON.stringify(drawIds)])

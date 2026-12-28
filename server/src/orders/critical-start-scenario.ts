@@ -1181,6 +1181,15 @@ export async function verifyCriticalStart({
     await checkComponentReview([])
     console.log('§10 component review: missing second input, partial draw, separate starts, replay and read-only stock.')
 
+    // Only the isolated fixture owner can simulate damage to an already posted debit.
+    const setDebit = (quantity: string) => owner.query(
+      'UPDATE stock_movements SET quantity=$2 WHERE id=$1', [secondDraw.movementId, quantity])
+    await setDebit('-1.001')
+    try {
+      expect(await submitBatch(), 409, 'invalid_request')
+    } finally {
+      await setDebit('-1')
+    }
     const beforeSubmission = await effects()
     for (const access of [chief, readers.master, otherOperator]) {
       expect(await submitBatch(randomUUID(), access), 403, 'permission_denied')
@@ -1233,6 +1242,17 @@ export async function verifyCriticalStart({
     const initial = { eventId: receipt.eventId, matchesSubmittedReadings: true, matchesSubmittedDraws: true, currentReadings: saved.readings }
     assert.deepEqual(await review(), initial)
     assert.deepEqual(await review(chief), initial)
+    const replaceReceipt = (value: object) => owner.query(`
+      UPDATE command_idempotency SET response=$3
+      WHERE org_id=$1 AND operation='mixing_submitted' AND request_id=$2`, [org, keys[won], value])
+    await replaceReceipt({ ...receipt, authorId: randomUUID() })
+    try {
+      assert.equal(await review(), undefined)
+      assert.equal(await review(chief), undefined)
+    } finally {
+      await replaceReceipt(receipt)
+    }
+    assert.deepEqual(await review(), initial)
     assert.equal(await review(operator), undefined)
     for (const access of [readers.outsideMaster, readers.foreignChief]) {
       expect(await read(access, twoInputs.operation), 404, 'not_found')
@@ -1256,6 +1276,14 @@ export async function verifyCriticalStart({
     expect(await recordRemaining(inputs, confirmation(extra, '4')), 201)
     await checkMaster(newer.measurementId, false, [])
     await checkDraws(true)
+    // The superseded draw still contributes to the material balance.
+    await setDebit('-1.001')
+    try {
+      assert.deepEqual(await review(chief), { ...stale, matchesSubmittedDraws: null })
+      assert.deepEqual(expect(await submitBatch(keys[won]), 201), receipt)
+    } finally {
+      await setDebit('-1')
+    }
     assert.deepEqual(await review(chief), stale)
     assert.deepEqual(await effects(), afterExtraDraw)
     console.log('§10 draw review: only the new draw needs confirmation, submitted draws still stale after confirmation.')

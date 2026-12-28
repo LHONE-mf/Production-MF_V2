@@ -422,6 +422,19 @@ async function handoff(draw, targets, transferId, post, readJournal) {
   assert.deepEqual(journal.submissionReview, {
     eventId: receipt.eventId, currentReadings: event.original.readings, matchesSubmittedReadings: true, matchesSubmittedDraws: true
   })
+  // Fault injection is owner-only. Every journal read still uses the restricted HTTPS server.
+  for (const id of [receipt.eventId, confirmation.eventId, draw.eventId]) {
+    await owner.query('UPDATE server_events SET original_hash=$2 WHERE event_id=$1', [id, hashSecret('damaged')])
+    try {
+      const review = await readJournal()
+      if (id === receipt.eventId) assert.equal(review.submissionReview, undefined)
+      if (id === confirmation.eventId) assert.deepEqual(review.reviewGaps, ['remaining_confirmations'])
+      if (id === draw.eventId) assert.equal(review.submissionReview.matchesSubmittedDraws, null)
+    } finally {
+      await owner.query("UPDATE server_events SET original_hash=sha256(convert_to(original,'UTF8')) WHERE event_id=$1", [id])
+    }
+  }
+  assert.deepEqual(await readJournal(), journal)
   const correction = await post('/measurements/corrections', {
     measurementId: mass.measurementId, oldValue: mass.value, newValue: '17.999',
     reason: 'Уточнена масса', occurredAt: new Date().toISOString()

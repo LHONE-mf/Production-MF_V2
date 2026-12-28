@@ -162,7 +162,18 @@ async function componentFacts(tx: PoolClient, actor: AuthorizedActor, operationI
 
 // Keep all ties for the latest server receipt per package. A UUID cannot resolve a time tie.
 const latestDraws = `
-  SELECT a.id, s.handling_unit_id, e.event_id, e.original::jsonb->'payload' AS observation, m.consumed_at,
+  SELECT a.id, s.handling_unit_id, e.event_id, observation, m.consumed_at,
+    bool_and((
+      e.original_hash=sha256(convert_to(e.original,'UTF8'))
+      AND e.original::jsonb->>'eventId'=e.event_id::text
+      AND e.original::jsonb->>'authorId'=e.author_id::text
+      AND observation->>'movementId'=m.id::text AND observation->>'startAuthorizationId'=a.id::text
+      AND lower(observation->>'handlingUnitId')=s.handling_unit_id::text
+      AND lower(observation->>'lotId')=s.lot_id::text
+      AND CASE WHEN observation->>'quantity' ~ '^[0-9]{1,36}([.][0-9]{1,36})?$'
+                AND observation->>'lossObserved' ~ '^[0-9]{1,36}([.][0-9]{1,36})?$'
+          THEN -m.quantity=(observation->>'quantity')::numeric+(observation->>'lossObserved')::numeric END
+    ) IS TRUE) OVER () AS balanced,
     rank() OVER (PARTITION BY s.handling_unit_id ORDER BY e.received_at DESC) AS recency
   FROM start_authorizations a
   JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
@@ -171,15 +182,20 @@ const latestDraws = `
   JOIN physical_actions f ON (f.org_id,f.action_id)=(m.org_id,m.action_id)
   JOIN server_events e ON (e.org_id,e.event_id)=(f.org_id,f.event_id)
   JOIN event_processing p ON p.event_id=e.event_id
+  CROSS JOIN LATERAL (SELECT e.original::jsonb->'payload' AS observation) payload
   WHERE (a.org_id,a.operation_id,a.order_version_id)=($1,$2,$3)
     AND a.used_at IS NOT NULL AND m.kind='consumption' AND e.kind='material_consumed' AND p.status='applied'`
 
 export async function remainingCoverage(tx: PoolClient, org: string, operationId: string, versionId: string) {
   const { rows } = await tx.query(`
-    SELECT id, handling_unit_id, event_id, observation->>'remainingObserved' AS remaining, observation->>'unit' AS unit,
+    SELECT id, handling_unit_id, event_id, balanced, observation->>'remainingObserved' AS remaining, observation->>'unit' AS unit,
       NOT EXISTS (
         SELECT 1 FROM server_events e JOIN event_processing p ON p.event_id=e.event_id
         WHERE e.org_id=$1 AND e.kind='remaining_confirmed' AND p.status='applied'
+          AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+          AND e.original::jsonb->>'eventId'=e.event_id::text AND e.original::jsonb->>'authorId'=e.author_id::text
+          AND e.original::jsonb->>'operationId'=$2::text AND lower(e.original::jsonb#>>'{payload,versionId}')=$3::text
+          AND e.original::jsonb#>>'{payload,unit}'=draws.observation->>'unit'
           AND e.original::jsonb->>'startAuthorizationId'=draws.id::text
           AND lower(e.original::jsonb#>>'{payload,handlingUnitId}')=draws.handling_unit_id::text
           AND lower(e.original::jsonb#>>'{payload,consumptionEventId}')=draws.event_id::text
@@ -187,7 +203,7 @@ export async function remainingCoverage(tx: PoolClient, org: string, operationId
     FROM (${latestDraws}) draws WHERE recency=1 ORDER BY handling_unit_id`, [org, operationId, versionId])
   if (!rows.length) return 'no_consumption' as const
   if (new Set(rows.map(row => row.handling_unit_id)).size !== rows.length) return 'ambiguous_consumption' as const
-  return { operationId, versionId, startAuthorizationId: rows[0].id,
+  return { operationId, versionId, startAuthorizationId: rows[0].id, balanced: rows[0].balanced,
     missingConfirmationHandlingUnitIds: rows.filter(row => row.missing).map(row => row.handling_unit_id),
     sources: rows.map(row => ({ handlingUnitId: row.handling_unit_id, eventId: row.event_id,
       remainingObserved: row.remaining, unit: row.unit })) }
@@ -198,7 +214,7 @@ export async function submissionDraws(tx: PoolClient, actor: AuthorizedActor, op
   const facts = await componentFacts(tx, actor, operationId, fail)
   if (facts.missingConsumptionItemIds.length) return fail(409, 'invalid_request', 'Нет расхода по всем компонентам')
   const coverage = await remainingCoverage(tx, actor.org_id, operationId, facts.versionId)
-  if (typeof coverage === 'string' || coverage.missingConfirmationHandlingUnitIds.length) {
+  if (typeof coverage === 'string' || !coverage.balanced || coverage.missingConfirmationHandlingUnitIds.length) {
     return fail(409, 'invalid_request', 'Проверьте основания расхода и подтвердите остатки упаковок')
   }
   return coverage.sources.map(source => source.eventId)
@@ -211,7 +227,8 @@ export async function remainingBases(tx: PoolClient, org: string, operationId: s
   if (coverage === 'ambiguous_consumption') {
     return fail(409, 'version_stale', 'Не удалось однозначно определить последний расход упаковки')
   }
-  return coverage
+  const { balanced, ...bases } = coverage
+  return bases
 }
 
 export type RemainingConfirmation = {
