@@ -35,14 +35,22 @@ export async function openWarehouseScenarioApp(
       await fresh.close()
     }
   }
-  async function restarted(...args: Parameters<ReturnType<typeof scenarioRequests>>) {
+  const warehouseScenarioRequest = scenarioRequests(app, https?.cert)
+  async function replayTogether(path: string, key: Headers, body: object, status: number) {
     const fresh = await build(https)
-    try { return await scenarioRequests(fresh, https?.cert)(...args) }
-    finally { await fresh.close() }
+    try {
+      const retry = scenarioRequests(fresh, https?.cert)
+      const [original, restarted] = await Promise.all([
+        warehouseScenarioRequest('POST', path, key, body), retry('POST', path, key, body),
+      ])
+      const receipt = expect(restarted, status)
+      assert.deepEqual(expect(original, status), receipt)
+      return receipt
+    } finally { await fresh.close() }
   }
   const production = await build(https)
   app.addHook('onClose', async () => production.close())
-  return { app, restarted, warehouseScenarioRequest: scenarioRequests(app, https?.cert), freshQueue,
+  return { app, replayTogether, warehouseScenarioRequest, freshQueue,
     productionRequest: scenarioRequests(production, https?.cert) }
 }
 
@@ -602,7 +610,7 @@ export async function verifyOpeningClosed(send: ReturnType<typeof scenarioReques
 }
 
 export async function verifyOpening(owner: Pool, db: Pool,
-  send: ReturnType<typeof scenarioRequests>, restarted: ReturnType<typeof scenarioRequests>,
+  send: ReturnType<typeof scenarioRequests>, replayTogether: Awaited<ReturnType<typeof openWarehouseScenarioApp>>['replayTogether'],
   login: (org: string, name: string, secret: string) => Promise<Headers>, foreign: Headers, foreignQa: Headers, foreignWarehouse: Headers) {
   const [org, store, keeper, boss, itemId, locationId] = Array.from({ length: 6 }, () => randomUUID())
   const password = 'Synthetic-Inventory-Only'
@@ -814,8 +822,7 @@ export async function verifyOpening(owner: Pool, db: Pool,
   const issued = race.findIndex(response => tls ? !response : response?.statusCode === 201)
   assert.ok(issued >= 0)
   expect(race[1 - issued]!, 409)
-  const result = expect(await restarted('POST', dispatch, issueKeys[issued], body), 201)
-  assert.deepEqual(expect(await send('POST', dispatch, issueKeys[issued], body), 201), result)
+  const result = await replayTogether(dispatch, issueKeys[issued], body, 201)
   assert.deepEqual(result.transfers.map((t: { handlingUnitId: string }) => t.handlingUnitId).sort(),
     [...body.handlingUnitIds].sort())
   assert.deepEqual(await options(), [])
@@ -829,9 +836,8 @@ export async function verifyOpening(owner: Pool, db: Pool,
     const key = header(master.access)
     if (tls) await assert.rejects(send('POST', url, key, input, true), /Receipt lost after commit/)
     else expect(await send('POST', url, key, input), 200)
-    const applied = expect(await restarted('POST', url, key, input), 200)
+    const applied = await replayTogether(url, key, input, 200)
     assert.equal(applied.processingStatus, 'applied')
-    assert.deepEqual(expect(await send('POST', url, key, input), 200), applied)
   }
   assert.deepEqual(await evidence(), before)
   const delivered = await db.query(`SELECT src.id, h.reason FROM stock_positions src
