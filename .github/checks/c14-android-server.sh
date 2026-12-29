@@ -324,6 +324,15 @@ proxy_pid=
 [[ $(queue_database "SELECT count(*) FROM reservations WHERE org_id='$queue_org'") == 0 ]]
 [[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 0 ]]
 [[ $(queue_database "SELECT count(*) FROM transfers WHERE org_id='$queue_org'") == 2 ]]
+# The application can append audit entries but cannot read them.
+queue_database "SELECT jsonb_agg(jsonb_build_object('actor',a.actor_id,'device',a.device_id,
+    'status',d.status,'detail',a.detail))
+  FROM security_audit a LEFT JOIN devices d ON (d.org_id,d.id)=(a.org_id,a.device_id)
+  WHERE a.org_id='$queue_org' AND a.action='material_request_created'" |
+  jq -e --slurpfile fixture "$state/operator-queue.json" --slurpfile proof "$state/master-request.json" '
+    $fixture[0] as $f | . == [{actor: $f.supervisor, device: $proof[0].deviceId, status: "approved",
+      detail: {orderId: $f.initialOrder, versionId: $f.initialVersion,
+        operationId: $f.criticalOperation, workshopId: $f.source}}]' >/dev/null
 check_web_journal inputs "$state/master-request.json"
 [[ $(queue_database "SELECT count(*) FROM transfers WHERE org_id='$queue_org' AND operation_id='$critical_operation'") == 2 ]]
 [[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts WHERE org_id='$queue_org'") == 0 ]]

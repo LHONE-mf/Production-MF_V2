@@ -159,20 +159,15 @@ export async function dispatchInputs(browser, fixture, loseReceipt, attempt) {
   const context = { orderId, versionId, operationId, workshopId: source }
   const db = connect(required('DATABASE_URL'))
   try {
-    const { rows } = await db.query(`SELECT r.at, r.materials, r.author_id, c.request_id, c.response,
-        c.status_code, a.device_id, a.detail
+    const { rows } = await db.query(`SELECT r.at, r.materials, r.author_id, c.request_id, c.response, c.status_code
       FROM material_requests r
       JOIN command_idempotency c ON c.org_id=r.org_id AND c.actor_scope=r.author_id::text
         AND c.operation='material_request_create' AND c.response->>'operationId'=r.operation_id::text
-      JOIN security_audit a ON a.org_id=r.org_id AND a.actor_id=r.author_id AND a.action='material_request_created'
-        AND a.detail->>'operationId'=r.operation_id::text
-      JOIN devices d ON (d.org_id,d.id)=(a.org_id,a.device_id) AND d.status='approved'
       WHERE (r.org_id,r.order_id,r.order_version_id,r.operation_id)=($1,$2,$3,$4)`,
     [fixture.organizationId, orderId, versionId, operationId])
     assert.equal(rows.length, 1)
     const [row] = rows
-    assert.deepEqual([row.request_id, row.status_code, row.response, row.device_id, row.detail],
-      [attempt.key, 201, request, attempt.deviceId, context])
+    assert.deepEqual([row.request_id, row.status_code, row.response], [attempt.key, 201, request])
     assert.equal(row.author_id, fixture.supervisor)
     assert.deepEqual(request, { ...context, authorId: row.author_id, at: row.at.toISOString(), materials: row.materials })
     console.log('T15 Android master: lost 201 and exact replay, one request and audit', operationId, attempt.key)
