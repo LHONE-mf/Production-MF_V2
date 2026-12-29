@@ -159,13 +159,16 @@ class ServerFlowTest {
                 api.confirm(chiefSettings)
                 val token = withContext(Dispatchers.IO) { checkNotNull(Vault(application).session()) }
                 // android-route selects this method explicitly. Keep the extra read in the full android suite.
-                if (!InstrumentationRegistry.getArguments().containsKey("class")) {
+                val args = InstrumentationRegistry.getArguments()
+                if (args.getString("mfOriginalProof") == "required" || !args.containsKey("class")) {
                     val author = server.getString("ownerId")
                     val profile = ProfileStore(application, Vault(application), chiefSettings, author)
                     val raw = checkNotNull(profile.use { it.drafts().original(original.eventId) }).original
+                    Log.i("MFInboundTrace", "inbound A7.5 GET start id=${original.eventId}")
                     val proof = api.request(origin, "/sync/events/${original.eventId}?original=sha256", token = token)
                     assertEquals(original.eventId, proof.getString("eventId"))
                     assertEquals(originalFingerprint(original.eventId, raw, author, deviceId), proof.getString("originalSha256"))
+                    Log.i("MFInboundTrace", "inbound A7.5 GET matched id=${original.eventId}")
                 }
                 val batch = SyncPackage(api.request(origin, "/sync/regular", token = token), "regular")
                 assertEquals(draft.version.id, batch.drafts(server.getString("ownerId")).single().id)
@@ -432,11 +435,27 @@ class ServerFlowTest {
             withContext(Dispatchers.Main) { store.clear() }
             val watched = SignalModel(application)
             model = withContext(Dispatchers.Main) { ViewModelProvider(store, watched)[FoundationModel::class.java] }
-            withTimeout(30_000) {
-                watched.connected.await()
-                model.state.first { it.receiptNetwork != null && it.profile?.workshops == listOf("Test") }
+            var step = "connect"
+            fun signalStep(next: String) {
+                step = next
+                val state = model.state.value
+                val pending = state.inventory?.positions?.count { it.optString("qualityReason") == "incoming_pending" }
+                trace("A5.8 step=$step page=${state.page} role=${state.profile?.role} sites=${state.profile?.workshops?.size} " +
+                    "network=${model.queueNetworkChanges.value} synced=${state.receiptNetwork} error=${state.syncError != null} " +
+                    "connected=${watched.connected.isCompleted} frame=${watched.frame.isCompleted} pending=$pending")
             }
-            val reassessment = verifyQualitySignal(model, watched, qaOffice, after, qaVersion)
+            val reassessment = try {
+                withTimeout(30_000) {
+                    signalStep("connect")
+                    watched.connected.await()
+                    signalStep("profile")
+                    model.state.first { it.receiptNetwork != null && it.profile?.workshops == listOf("Test") }
+                }
+                verifyQualitySignal(model, watched, qaOffice, after, qaVersion, ::signalStep)
+            } catch (timeout: TimeoutCancellationException) {
+                signalStep("timeout-$step")
+                throw timeout
+            }
             trace("A5.8 critical held then released, fresh HTTPS zero availability on both packages")
             assertEquals(signedOriginal, warehouseStore.use { it.drafts().original(received.eventId)?.original })
             phase = "A5.8 · смена участков ОТК"
@@ -1413,16 +1432,20 @@ class ServerFlowTest {
 
     private suspend fun verifyQualitySignal(
         model: FoundationModel, watched: SignalModel, qa: Office, before: JSONObject, version: JSONObject,
+        step: (String) -> Unit,
     ) = withTimeout(30_000) {
+        step("assign")
         val positions = before.getJSONArray("positions").objects()
         val lot = positions.first().getString("lotId")
         val initial = checkNotNull(model.state.value.inventory)
         assertEquals(listOf("1.5", "2"), initial.positions.map { it.getString("availableQuantity") })
         val assigned = qa.request("/incoming-quality/lots/$lot/assign", JSONObject().put("versionId", version.getString("versionId"))
             .put("reason", "CI synthetic reassessment"), expected = 201)
+        step("assigned-201-await-frame")
         assertEquals(SyncSignal.Critical, watched.frame.await())
         assertEquals(initial.asOf, model.state.value.inventory?.asOf)
         watched.releaseCritical.complete(Unit)
+        step("released-await-inventory")
         val fresh = checkNotNull(model.state.first { state ->
             state.inventory?.positions?.count { it.optString("qualityReason") == "incoming_pending" } == 2
         }.inventory)

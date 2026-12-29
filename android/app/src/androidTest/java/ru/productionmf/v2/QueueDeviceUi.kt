@@ -115,9 +115,23 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
             "Проверить допуск онлайн", "Восстановить квитанцию", "Подтвердить старт онлайн",
             "Очередь участка недоступна. Проверьте права или войдите заново.",
             "Очередь участка доступна при подключении к серверу по Wi-Fi.")
+        val receipt = text == "Подтвердить приёмку упаковки" || text == "Принята · Android mix"
+        var samples = 0
+        var previous = ""
         var forward = true
         do {
             val nodes = activeNodes()
+            if (receipt && samples < 8) {
+                val summary = "window=${nodes.firstOrNull()?.windowId} selected=${nodes.any { it.matches("Выбрано · Android mix") }} " +
+                    "confirm=${nodes.any { it.matches("Подтвердить приёмку упаковки") }} " +
+                    "loading=${nodes.any { it.matches("Загрузка отправок…") }} " +
+                    "pending=${nodes.count { it.matches("Ожидает приёмки") }} accepted=${nodes.count { it.matches("Принята · Android mix") }}"
+                if (previous != summary) {
+                    android.util.Log.i("MFQueueWindow", "search=$text $summary")
+                    previous = summary
+                    samples++
+                }
+            }
             if (nodes.any(condition)) return
             last.clear()
             markers.filterTo(last) { label -> nodes.any { it.matches(label) } }

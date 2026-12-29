@@ -281,7 +281,7 @@ bootstrap_android "$fixture"
 start_server
 connected_status=0
 # The upload/restore checks need the original inbound from ServerFlowTest on their own cluster.
-runner=()
+runner=(-Pandroid.testInstrumentationRunnerArguments.mfOriginalProof=required)
 if [[ $ci_phase == android-route ]]; then
   runner=(-Pandroid.testInstrumentationRunnerArguments.class=ru.productionmf.v2.ServerFlowTest#enrollSignInAndRecoverOfflineDraftOnTestServer)
 fi

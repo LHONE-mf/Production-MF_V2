@@ -212,6 +212,7 @@ class OperatorQueueTest {
                     }
                 }
                 assertTrue(transfers().none { it.operationId == fixture.getString("criticalOperation") })
+                val receiptWatch = dialogs.watchReceipts()
                 scope(source, empty)
                 press("Обновить очередь")
                 await("Назначено вам")
@@ -229,6 +230,7 @@ class OperatorQueueTest {
                     assertEquals(input.getString("quantity") + " kg", sent.amount)
                     assertEquals(null, sent.receivedLocation)
                     val accept = "Принять · ${sent.packageCode}"
+                    android.util.Log.i("MFQueueWindow", "input[$index] ${sent.id} dispatch=${sent.eventId} select")
                     press(accept)
                     await("Место фактической приёмки")
                     press("Android mix")
@@ -243,6 +245,7 @@ class OperatorQueueTest {
                         assertEquals(sent.copy(receivedLocation = "Android mix"), transfers().single { it.id == sent.id })
                     }
                 }
+                receiptWatch.cancel()
                 press("На главный экран")
                 press("Очередь участка")
                 await(stage)

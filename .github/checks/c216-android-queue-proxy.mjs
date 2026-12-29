@@ -166,6 +166,10 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     path: incoming.url, headers: incoming.headers, ca,
     checkServerIdentity: (_, cert) => checkServerIdentity('10.0.2.2', cert) }, response => {
     const enrollment = incoming.url === '/api/v1/devices' && incoming.method === 'POST'
+    if (loseInput && (incoming.url.split('?')[0] === '/api/v1/sync/critical' || incoming.url === '/api/v1/auth/offline-permit')) {
+      const stage = incoming.method === 'GET' ? 'critical' : 'permit'
+      process.stdout.write(`T15 HTTP ${new Date().toISOString()} ${incoming.method} ${stage} ${response.statusCode}\n`)
+    }
     if (transfer || measurement || enrollment || incoming.url === '/api/v1/inventory/warehouse-transfers') {
       const target = transfer?.[1] ?? (measurement ? 'measurement' : enrollment ? 'device' : 'transfers')
       const lost = transfer && transfer[1] === loseInput && response.statusCode === 200

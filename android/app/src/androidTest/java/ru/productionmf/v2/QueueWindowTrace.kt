@@ -8,13 +8,35 @@ import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.take
 import org.junit.Assert.assertEquals
 
 // Capture the synthetic app window before ActivityScenario tears it down.
 internal class QueueWindowTrace(private val scenario: ActivityScenario<MainActivity>) {
     private val automation: UiAutomation get() = InstrumentationRegistry.getInstrumentation().uiAutomation
+
+    // Observe access invalidation and route changes even between two accessibility samples.
+    fun watchReceipts(): Job {
+        lateinit var watch: Job
+        scenario.onActivity { activity ->
+            val model = ViewModelProvider(activity)[FoundationModel::class.java]
+            val session = model.queueSessionIdentity
+            watch = model.state.combine(model.queueNetworkChanges) { state, network ->
+                "page=${state.page} role=${state.profile?.role} sites=${state.profile?.workshops?.size} " +
+                    "sameSession=${session === model.queueSessionIdentity} network=$network synced=${state.receiptNetwork} " +
+                    "statuses=${state.transferStatuses.size} syncError=${state.syncError != null}"
+            }.distinctUntilChanged().take(20).onEach { Log.i(TAG, "receipt $it") }.launchIn(activity.lifecycleScope)
+        }
+        return watch
+    }
 
     fun checkReturn(label: String, expected: Page, close: () -> Unit, verify: () -> Unit) =
         observe(label) {
