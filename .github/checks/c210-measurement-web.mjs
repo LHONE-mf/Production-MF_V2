@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { chromium } from 'playwright-core'
-import { checkInitialOrder, checkRecipeEditors, checkSuspensionChoice } from './c210-recipe-editors.mjs'
+import { checkInitialOrder, checkRecipeEditors, checkSuspensionChoice, office } from './c210-recipe-editors.mjs'
 
 const fixture = JSON.parse(readFileSync(process.argv[2], 'utf8'))
 assert.equal(process.env.APP_ENV, 'test')
@@ -91,14 +91,49 @@ async function checkQuality(endpoint, receipt, viscosityId) {
   return page
 }
 
-async function openOrders(login = 'queue-chief') {
+async function signIn(login, { organizationId, password } = fixture) {
   const page = await browser.newPage()
   const button = name => page.getByRole('button', { name, exact: true })
   await page.goto(fixture.origin)
-  await page.locator('[name=organizationId]').fill(fixture.organizationId)
+  await page.locator('[name=organizationId]').fill(organizationId)
   await page.locator('[name=login]').fill(login)
-  await page.locator('[name=password]').fill(fixture.password)
+  await page.locator('[name=password]').fill(password)
   await button('Войти').click()
+  return { page, button }
+}
+
+async function approveDevice(deviceId, other) {
+  const path = '/devices/' + deviceId + '/decision'
+  const decision = { status: 'approved', reason: 'Synthetic operator queue' }
+  const qa = await openOrders('queue-qa')
+  const foreign = await signIn(other.login, { organizationId: other.organizationId, password: other.chiefPassword })
+  await foreign.button('Устройства').click()
+  for (const { page } of [qa, foreign]) {
+    const api = await office(page)
+    await assert.rejects(api(path, decision), error => error.message.includes(path + ' 403 '))
+    await page.close()
+  }
+
+  const { page, button } = await signIn('queue-chief')
+  await button('Устройства').click()
+  const row = page.getByRole('listitem').filter({ has: page.getByText(deviceId, { exact: true }) })
+  await row.getByText('Ожидает одобрения', { exact: true }).waitFor()
+  await row.getByRole('button', { name: 'Одобрить', exact: true }).click()
+  await row.getByLabel('Причина').fill(decision.reason)
+  const response = page.waitForResponse(fixture.origin + '/api/v1' + path)
+  await row.getByRole('button', { name: 'Подтвердить одобрение' }).click()
+  const result = await response
+  assert.equal(result.request().method(), 'POST')
+  assert.deepEqual(result.request().postDataJSON(), decision)
+  assert.equal(result.status(), 200)
+  assert.deepEqual(await result.json(), { deviceId, status: 'approved', approvalEpoch: 1 })
+  await page.getByText('Устройство одобрено', { exact: true }).waitFor()
+  await row.getByText('Одобрено', { exact: true }).waitFor()
+  writeFileSync(process.argv[7], result.request().headers()['idempotency-key'])
+}
+
+async function openOrders(login = 'queue-chief') {
+  const { page, button } = await signIn(login)
   await button(login === 'queue-qa' ? 'Производственный контроль' : 'ПЗ').click()
   return { page, button }
 }
@@ -464,6 +499,8 @@ try {
     fixture.inputItems = fixture.initialCard.materials.map(row => row.itemId)
     delete fixture.initialCard
     writeFileSync(process.argv[2], JSON.stringify({ ...fixture, ...ids }))
+  } else if (process.argv[4] === 'approve-device') {
+    await approveDevice(process.argv[5], JSON.parse(readFileSync(process.argv[6], 'utf8')))
   } else if (process.argv[4] === 'inputs') {
     const { dispatchInputs } = await import('./c2111-dispatch.mjs')
     const inputs = await dispatchInputs(browser, fixture, loseReceipt, JSON.parse(readFileSync(process.argv[5], 'utf8')))

@@ -134,14 +134,32 @@ class OperatorQueueTest {
                     press("Зарегистрировать устройство")
                     await("Проверить одобрение")
                     val device = checkNotNull(vault.settings()).deviceId
+                    await(device)
+                    await("Передайте этот идентификатор начальнику производства для одобрения.")
+                    assertMissing("Вход сотрудника")
                     runBlocking {
-                        office.request("/devices/$device/decision", JSONObject()
-                            .put("status", "approved").put("reason", "Synthetic operator queue"))
+                        WifiApi(application).use { api ->
+                            val rejection = runCatching {
+                                api.request(origin, "/devices/$device/challenge", "POST")
+                            }.exceptionOrNull() as ApiRejected
+                            assertEquals(403, rejection.status)
+                            assertEquals("device_not_approved", rejection.code)
+                        }
+                        check(vault.session() == null)
+                        mark("pending device=$device challenge denied")
+                        application.filesDir.resolve("pending-device").writeText(device)
+                        // The host signals completion only. The app reads the decision over HTTPS.
+                        val finished = application.filesDir.resolve("browser-done-$device")
+                        kotlinx.coroutines.withTimeout(40_000) {
+                            while (!finished.exists()) kotlinx.coroutines.delay(100)
+                        }
                         office.request("/operations/${fixture.getString("operation")}/assignment", JSONObject()
                             .put("employeeId", employee).put("reason", "Учебное назначение"))
                     }
                     press("Проверить одобрение")
                     login("queue-master")
+                    assertEquals(device, checkNotNull(vault.settings()).deviceId)
+                    checkNotNull(vault.session())
                     val items = fixture.getJSONArray("inputItems")
                     val accepted = requestMaterials("Запрос материалов · $criticalStage", listOf(
                         "${items.getString(0)} · 0.4 kg",

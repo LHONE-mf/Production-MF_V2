@@ -362,9 +362,39 @@ echo "A5.10 held=$held expired session, logout, switch, invalid permit, changed 
 adb shell pm clear "$package" | grep -Fxq Success
 timeout -k 5s 120s adb shell am instrument -w -r -e class "$package.OperatorQueueTest" \
   -e mfRequestInputs true -e mfOperatorQueueFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
-  "$package.test/androidx.test.runner.AndroidJUnitRunner" | tr -d '\r' | tee "$state/master.log"
-grep -Fxq 'OK (1 test)' "$state/master.log"
+  "$package.test/androidx.test.runner.AndroidJUnitRunner" > "$state/master.log" &
+instrument=$!
+# Keep the same Activity and the original 120s deadline across the browser handoff.
+for attempt in {1..120}; do
+  participant=$(adb shell run-as "$package" cat files/pending-device 2>/dev/null | tr -d '\r') &&
+    [[ $participant =~ ^[0-9a-f-]{36}$ ]] && break
+  if ! kill -0 "$instrument" 2>/dev/null; then cat "$state/master.log"; exit 1; fi
+  sleep 1
+done
+[[ $participant =~ ^[0-9a-f-]{36}$ ]]
+[[ $(queue_database "SELECT status,approval_epoch FROM devices WHERE org_id='$queue_org' AND id='$participant'") == 'pending|0' ]]
+check_web_journal approve-device "$participant" "$fixture" "$state/approval-key"
+approval_key=$(cat "$state/approval-key")
+[[ $approval_key =~ ^[0-9a-f-]{36}$ ]]
+check_device_approval() {
+  [[ $(queue_database "SELECT count(*), count(*) FILTER (WHERE d.status='approved' AND d.approval_epoch=1
+      AND a.actor_id=o.created_by AND a.reason='Synthetic operator queue' AND a.detail=jsonb_build_object('approvalEpoch',1)
+      AND c.actor_scope=a.actor_id::text AND c.request_id='$approval_key' AND c.status_code=200
+      AND c.response=jsonb_build_object('deviceId',d.id,'status',d.status,'approvalEpoch',d.approval_epoch))
+    FROM devices d JOIN production_orders o ON o.org_id=d.org_id AND o.id='$initial_order'
+    LEFT JOIN security_audit a ON a.org_id=d.org_id AND a.device_id=d.id AND a.action='device_approved'
+    LEFT JOIN command_idempotency c ON c.org_id=d.org_id AND c.operation='device_decision'
+      AND c.response->>'deviceId'=d.id::text
+    WHERE d.org_id='$queue_org' AND d.id='$participant'") == '1|1' ]]
+  echo "T15 device=$participant chief approval key=$approval_key epoch=1 one command and audit"
+}
+check_device_approval
+adb shell run-as "$package" touch "files/browser-done-$participant"
+wait "$instrument" || { cat "$state/master.log"; exit 1; }
+tr -d '\r' < "$state/master.log" | tee "$state/master-result.log"
+grep -Fxq 'OK (1 test)' "$state/master-result.log"
 adb shell run-as "$package" cat files/master-request.json > "$state/master-request.json"
+[[ $(jq -er .deviceId "$state/master-request.json") == "$participant" ]]
 kill "$proxy_pid"
 wait "$proxy_pid" || true
 proxy_pid=
@@ -727,7 +757,7 @@ check_qc() {
   FROM server_events e JOIN event_processing ep USING(event_id)
   JOIN start_authorizations a ON (a.org_id,a.employee_id,a.device_id)=(e.org_id,e.author_id,e.device_id)
   WHERE a.org_id='$queue_org' AND a.operation_id='$critical_operation' AND a.employee_id='$queue_operator'
-    AND ep.status='applied' AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+    AND a.device_id='$participant' AND ep.status='applied' AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
     AND e.original::jsonb @> jsonb_build_object('eventId',e.event_id,'deviceId',a.device_id,'authorId',a.employee_id)
     AND coalesce(e.original::jsonb->>'startAuthorizationId',e.original::jsonb#>>'{payload,startAuthorizationId}')=a.id::text") == '8|2|2' ]]
 queue_database "SELECT e.original FROM server_events e
@@ -770,6 +800,7 @@ queue_database "SELECT e.original FROM server_events e
       AND c.original::jsonb->>'submissionEventId'=h.event_id::text
       AND NOT EXISTS (SELECT FROM reservations WHERE org_id=q.org_id AND position_id=m.position_id)") == 1 ]]
   check_mix_assignment
+  check_device_approval
   [[ "$(card_state)" == "$original_card" ]]
   echo "T15 after QC: unchanged card=$source_card version=$source_version author and decision"
   echo 'T15 HTTPS API 35 → Chromium: source cluster, Android handoff → chief close → QC, one unreserved output'
