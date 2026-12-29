@@ -148,20 +148,70 @@ run_recovery() {
   adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
 }
 
+loss_phase() {
+  local phase=$1 package=$2
+  adb shell am instrument -w -e class 'ru.productionmf.v2.ServerFlowTest#lostDeviceRecovery' \
+    -e lossPhase "$phase" -e lossFixture "$(base64 -w 0 "$state/loss.json")" \
+    "$package.test/androidx.test.runner.AndroidJUnitRunner" | tr -d '\r' | tee "$state/loss-$phase.txt"
+  grep -Fxq 'OK (1 test)' "$state/loss-$phase.txt"
+}
+
+check_replacement() {
+  local saved=$1 missing=$2 digest=$3 author=$4 device=$5
+  local package=ru.productionmf.v2.replacement build="$state/android" old_uid new_uid
+  loss_phase revoke ru.productionmf.v2
+  # Different package and UID on the same API 35 emulator. Copy only tracked sources and the temporary trust config.
+  git archive HEAD android | tar -x -C "$state"
+  mkdir -p "$build/app/src/debug/res/raw"
+  cp "$debug_ca" "$build/app/src/debug/res/raw/"
+  cp "$debug_config" "$build/app/src/debug/res/xml/"
+  sed -i "s/applicationId = \"ru.productionmf.v2\"/applicationId = \"$package\"/" "$build/app/build.gradle.kts"
+  (cd "$build" && ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest)
+  adb install "$build/app/build/outputs/apk/debug/app-debug.apk"
+  adb install "$build/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+  old_uid=$(adb shell run-as ru.productionmf.v2 id -u)
+  new_uid=$(adb shell run-as "$package" id -u)
+  [[ $old_uid =~ ^[0-9]+$ && $new_uid =~ ^[0-9]+$ && $old_uid != "$new_uid" ]]
+  loss_phase replace "$package"
+  [[ $(queue_database "SELECT e.event_id,e.author_id,e.device_id,encode(sha256(convert_to(e.original,'UTF8')),'hex'),
+      p.status,p.reason_code FROM server_events e JOIN event_processing p USING(event_id)
+      WHERE e.event_id IN ('$saved','$missing')") == "$saved|$author|$device|$digest|conflict|device_not_approved" ]]
+  [[ $(queue_database "SELECT
+      (SELECT count(*) FROM private_device_backups WHERE owner_id='$author'),
+      (SELECT count(*) FROM event_variants),
+      count(*) FILTER (WHERE action='inventory_inbound_received'),
+      count(*) FILTER (WHERE action='inventory_inbound_conflict'),
+      count(*) FILTER (WHERE action='inventory_inbound_applied')
+      FROM security_audit WHERE detail->>'eventId'='$saved'") == '1|0|1|1|0' ]]
+  [[ $(queue_database "SELECT count(*) FROM security_audit r
+      JOIN employees c ON c.id=r.actor_id AND c.org_id=r.org_id AND c.role='chief'
+      JOIN devices d ON d.id=r.device_id AND d.org_id=r.org_id AND d.status='revoked'
+      JOIN security_audit a ON a.org_id=r.org_id AND a.actor_id=r.actor_id AND a.action='device_approved' AND a.at>r.at
+      JOIN devices n ON n.id=a.device_id AND n.org_id=a.org_id AND n.status='approved' AND n.public_key<>d.public_key
+      WHERE r.device_id='$device' AND r.action='device_revoked'
+        AND r.reason='T16 permanent loss, possible unsynced data, reconciliation open'") == 1 ]]
+  echo "T16: distinct Android UID and key, original $saved conflict, local-only $missing absent, revocation reason retained"
+}
+
 check_retention() {
   # Same approved device, separate instrumentation processes. Capture accounting after the fixture receipt.
   local workshop ledger snapshot identity case_id author device file verified
+  local saved missing digest owner source loss
   workshop=$(jq -er .workshopId "$state/pull.json")
   retention_phase() {
     adb shell am instrument -w -e class 'ru.productionmf.v2.ServerFlowTest#retainedOriginal' \
-      -e retentionPhase "$1" -e workshop "$workshop" ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner |
+      -e warehousePassword "$(jq -er .warehousePassword "$state/pull.json")" -e retentionPhase "$1" -e workshop "$workshop" ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner |
       tr -d '\r' | tee "$state/retention-$1.txt"
     grep -Fxq 'OK (1 test)' "$state/retention-$1.txt"
   }
   retention_ledger() {
-    local table
+    local table filter
     for table in server_events event_processing stock_movements stock_positions reservations incoming_quality_cases quality_holds quality_reports; do
-      printf "SELECT '%s', count(*), encode(sha256(convert_to(coalesce(string_agg(row_data,'' ORDER BY row_data),''),'UTF8')),'hex') FROM (SELECT to_jsonb(t)::text row_data FROM %s t) s;\n" "$table" "$table"
+      filter=
+      if [[ -n ${1:-} && ( $table == server_events || $table == event_processing ) ]]; then
+        filter="WHERE event_id<>'$1'"
+      fi
+      printf "SELECT '%s', count(*), encode(sha256(convert_to(coalesce(string_agg(row_data,'' ORDER BY row_data),''),'UTF8')),'hex') FROM (SELECT to_jsonb(t)::text row_data FROM %s t %s) s;\n" "$table" "$table" "$filter"
     done | docker exec -i "$database" psql -XAt -U postgres -d "$queue_db" -v ON_ERROR_STOP=1
   }
   retention_phase stage
@@ -187,6 +237,17 @@ check_retention() {
   [[ $(retention_state) == "$verified" && $(retention_ledger) == "$ledger" ]]
   echo "T13 retention before backup: case=$case_id author=$author device=$device file=$file verified|sha256|parts|audits|matched=$verified"
 
+  cp "$state/pull.json" "$state/loss.json"
+  loss_phase stage ru.productionmf.v2
+  loss=$(adb shell run-as ru.productionmf.v2 cat files/loss | tr -d '\r')
+  [[ $loss =~ ^[0-9a-f-]{36}\|[0-9a-f-]{36}\|[0-9a-f]{64}(\|[0-9a-f-]{36}){2}$ ]]
+  IFS='|' read -r saved missing digest owner source <<< "$loss"
+  [[ $author == "$owner" && $source == "$device" && $saved != "$missing" ]]
+  jq --arg saved "$saved" --arg missing "$missing" --arg digest "$digest" --arg author "$author" --arg source "$source" \
+    '. + {$saved,$missing,$digest,$author,$source}' "$state/pull.json" > "$state/loss.json"
+  [[ $(queue_database "SELECT id,status FROM private_device_backups WHERE owner_id='$author' AND source_device_id='$device'") == "$saved|verified" ]]
+  [[ $(retention_ledger) == "$ledger" ]]
+
   kill "$server_pid"
   wait "$server_pid" || true
   server_pid=
@@ -201,6 +262,8 @@ check_retention() {
   retention_phase restored
   [[ $(retention_state) == "$verified" && $(retention_ledger) == "$ledger" ]]
   echo "T13 retention: both local frames and authenticated GETs match after Test restore, ledger unchanged, no second disk proof"
+  check_replacement "$saved" "$missing" "$digest" "$author" "$device"
+  [[ $(retention_state) == "$verified" && $(retention_ledger "$saved") == "$ledger" ]]
 }
 
 readonly ci_phase=${1:-all}

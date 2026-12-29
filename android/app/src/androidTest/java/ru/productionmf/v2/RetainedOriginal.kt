@@ -19,7 +19,7 @@ private val source = marker.repeat(12_000)
 private val parts = source.chunked(262_144)
 
 internal suspend fun stageSupplierOriginal(context: Context, settings: ServerSettings, api: QualityRequest,
-    workshop: String, signIn: suspend (String, String) -> Unit,
+    workshop: String, password: String, signIn: suspend (String, String) -> Unit,
 ) {
     fun uuid() = UUID.randomUUID().toString()
     val login = "retention-ci"
@@ -32,7 +32,6 @@ internal suspend fun stageSupplierOriginal(context: Context, settings: ServerSet
     val office = ServerFlowTest.Office(settings.origin)
     office.request("/auth/login", JSONObject().put("organizationId", settings.organizationId)
         .put("login", login).put("password", temporary))
-    val password = uuid()
     office.request("/auth/password", JSONObject().put("newPassword", password))
     signIn(login, password)
     val raw = CatalogItem(uuid(), "T13", "Synthetic", "raw", "kg")
@@ -43,6 +42,7 @@ internal suspend fun stageSupplierOriginal(context: Context, settings: ServerSet
             .put("handlingUnitId", uuid()).put("code", "T13").put("kind", "Пакет").put("quantity", "1"))))
     assertEquals("applied", receipt.getString("processingStatus"))
     val caseId = receipt.getString("eventId")
+    context.filesDir.resolve("loss-input").writeText("${raw.itemId}|$shelf")
     val uploads = OriginalUploads(context, settings, author, "supplier", caseId)
     val picked = File.createTempFile("synthetic-", ".txt", context.cacheDir)
     val id = try {

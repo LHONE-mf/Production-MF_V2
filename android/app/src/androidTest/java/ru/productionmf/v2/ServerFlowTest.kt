@@ -704,7 +704,7 @@ class ServerFlowTest {
         val fixture = JSONObject(Base64.decode(encoded, Base64.DEFAULT).decodeToString())
         val vault = Vault(application)
         WifiApi(application).use { api ->
-            val settings = enrollDevice(api, vault, fixture)
+            val settings = enrollDevice(api, vault, fixture, initialPassword = fixture.getString("chiefPassword"))
             val token = checkNotNull(vault.session())
             val direct = DraftSync(application, api, vault, settings, token)
             refreshDevice(direct)
@@ -964,12 +964,44 @@ class ServerFlowTest {
                 api.request(settings.origin, path, method, body, checkNotNull(vault.session()), key)
             }
             if (phase == "stage") {
-                stageSupplierOriginal(application, settings, request, checkNotNull(args.getString("workshop"))) { login, password ->
+                stageSupplierOriginal(application, settings, request, checkNotNull(args.getString("workshop")),
+                    checkNotNull(args.getString("warehousePassword"))) { login, password ->
                     vault.queueLogout(settings, checkNotNull(vault.session()))
                     loginDevice(api, vault, settings, login, password)
                 }
             }
             checkRetainedOriginal(application, settings, request, checkNotNull(phase))
+        }
+    }
+
+    @Test fun lostDeviceRecovery() = runBlocking<Unit> {
+        val args = InstrumentationRegistry.getArguments()
+        val phase = args.getString("lossPhase")
+        assumeNotNull(phase)
+        val fixture = JSONObject(Base64.decode(args.getString("lossFixture"), Base64.DEFAULT).decodeToString())
+        val vault = Vault(application)
+        awaitWifiServer(fixture.getString("origin"))
+        WifiApi(application).use { api ->
+            if (phase == "replace") {
+                assertNull(vault.settings())
+                val settings = enrollDevice(api, vault, fixture, "retention-ci")
+                val other = deviceToken(api, settings, fixture.getString("login"), fixture.getString("chiefPassword"))
+                val sync = DraftSync(application, api, vault, settings, checkNotNull(vault.session()))
+                refreshDevice(sync)
+                restoreInbound(api, settings, checkNotNull(vault.session()), other, sync, fixture)
+            } else {
+                val settings = checkNotNull(vault.settings())
+                val token = checkNotNull(vault.session())
+                val sync = DraftSync(application, api, vault, settings, token)
+                when (phase) {
+                    "stage" -> {
+                        refreshDevice(sync)
+                        stageLoss(application, api, settings, token, sync)
+                    }
+                    "revoke" -> revokeLostDevice(api, settings, token, fixture)
+                    else -> error("Unknown loss phase")
+                }
+            }
         }
     }
 
@@ -1074,7 +1106,9 @@ class ServerFlowTest {
         }
     }
 
-    private suspend fun enrollDevice(api: WifiApi, vault: Vault, fixture: JSONObject, uploadLogin: String? = null): ServerSettings {
+    private suspend fun enrollDevice(api: WifiApi, vault: Vault, fixture: JSONObject, uploadLogin: String? = null,
+        initialPassword: String = UUID.randomUUID().toString(),
+    ): ServerSettings {
         val origin = fixture.getString("origin")
         awaitWifiServer(origin)
         val organization = fixture.getString("organizationId")
@@ -1082,7 +1116,8 @@ class ServerFlowTest {
         val password = when (uploadLogin) {
             "qa-ci" -> fixture.getString("qaPassword")
             "warehouse-ci" -> fixture.getString("warehousePassword")
-            else -> UUID.randomUUID().toString()
+            "retention-ci" -> fixture.getString("warehousePassword")
+            else -> initialPassword
         }
         val device = UUID.randomUUID().toString()
         val environment = api.request(origin, "/environment")
