@@ -629,8 +629,8 @@ export async function verifyOpening(owner: Pool, db: Pool,
   const warehouse = await login(org, 'keeper', password)
   const chief = await login(org, 'boss', password)
   const path = '/inventory/opening'
-  const pack = { code: 'BOX-1', kind: 'Box', quantity: '2.25' }
-  const row = { rowNumber: 1, itemId, locationId, lotNumber: 'A', manufacturer: 'TEST', unit: 'g',
+  const pack = { code: 'Й-1', kind: 'Box', quantity: '2.25' }
+  const row = { rowNumber: 1, itemId, locationId, lotNumber: 'A', manufacturer: 'ТЕСТОВЫЙ', unit: 'g',
     manufacturedOn: '2025-01-01', originalExpiresAt: '2099-01-01T00:00:00Z', quality: 'unverified', packaging: [pack] }
   const second = { ...row, rowNumber: 2, lotNumber: 'B', quality: 'blocked', packaging: [{ ...pack, code: 'BOX-2' }] }
   const act = { actNumber: 'TEST-1', rows: [row, second] }
@@ -689,8 +689,10 @@ export async function verifyOpening(owner: Pool, db: Pool,
     packaging: [{ ...pack, code: 'Later', handlingUnitId: randomUUID() }] }
   expect(await send('POST', '/inventory/receipts', header(warehouse), inbound), 409)
   expect(await send('POST', '/inventory/receipts', header(warehouse),
-    { ...inbound, arrivedAt: undefined, manufacturer: row.manufacturer, lotNumber: row.lotNumber,
+    { ...inbound, arrivedAt: undefined, manufacturer: row.manufacturer.normalize('NFD'), lotNumber: row.lotNumber,
       manufacturedOn: row.manufacturedOn, originalExpiresAt: row.originalExpiresAt }), 409)
+  expect(await send('POST', '/inventory/receipts', header(warehouse), { ...inbound, arrivedAt: undefined,
+    packaging: [{ ...inbound.packaging[0], code: pack.code.normalize('NFD') }] }), 409)
   const facts = await db.query(`SELECT r.row_number FROM opening_rows r JOIN stock_positions p USING (org_id,lot_id)
     JOIN stock_movements m ON (m.org_id,m.position_id)=(p.org_id,p.id)
     JOIN physical_actions a ON (a.org_id,a.action_id)=(m.org_id,m.action_id)

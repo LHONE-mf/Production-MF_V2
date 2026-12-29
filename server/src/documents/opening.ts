@@ -28,6 +28,25 @@ const actSchema = object({
   }) },
 })
 
+const identity = (value: string) => value.trim().normalize().toLowerCase()
+const lotKey = (item: string, manufacturer: string, number: string) =>
+  canonicalJson([item, manufacturer, number].map(identity))
+
+// A delayed receipt or a relabelled opening lot cannot establish new stock.
+export async function overlapsOpening(tx: PoolClient, org: string, earliest: Date | string | undefined,
+  item: string, manufacturer: string, number: string, packs: { code: string }[]) {
+  const { rows: [opening] } = await tx.query<{ later: boolean; act: Act }>(`
+    SELECT $2::timestamptz > c.received_at AS later, s.original::jsonb->'payload' AS act
+    FROM server_events c JOIN server_events s ON s.org_id=c.org_id AND s.kind='opening_staged'
+    WHERE c.org_id=$1 AND c.kind='opening_inventory'`, [org, earliest])
+  if (!opening) return false
+  if (!opening.later) return true
+  const lot = lotKey(item, manufacturer, number)
+  const codes = new Set(packs.map(p => identity(p.code)))
+  return opening.act.rows.some(row => lotKey(row.itemId, row.manufacturer, row.lotNumber) === lot ||
+    row.packaging.some(pack => codes.has(identity(pack.code))))
+}
+
 async function record(tx: PoolClient, actor: AuthorizedActor, kind: 'opening_staged' | 'opening_inventory', payload: object) {
   const eventId = randomUUID()
   const original = canonicalJson({ type: kind, eventId, authorId: actor.employee_id, payload })
@@ -59,12 +78,12 @@ export function registerOpening(api: FastifyInstance, { withAccess, command, fai
     const codes = new Set<string>()
     const today = new Date().toISOString().slice(0, 10)
     for (const row of act.rows) {
-      const lot = canonicalJson([row.itemId, row.manufacturer, row.lotNumber]).normalize().toLowerCase()
+      const lot = lotKey(row.itemId, row.manufacturer, row.lotNumber)
       if (rows.has(row.rowNumber) || lots.has(lot)) fail(409, 'opening_duplicate', 'Повтор строки или партии')
       rows.add(row.rowNumber)
       lots.add(lot)
       for (const pack of row.packaging) {
-        const code = pack.code.normalize().toLowerCase()
+        const code = identity(pack.code)
         if (codes.has(code)) fail(409, 'opening_duplicate', 'Повтор упаковки')
         codes.add(code)
       }

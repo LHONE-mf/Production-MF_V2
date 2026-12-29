@@ -1,3 +1,4 @@
+import { overlapsOpening } from './documents/opening.js'
 import { singleWarehouse, warehouseSites, placePackage } from './documents/placement.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
@@ -86,12 +87,7 @@ export async function applyInbound(
 
   const manufacturer = (input.manufacturer ?? input.supplier).trim()
   const number = (input.supplierLot ?? input.lotNumber).trim()
-  // The act may cover old, unverified or relabelled deliveries of the same lot.
-  if ((await tx.query(`SELECT 1 FROM server_events e WHERE e.org_id=$1 AND e.kind='opening_inventory'
-    AND ($2::timestamptz IS NULL OR e.received_at >= $2 OR EXISTS (
-      SELECT 1 FROM lots l WHERE l.org_id=e.org_id AND l.created_event_id=e.event_id AND l.item_id=$3
-        AND lower(l.manufacturer)=lower($4) AND lower(l.number)=lower($5)))`,
-  [org, arrivedAt, input.itemId, manufacturer, number])).rowCount) return 'opening_overlap'
+  if (await overlapsOpening(tx, org, arrivedAt, input.itemId, manufacturer, number, packaged)) return 'opening_overlap'
   const existing = (await tx.query<{ id: string; matches: boolean }>(`
     SELECT id, manufactured_on IS NOT DISTINCT FROM $5::date AND
                original_expires_at IS NOT DISTINCT FROM $6::timestamptz AS matches
