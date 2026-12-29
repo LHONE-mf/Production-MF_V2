@@ -1,5 +1,5 @@
 export class RequestError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public code?: string) {
     super(message)
   }
 }
@@ -19,7 +19,7 @@ export async function request<T>(path: string, options: {
   })
   if (!response.ok) {
     const error = await response.json().catch(() => null)
-    throw new RequestError(response.status, error?.message ?? 'Сервер отклонил запрос')
+    throw new RequestError(response.status, error?.message ?? 'Сервер отклонил запрос', error?.code)
   }
   return response.status === 204 ? undefined as T : response.json()
 }

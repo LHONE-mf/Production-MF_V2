@@ -416,6 +416,28 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
     canRead(access)
     return stock(tx, access, request.query)
   }))
+  api.get('/inventory/opening/quality', request => withAccess(request, 'read', 'inventory', async (tx, access) => {
+    if (access.role !== 'qa') fail(403, 'permission_denied', 'Только сотрудник ОТК')
+    // A partial view cannot attest the entire lot. Include every effective hold, even behind expiry.
+    return (await tx.query(`
+      SELECT r.stage_id AS "stageId",r.act_number AS "actNumber",r.row_number AS "rowNumber",
+        lot.id AS "lotId",lot.number AS "lotNumber",lot.manufacturer,i.sku,i.name,i.unit,
+        lot.manufactured_on::text AS "manufacturedOn",lot.original_expires_at AS "expiresAt",
+        statement_timestamp() AS "asOf", d.event_id AS "decisionId",
+        json_agg(json_build_object('code',hu.code,'location',l.code,'quantity',p.physical_quantity::text,
+          'available',(${availableQuantity})::text,'reason',q.reason,
+          'holds',ARRAY(SELECT reason FROM active_quality_holds a
+            WHERE (a.org_id,a.position_id)=(p.org_id,p.id) ORDER BY reason)) ORDER BY hu.code,p.id) AS packages
+      ${stockProjection}
+      JOIN opening_rows r ON (r.org_id,r.lot_id)=(lot.org_id,lot.id)
+      LEFT JOIN server_events d ON d.org_id=r.org_id AND d.kind='opening_quality_decided'
+        AND d.original::jsonb#>>'{payload,lotId}'=r.lot_id::text
+      WHERE lot.org_id=$1 AND NOT EXISTS (
+        SELECT FROM stock_positions other JOIN locations l ON (l.org_id,l.id)=(other.org_id,other.location_id)
+        WHERE (other.org_id,other.lot_id)=(lot.org_id,lot.id) AND NOT (${allowedLocation}))
+      GROUP BY r.stage_id,r.act_number,r.row_number,lot.org_id,lot.id,i.sku,i.name,i.unit,d.event_id
+      ORDER BY r.row_number`, [...locationScope(access)])).rows
+  }, { bindWebSession: true }))
   api.get('/inventory/material-requests', request => withAccess(request, 'read', 'inventory', async (tx, access) => {
     requireWarehouseWeb(access)
     const { rows } = await tx.query(`

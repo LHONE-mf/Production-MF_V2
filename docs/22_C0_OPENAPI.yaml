@@ -138,6 +138,52 @@ paths:
         '403': { $ref: '#/components/responses/E403' }
         '404': { $ref: '#/components/responses/E404' }
   /inventory/opening/quality:
+    get:
+      operationId: listOpeningQuality
+      tags: [inventory]
+      security: [{ webSession: [] }]
+      description: Только ОТК. Строки проведённого акта, для которых все позиции партии доступны сотруднику. Наличие решения не гарантирует доступность упаковок.
+      parameters:
+      - { name: X-CSRF-Token, in: header, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Текущее состояние упаковок и все действующие ограничения.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [stageId, actNumber, rowNumber, lotId, lotNumber, manufacturer, sku, name, unit, manufacturedOn, expiresAt, asOf, decisionId, packages]
+                  properties:
+                    stageId: { type: string, format: uuid }
+                    actNumber: { type: string }
+                    rowNumber: { type: integer, minimum: 1 }
+                    lotId: { type: string, format: uuid }
+                    lotNumber: { type: string }
+                    manufacturer: { type: string }
+                    sku: { type: string }
+                    name: { type: string }
+                    unit: { type: string }
+                    manufacturedOn: { type: string, format: date }
+                    expiresAt: { type: string, format: date-time }
+                    asOf: { type: string, format: date-time }
+                    decisionId: { type: [string, 'null'], format: uuid }
+                    packages:
+                      type: array
+                      minItems: 1
+                      items:
+                        type: object
+                        required: [code, location, quantity, available, reason, holds]
+                        properties:
+                          code: { type: string }
+                          location: { type: string }
+                          quantity: { type: string }
+                          available: { type: string }
+                          reason: { type: [string, 'null'] }
+                          holds: { type: array, items: { type: string } }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
     post:
       operationId: confirmOpeningQuality
       tags: [inventory]

@@ -1,3 +1,4 @@
+import { OpeningQuality } from './warehouse/OpeningQuality'
 import { OpeningInventory } from './warehouse/OpeningInventory'
 import { ProductionQuality } from './mixing/ProductionQuality'
 import { useEffect, useRef, useState } from 'react'
@@ -236,6 +237,7 @@ function App() {
           </li>)}</ul>}
         </Card>}
         {tab === 'productionQuality' && session.role === 'qa' && <ProductionQuality key={session.csrfToken} csrf={session.csrfToken} />}
+        {tab === 'quality' && session.role === 'qa' && <OpeningQuality key={session.csrfToken} csrf={session.csrfToken} />}
         {tab === 'quality' && <IncomingQuality key={session.role} isQa={session.role === 'qa'} busy={busy} read={request}
           run={run} submit={submit} items={catalog ?? []} positions={inventory?.positions ?? []}
           send={(method, path, body) => request(path, { method, body, csrf: session.csrfToken })}

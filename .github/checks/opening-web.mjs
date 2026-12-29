@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { chromium } from 'playwright-core'
-import { connect, hashPassword, migrate } from '../../server/dist/db.js'
+import { canonicalJson, hashSecret, connect, hashPassword, migrate } from '../../server/dist/db.js'
 
 const state = process.argv[2]
 assert.match(state, /^\/tmp\/mf-opening\.[a-zA-Z0-9]{8}$/)
@@ -45,17 +45,24 @@ try {
   await owner.query("INSERT INTO workshops VALUES ($1,$2,'Workshop')", [workshop, org])
   await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, keeper, workshop])
   await owner.query("INSERT INTO locations VALUES ($1,$2,$3,'Room')", [org, outside, workshop])
+  const qaId = randomUUID()
+  const foreign = randomUUID()
+  await owner.query("INSERT INTO organizations VALUES ($1,'Foreign TEST')", [foreign])
+  await owner.query(`INSERT INTO employees (id,org_id,login,name,role,password_hash,must_change_password)
+    VALUES ($1,$2,'qa','Inspector','qa',$3,false), ($4,$5,'qa','Foreign','qa',$3,false)`,
+    [qaId, org, await hashPassword(password), randomUUID(), foreign])
+  await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, qaId, store])
   app = await start()
   browser = await chromium.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/chromium',
     args: ['--host-resolver-rules=MAP 10.0.2.2 127.0.0.1', '--no-proxy-server'],
   })
   const click = (page, name) => page.getByRole('button', { name, exact: true }).click()
-  async function login(name) {
+  async function login(name, organization = org) {
     const page = await browser.newPage()
     page.setDefaultTimeout(10000)
     await page.goto(origin)
-    await page.locator('[name=organizationId]').fill(org)
+    await page.locator('[name=organizationId]').fill(organization)
     await page.locator('[name=login]').fill(name)
     await page.locator('[name=password]').fill(password)
     await click(page, 'Войти')
@@ -63,6 +70,7 @@ try {
     return page
   }
   async function open(page, name) {
+    if (name === 'qa') return click(page, 'Обновить остатки ОТК')
     if (name === 'boss') await click(page, 'Склад')
     await click(page, 'Проверить статус акта')
   }
@@ -73,7 +81,7 @@ try {
     return response.ok ? response.json() : response.status
   }, { endpoint, stale })
   async function lost(page, name, button) {
-    const endpoint = origin + path + (name === 'boss' ? '/confirm' : '')
+    const endpoint = origin + path + (name === 'boss' ? '/confirm' : name === 'qa' ? '/quality' : '')
     const attempts = []
     page.on('request', r => {
       if (r.url() === endpoint && r.method() === 'POST') attempts.push([r.headers()['idempotency-key'], r.postData()])
@@ -87,10 +95,14 @@ try {
         throw Error('Lost ACK')
       }
     }, endpoint)
-    const first = page.waitForResponse(endpoint)
+    const first = page.waitForResponse(r => r.url() === endpoint && r.request().method() === 'POST')
     await click(page, button)
     const ack = await (await first).json()
-    await page.getByText('Нет квитанции запроса.', { exact: false }).waitFor()
+    if (name === 'qa') {
+      await page.getByText(/Состояние неизвестно/).waitFor()
+      assert.equal(await page.locator('.opening form').count(), 0)
+      assert.ok(!await page.evaluate(() => JSON.stringify(localStorage).includes('QC-123')))
+    } else await page.getByText('Нет квитанции запроса.', { exact: false }).waitFor()
     if (name === 'boss') {
       await page.getByText('Результат подтверждения неизвестен.', { exact: false }).waitFor()
       assert.equal(await page.getByText(/ожидает подтверждения|ещё не учтены/i).count(), 0)
@@ -100,9 +112,35 @@ try {
     await page.reload()
     await open(page, name)
     await page.getByText(Object.values(ack)[0], { exact: false }).first().waitFor()
+    if (name === 'qa') {
+      await page.getByText(/Доступно 1.25 g/).waitFor()
+      assert.equal(await page.locator('.opening form').count(), 0)
+      const available = await read(page, '/api/v1/inventory?lotId=' + target.lotId)
+      assert.deepEqual(available.map(p => p.availableQuantity), ['1.25', '2.5'])
+      // Hold back the old receipt until the stock has changed again.
+      await page.evaluate(url => {
+        const send = window.fetch
+        window.fetch = async (...args) => {
+          const result = await send(...args)
+          if (result.url === url && result.status === 201) {
+            await result.clone().arrayBuffer()
+            await new Promise(resolve => { window.releaseAck = resolve })
+          }
+          return result
+        }
+      }, endpoint)
+    }
     const replay = page.waitForResponse(r => r.url() === endpoint && r.request().method() === 'POST')
     await click(page, 'Повторить исходный запрос')
     assert.deepEqual(await (await replay).json(), ack)
+    if (name === 'qa') {
+      await page.waitForFunction(() => !!window.releaseAck)
+      await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'opening_unverified')",
+        [org, target.positionId])
+      assert.equal(await page.locator('.opening li').count(), 0)
+      await page.evaluate(() => window.releaseAck())
+      await page.getByText('Решение ОТК зарегистрировано · ' + ack.decisionId).waitFor()
+    }
     await page.getByText('Повторить исходный запрос').waitFor({ state: 'detached' })
     assert.equal(attempts.length, 2)
     assert.ok(attempts[0][0])
@@ -113,7 +151,7 @@ try {
   const clerk = await login('keeper')
   const form = clerk.locator('.opening')
   await form.getByLabel('Номер акта').fill('TEST-1')
-  for (const [i, quality] of ['blocked', 'unverified'].entries()) {
+  for (const [i, quality] of ['unverified', 'blocked', 'unverified'].entries()) {
     if (i) await click(form, 'Добавить строку')
     const row = form.locator('form > fieldset').nth(i)
     await row.getByLabel('Строка акта').fill(String(i + 1))
@@ -122,7 +160,7 @@ try {
     await row.getByLabel('Производитель').fill('Factory')
     await row.getByLabel('Номер партии').fill('LOT-' + i)
     await row.getByLabel('Изготовлено').fill('2025-01-01')
-    await row.getByLabel('Срок годности').fill('2099-01-01T00:00')
+    await row.getByLabel('Срок годности').fill(i === 2 ? '2025-02-01T00:00' : '2099-01-01T00:00')
     await row.getByLabel('Состояние').selectOption(quality)
     if (!i) await click(row, 'Добавить упаковку')
     for (const [j, amount] of (i ? ['3'] : ['1,25', '2.5']).entries()) {
@@ -167,9 +205,9 @@ try {
   for (const table of ['stock_positions', 'stock_movements', 'physical_actions', 'quality_holds', 'lots']) assert.equal(await count(table), 0)
   const stage = await read(chief, path)
   assert.deepEqual(stage, { stageId, authorId: keeper, confirmationId: null, act: {
-    actNumber: 'TEST-1', rows: ['blocked', 'unverified'].map((quality, i) => ({
+    actNumber: 'TEST-1', rows: ['unverified', 'blocked', 'unverified'].map((quality, i) => ({
       rowNumber: i + 1, itemId, unit: 'g', locationId, manufacturer: 'Factory', lotNumber: 'LOT-' + i,
-      manufacturedOn: '2025-01-01', originalExpiresAt: '2099-01-01T00:00:00.000Z', quality,
+      manufacturedOn: '2025-01-01', originalExpiresAt: i === 2 ? '2025-02-01T00:00:00.000Z' : '2099-01-01T00:00:00.000Z', quality,
       packaging: (i ? ['3'] : ['1.25', '2.5']).map((quantity, j) => ({ code: 'box-' + i + j, kind: 'Box', quantity })),
     })),
   } })
@@ -194,18 +232,19 @@ try {
   await chief.getByText('Подтверждено с блокировкой · ' + confirmationId).waitFor()
   assert.deepEqual(await read(clerk, path + '/receipt'), { stageId, confirmationId })
   assert.deepEqual(await read(chief, path), { ...stage, confirmationId })
-  assert.equal(await count('stock_movements'), 3)
-  assert.equal(await count('quality_holds'), 3)
+  assert.equal(await count('stock_movements'), 4)
+  assert.equal(await count('quality_holds'), 4)
   assert.equal(await count('physical_actions'), 1)
   assert.equal(await count('incoming_quality_cases'), 0)
   const { positions, movements } = await read(chief, '/api/v1/inventory/snapshot')
   assert.deepEqual(movements, [])
   assert.deepEqual(positions.map(p => [p.packageCode, p.physicalQuantity, p.availableQuantity, p.qualityReason]).sort(), [
-    ['box-00', '1.25', '0', 'opening_blocked'], ['box-01', '2.5', '0', 'opening_blocked'], ['box-10', '3', '0', 'opening_unverified'],
+    ['box-00', '1.25', '0', 'opening_unverified'], ['box-01', '2.5', '0', 'opening_unverified'], ['box-10', '3', '0', 'opening_blocked'],
+    ['box-20', '3', '0', 'expired'],
   ])
   assert.equal(await count('server_events'), 2)
   assert.equal(await count('production_orders'), 0)
-  assert.equal(await count('lots'), 2)
+  assert.equal(await count('lots'), 3)
   const facts = await db.query(`SELECT r.row_number, p.id, m.quantity::text, h.reason
     FROM opening_rows r JOIN server_events s ON s.org_id=r.org_id AND s.event_id=r.stage_id
     JOIN stock_positions p USING (lot_id)
@@ -219,15 +258,95 @@ try {
       AND m.action_id=c.event_id AND m.kind='opening_inventory' AND m.quantity=p.physical_quantity
       AND m.supplier IS NULL AND m.arrived_at IS NULL AND p.location_id=$6`,
     [org, stageId, keeper, boss, confirmationId, locationId])
-  assert.equal(facts.rowCount, 3)
+  assert.equal(facts.rowCount, 4)
   for (const p of positions) {
-    assert.deepEqual(facts.rows.find(f => f.id === p.positionId), { row_number: p.lotNumber === 'LOT-0' ? 1 : 2,
-      id: p.positionId, quantity: p.physicalQuantity, reason: p.qualityReason })
+    assert.deepEqual(facts.rows.find(f => f.id === p.positionId), { row_number: Number(p.lotNumber.at(-1)) + 1,
+      id: p.positionId, quantity: p.physicalQuantity, reason: p.lotNumber === 'LOT-1' ? 'opening_blocked' : 'opening_unverified' })
     assert.equal(p.reservedQuantity, '0')
   }
   await click(clerk, 'Обновить статус акта')
   await clerk.getByText('Подтверждено с блокировкой · ' + confirmationId).waitFor()
   assert.equal(await clerk.locator('.opening form').count(), 0)
+  const quality = path + '/quality'
+  const target = positions.find(p => p.packageCode === 'box-00')
+  const ledger = async () => (await db.query(`SELECT * FROM stock_movements ORDER BY id`)).rows
+  const before = await ledger()
+  const holds = await db.query(`SELECT h.id FROM quality_holds h JOIN stock_positions p
+    ON (p.org_id,p.id)=(h.org_id,h.position_id) WHERE p.lot_id=$1 ORDER BY h.id`, [target.lotId])
+  assert.equal(holds.rowCount, 2)
+  for (const page of [clerk, chief]) assert.equal(await read(page, quality), 403)
+  const stranger = await login('qa', foreign)
+  await stranger.getByText('Нет доступных строк проведённого акта.').waitFor()
+  assert.equal(await read(stranger, quality + '/' + target.lotId), 404)
+  const qa = await login('qa')
+  const panel = qa.locator('.opening')
+  await panel.getByText(/Акт № TEST-1 · строка 1 · T Test/).waitFor()
+  await panel.getByText(/Партия LOT-0 · Factory/).waitFor()
+  await panel.getByText(/Начальный остаток заблокирован/).waitFor()
+  await panel.getByText(/Срок годности истёк/).waitFor()
+  assert.equal(await panel.locator('form').count(), 1)
+  assert.equal(await read(qa, quality, true), 403)
+  const fill = async date => {
+    await panel.getByLabel('Номер протокола').fill('QC-123')
+    await panel.getByLabel('Дата контроля').fill(date)
+  }
+  const submit = 'Подтвердить допуск по протоколу'
+  await fill('2024-12-01')
+  await click(panel, submit)
+  assert.equal(await panel.locator('input:invalid').count(), 1)
+  await panel.getByRole('checkbox').check()
+  await click(panel, submit)
+  await panel.getByText(/Проверьте протокол/).waitFor()
+  assert.equal(await count('server_events'), 2)
+  await fill('2025-03-01')
+  await panel.getByRole('checkbox').check()
+  const { decisionId } = await lost(qa, 'qa', submit)
+  await panel.getByText(/box-00 .*Недоступно/).waitFor()
+  await panel.getByText(/Доступно 2.5 g/).waitFor()
+  assert.equal(await panel.locator('form').count(), 0)
+  assert.equal(await panel.getByText(/Доступно 1.25 g/).count(), 0)
+  const original = canonicalJson({ type: 'opening_quality_decided', eventId: decisionId, authorId: qaId,
+    payload: { stageId, actNumber: 'TEST-1', rowNumber: 1, lotId: target.lotId, number: 'QC-123',
+      inspectedOn: '2025-03-01', validity: 'valid', conclusion: 'positive', holdIds: holds.rows.map(h => h.id) } })
+  assert.deepEqual((await db.query(`SELECT event_id,author_id,original,original_hash FROM server_events
+    WHERE kind='opening_quality_decided'`)).rows, [{ event_id: decisionId, author_id: qaId, original, original_hash: hashSecret(original) }])
+  assert.deepEqual(await ledger(), before)
+  assert.equal(await count('physical_actions'), 1)
+  assert.equal(await count('quality_holds'), 5)
+  assert.deepEqual((await db.query(`SELECT h.position_id FROM transferable_quality_holds h
+    JOIN stock_positions p ON (p.org_id,p.id)=(h.org_id,h.position_id)
+    WHERE p.lot_id=$1 AND NOT (h.id=ANY($2::uuid[]))`, [target.lotId, holds.rows.map(h => h.id)])).rows,
+  [{ position_id: target.positionId }])
+  assert.equal((await db.query('SELECT FROM transferable_quality_holds WHERE id=ANY($1::uuid[])',
+    [holds.rows.map(h => h.id)])).rowCount, 0)
+  // A late successful read must not repopulate the screen after a session change.
+  await qa.evaluate(url => {
+    const send = window.fetch
+    window.fetch = async (...args) => {
+      const result = await send(...args)
+      if (result.url === url) {
+        const copy = new Response(await result.arrayBuffer())
+        await new Promise(resolve => { window.releaseRead = resolve })
+        return copy
+      }
+      return result
+    }
+  }, origin + quality)
+  await click(panel, 'Обновить остатки ОТК')
+  await qa.waitForFunction(() => !!window.releaseRead)
+  await qa.evaluate(() => {
+    const channel = new BroadcastChannel('mf-session-changed')
+    channel.postMessage(null)
+    channel.close()
+  })
+  await panel.getByText(/Заново проверьте полномочия/).waitFor()
+  await qa.evaluate(() => window.releaseRead())
+  assert.equal(await panel.locator('li').count(), 0)
+  await owner.query('DELETE FROM employee_workshops WHERE employee_id=$1', [qaId])
+  await qa.reload()
+  await open(qa, 'qa')
+  await panel.getByText('Нет доступных строк проведённого акта.').waitFor()
+  console.log('A8.2 QC: scoped, corrected, lost ACK, replay after new hold, original and ledger verified')
   console.log('A8.2 Chromium HTTPS: staged and confirmed, both ACKs lost, restarted, replayed once')
 } finally {
   await browser?.close()
