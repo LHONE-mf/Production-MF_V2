@@ -2,6 +2,7 @@ package ru.productionmf.v2
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.net.Uri
 import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
@@ -13,11 +14,13 @@ import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
@@ -101,15 +104,89 @@ class PrivateBackupTest {
     }
 
     @Test fun migrationFromVersionTwoPreservesOriginalAndQueue() = runBlocking {
+        val original = DraftOriginal(id(), """{"sealed":"from v2"}""")
+        versionTwo(author, original)
+        owner.use { db ->
+            assertEquals(original, db.drafts().pending(1).single().copy(ordinal = 0))
+            assertEquals(DraftOutbox(original.eventId, "local", "pending"), db.drafts().outbox(original.eventId))
+        }
+    }
+
+    @Test fun failedMigrationKeepsBothEmployeesQueuesAndPendingSupplierFile() = runBlocking {
+        val colleague = id()
+        val events = listOf(author, colleague).associateWith { employee ->
+            val eventId = id()
+            val raw = JSONObject().put("eventId", eventId).put("authorId", employee)
+                .put("deviceId", settings.deviceId).put("type", "draft_saved").toString()
+            val event = DraftOriginal(eventId, raw)
+            vault.registerQueue(settings, employee)
+            versionTwo(employee, event) { db ->
+                db.execSQL("INSERT INTO local_drafts VALUES (?, ?, 1, ?, ?)",
+                    arrayOf(employee, eventId, "2026-11-24T00:00:00Z", DraftSpec(employee, "").json().toString()))
+                // Force the last migration statement to fail after all three ALTERs.
+                if (employee == author) db.execSQL("CREATE INDEX restore_variants ON draft_outbox(delivery)")
+            }
+            event
+        }
+        val caseId = id()
+        val fileOwner = uploadOwner(settings, author, "supplier")
+        fun uploads() = OriginalUploads(context, settings, author, "supplier", caseId)
+        val source = "supplier-$caseId".repeat(6000)
+        val picked = File(context.cacheDir, "$caseId.txt").apply { writeText(source) }
+        val fileId = uploads().stage(Uri.fromFile(picked), emptyList())
+        check(picked.delete())
+        val encrypted = context.noBackupFilesDir.resolve("${sourceChecksum("$fileOwner:$caseId")}-$fileId.upload")
+        val bytes = encrypted.readBytes()
+
+        suspend fun verify(employee: String) {
+            val event = events.getValue(employee)
+            ProfileStore(context, Vault(context), settings, employee).use { db ->
+                val dao = db.drafts()
+                assertEquals(event, dao.pending(2).single().copy(ordinal = 0))
+                assertEquals(DraftOutbox(event.eventId, "local", "pending"), dao.outbox(event.eventId))
+                assertEquals(LocalDraft(employee, event.eventId, 1, "2026-11-24T00:00:00Z",
+                    DraftSpec(employee, "").json().toString()), dao.local().single())
+            }
+        }
+        suspend fun verifyFile() {
+            assertTrue(Vault(context).awaitingUpload(fileOwner, fileId))
+            assertEquals(sourceChecksum(source), uploads().pending(emptyList())[fileId]?.sha256)
+            assertArrayEquals(bytes, encrypted.readBytes())
+        }
+
+        verify(colleague)
+        val failure = runCatching { owner.use { it.drafts().pendingCount() } }.exceptionOrNull()
+        assertTrue("Unexpected migration outcome: $failure",
+            generateSequence(failure) { it.cause }.any { it.message?.contains("restore_variants") == true })
+        verifyFile()
+        verify(colleague)
+        versionTwo(author) { db ->
+            assertEquals(2, db.version)
+            db.query("SELECT * FROM draft_outbox").use { rows ->
+                assertEquals(listOf("eventId", "delivery", "processing"), rows.columnNames.toList())
+                assertTrue(rows.moveToFirst())
+                assertEquals(events.getValue(author).eventId, rows.getString(0))
+                assertEquals("local", rows.getString(1))
+                assertEquals("pending", rows.getString(2))
+                assertFalse(rows.moveToNext())
+            }
+            db.execSQL("DROP INDEX restore_variants")
+        }
+        assertEquals(events.keys, Vault(context).queueScopes().map { it.author }.toSet())
+        events.keys.forEach { verify(it) }
+        verifyFile()
+    }
+
+    private fun versionTwo(employee: String, original: DraftOriginal? = null, inspect: (SupportSQLiteDatabase) -> Unit = {}) {
         val schema = InstrumentationRegistry.getInstrumentation().context.assets
             .open("ru.productionmf.v2.ProfileDatabase/2.json").bufferedReader().use { JSONObject(it.readText()) }
             .getJSONObject("database")
-        val scope = sourceChecksum("${settings.scope}:$author")
-        val original = DraftOriginal(id(), """{"sealed":"from v2"}""")
+        val scope = sourceChecksum("${settings.scope}:$employee")
         System.loadLibrary("sqlcipher")
         val passphrase = vault.roomPassphrase(scope)
         val callback = object : SupportSQLiteOpenHelper.Callback(2) {
             override fun onCreate(db: SupportSQLiteDatabase) {
+                checkNotNull(original) { "Missing v2 profile after migration failure" }
                 for (entity in schema.getJSONArray("entities").objects()) {
                     db.execSQL(entity.getString("createSql").replace("\${TABLE_NAME}", entity.getString("tableName")))
                     val indices = entity.optJSONArray("indices")?.objects().orEmpty()
@@ -126,13 +203,9 @@ class PrivateBackupTest {
         }
         try {
             SupportOpenHelperFactory(passphrase).create(SupportSQLiteOpenHelper.Configuration.builder(context)
-                .name("profile-$scope.db").callback(callback).build()).use { it.writableDatabase }
+                .name("profile-$scope.db").callback(callback).build()).use { inspect(it.writableDatabase) }
         } finally {
             passphrase.fill(0)
-        }
-        owner.use { db ->
-            assertEquals(original, db.drafts().pending(1).single().copy(ordinal = 0))
-            assertEquals(DraftOutbox(original.eventId, "local", "pending"), db.drafts().outbox(original.eventId))
         }
     }
 
