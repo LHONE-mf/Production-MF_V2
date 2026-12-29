@@ -614,7 +614,7 @@ export async function verifyOpeningClosed(send: ReturnType<typeof scenarioReques
 
 export async function verifyOpening(owner: Pool, db: Pool,
   send: ReturnType<typeof scenarioRequests>,
-  login: (org: string, name: string, secret: string) => Promise<Headers>, foreign: Headers) {
+  login: (org: string, name: string, secret: string) => Promise<Headers>, foreign: Headers, foreignQa: Headers) {
   const [org, store, keeper, boss, itemId, locationId] = Array.from({ length: 6 }, () => randomUUID())
   const password = 'Synthetic-Inventory-Only'
   await owner.query("INSERT INTO organizations VALUES ($1,'Opening TEST')", [org])
@@ -631,9 +631,12 @@ export async function verifyOpening(owner: Pool, db: Pool,
   const path = '/inventory/opening'
   const pack = { code: 'Й-1', kind: 'Box', quantity: '2.25' }
   const row = { rowNumber: 1, itemId, locationId, lotNumber: 'A', manufacturer: 'ТЕСТОВЫЙ', unit: 'g',
-    manufacturedOn: '2025-01-01', originalExpiresAt: '2099-01-01T00:00:00Z', quality: 'unverified', packaging: [pack] }
+    manufacturedOn: '2025-01-01', originalExpiresAt: '2099-01-01T00:00:00Z', quality: 'unverified',
+    packaging: [pack, { ...pack, code: 'BOX-1' }] }
   const second = { ...row, rowNumber: 2, lotNumber: 'B', quality: 'blocked', packaging: [{ ...pack, code: 'BOX-2' }] }
-  const act = { actNumber: 'TEST-1', rows: [row, second] }
+  const expired = { ...row, rowNumber: 3, lotNumber: 'C', originalExpiresAt: '2025-03-01T00:00:00Z',
+    packaging: [{ ...pack, code: 'BOX-3' }] }
+  const act = { actNumber: 'TEST-1', rows: [row, second, expired] }
   const stage = (body: object, headers = header(warehouse)) => send('POST', path, headers, body)
   expect(await stage(act, header(chief)), 403)
   expect(await send('GET', path, warehouse), 403)
@@ -678,11 +681,11 @@ export async function verifyOpening(owner: Pool, db: Pool,
   expect(await confirm(approvals[index], randomUUID()), 409, 'idempotency_mismatch')
   assert.equal(expect(await send('GET', path, chief), 200).confirmationId, receipt.confirmationId)
   const positions = await stock()
-  assert.equal(positions.length, 2)
+  assert.equal(positions.length, 4)
   for (const p of positions) {
     assert.equal(p.availableQuantity, '0')
     assert.equal(p.physicalQuantity, '2.25')
-    assert.equal(p.qualityReason, p.lotNumber === 'A' ? 'opening_unverified' : 'opening_blocked')
+    assert.equal(p.qualityReason, p.lotNumber === 'A' ? 'opening_unverified' : p.lotNumber === 'B' ? 'opening_blocked' : 'expired')
   }
   const inbound = { itemId, locationId, lotId: randomUUID(), positionId: randomUUID(), lotNumber: 'Delayed',
     supplier: 'Test', quantity: pack.quantity, arrivedAt: '2025-01-01T00:00:00Z',
@@ -700,11 +703,74 @@ export async function verifyOpening(owner: Pool, db: Pool,
     WHERE r.org_id=$1 AND r.stage_id=$2 AND r.act_number='TEST-1' AND e.author_id=$3 AND e.event_id=$4
       AND m.kind='opening_inventory' AND m.quantity=p.physical_quantity AND m.supplier IS NULL AND m.arrived_at IS NULL
     ORDER BY r.row_number`, [org, stageId, boss, receipt.confirmationId])
-  assert.deepEqual(facts.rows, [{ row_number: 1 }, { row_number: 2 }])
-  assert.equal((await db.query('SELECT * FROM stock_movements WHERE org_id=$1', [org])).rowCount, 2)
+  assert.deepEqual(facts.rows, [{ row_number: 1 }, { row_number: 1 }, { row_number: 2 }, { row_number: 3 }])
+  assert.equal((await db.query('SELECT * FROM stock_movements WHERE org_id=$1', [org])).rowCount, 4)
   assert.equal((await owner.query(`SELECT 1 FROM security_audit a JOIN server_events e
     ON e.org_id=a.org_id AND e.event_id::text=a.detail->>'eventId' AND e.author_id=a.actor_id AND e.kind=a.action
     WHERE a.org_id=$1 AND a.action IN ('opening_staged','opening_inventory')`, [org])).rowCount, 2)
+  const qaId = randomUUID()
+  await owner.query(`INSERT INTO employees (id,org_id,login,name,role,password_hash,must_change_password)
+    VALUES ($1,$2,'qa','Inspector','qa',$3,false)`, [qaId, org, await hashPassword(password)])
+  const qa = await login(org, 'qa', password)
+  const quality = path + '/quality'
+  const lot = (number: string) => positions.find((p: { lotNumber: string }) => p.lotNumber === number)
+  const lotId = lot('A').lotId
+  const get = (session: Headers) => send('GET', quality + '/' + lotId, session)
+  expect(await get(qa), 404)
+  await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, qaId, store])
+  const ref = expect(await get(qa), 200)
+  assert.deepEqual(ref, { stageId, actNumber: act.actNumber, rowNumber: 1, lotId })
+  const protocol = { ...ref, number: 'ОТК-001/Й', inspectedOn: '2025-02-01', validity: 'valid', conclusion: 'positive' }
+  const decide = (change = {}, headers: Headers = header(qa)) => send('POST', quality, headers, { ...protocol, ...change })
+  for (const role of [chief, warehouse]) expect(await decide({}, header(role)), 403)
+  expect(await decide({}, header(foreignQa)), 404)
+  expect(await decide({}, { ...header(qa), 'x-csrf-token': 'stale' }), 403)
+  for (const change of [{ number: undefined }, { number: ' ' }, { inspectedOn: undefined }, { inspectedOn: '2025-02-29' },
+    { conclusion: undefined }, { conclusion: 'negative' }, { validity: undefined }, { validity: 'expired' },
+    { validity: 'unknown' }, { authorId: boss }]) expect(await decide(change), 400)
+  for (const change of [{ stageId: randomUUID() }, { rowNumber: 2 }, { actNumber: 'OTHER' },
+    { inspectedOn: '2024-12-31' }, { inspectedOn: '2098-01-01' }, { rowNumber: 3, lotId: lot('C').lotId }]) {
+    expect(await decide(change), 409)
+  }
+  expect(await decide({ rowNumber: 2, lotId: lot('B').lotId }), 404)
+  for (const reason of ['opening_unverified', 'isolation', 'opening_blocked']) {
+    const { rows: [hold] } = await owner.query('INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,$3) RETURNING id',
+      [org, lot('A').positionId, reason])
+    expect(await decide(), 409)
+    await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold.id])
+  }
+  assert.ok((await stock()).every((p: { availableQuantity: string }) => p.availableQuantity === '0'))
+  await owner.query("ALTER TABLE security_audit ADD CONSTRAINT fail_opening CHECK (action <> 'opening_quality_decided')")
+  try { expect(await decide(), 503, 'storage_unavailable') }
+  finally { await owner.query('ALTER TABLE security_audit DROP CONSTRAINT fail_opening') }
+  assert.equal((await db.query("SELECT FROM server_events WHERE org_id=$1 AND kind='opening_quality_decided'", [org])).rowCount, 0)
+  const attempts = [header(qa), header(qa)]
+  const decisions = await Promise.all(attempts.map(headers => decide({}, headers)))
+  const accepted = decisions.findIndex(r => r.statusCode === 201)
+  assert.ok(accepted >= 0, decisions.map(r => r.body).join())
+  const ack = expect(decisions[accepted], 201)
+  expect(decisions[1 - accepted], 409)
+  assert.deepEqual(expect(await decide({}, attempts[accepted]), 201), ack)
+  expect(await decide({ number: 'OTHER' }, attempts[accepted]), 409, 'idempotency_mismatch')
+  expect(await decide({ number: 'OTHER' }), 409)
+  const holds = await db.query(`SELECT h.id FROM quality_holds h JOIN stock_positions p ON (p.org_id,p.id)=(h.org_id,h.position_id)
+    WHERE p.org_id=$1 AND p.lot_id=$2 ORDER BY h.id`, [org, lotId])
+  assert.equal(holds.rowCount, 2)
+  const original = canonicalJson({ type: 'opening_quality_decided', eventId: ack.decisionId, authorId: qaId,
+    payload: { ...protocol, holdIds: holds.rows.map(h => h.id) } })
+  assert.deepEqual((await db.query(`SELECT original,original_hash FROM server_events WHERE org_id=$1
+    AND kind='opening_quality_decided'`, [org])).rows, [{ original, original_hash: hashSecret(original) }])
+  await assert.rejects(db.query('UPDATE server_events SET original=$1 WHERE event_id=$2', ['{}', ack.decisionId]), { code: '42501' })
+  for (const p of await stock()) assert.equal(p.availableQuantity, p.lotNumber === 'A' ? '2.25' : '0')
+  assert.equal((await db.query('SELECT FROM transferable_quality_holds WHERE org_id=$1', [org])).rowCount, 2)
+  assert.equal((await db.query('SELECT FROM stock_movements WHERE org_id=$1', [org])).rowCount, 4)
+  assert.equal((await db.query('SELECT FROM physical_actions WHERE org_id=$1', [org])).rowCount, 1)
+  const position = lot('A').positionId
+  await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'opening_unverified')", [org, position])
+  assert.deepEqual(expect(await decide({}, attempts[accepted]), 201), ack)
+  assert.equal((await stock()).find((p: { positionId: string }) => p.positionId === position).availableQuantity, '0')
+  await owner.query('DELETE FROM employee_workshops WHERE employee_id=$1', [qaId])
+  expect(await decide({}, attempts[accepted]), 404)
   expect(await send('POST', '/inventory/receipts', header(warehouse), { ...inbound, arrivedAt: undefined }), 200)
   await assert.rejects(db.query('DELETE FROM opening_rows WHERE org_id=$1', [org]), { code: '42501' })
 }

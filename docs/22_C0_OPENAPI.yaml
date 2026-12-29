@@ -112,6 +112,72 @@ paths:
         '401': { $ref: '#/components/responses/E401' }
         '403': { $ref: '#/components/responses/E403' }
         '409': { $ref: '#/components/responses/E409' }
+  /inventory/opening/quality/{lotId}:
+    get:
+      operationId: readOpeningQualityReference
+      tags: [inventory]
+      security: [{ webSession: [] }]
+      description: ОТК сверяет ссылку на исходно непроверенную строку по партии в своей области доступа. Ответ не подтверждает доступность.
+      parameters:
+      - { name: X-CSRF-Token, in: header, required: true, schema: { type: string } }
+      - { name: lotId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Связь с проведённым актом.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stageId, actNumber, rowNumber, lotId]
+                properties:
+                  stageId: { type: string, format: uuid }
+                  actNumber: { type: string, maxLength: 120 }
+                  rowNumber: { type: integer, minimum: 1, maximum: 2147483647 }
+                  lotId: { type: string, format: uuid }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+  /inventory/opening/quality:
+    post:
+      operationId: confirmOpeningQuality
+      tags: [inventory]
+      security: [{ webSession: [] }]
+      description: Только ОТК после сверки действующего положительного протокола этой партии. Дата контроля от изготовления до текущего дня UTC. Сохраняет оригинал и снимает только исходные opening_unverified. Повтор возвращает квитанцию решения, актуальную доступность читать со склада.
+      parameters:
+      - { name: X-CSRF-Token, in: header, required: true, schema: { type: string } }
+      - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [stageId, actNumber, rowNumber, lotId, number, inspectedOn, validity, conclusion]
+              properties:
+                stageId: { type: string, format: uuid }
+                actNumber: { type: string, minLength: 1, maxLength: 120 }
+                rowNumber: { type: integer, minimum: 1, maximum: 2147483647 }
+                lotId: { type: string, format: uuid }
+                number: { type: string, minLength: 1, maxLength: 120 }
+                inspectedOn: { type: string, format: date }
+                validity: { const: valid }
+                conclusion: { const: positive }
+      responses:
+        '201':
+          description: Квитанция подтверждения ОТК.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [decisionId]
+                properties:
+                  decisionId: { type: string, format: uuid }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
   /items:
     get:
       operationId: listCatalogItems

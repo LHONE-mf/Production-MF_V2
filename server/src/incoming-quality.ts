@@ -1,3 +1,4 @@
+import { registerOpeningQuality } from './documents/opening.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
@@ -144,6 +145,7 @@ export function registerIncomingQuality(api: FastifyInstance, { withAccess, comm
       return command(tx, request, access.org_id, access.employee_id, operation, input, () => run(tx, access))
     })
   }
+  registerOpeningQuality(api, { withAccess, command, fail }, scopedLot)
   registerIncomingFiles(api, { withAccess, fail }, (tx, access, id) => findCase(tx, access, id))
   const itemParams = object({ itemId: uuid })
   const caseParams = object({ caseId: uuid })
@@ -306,7 +308,10 @@ export function registerIncomingQuality(api: FastifyInstance, { withAccess, comm
       const id = randomUUID()
       const inserted = await tx.query(`INSERT INTO quality_reports
         (org_id,id,case_id,item_id,version_id,number,inspected_on,author_id,attempt,program,observations,results,observation_note)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT (org_id,number) DO NOTHING`,
+        SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13
+        WHERE NOT EXISTS (SELECT FROM server_events WHERE org_id=$1 AND kind='opening_quality_decided'
+          AND original::jsonb->'payload'->>'number'=$6)
+        ON CONFLICT (org_id,number) DO NOTHING`,
       [access.org_id, id, caseId, entry.itemId, entry.versionId, body.number.trim(), body.inspectedOn, access.employee_id,
         entry.attempt + 1, body.repeatProgram?.trim() ?? entry.program,
         JSON.stringify(body.observations), JSON.stringify(body.results), body.reason.trim()])

@@ -62,7 +62,7 @@ export async function applyTransferReceipt(tx: PoolClient, org: string, event: T
   // The same lot and package retain any quality restrictions added while in transit.
   await tx.query(`
     INSERT INTO quality_holds (org_id,position_id,incoming_case_id,reason)
-    SELECT org_id,$3,incoming_case_id,reason FROM quality_holds WHERE (org_id,position_id)=($1,$2)
+    SELECT org_id,$3,incoming_case_id,reason FROM transferable_quality_holds WHERE (org_id,position_id)=($1,$2)
     ON CONFLICT DO NOTHING`, [org, sent.source, position.id])
   await tx.query('INSERT INTO physical_actions (org_id,action_id,event_id,input_hash) VALUES ($1,$2,$2,$3)',
     [org, eventId, hashSecret(original)])

@@ -47,7 +47,7 @@ export async function overlapsOpening(tx: PoolClient, org: string, earliest: Dat
     row.packaging.some(pack => codes.has(identity(pack.code))))
 }
 
-async function record(tx: PoolClient, actor: AuthorizedActor, kind: 'opening_staged' | 'opening_inventory', payload: object) {
+async function record(tx: PoolClient, actor: AuthorizedActor, kind: 'opening_staged' | 'opening_inventory' | 'opening_quality_decided', payload: object) {
   const eventId = randomUUID()
   const original = canonicalJson({ type: kind, eventId, authorId: actor.employee_id, payload })
   const hash = hashSecret(original)
@@ -163,6 +163,75 @@ export function registerOpening(api: FastifyInstance, { withAccess, command, fai
           }
         }
         return { status: 201, body: { confirmationId: eventId } }
+      })
+    }, { bindWebSession: true })
+    return reply.code(result.status).send(result.body)
+  })
+}
+
+type Protocol = {
+  stageId: string; actNumber: string; rowNumber: number; lotId: string
+  number: string; inspectedOn: string; validity: 'valid'; conclusion: 'positive'
+}
+
+export function registerOpeningQuality(api: FastifyInstance, { withAccess, command, fail }: RouteAccess,
+  scopedLot: (tx: PoolClient, actor: AuthorizedActor, lotId: string) => Promise<unknown>) {
+  async function reference(tx: PoolClient, actor: AuthorizedActor, lotId: string) {
+    if (actor.role !== 'qa') fail(403, 'permission_denied', 'Только сотрудник ОТК')
+    await scopedLot(tx, actor, lotId)
+    const { rows } = await tx.query(`
+      SELECT r.stage_id AS "stageId",r.act_number AS "actNumber",r.row_number AS "rowNumber",r.lot_id AS "lotId"
+      FROM opening_rows r JOIN lots l ON (l.org_id,l.id)=(r.org_id,r.lot_id)
+      JOIN server_events c ON (c.org_id,c.event_id)=(l.org_id,l.created_event_id)
+      JOIN server_events s ON (s.org_id,s.event_id)=(r.org_id,r.stage_id)
+      JOIN event_processing cp ON cp.event_id=c.event_id AND cp.status='applied'
+      JOIN event_processing sp ON sp.event_id=s.event_id AND sp.status='applied'
+      WHERE r.org_id=$1 AND r.lot_id=$2 AND c.kind='opening_inventory' AND s.kind='opening_staged'
+        AND c.original::jsonb->'payload'->>'stageId'=r.stage_id::text
+        AND c.original_hash=sha256(convert_to(c.original,'UTF8'))
+        AND s.original_hash=sha256(convert_to(s.original,'UTF8'))
+        AND s.original::jsonb->'payload' @> jsonb_build_object('actNumber',r.act_number,
+          'rows',jsonb_build_array(jsonb_build_object('rowNumber',r.row_number,'quality','unverified',
+            'lotNumber',l.number,'manufacturer',l.manufacturer)))`, [actor.org_id, lotId])
+    return rows[0] ?? fail(404, 'not_found', 'Строка не найдена')
+  }
+
+  const path = '/inventory/opening/quality'
+  api.get<{ Params: { lotId: string } }>(path + '/:lotId', { schema: { params: object({ lotId: uuid }) } },
+    request => withAccess(request, 'read', 'inventory', (tx, actor) =>
+      reference(tx, actor, request.params.lotId), { bindWebSession: true }))
+
+  api.post<{ Body: Protocol }>(path, { schema: { body: object({
+    stageId: uuid, actNumber: label(120), rowNumber: { type: 'integer', minimum: 1, maximum: 2147483647 },
+    lotId: uuid, number: label(120), inspectedOn: date, validity: { const: 'valid' }, conclusion: { const: 'positive' },
+  }) } }, async (request, reply) => {
+    const result = await withAccess(request, 'write', 'inventory', async (tx, actor) => {
+      const body = request.body
+      const org = actor.org_id
+      const row = await reference(tx, actor, body.lotId)
+      return command(tx, request, org, actor.employee_id, 'opening_quality_decided', [canonicalJson(body)], async () => {
+        if (row.stageId !== body.stageId || row.rowNumber !== body.rowNumber || row.actNumber !== body.actNumber ||
+            row.lotId !== body.lotId) fail(409, 'version_stale', 'Проверьте строку акта')
+        if (body.inspectedOn.startsWith('0000')) fail(400, 'invalid_request', 'Проверьте дату протокола')
+        const { rows: [proof] } = await tx.query(`
+          SELECT array_agg(h.id ORDER BY h.id) AS ids
+          FROM lots l JOIN stock_positions p ON (p.org_id,p.lot_id)=(l.org_id,l.id)
+          LEFT JOIN quality_holds h ON (h.org_id,h.position_id)=(p.org_id,p.id)
+            AND h.reason='opening_unverified' AND h.incoming_case_id IS NULL
+          WHERE l.org_id=$1 AND l.id=$2 AND l.original_expires_at>clock_timestamp()
+            AND $3::date BETWEEN l.manufactured_on AND (statement_timestamp() AT TIME ZONE 'UTC')::date
+            AND NOT EXISTS (SELECT FROM quality_reports WHERE org_id=$1 AND number=$4)
+            AND NOT EXISTS (SELECT FROM server_events WHERE org_id=$1 AND kind='opening_quality_decided'
+              AND original::jsonb->'payload'->>'number'=$4)
+          HAVING count(*)>0 AND bool_and(h.id IS NOT NULL AND
+            (SELECT array_agg(reason) FROM active_quality_holds a
+             WHERE (a.org_id,a.position_id)=(p.org_id,p.id)) IS NOT DISTINCT FROM ARRAY['opening_unverified']
+            AND EXISTS (SELECT FROM stock_movements m WHERE (m.org_id,m.position_id)=(p.org_id,p.id)
+              AND m.kind='opening_inventory' AND m.action_id=l.created_event_id AND m.quantity=p.physical_quantity))`,
+        [org, body.lotId, body.inspectedOn, body.number])
+        if (!proof) return fail(409, 'version_stale', 'Проверьте протокол, годность и ограничения партии')
+        const { eventId } = await record(tx, actor, 'opening_quality_decided', { ...body, holdIds: proof.ids })
+        return { status: 201, body: { decisionId: eventId } }
       })
     }, { bindWebSession: true })
     return reply.code(result.status).send(result.body)

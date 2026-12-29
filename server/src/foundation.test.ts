@@ -39,7 +39,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 31)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 32)
   assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -1971,10 +1971,11 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     })
   })
 
-  await t.test('one sealed warehouse count, distinct chief confirmation and permanent quality holds', async () => {
+  await t.test('one sealed warehouse count, distinct chief confirmation and scoped opening protocol', async () => {
     const login = async (id: string, name: string, secret: string) =>
       webSession(await browserLogin(id, name, secret, browserOrigin, '192.0.2.211'))
-    await verifyOpening(owner, db, warehouseScenarioRequest, login, await login(otherOrg, 'chief', otherPassword))
+    await verifyOpening(owner, db, warehouseScenarioRequest, login, await login(otherOrg, 'chief', otherPassword),
+      await login(organizationId, 'test-qa', 'Synthetic-Role-qa-Changed'))
   })
 })
 test('draft signature vectors preserve v1 and cover the canonical v3 plan', () => {
