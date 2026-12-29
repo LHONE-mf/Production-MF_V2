@@ -67,8 +67,9 @@ async function start(admin, environment) {
   assert.equal(label.environment, environment)
   assert.equal(label.instanceId, (await owner.query('SELECT id FROM app_installation')).rows[0].id)
   const accounts = await seed(owner, environment, api, origin)
-  if (recover) await recover(api, accounts, snapshot, owner, backups(admin, name, login, role, options))
-  return { name, login, owner, options, api, origin, label, ...accounts }
+  const copies = recover && backups(admin, name, login, role, options)
+  if (recover) await recover(api, accounts, snapshot, owner, copies)
+  return { name, login, owner, options, app, copies, api, origin, label, ...accounts }
 }
 
 function backups(admin, name, login, role, options) {
@@ -147,7 +148,7 @@ async function seed(owner, environment, api, origin) {
     sha256: hashSecret(bytes.toString()).toString('hex') })
   await api('PUT', file + '/parts/0', 200, warehouse, part)
   await api('POST', file + '/verify', 200, warehouse, {})
-  return { chiefId, credentials, session, authorId, outsider, warehouse, qa, file, part }
+  return { itemId, locationId, chiefId, credentials, session, authorId, outsider, warehouse, qa, file, part }
 }
 
 const keyed = headers => ({ ...headers, 'idempotency-key': randomUUID() })
@@ -169,16 +170,19 @@ async function mobileAccess({ api, credentials, session, label }) {
   const { data: permit } = await api('POST', '/auth/offline-permit', 200, keyed(mobile), { bootMarker })
   assert.equal(permit.environment, label.environment)
   assert.equal(permit.instanceId, label.instanceId)
-  const event = {
-    envelopeVersion: 1, type: 'draft_saved', eventId: randomUUID(), authorId: permit.authorId, deviceId,
-    occurredAt: permit.issuedAt, dependencies: [], files: [],
-    offlineProof: { signedPermit: permit.signedPermit, anchorId: permit.permitId, bootMarker, elapsedMillis: 0 },
-    payload: { draftId: randomUUID(), baseRevision: 0, spec: { title: 'T11', description: 'SYNTHETIC' } },
+  function signedDraft() {
+    const event = {
+      envelopeVersion: 1, type: 'draft_saved', eventId: randomUUID(), authorId: permit.authorId, deviceId,
+      occurredAt: permit.issuedAt, dependencies: [], files: [],
+      offlineProof: { signedPermit: permit.signedPermit, anchorId: permit.permitId, bootMarker, elapsedMillis: 0 },
+      payload: { draftId: randomUUID(), baseRevision: 0, spec: { title: 'T11', description: 'SYNTHETIC' } },
+    }
+    event.deviceSignature = sign('sha256', signedDraftFields(event), privateKey).toString('base64')
+    return event
   }
-  event.deviceSignature = sign('sha256', signedDraftFields(event), privateKey).toString('base64')
   const delivery = { authorization: 'Bearer draft-delivery.' + permit.signedPermit }
   const { data: { cursor } } = await api('GET', '/sync/critical', 200, mobile)
-  return { challenge, mobile, delivery, event, cursor }
+  return { challenge, mobile, delivery, event: signedDraft(), signedDraft, cursor }
 }
 
 // Compare every public table, including bytea chunks, without printing personal tokens or hashes of passwords.
@@ -194,6 +198,16 @@ async function snapshot(owner, excludedDenial = null) {
   return tables
 }
 
+async function savePending(api, mobile, event) {
+  const archive = { sourceDeviceId: event.deviceId, originals: [JSON.stringify(event)],
+    queue: [{ eventId: event.eventId, state: 'pending' }], files: [] }
+  const backup = '/sync/private-backups/' + event.eventId
+  await api('PUT', backup, 200, mobile, { ...archive, events: [event], formatVersion: 1,
+    manifestSha256: manifestHash(archive).toString('hex') })
+  assert.ok((await api('GET', backup, 200, mobile)).data.originals[0] === archive.originals[0])
+  return backup
+}
+
 async function ownControls(profile, access) {
   const { api, session, qa, file, part } = profile
   const { mobile, cursor, delivery, event } = access
@@ -202,12 +216,7 @@ async function ownControls(profile, access) {
   assert.deepEqual((await api('GET', file + '/parts/0', 200, qa)).data, part)
   await api('GET', '/sync/critical?cursor=' + encodeURIComponent(cursor), 200, mobile)
   await api('POST', '/sync/ack', 204, mobile, { stream: 'critical', cursor })
-  const archive = { sourceDeviceId: event.deviceId, originals: [JSON.stringify(event)],
-    queue: [{ eventId: event.eventId, state: 'pending' }], files: [] }
-  const backup = '/sync/private-backups/' + event.eventId
-  await api('PUT', backup, 200, mobile, { ...archive, events: [event], formatVersion: 1,
-    manifestSha256: manifestHash(archive).toString('hex') })
-  assert.ok((await api('GET', backup, 200, mobile)).data.originals[0] === archive.originals[0])
+  await savePending(api, mobile, event)
   const received = (await api('POST', '/sync/events', 202, delivery, event)).data
   assert.equal(received.processingStatus, 'received')
   assert.ok(!('originalSha256' in received))
@@ -224,6 +233,48 @@ async function ownControls(profile, access) {
   assert.deepEqual(await snapshot(profile.owner), before)
   await api('GET', '/sync/events/' + event.eventId, 200, mobile)
   await api('GET', '/production-orders/drafts/' + event.payload.draftId, 200, mobile)
+}
+
+async function maintenance(test, { signedDraft, delivery, mobile }) {
+  const { app, api, owner, copies, options, warehouse, itemId, locationId } = test
+  const event = signedDraft()
+  const { eventId } = event
+  const original = JSON.stringify(event)
+  const backup = await savePending(api, mobile, event)
+  const send = (request, status) => request('POST', '/sync/events', status, delivery, JSON.parse(original))
+  const key = keyed(warehouse)
+  const receipt = { itemId, positionId: randomUUID(), lotId: randomUUID(), locationId, lotNumber: 'T17',
+    supplier: 'SYNTHETIC', quantity: '1', packaging: [{ handlingUnitId: randomUUID(), code: 'T17', kind: 'Пакет', quantity: '1' }] }
+  const receive = request => request('POST', '/inventory/receipts', 200, key, receipt)
+
+  await app.close()
+  const point = await snapshot(owner)
+  await assert.rejects(receive(api), { code: 'ECONNREFUSED' })
+  const pathToCopy = copies.capture()
+  await assert.rejects(send(api, 202), { code: 'ECONNREFUSED' })
+  const old = await copies.restore(pathToCopy)
+  assert.deepEqual(await snapshot(old.owner), point)
+  assert.deepEqual(await snapshot(owner), point)
+  assert.deepEqual((await old.api('GET', test.file + '/parts/0', 200, test.qa)).data, test.part)
+
+  const pending = (await old.api('GET', backup, 200, mobile)).data
+  assert.deepEqual(pending.originals, [original])
+  assert.deepEqual(pending.queue, [{ eventId, state: 'pending' }])
+
+  const reopened = await buildApp(options)
+  cleanup.push(() => reopened.close())
+  const live = client(await reopened.listen({ host: '127.0.0.1', port: 0 }), options.https.cert)
+  assert.equal((await receive(live)).data.processingStatus, 'applied')
+  assert.equal((await send(live, 202)).data.processingStatus, 'received')
+  assert.equal((await send(live, 200)).data.processingStatus, 'applied')
+  const path = '/sync/events/' + eventId + '?original=sha256'
+  const proof = await live('GET', path, 200, mobile)
+  assert.equal(proof.data.originalSha256, hashSecret(canonicalJson(event)).toString('hex'))
+  await old.api('GET', path, 404, mobile, undefined, 'not_found')
+  const accepted = db => db.query('SELECT event_id FROM server_events WHERE event_id IN ($1,$2)', [key['idempotency-key'], eventId])
+  assert.equal((await accepted(owner)).rowCount, 2)
+  assert.equal((await accepted(old.owner)).rowCount, 0)
+  console.log('SYNTHETIC T17 PASS closed HTTPS, restored point, reopened receipt and signed draft missing from old copy', eventId)
 }
 
 async function cross(source, target, foreign, local) {
@@ -280,6 +331,7 @@ try {
   await production.owner.query("UPDATE sessions SET expires_at=now() WHERE device_id=$1", [b.event.deviceId])
   await production.api('GET', path, 401, b.mobile)
   console.log('SYNTHETIC T11 PASS local controls, labels, independent challenge limits')
+  await maintenance(test, a)
 } finally {
   for (const close of cleanup.reverse()) await close()
 }
