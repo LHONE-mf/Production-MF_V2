@@ -46,8 +46,8 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
         }
     }
 
-    fun await(text: String) {
-        waitFor(text) { it.matches(text) }
+    fun await(text: String, ready: () -> Boolean = { true }) {
+        waitFor(text) { it.matches(text) && ready() }
     }
 
     fun awaitContaining(text: String) {

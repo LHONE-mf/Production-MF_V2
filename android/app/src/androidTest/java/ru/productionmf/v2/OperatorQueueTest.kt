@@ -2,6 +2,7 @@ package ru.productionmf.v2
 
 import android.app.Application
 import android.util.Base64
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -192,6 +193,11 @@ class OperatorQueueTest {
                 press("А · Выдано")
                 await(stage)
                 await("Назначено вам")
+                val operatorSession = checkNotNull(vault.session())
+                val operatorSettings = checkNotNull(vault.settings())
+                fun operatorPermit() = vault.activePermit(operatorSession)?.let { OfflinePermit.restore(operatorSettings, it) }
+                val initialPermit = checkNotNull(operatorPermit())
+                assertEquals(employee, initialPermit.author)
                 scope(empty)
                 press("Обновить очередь")
                 await("Участок больше не закреплён за вами.")
@@ -215,7 +221,25 @@ class OperatorQueueTest {
                 val receiptWatch = dialogs.watchReceipts()
                 scope(source, empty)
                 press("Обновить очередь")
-                await("Назначено вам")
+                // The queue GET can show the assignment before critical sync handles both workshop PATCHes.
+                // Each changes access_revision once. The original two-site profile looks identical.
+                val expectedRevision = initialPermit.scopeRevision + 2
+                lateinit var model: FoundationModel
+                scenario.onActivity { model = ViewModelProvider(it)[FoundationModel::class.java] }
+                var earlyLabel = false
+                await("Назначено вам") {
+                    val permit = operatorPermit()
+                    val state = model.state.value
+                    val profile = state.profile
+                    val ready = permit != null && permit.scopeRevision == expectedRevision &&
+                        permit.author == employee && permit.approvalEpoch == initialPermit.approvalEpoch &&
+                        permit.time(permitClock(application)) != null && state.page == Page.WorkshopQueue &&
+                        profile?.role == "operator" && profile.workshops.toSet() == setOf("А · Выдано", "Б · Пусто") &&
+                        state.receiptNetwork == model.queueNetworkChanges.value && state.syncError == null
+                    if (!ready) earlyLabel = true
+                    ready
+                }
+                android.util.Log.i("MFQueueWindow", "scope restored revision=$expectedRevision earlyLabel=$earlyLabel")
 
                 val incoming = transfers()
                 press("На главный экран")
