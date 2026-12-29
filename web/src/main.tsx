@@ -1,3 +1,4 @@
+import { OpeningInventory } from './warehouse/OpeningInventory'
 import { ProductionQuality } from './mixing/ProductionQuality'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
@@ -9,7 +10,7 @@ import { OrderPlanFields, ProductionOrders, orderReferences, ordersPath } from '
 import type { Planning, References } from './ProductionOrders'
 import { itemKinds } from './warehouse-model'
 import type { CatalogItem, Inventory, WarehouseDispatchReceipt, WarehouseMaterialRequest, WarehousePackageOption } from './warehouse-model'
-import { IncomingQuality, ReceiptForm, qualityReasons } from './IncomingQuality'
+import { IncomingQuality, ReceiptForm, qualityReasons } from './warehouse/IncomingQuality'
 import './style.css'
 
 const roleLabels = {
@@ -205,7 +206,7 @@ function App() {
               aria-pressed={tab === 'orders'} onClick={() => setTab('orders')}>ПЗ</button>}
             {session.role !== 'technologist' && <button className={tab === 'inventory' ? 'selected' : 'secondary'} aria-pressed={tab === 'inventory'} onClick={() => {
               setTab('inventory')
-              void run(loadInventory)
+              void run(async () => Promise.all([loadInventory(), loadCatalog()]))
             }} disabled={busy}>Склад</button>}
             {(session.role === 'chief' || session.role === 'technologist') && <button className={tab === 'cards' ? 'selected' : 'secondary'} aria-pressed={tab === 'cards'}
               onClick={() => setTab('cards')} disabled={busy}>Техкарты</button>}
@@ -240,6 +241,9 @@ function App() {
           send={(method, path, body) => request(path, { method, body, csrf: session.csrfToken })}
           write={(path, body, idempotencyKey) => request(path, { method: 'POST', body, csrf: session.csrfToken, idempotencyKey })} />}
         {tab === 'inventory' && inventory && <>
+          {(session.role === 'warehouse' || session.role === 'chief') && <OpeningInventory key={session.csrfToken}
+            chief={session.role === 'chief'} csrf={session.csrfToken} items={catalog ?? []} locations={inventory.locations}
+            refresh={() => void run(loadInventory)} />}
           {session.role === 'warehouse' && <WarehouseMaterialRequests key={session.csrfToken}
             snapshot={inventory} items={catalog ?? []} csrf={session.csrfToken} />}
           {session.role === 'warehouse' && <ReceiptForm items={catalog ?? []} locations={inventory.locations} busy={busy}

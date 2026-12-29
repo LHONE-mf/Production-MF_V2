@@ -66,3 +66,7 @@ button.danger { background: #fdf3f2; color: #972921; border-color: #efcac7; }
 .plan-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: .65rem; margin-block: .7rem; }
 .plan-row button { align-self: end; }
 .button-row { display: flex; flex-wrap: wrap; gap: .6rem; }
+
+.opening { overflow-wrap: anywhere; }
+.opening fieldset { min-width: 0; display: grid; gap: .75rem; }
+.opening h2 { margin: 0; }

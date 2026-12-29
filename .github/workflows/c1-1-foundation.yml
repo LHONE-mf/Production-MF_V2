@@ -20,6 +20,7 @@ on:
       - '.dockerignore'
       - '.env.example'
       - 'web/**'
+      - '.github/checks/opening-web.*'
       - 'android/**'
       - 'package*.json'
       - 'docs/22_C0_OPENAPI.yaml'
@@ -90,6 +91,13 @@ jobs:
           tar -xzf "$work/deslop.tar.gz" -C "$work" deslop-please
           "$work/deslop-please" --lang typescript
       - run: npm run build
+      - name: Opening inventory in Chromium over HTTPS
+        run: |
+          if ! command -v certutil >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y libnss3-tools
+          fi
+          PATH="/usr/lib/postgresql/16/bin:$PATH" CHROME_BIN="$(command -v google-chrome)" bash .github/checks/opening-web.sh
       - name: Exercise one shared reserve over HTTPS with 30 employees
         run: |
           export PATH="/usr/lib/postgresql/16/bin:$PATH"

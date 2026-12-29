@@ -14,6 +14,29 @@ security:
 - bearerSession: []
 - webSession: []
 paths:
+  /inventory/opening/receipt:
+    get:
+      operationId: readOwnOpeningReceipt
+      tags: [inventory]
+      security: [{ webSession: [] }]
+      description: Только кладовщик, внесший акт своей организации, в текущей веб-сессии.
+      parameters:
+      - { name: X-CSRF-Token, in: header, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Идентификаторы акта и подтверждения без содержимого акта.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stageId, confirmationId]
+                additionalProperties: false
+                properties:
+                  stageId: { type: string, format: uuid }
+                  confirmationId: { type: [string, 'null'], format: uuid }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
   /inventory/opening:
     get:
       operationId: readOpeningInventory

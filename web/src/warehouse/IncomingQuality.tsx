@@ -1,10 +1,13 @@
+import { PackageFields, total } from './Packaging'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import type { CatalogItem, Inventory } from './warehouse-model'
-import { Originals } from './Originals'
-import type { Original } from './Originals'
+import type { CatalogItem, Inventory } from '../warehouse-model'
+import { Originals } from '../Originals'
+import type { Original } from '../Originals'
 
 export const qualityReasons: Record<string, string> = {
+  opening_blocked: 'Начальный остаток заблокирован',
+  opening_unverified: 'Допуск начального остатка не подтверждён',
   production_pending: 'Ожидает ОТК после выпуска',
   production_negative: 'Отрицательное заключение ОТК после выпуска',
   incoming_negative: 'Отрицательное заключение ОТК',
@@ -43,21 +46,11 @@ const base = '/incoming-quality'
 const id = () => crypto.randomUUID()
 const newField = () => ({ id: id(), field: '', unit: '', criterion: '', method: '' })
 
-function total(quantities: string[]) {
-  const scale = Math.max(...quantities.map(part => (part.split('.')[1] ?? '').length))
-  const digits = quantities.reduce((sum, part) => {
-    if (!/^(?:[1-9]\d*(?:\.\d+)?|0\.\d*[1-9]\d*)$/.test(part)) throw new Error('Укажите положительные количества упаковок.')
-    const [whole, fraction = ''] = part.split('.')
-    return sum + BigInt(whole + fraction.padEnd(scale, '0'))
-  }, 0n).toString().padStart(scale + 1, '0')
-  return scale ? (digits.slice(0, -scale) + '.' + digits.slice(-scale)).replace(/\.?0+$/, '') : digits
-}
-
 export function ReceiptForm({ items, locations, busy, submit, write }: {
   items: CatalogItem[]; locations: Inventory['locations']; busy: boolean; submit: Submit; write: (body: object, key: string) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false)
-  const [packages, setPackages] = useState([id()])
+  const [packages, setPackages] = useState<string[]>([id()])
   const [facts, setFacts] = useState<string[]>([])
   const [item, setItem] = useState('')
   const selectedItem = item || (items.length === 1 ? items[0].itemId : '')
@@ -107,13 +100,7 @@ export function ReceiptForm({ items, locations, busy, submit, write }: {
         <label>Дата и время предыдущего прихода<input name="arrivedAt" type="datetime-local" />
           <small>Для текущего прихода оставьте поле пустым.</small></label>
       </div>
-      {packages.map((key, index) => <fieldset className="quality-fields" key={key}><legend>Упаковка {index + 1}</legend>
-        <label>Код<input name={key + '.code'} required maxLength={120} /></label>
-        <label>Вид<input name={key + '.kind'} required maxLength={80} /></label>
-        <label>Количество {items.find(row => row.itemId === selectedItem)?.unit}<input name={key + '.quantity'} required inputMode="decimal" maxLength={36} /></label>
-        {packages.length > 1 && <button type="button" className="secondary" onClick={() => setPackages(rows => rows.filter(row => row !== key))}>Убрать упаковку</button>}
-      </fieldset>)}
-      {packages.length < 40 && <button type="button" className="secondary" onClick={() => setPackages(rows => [...rows, id()])}>Добавить упаковку</button>}
+      <PackageFields packages={packages} setPackages={setPackages} unit={items.find(row => row.itemId === selectedItem)?.unit} />
       {facts.map(key => <fieldset className="quality-fields" key={key}><legend>Характеристика поставщика</legend>
         <label>Название<input name={key + '.name'} required maxLength={120} /></label>
         <label>Значение<input name={key + '.value'} maxLength={400} /></label>

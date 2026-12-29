@@ -101,6 +101,14 @@ export function registerOpening(api: FastifyInstance, { withAccess, command, fai
     }
   }
 
+  api.get('/inventory/opening/receipt', request => withAccess(request, 'read', 'inventory', async (tx, actor) => {
+    if (actor.role !== 'warehouse') fail(403, 'permission_denied', 'Только кладовщик')
+    const stage = await current(tx, actor.org_id)
+    if (!stage) return fail(404, 'not_found', 'Акт не найден')
+    if (stage.authorId !== actor.employee_id) fail(403, 'permission_denied', 'Квитанция доступна только автору')
+    return { stageId: stage.stageId, confirmationId: stage.confirmationId }
+  }, { bindWebSession: true }))
+
   api.get('/inventory/opening', request => withAccess(request, 'read', 'chief', async (tx, actor) =>
     await current(tx, actor.org_id) ?? fail(404, 'not_found', 'Акт не найден'), { bindWebSession: true }))
 
