@@ -158,6 +158,10 @@ class OperatorQueueTest {
                         accepted.put("deviceId", device).toString())
                     return
                 }
+                // A fresh instrumentation process restores the approved device without a session.
+                press("Зарегистрировать устройство")
+                val proof = JSONObject(application.filesDir.resolve("master-request.json").readText())
+                assertEquals(proof.getString("deviceId"), checkNotNull(vault.settings()).deviceId)
                 mark("operator login")
                 login("queue-a")
                 await(stage)
