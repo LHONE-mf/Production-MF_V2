@@ -686,6 +686,22 @@ private fun QueueDeviceUi.recoverSubmission(
     val message = "Замес передан на проверку. Квитанция " + receipt.getString("eventId")
     press("Повторить исходный запрос")
     await("Нет квитанции. Откройте передачу снова по Wi-Fi.")
+    // A failed preflight produces the same UI message as a dropped POST response.
+    val lost = probe()
+    val trace = lost.getJSONArray("recoveryTrace")
+    assertEquals(trace.toString(), 3, lost.getInt("submissionPosts"))
+    assertEquals(3, lost.getJSONArray("submission").length())
+    assertTrue(trace.toString(), (0 until trace.length()).any { trace.getString(it) == "drop 201" })
+    InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+        putString("submissionRecovery", trace.toString())
+    })
+    assertTrue(session == vault.session())
+    assertEquals(author, OfflinePermit.restore(settings, checkNotNull(vault.activePermit(session))).author)
+    val retained = checkNotNull(vault.criticalStart(settings, author, address))
+    assertFalse(retained.has("receipt"))
+    for (field in listOf("key", "body")) {
+        assertTrue(pending.getString(field) == retained.getJSONObject("pending").getString(field))
+    }
     press(open)
     await("Повторить исходный запрос")
     assertEquals(3, probe().getInt("submissionPosts"))

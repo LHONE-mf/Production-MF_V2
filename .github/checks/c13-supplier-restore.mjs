@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { buildApp } from '../../server/dist/app.js'
-import { connect, required } from '../../server/dist/db.js'
+import { canonicalJson, connect, hashSecret, required } from '../../server/dist/db.js'
 import { openWarehouseScenarioApp } from '../../server/dist/orders/warehouse-request-scenario.js'
 
 // The protected source of downloads is file_chunks. files.tar holds the uploader's input.
@@ -19,20 +19,65 @@ if (phase === 'restored') url.pathname = '/c13_restored'
 const db = connect(url.href)
 const origin = 'https://mf-test.example'
 try {
-  const opening = await db.query(`
-    SELECT e.event_id,e.author_id,e.original,r.stage_id,r.lot_id,h.id,m.id AS movement,
-      EXISTS (SELECT FROM transferable_quality_holds t WHERE t.id=h.id) AS active
-    FROM server_events e JOIN opening_rows r ON r.org_id=e.org_id AND r.lot_id::text=e.original::jsonb->'payload'->>'lotId'
-    JOIN stock_positions p ON (p.org_id,p.lot_id)=(r.org_id,r.lot_id)
-    JOIN quality_holds h ON (h.org_id,h.position_id)=(p.org_id,p.id)
-    JOIN stock_movements m ON (m.org_id,m.position_id)=(p.org_id,p.id)
-    WHERE e.kind='opening_quality_decided' AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
-    ORDER BY h.id`)
-  assert.equal(opening.rowCount, 3)
-  assert.equal(opening.rows.filter(row => row.active).length, 1)
+  // Preserve positions with no holds. Joining holds to movements multiplies both histories.
+  const { rows: acts } = await db.query('SELECT DISTINCT org_id FROM opening_rows')
+  assert.equal(acts.length, 1)
+  const org = acts[0].org_id
+  const readRows = async sql => (await db.query(sql, [org])).rows
+  const opening = {
+    rows: await readRows('SELECT * FROM opening_rows WHERE org_id=$1 ORDER BY row_number'),
+    events: await readRows(`
+      SELECT e.*,ep.status
+      FROM server_events e JOIN event_processing ep USING(event_id)
+      WHERE e.org_id=$1 AND e.kind IN ('opening_staged','opening_inventory','opening_quality_decided',
+        'warehouse_dispatch','warehouse_transfer_receipt') ORDER BY e.kind,e.event_id`),
+    positions: await readRows(`
+      SELECT p.*,to_jsonb(u) AS package,to_jsonb(l) AS lot FROM opening_rows r
+      JOIN lots l ON (l.org_id,l.id)=(r.org_id,r.lot_id)
+      JOIN stock_positions p ON (p.org_id,p.lot_id)=(r.org_id,r.lot_id)
+      JOIN handling_units u ON (u.org_id,u.lot_id,u.id)=(p.org_id,p.lot_id,p.handling_unit_id)
+      WHERE r.org_id=$1 ORDER BY p.id`),
+    movements: await readRows(`
+      SELECT m.*,to_jsonb(a) AS action FROM opening_rows r JOIN stock_positions p USING(org_id,lot_id)
+      JOIN stock_movements m ON (m.org_id,m.position_id)=(p.org_id,p.id)
+      JOIN physical_actions a ON (a.org_id,a.action_id)=(m.org_id,m.action_id)
+      WHERE r.org_id=$1 ORDER BY m.kind,m.id`),
+    holds: await readRows(`
+      SELECT h.*,r.row_number,EXISTS (SELECT FROM transferable_quality_holds t WHERE t.id=h.id) AS active
+      FROM opening_rows r JOIN stock_positions p USING(org_id,lot_id)
+      JOIN quality_holds h ON (h.org_id,h.position_id)=(p.org_id,p.id)
+      WHERE r.org_id=$1 ORDER BY r.row_number,h.reason,h.id`),
+    transfers: await readRows('SELECT * FROM transfers WHERE org_id=$1 ORDER BY id'),
+    receipts: await readRows('SELECT * FROM warehouse_transfer_receipts WHERE org_id=$1 ORDER BY transfer_id'),
+  }
+  assert.equal(opening.rows.length, 3)
+  assert.equal(opening.positions.length, 6)
+  assert.equal(opening.transfers.length, 2)
+  assert.equal(opening.receipts.length, 2)
+  for (const event of opening.events) {
+    assert.equal(event.status, 'applied')
+    const original = JSON.parse(event.original)
+    assert.equal(original.eventId, event.event_id)
+    assert.equal(original.authorId, event.author_id)
+    const signed = event.kind === 'warehouse_transfer_receipt' ? canonicalJson(original) : event.original
+    assert.deepEqual(event.original_hash, hashSecret(signed))
+  }
+  const sent = ['warehouse_dispatch', 'warehouse_dispatch', 'warehouse_transfer_receipt', 'warehouse_transfer_receipt']
+  assert.deepEqual(opening.events.map(e => e.kind), ['opening_inventory', 'opening_quality_decided', 'opening_staged', ...sent])
+  assert.deepEqual(opening.movements.map(m => m.kind), [...Array(4).fill('opening_inventory'), ...sent])
+  assert.deepEqual(opening.holds.map(h => [h.row_number, h.reason, h.active]), [
+    [1, 'isolation', true], [1, 'isolation', true],
+    [1, 'opening_unverified', false], [1, 'opening_unverified', false],
+    [2, 'opening_blocked', true], [3, 'opening_unverified', true],
+  ])
+  const decision = JSON.parse(opening.events.find(e => e.kind === 'opening_quality_decided').original).payload
+  assert.equal(decision.lotId, opening.rows[0].lot_id)
+  assert.deepEqual(decision.holdIds, opening.holds.filter(h => !h.active).map(h => h.id))
   const snapshot = root + '/opening.json'
-  if (phase === 'source') await writeFile(snapshot, JSON.stringify(opening.rows), { flag: 'wx' })
-  else assert.deepEqual(opening.rows, JSON.parse(await readFile(snapshot, 'utf8')))
+  const serialized = JSON.stringify(opening)
+  if (phase === 'source') await writeFile(snapshot, serialized, { flag: 'wx' })
+  else assert.equal(serialized, await readFile(snapshot, 'utf8'))
+  console.log(phase, 'opening: 3 rows, 7 events, 6 positions, 8 movements, 6 holds, 2 transfers and receipts')
   const { app, warehouseScenarioRequest: request } = await openWarehouseScenarioApp(https =>
     buildApp({ db, https, webOrigin: origin, environment: 'test', signingSecret: randomBytes(32) }))
   try {

@@ -41,6 +41,7 @@ let materialPostsReceived = 0
 let queueReads = 0
 let measurementReads = 0
 let submissionPosts = 0
+const recoveryTrace = []
 let preflight = null
 const submissionCommitted = Promise.withResolvers()
 const committed = Promise.withResolvers()
@@ -106,7 +107,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   }
   if (incoming.url === '/api/v1/__queue_probe') {
     outgoing.setHeader('Content-Type', 'application/json')
-    outgoing.end(JSON.stringify({ ...attempts, preflight, submissionPosts, materialPostsReceived, queueReads, measurementReads }))
+    outgoing.end(JSON.stringify({ ...attempts, preflight, recoveryTrace, submissionPosts, materialPostsReceived, queueReads, measurementReads }))
     return
   }
   // Opening the form succeeds. Only the first pre-submit check is unavailable.
@@ -162,9 +163,17 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   const reason = qc ? 'qc' : closing ? 'closing' : preparation ? 'preparation' : submission ? 'submission' : remaining ? 'remaining' : consumption ? 'consumption' : measurement ? 'measurement' : critical ? (critical[1] ? "criticalConfirm" : "criticalCheck") : materialRequest ? "Запрос материалов" : queueMove ? JSON.parse(body).reason : null
   const tracked = Object.hasOwn(attempts, reason) ? attempts[reason] : null
   if (queueMove) process.stdout.write(`Queue request: ${JSON.stringify(reason)}\n`)
+  // This proxy outlives the source server. Use fresh upstream sockets for the restored
+  // submission and its two preflight reads. Record stages only, never tokens or originals.
+  const recovery = attempts.submission.length >= 2 && attempts.submission.length < 4 &&
+    (submission ? 'POST' : incoming.url === '/api/v1/environment' ? 'environment'
+      : incoming.url.endsWith('/measurements') && incoming.method === 'GET' ? 'journal' : null)
+  if (recovery) recoveryTrace.push(recovery)
   const upstream = request({ host: '127.0.0.1', port: Number(process.env.PORT), method: incoming.method,
+    ...(recovery && { agent: false }),
     path: incoming.url, headers: incoming.headers, ca,
     checkServerIdentity: (_, cert) => checkServerIdentity('10.0.2.2', cert) }, response => {
+    if (recovery) recoveryTrace.push(recovery + ' ' + response.statusCode)
     const enrollment = incoming.url === '/api/v1/devices' && incoming.method === 'POST'
     if (loseInput && (incoming.url.split('?')[0] === '/api/v1/sync/critical' || incoming.url === '/api/v1/auth/offline-permit')) {
       const stage = incoming.method === 'GET' ? 'critical' : 'permit'
@@ -250,7 +259,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
           return
         }
         if (successes === 2) {
-          // Keep the original in-process loss and manual recovery check after restart.
+          recoveryTrace.push('drop 201')
           outgoing.destroy()
           return
         }
@@ -288,6 +297,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     })
   })
   upstream.on('error', error => {
+    if (recovery) recoveryTrace.push(recovery + ' ' + error.code)
     if (queueMove) process.stderr.write(`Queue upstream: ${error.code}\n`)
     outgoing.destroy()
   })
