@@ -112,6 +112,73 @@ class PrivateBackupTest {
         }
     }
 
+    @Test fun updatePreflightReadsBothQueuesAndRetainedOriginalWithoutWriting() = runBlocking {
+        val colleague = id()
+        val active = ProfileStore(context, vault, settings, colleague)
+        val names = listOf(author, colleague).map { "profile-${sourceChecksum("${settings.scope}:$it")}.db" }
+        val device = object : ContextWrapper(context) {
+            override fun databaseList() = super.databaseList().filter { it in names }.toTypedArray()
+            override fun getNoBackupFilesDir() = super.getNoBackupFilesDir().resolve(testScope).apply { mkdirs() }
+        }
+        val event = DraftOriginal(id(), JSONObject().put("authorId", author).toString())
+        for (employee in listOf(author, colleague)) vault.registerQueue(settings, employee)
+        vault.publishQueueCount(settings, author, 0)
+        owner.use { db ->
+            db.drafts().append(event)
+            db.drafts().queue(DraftOutbox(event.eventId, "queued", "pending"))
+        }
+        var viewer = colleague
+        suspend fun inspect(get: suspend (String) -> JSONObject = { throw AssertionError(it) }) =
+            updatePreflight(device, settings, viewer, "warehouse", {}, get)
+        assertEquals(UpdateDeferral.Inventory, inspect())
+        assertFalse(context.getDatabasePath(names.last()).exists())
+        active.use { it.drafts().pendingCount() }
+        assertEquals(UpdateDeferral.Queue, inspect())
+        viewer = author
+        assertEquals(UpdateDeferral.Wifi, inspect { throw WifiUnavailable() })
+        val receipt = JSONObject().put("eventId", id()).put("revision", 1).put("deliveryStatus", "received")
+            .put("processingStatus", "waiting_dependency").put("receivedAt", "2026-12-01T00:00:00Z")
+        assertEquals(UpdateDeferral.Queue, inspect { receipt })
+        receipt.put("eventId", event.eventId)
+        assertEquals(UpdateDeferral.Receipt, inspect { path ->
+            assertEquals("/sync/events/${event.eventId}", path)
+            receipt
+        })
+        owner.use { db ->
+            assertEquals("queued", db.drafts().outbox(event.eventId)?.delivery)
+            db.drafts().status(event.eventId, "received", "waiting_dependency")
+        }
+        viewer = colleague
+        assertEquals(UpdateDeferral.Receipt, inspect())
+
+        val caseId = id()
+        val uploads = OriginalUploads(device, settings, author, "supplier", caseId)
+        val picked = File(context.cacheDir, "$caseId.txt").apply { writeText("supplier") }
+        val fileId = uploads.stage(Uri.fromFile(picked), emptyList())
+        check(picked.delete())
+        val encrypted = device.noBackupFilesDir.listFiles()!!.single()
+        val bytes = encrypted.readBytes()
+        assertEquals(UpdateDeferral.Files, inspect())
+        viewer = author
+        val manifest = checkNotNull(uploads.pending(emptyList())[fileId])
+        val file = manifest.json().put("fileId", fileId.toString()).put("source", "supplier")
+            .put("authorId", author).put("verifiedAt", "2026-12-01T00:00:00Z")
+        val response = JSONObject().put("files", JSONArray().put(file))
+        file.put("sha256", "0".repeat(64))
+        assertEquals(UpdateDeferral.Files, inspect { response })
+        file.put("sha256", manifest.sha256)
+        assertEquals(UpdateDeferral.Receipt, inspect { response })
+        val fileOwner = uploadOwner(settings, author, "supplier")
+        assertTrue(vault.awaitingUpload(fileOwner, fileId))
+        vault.finishUpload(fileOwner, fileId)
+        assertEquals(UpdateDeferral.Files, inspect())
+        assertArrayEquals(bytes, encrypted.readBytes())
+        owner.use { db ->
+            assertEquals(event.original, db.drafts().original(event.eventId)?.original)
+            assertEquals("waiting_dependency", db.drafts().outbox(event.eventId)?.processing)
+        }
+    }
+
     @Test fun failedMigrationKeepsBothEmployeesQueuesAndPendingSupplierFile() = runBlocking {
         val colleague = id()
         val events = listOf(author, colleague).associateWith { employee ->

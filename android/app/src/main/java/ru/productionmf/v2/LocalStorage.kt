@@ -87,15 +87,18 @@ object DeviceIdentity {
 class Vault(context: Context) {
     private val preferences = context.getSharedPreferences("encrypted_c11", Context.MODE_PRIVATE)
 
-    private fun aes(name: String): SecretKey = synchronized(keyLock) {
+    private fun aes(name: String, create: Boolean = true): SecretKey = synchronized(keyLock) {
         val alias = prefix + name
         val store = keys()
-        (store.getKey(alias, null) as SecretKey?) ?: KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, keystore).run {
-            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256).build())
-            generateKey()
+        (store.getKey(alias, null) as SecretKey?) ?: run {
+            check(create)
+            KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, keystore).run {
+                init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256).build())
+                generateKey()
+            }
         }
     }
 
@@ -133,6 +136,17 @@ class Vault(context: Context) {
         }.toMap()
     }
 
+    internal fun updateUploads(owner: String?): Map<UUID, String> {
+        val hints = preferences.all.keys.filter { it.startsWith("upload.") }.toSet()
+        if (owner == null) {
+            check(hints.isEmpty())
+            return emptyMap()
+        }
+        val cases = uploadCases(owner)
+        check(hints == cases.keys.map { uploadPrefix(owner) + it }.toSet())
+        return cases
+    }
+
     internal fun awaitingUpload(owner: String, id: UUID) = preferences.contains(uploadPrefix(owner) + id)
 
     internal fun finishUpload(owner: String, id: UUID) {
@@ -147,7 +161,7 @@ class Vault(context: Context) {
 
     private fun decrypt(name: String, bytes: ByteArray, key: String): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, aes(key), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+        cipher.init(Cipher.DECRYPT_MODE, aes(key, create = false), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
         cipher.updateAAD(name.toByteArray())
         return cipher.doFinal(bytes.copyOfRange(12, bytes.size))
     }
@@ -261,6 +275,26 @@ class Vault(context: Context) {
         save(name, value.toString().toByteArray(), queueKey(settings, author))
     }
 
+    internal fun updateProfiles(): Set<String> {
+        val names = preferences.all.keys
+        val profiles = names.filter { it.startsWith("room.") }.map { it.removePrefix("room.") }.toSet()
+        // Some read-only profiles never register an outbox. Every registered queue must resolve.
+        val queues = queueScopes()
+        check(queues.size == names.count { it.startsWith("queue.") })
+        for (queue in queues) {
+            check(queue.key == queueKey(queue.settings, queue.author))
+            check(queue.key.removePrefix("queue.") in profiles)
+        }
+        return profiles
+    }
+
+    // Critical-start retry records have no reversible operation index.
+    internal fun hasUnresolvedCommands() = preferences.all.keys.any {
+        it.startsWith("critical.") || it.startsWith("logout.")
+    }
+
+    internal fun existingPassphrase(scope: String) = checkNotNull(read("room.$scope", "room.$scope"))
+
     fun roomPassphrase(scope: String): ByteArray = synchronized(keyLock) {
         val name = "room.$scope"
         read(name, name) ?: ByteArray(32).also {
@@ -313,11 +347,12 @@ private val backupMigration = object : Migration(2, 3) {
 
 // WorkManager and the UI create separate Room instances for the same encrypted file.
 private val profileLocks = ConcurrentHashMap<String, Mutex>()
+internal fun profileLock(scope: String) = profileLocks.computeIfAbsent(scope) { Mutex() }
 
 class ProfileStore(context: Context, private val vault: Vault, settings: ServerSettings, val employeeId: String) {
     private val context = context.applicationContext
     private val scope = digest("${settings.scope}:$employeeId")
-    private val fileLock = profileLocks.computeIfAbsent(scope) { Mutex() }
+    private val fileLock = profileLock(scope)
 
     suspend fun <T> use(block: suspend (ProfileDatabase) -> T): T = fileLock.withLock {
         withContext(Dispatchers.IO) {

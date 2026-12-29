@@ -30,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -216,6 +217,18 @@ class FoundationModel internal constructor(
     }
 
     private suspend fun checkPermitClock() = session.hideExpiredPermit(::hideLocal)
+
+    internal suspend fun checkUpdate(): UpdateDeferral {
+        val state = ui.value
+        val settings = state.settings ?: return UpdateDeferral.Inventory
+        val secret = token ?: return UpdateDeferral.Receipt
+        val current = permit ?: return UpdateDeferral.Receipt
+        return updatePreflight(getApplication(), settings, current.author, state.profile?.role,
+            confirm = { wifi.confirm(settings) }) { path ->
+            check(session.owns(secret, current) && current.time(permitClock(getApplication())) != null)
+            wifi.request(settings.origin, path, token = secret)
+        }
+    }
 
     fun openProfile() {
         if (!ui.value.busy && token != null) ui.update { it.copy(page = Page.Profile) }
@@ -871,6 +884,21 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     if (ui.profile == null) Text("Подтвердите допуск по Wi-Fi")
                     Button(enabled = !ui.busy, onClick = model::refresh) { Text("Обновить профиль") }
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
+                    val scope = rememberCoroutineScope()
+                    var checking by remember { mutableStateOf(false) }
+                    var result by remember { mutableStateOf<UpdateDeferral?>(null) }
+                    OutlinedButton(enabled = !ui.busy && !checking, onClick = {
+                        checking = true
+                        result = null
+                        scope.launch {
+                            try {
+                                result = model.checkUpdate()
+                            } finally {
+                                checking = false
+                            }
+                        }
+                    }) { Text(if (checking) "Проверяем данные…" else "Проверить данные перед обновлением") }
+                    result?.let { Text("Плановое обновление отложено. ${it.reason}") }
                 }
             }
         }

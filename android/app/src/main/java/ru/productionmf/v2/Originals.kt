@@ -182,19 +182,30 @@ internal class OriginalUploads(
         }
     }
 
+    private fun matches(id: UUID, manifest: JSONObject, reply: JSONObject) =
+        reply.getString("fileId") == id.toString() && reply.getString("authorId") == author &&
+            reply.getString("source") == source && reply.whole("sizeBytes") == manifest.whole("sizeBytes") &&
+            listOf("sha256", "name", "mediaType").all { reply.getString(it) == manifest.getString(it) }
+
+    internal suspend fun verifiedUpload(id: UUID, get: suspend (String) -> JSONObject): File? {
+        val local = file(id)
+        val manifest = RandomAccessFile(local, "r").use { it.header(id) }
+        val receipt = get(path).getJSONArray("files").objects().singleOrNull {
+            it.getString("fileId") == id.toString()
+        } ?: return null
+        if (!matches(id, manifest, receipt) || receipt.isNull("verifiedAt")) return null
+        java.time.Instant.parse(receipt.getString("verifiedAt"))
+        return local
+    }
+
     private suspend fun transfer(id: UUID, api: QualityRequest) {
         val route = "$path/$id"
         RandomAccessFile(file(id), "r").use { input ->
             val manifest = input.header(id)
             val size = manifest.whole("sizeBytes")
             val count = (size - 1) / partSize + 1
-            fun matches(reply: JSONObject) = reply.getString("fileId") == id.toString() &&
-                reply.getString("authorId") == author && reply.getString("source") == source &&
-                reply.whole("sizeBytes") == size && listOf("sha256", "name", "mediaType").all {
-                    reply.getString(it) == manifest.getString(it)
-                }
             val saved = api.request(route, manifest, null, "PUT")
-            require(matches(saved)) { "Сервер вернул другой оригинал" }
+            require(matches(id, manifest, saved)) { "Сервер вернул другой оригинал" }
             if (!saved.isNull("verifiedAt")) return
             val next = if (saved.has("nextPart")) saved.whole("nextPart") else 0L
             require(next in 0..count)
@@ -207,7 +218,7 @@ internal class OriginalUploads(
                 require(ack.getBoolean("stored") && ack.whole("part") == part)
             }
             val verified = api("$route/verify", JSONObject())
-            require(matches(verified) && !verified.isNull("verifiedAt")) { "Оригинал не подтверждён" }
+            require(matches(id, manifest, verified) && !verified.isNull("verifiedAt")) { "Оригинал не подтверждён" }
         }
     }
 }
