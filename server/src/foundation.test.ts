@@ -63,7 +63,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   await assert.rejects(db.query('CREATE TABLE unauthorized (id integer)'), { code: '42501' })
   const appOptions = { db, webOrigin: browserOrigin, signingSecret: randomBytes(32) }
   await assert.rejects(buildApp({ ...appOptions, environment: 'production' }), /different environment/)
-  const { app, warehouseScenarioRequest, productionRequest, freshQueue } = await openWarehouseScenarioApp((https, receiptWarningSeconds) =>
+  const { app, restarted, warehouseScenarioRequest, productionRequest, freshQueue } = await openWarehouseScenarioApp((https, receiptWarningSeconds) =>
     buildApp({ ...appOptions, environment: 'test', https, receiptWarningSeconds }))
   t.after(() => app.close())
   const request = (method: InjectOptions['method'], segment: string, payload?: object, headers?: Record<string, string>,
@@ -1971,11 +1971,11 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     })
   })
 
-  await t.test('one sealed warehouse count, distinct chief confirmation and scoped opening protocol', async () => {
+  await t.test('sealed count, chief confirmation, scoped opening protocol, request, dispatch and receipt', async () => {
     const login = async (id: string, name: string, secret: string) =>
       webSession(await browserLogin(id, name, secret, browserOrigin, '192.0.2.211'))
-    await verifyOpening(owner, db, warehouseScenarioRequest, login, await login(otherOrg, 'chief', otherPassword),
-      await login(organizationId, 'test-qa', 'Synthetic-Role-qa-Changed'))
+    await verifyOpening(owner, db, warehouseScenarioRequest, restarted, login, await login(otherOrg, 'chief', otherPassword),
+      await login(organizationId, 'test-qa', 'Synthetic-Role-qa-Changed'), await login(otherOrg, 'warehouse', 'Synthetic-Foreign-Warehouse'))
   })
 })
 test('draft signature vectors preserve v1 and cover the canonical v3 plan', () => {

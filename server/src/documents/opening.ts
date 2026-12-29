@@ -237,3 +237,42 @@ export function registerOpeningQuality(api: FastifyInstance, { withAccess, comma
     return reply.code(result.status).send(result.body)
   })
 }
+
+// Authenticate the immutable originals once per selection, not once per package.
+export const openingEvidence = `opening_events AS (
+    SELECT e.event_id,e.author_id,e.kind,e.original_hash,e.original::jsonb->'payload' AS body
+    FROM server_events e JOIN event_processing ep USING(event_id)
+    WHERE e.org_id=$1 AND e.kind IN ('opening_staged','opening_inventory','opening_quality_decided')
+      AND ep.status='applied' AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+      AND e.original::jsonb @> jsonb_build_object('type',e.kind,'eventId',e.event_id,'authorId',e.author_id)
+  )`
+
+// Correlated with the canonical stock projection. Absence of a hold alone is not proof.
+export const verifiedOpeningPackage = `EXISTS (
+  SELECT FROM opening_rows r
+  JOIN opening_events s ON s.event_id=r.stage_id AND s.kind='opening_staged'
+  JOIN opening_events c ON c.event_id=lot.created_event_id AND c.kind='opening_inventory'
+    AND c.body->>'stageId'=r.stage_id::text AND c.author_id<>s.author_id
+  JOIN physical_actions a ON (a.org_id,a.action_id,a.event_id,a.input_hash)=(r.org_id,c.event_id,c.event_id,c.original_hash)
+  JOIN stock_movements m ON (m.org_id,m.action_id,m.position_id)=(a.org_id,a.action_id,p.id)
+    AND m.kind='opening_inventory' AND m.quantity=p.physical_quantity
+  JOIN quality_holds h ON (h.org_id,h.position_id)=(p.org_id,p.id)
+    AND h.reason='opening_unverified' AND h.incoming_case_id IS NULL
+  JOIN opening_events d ON d.kind='opening_quality_decided' AND d.body @> jsonb_build_object(
+    'stageId',r.stage_id,'actNumber',r.act_number,'rowNumber',r.row_number,'lotId',r.lot_id,
+    'validity','valid','conclusion','positive','holdIds',jsonb_build_array(h.id))
+  CROSS JOIN LATERAL jsonb_array_elements(s.body->'rows') line
+  CROSS JOIN LATERAL jsonb_array_elements(line->'packaging') pack
+  WHERE (r.org_id,r.lot_id)=(lot.org_id,lot.id)
+    AND EXISTS (SELECT FROM employee_workshops WHERE (org_id,employee_id,workshop_id)=($1,$4,l.workshop_id))
+    AND s.body->>'actNumber'=r.act_number
+    AND line @> jsonb_build_object('rowNumber',r.row_number,'quality','unverified','lotNumber',lot.number,
+      'manufacturer',lot.manufacturer,'manufacturedOn',lot.manufactured_on,'unit',i.unit)
+    AND (line->>'itemId')::uuid=i.id AND (line->>'locationId')::uuid=l.id
+    AND (line->>'originalExpiresAt')::timestamptz=lot.original_expires_at
+    AND pack->>'code'=hu.code AND pack->>'kind'=hu.kind AND (pack->>'quantity')::numeric=m.quantity
+    AND btrim(d.body->>'number')<>'' AND (d.body->>'inspectedOn')::date
+      BETWEEN lot.manufactured_on AND (statement_timestamp() AT TIME ZONE 'UTC')::date
+    AND NOT EXISTS (SELECT FROM stock_movements other WHERE (other.org_id,other.position_id)=(p.org_id,p.id)
+      AND other.id<>m.id)
+)`

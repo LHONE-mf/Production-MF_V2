@@ -1,4 +1,4 @@
-import { overlapsOpening } from './documents/opening.js'
+import { overlapsOpening, openingEvidence, verifiedOpeningPackage } from './documents/opening.js'
 import { singleWarehouse, warehouseSites, placePackage } from './documents/placement.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
@@ -452,13 +452,13 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
       ORDER BY r.at DESC, r.operation_id`, [access.org_id])
     return rows
   }))
-  async function packageOptions(tx: PoolClient, org: string, operationId: string, selected: string[] | null = null) {
+  async function packageOptions(tx: PoolClient, actor: AuthorizedActor, operationId: string, selected: string[] | null = null) {
     const { rows: [result] } = await tx.query<{ warehouseCount: number; warehouseId: string | null; asOf: Date; packages: WarehouseOption[] }>(`
       WITH saved AS (
         SELECT materials FROM material_requests WHERE (org_id,operation_id)=($1,$2)
       ), warehouse AS (
         ${warehouseSites}
-      ), candidates AS (
+      ), ${openingEvidence}, candidates AS (
         SELECT p.id AS "positionId", lot.id AS "lotId", i.id AS "itemId", hu.id AS "handlingUnitId", hu.code AS "packageCode",
           lot.number AS "lotNumber", l.code AS "locationCode", trim_scale(p.physical_quantity)::text AS quantity, i.unit
         ${stockProjection}
@@ -470,11 +470,13 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
             SELECT 1 FROM saved, jsonb_to_recordset(saved.materials) AS d("itemId" uuid, unit text)
             WHERE (d."itemId",d.unit)=(i.id,i.unit)
           )
-          AND p.physical_quantity=(
-            SELECT min(m.quantity) FROM stock_movements m
-            WHERE (m.org_id,m.position_id)=(p.org_id,p.id) AND m.kind='inventory_inbound'
-            HAVING count(*)=1
-          )
+          AND CASE WHEN EXISTS (SELECT FROM opening_rows r WHERE (r.org_id,r.lot_id)=(lot.org_id,lot.id))
+            THEN ${verifiedOpeningPackage}
+            ELSE p.physical_quantity=(
+              SELECT min(m.quantity) FROM stock_movements m
+              WHERE (m.org_id,m.position_id)=(p.org_id,p.id) AND m.kind='inventory_inbound'
+              HAVING count(*)=1
+            ) END
           AND NOT EXISTS (
             SELECT 1 FROM stock_positions other
             WHERE (other.org_id,other.handling_unit_id)=(p.org_id,p.handling_unit_id)
@@ -484,7 +486,7 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
       SELECT (SELECT count(*)::int FROM warehouse) AS "warehouseCount",
         (SELECT id FROM warehouse LIMIT 1) AS "warehouseId", statement_timestamp() AS "asOf",
         COALESCE((SELECT jsonb_agg(c ORDER BY c."itemId",c."packageCode") FROM candidates c),'[]'::jsonb) AS packages
-      FROM saved`, [org, operationId, selected])
+      FROM saved`, [actor.org_id, operationId, selected, actor.employee_id])
     if (!result) return fail(404, 'not_found', 'Запрос материалов не найден')
     if (!result.warehouseCount) return fail(409, 'warehouse_not_configured', 'В организации не найден участок «Склад»')
     if (result.warehouseCount > 1) return fail(409, 'warehouse_ambiguous', 'В организации найдено несколько участков с названием «Склад»')
@@ -494,7 +496,7 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
     schema: { params: object({ operationId: uuid }) },
   }, request => withAccess(request, 'read', 'inventory', async (tx, access) => {
     requireWarehouseWeb(access)
-    const { packages } = await packageOptions(tx, access.org_id, request.params.operationId)
+    const { packages } = await packageOptions(tx, access, request.params.operationId)
     return { packages: packages.map(({ positionId: _position, lotId: _lot, ...option }) => option) }
   }))
   api.get<{ Params: { operationId: string } }>('/inventory/material-requests/:operationId/dispatches', {
@@ -525,7 +527,7 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
         if (new Set(selected).size !== selected.length) return fail(400, 'invalid_request', 'Упаковки должны быть уникальны')
         return command(tx, request, actor.org_id, actor.employee_id, warehouseDispatchCommand, [operationId, selected], async () => {
           const target = await warehouseDispatchTarget(tx, actor.org_id, operationId, fail)
-          const { warehouseId, asOf, packages } = await packageOptions(tx, actor.org_id, operationId, selected)
+          const { warehouseId, asOf, packages } = await packageOptions(tx, actor, operationId, selected)
           if (target.workshopId === warehouseId) return fail(409, 'invalid_request', 'Участок замеса совпадает со складом')
           if (packages.length !== selected.length) return fail(409, 'insufficient_quantity', 'Выбранные упаковки больше недоступны')
           return { status: 201, body: await dispatchWarehousePackages(tx, actor, target, packages, asOf, fail) }

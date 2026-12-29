@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { Pool } from 'pg'
-import { verifyProductionChain, operatorDelivery, expect, type Headers, type Request, type RawReceipt } from './production-chain-scenario.js'
+import { seedIssuedMix, verifyProductionChain, operatorDelivery, expect, type Headers, type Request, type RawReceipt } from './production-chain-scenario.js'
 import { hashSecret, transaction } from '../db.js'
 
 function oneMicrosecondBefore(startedAt: string) {
@@ -54,7 +54,6 @@ export async function verifyCriticalStart({
     await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
       VALUES ($1,$2,$3,'T02-LOSS','Test',false,$4)`, [org, lossLot, lossItem, inbound])
     const operations = []
-    const stage = 'Учебный критический замес'
     const single = [{ itemId: item, quantityPerBatch: '1' }]
     const kit = [{ itemId: item, quantityPerBatch: '0.5' }, { itemId: itemB, quantityPerBatch: '0.375' }]
     const suspension = randomUUID()
@@ -77,40 +76,8 @@ export async function verifyCriticalStart({
       const mass = !mixOutputs && materials[0].itemId === lossItem && materials.length === 1 ? '18' : '8'
       // Keep both competing versions as legacy snapshots without indicator codes.
       const legacy = materials.length > 1 && materials[0].itemId === item
-      const plan = { requirements: {
-        operations: [{ stage, critical: true, requirements: 'Учебная рецептура' }],
-        targets: [{ field: 'Показатель', mixingIndicator: legacy ? undefined : 'viscosity', unit: 'Па·с', value: '1' },
-          ...(materials[0].itemId === lossItem ? [
-            { field: 'Помол', mixingIndicator: 'grind_fineness', unit: 'мкм', value: '1' },
-            { field: 'Сухой остаток', mixingIndicator: 'dry_solids_fraction', unit: '%', value: '1' },
-          ] : [])],
-        criteria: [{ field: 'Показатель', mixingIndicator: legacy ? undefined : 'density', unit: 'г/см³', value: '1', comparison: 'min', method: 'Тест' }],
-        materials, mixOutputs, stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
-      }, route: { mixing: true, mixingStage: stage, batches: [{ mixType: mixOutputs?.[0].mixType, count: 1, mass, unit: 'kg' }] } }
-      const [draft, event, order, version, operation] = Array.from({ length: 5 }, randomUUID)
-      const spec = { title: 'Учебный T03', description: '' }
-      const draftOriginal = JSON.stringify({ eventId: event, type: 'draft_saved', payload: { draftId: draft, spec } })
-      await tx.query(`INSERT INTO server_events (org_id,event_id,author_id,draft_id,original,original_hash,scope_revision)
-        VALUES ($1,$2,$3,$4,$5,$6,0)`, [org, event, author, draft, draftOriginal, hashSecret(draftOriginal)])
-      await tx.query(`INSERT INTO production_order_drafts (org_id,id,owner_id,revision,spec,updated_at,event_id)
-        VALUES ($1,$2,$3,1,$4,clock_timestamp(),$5)`, [org, draft, author, spec, event])
-      await tx.query(`INSERT INTO server_changes (org_id,owner_id,sequence,draft_id,draft_revision,data)
-        SELECT $1,$2,COALESCE(max(sequence),0)+1,$3,1,$4 FROM server_changes WHERE (org_id,owner_id)=($1,$2)`,
-      [org, author, draft, spec])
-      await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [event])
-      await tx.query(`INSERT INTO production_orders (org_id,id,number,draft_id,draft_revision,created_by,source,status)
-        SELECT $1,$2,COALESCE(max(number),0)+1,$3,1,$4,'experimental','submitted' FROM production_orders WHERE org_id=$1`,
-      [org, order, draft, author])
-      await tx.query(`INSERT INTO production_order_versions (org_id,order_id,id,version,proposal,author_id,reason,snapshot)
-        VALUES ($1,$2,$3,1,false,$4,'Учебная версия',$5)`, [org, order, version, author, { ...spec, plan, proposedItems: [] }])
-      await tx.query("UPDATE production_orders SET status='approved',current_version_id=$2,approved_version_id=$2 WHERE id=$1", [order, version])
-      await tx.query(`INSERT INTO order_decisions (org_id,order_id,version_id,action,reason,author_id)
-        VALUES ($1,$2,$3,'force_approve','Учебное решение',$4)`, [org, order, version, author])
-      await tx.query('INSERT INTO route_confirmations (org_id,order_id,version_id,author_id) VALUES ($1,$2,$3,$4)', [org, order, version, author])
-      await tx.query('INSERT INTO operations (org_id,order_id,order_version_id,id,workshop_id,stage) VALUES ($1,$2,$3,$4,$5,$6)',
-        [org, order, version, operation, workshop, stage])
-      await tx.query('INSERT INTO operation_issues (org_id,order_id,order_version_id,operation_id,author_id) VALUES ($1,$2,$3,$4,$5)',
-        [org, order, version, operation, author])
+      const { operation, version, order } = await seedIssuedMix(tx, org, author, workshop, materials, mass,
+        legacy, materials[0].itemId === lossItem, mixOutputs)
       await tx.query(`INSERT INTO operation_assignments (org_id,order_id,order_version_id,operation_id,employee_id,author_id,reason,revision)
         VALUES ($1,$2,$3,$4,$5,$6,'Назначение T03',1)`, [org, order, version, operation, receiver, author])
       operations.push({ operation, version, order })

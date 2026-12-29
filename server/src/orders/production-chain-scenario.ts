@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import type { Pool } from 'pg'
+import type { Pool, PoolClient } from 'pg'
 import { hashSecret } from '../db.js'
 import type { Inbound } from '../inventory.js'
 import type { LightMyRequestResponse } from 'fastify'
@@ -118,4 +118,45 @@ export async function verifyProductionChain(owner: Pool, org: string, raw: RawRe
   }
   console.log('T03 raw receipt', raw.eventId, '→ produced package', produced.handlingUnitId,
     '→ consumed 1000 g, stock/reserve 0/0 → new package', output.handlingUnitId)
+}
+
+export async function seedIssuedMix(tx: PoolClient, org: string, author: string, workshop: string,
+  materials: { itemId: string; quantityPerBatch: string }[], mass: string,
+  legacy = false, loss = false, mixOutputs?: { mixType: string; itemId: string; qcRequired: boolean }[]) {
+  const stage = 'Учебный критический замес'
+  const plan = { requirements: {
+    operations: [{ stage, critical: true, requirements: 'Учебная рецептура' }],
+    targets: [{ field: 'Показатель', mixingIndicator: legacy ? undefined : 'viscosity', unit: 'Па·с', value: '1' },
+      ...(loss ? [
+        { field: 'Помол', mixingIndicator: 'grind_fineness', unit: 'мкм', value: '1' },
+        { field: 'Сухой остаток', mixingIndicator: 'dry_solids_fraction', unit: '%', value: '1' },
+      ] : [])],
+    criteria: [{ field: 'Показатель', mixingIndicator: legacy ? undefined : 'density', unit: 'г/см³', value: '1', comparison: 'min', method: 'Тест' }],
+    materials, mixOutputs, stageDependencies: [], recipeBasis: { mass: '1', unit: 'kg' },
+  }, route: { mixing: true, mixingStage: stage, batches: [{ mixType: mixOutputs?.[0].mixType, count: 1, mass, unit: 'kg' }] } }
+  const [draft, event, order, version, operation] = Array.from({ length: 5 }, randomUUID)
+  const spec = { title: 'Учебный T03', description: '' }
+  const draftOriginal = JSON.stringify({ eventId: event, type: 'draft_saved', payload: { draftId: draft, spec } })
+  await tx.query(`INSERT INTO server_events (org_id,event_id,author_id,draft_id,original,original_hash,scope_revision)
+    VALUES ($1,$2,$3,$4,$5,$6,0)`, [org, event, author, draft, draftOriginal, hashSecret(draftOriginal)])
+  await tx.query(`INSERT INTO production_order_drafts (org_id,id,owner_id,revision,spec,updated_at,event_id)
+    VALUES ($1,$2,$3,1,$4,clock_timestamp(),$5)`, [org, draft, author, spec, event])
+  await tx.query(`INSERT INTO server_changes (org_id,owner_id,sequence,draft_id,draft_revision,data)
+    SELECT $1,$2,COALESCE(max(sequence),0)+1,$3,1,$4 FROM server_changes WHERE (org_id,owner_id)=($1,$2)`,
+  [org, author, draft, spec])
+  await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [event])
+  await tx.query(`INSERT INTO production_orders (org_id,id,number,draft_id,draft_revision,created_by,source,status)
+    SELECT $1,$2,COALESCE(max(number),0)+1,$3,1,$4,'experimental','submitted' FROM production_orders WHERE org_id=$1`,
+  [org, order, draft, author])
+  await tx.query(`INSERT INTO production_order_versions (org_id,order_id,id,version,proposal,author_id,reason,snapshot)
+    VALUES ($1,$2,$3,1,false,$4,'Учебная версия',$5)`, [org, order, version, author, { ...spec, plan, proposedItems: [] }])
+  await tx.query("UPDATE production_orders SET status='approved',current_version_id=$2,approved_version_id=$2 WHERE id=$1", [order, version])
+  await tx.query(`INSERT INTO order_decisions (org_id,order_id,version_id,action,reason,author_id)
+    VALUES ($1,$2,$3,'force_approve','Учебное решение',$4)`, [org, order, version, author])
+  await tx.query('INSERT INTO route_confirmations (org_id,order_id,version_id,author_id) VALUES ($1,$2,$3,$4)', [org, order, version, author])
+  await tx.query('INSERT INTO operations (org_id,order_id,order_version_id,id,workshop_id,stage) VALUES ($1,$2,$3,$4,$5,$6)',
+    [org, order, version, operation, workshop, stage])
+  await tx.query('INSERT INTO operation_issues (org_id,order_id,order_version_id,operation_id,author_id) VALUES ($1,$2,$3,$4,$5)',
+    [org, order, version, operation, author])
+  return { operation, version, order }
 }

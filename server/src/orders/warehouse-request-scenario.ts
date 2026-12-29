@@ -6,7 +6,7 @@ import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 import type { Pool } from 'pg'
 import { canonicalJson, hashPassword, hashSecret, transaction } from '../db.js'
-import type { RawReceipt, Stockkeeper } from './production-chain-scenario.js'
+import { seedIssuedMix, type RawReceipt, type Stockkeeper } from './production-chain-scenario.js'
 import { verifyCriticalStart } from './critical-start-scenario.js'
 
 type Headers = Record<string, string>
@@ -35,9 +35,14 @@ export async function openWarehouseScenarioApp(
       await fresh.close()
     }
   }
+  async function restarted(...args: Parameters<ReturnType<typeof scenarioRequests>>) {
+    const fresh = await build(https)
+    try { return await scenarioRequests(fresh, https?.cert)(...args) }
+    finally { await fresh.close() }
+  }
   const production = await build(https)
   app.addHook('onClose', async () => production.close())
-  return { app, warehouseScenarioRequest: scenarioRequests(app, https?.cert), freshQueue,
+  return { app, restarted, warehouseScenarioRequest: scenarioRequests(app, https?.cert), freshQueue,
     productionRequest: scenarioRequests(production, https?.cert) }
 }
 
@@ -55,7 +60,7 @@ function scenarioRequests(app: FastifyInstance, ca?: Buffer) {
         method, ca, headers: data === undefined ? headers
           : { ...headers, 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) },
       }, incoming => {
-        if (loseReceipt && incoming.statusCode === 201) {
+        if (loseReceipt && (incoming.statusCode === 201 || incoming.statusCode === 200)) {
           incoming.destroy()
           return reject(new Error('Receipt lost after commit'))
         }
@@ -96,24 +101,8 @@ export async function verifyWarehouseMaterialRequests({
     assert.ok(cookie)
     return { cookie: cookie.split(';')[0], origin: browserOrigin, 'x-csrf-token': session.csrfToken }
   }
-  async function loginRecipient(org: string, employeeRole: string, workshop?: string, existing?: string, send = request) {
-    const author = existing ?? randomUUID()
-    const id = randomUUID()
-    const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
-    const login = 'receipt-' + author
-    const password = 'Synthetic-Transfer-Receipt'
-    if (!existing) await owner.query(`INSERT INTO employees (org_id,id,login,name,role,password_hash,must_change_password)
-      VALUES ($1,$2,$3,'Учебный получатель',$4,$5,false)`, [org, author, login, employeeRole, await hashPassword(password)])
-    if (workshop) await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, author, workshop])
-    await owner.query("INSERT INTO devices VALUES ($1,$2,$3,'approved',1)", [id, org, pair.publicKey.export({ type: 'spki', format: 'der' })])
-    const nonce = expect(await send('POST', '/devices/' + id + '/challenge', undefined, {}), 200)
-    const result = expect(await send('POST', '/auth/login', undefined, {
-      organizationId: org, login, password, deviceId: id, challengeId: nonce.challengeId,
-      deviceSignature: sign('sha256', Buffer.from(nonce.nonce, 'base64url'), pair.privateKey).toString('base64'),
-    }), 200)
-    return { access: { authorization: 'Bearer ' + result.sessionToken }, author, device: id,
-      sign: (fields: Buffer) => sign('sha256', fields, pair.privateKey).toString('base64') }
-  }
+  const loginRecipient = (org: string, role: string, workshop?: string, existing?: string, send = request) =>
+    deviceLogin(owner, send, org, role, workshop, existing)
 
   const warehouse = await login(organizationId, 'test-warehouse', 'Synthetic-Role-warehouse-Changed')
   const qa = await login(organizationId, 'test-qa', 'Synthetic-Role-qa-Changed')
@@ -613,8 +602,8 @@ export async function verifyOpeningClosed(send: ReturnType<typeof scenarioReques
 }
 
 export async function verifyOpening(owner: Pool, db: Pool,
-  send: ReturnType<typeof scenarioRequests>,
-  login: (org: string, name: string, secret: string) => Promise<Headers>, foreign: Headers, foreignQa: Headers) {
+  send: ReturnType<typeof scenarioRequests>, restarted: ReturnType<typeof scenarioRequests>,
+  login: (org: string, name: string, secret: string) => Promise<Headers>, foreign: Headers, foreignQa: Headers, foreignWarehouse: Headers) {
   const [org, store, keeper, boss, itemId, locationId] = Array.from({ length: 6 }, () => randomUUID())
   const password = 'Synthetic-Inventory-Only'
   await owner.query("INSERT INTO organizations VALUES ($1,'Opening TEST')", [org])
@@ -765,12 +754,119 @@ export async function verifyOpening(owner: Pool, db: Pool,
   assert.equal((await db.query('SELECT FROM transferable_quality_holds WHERE org_id=$1', [org])).rowCount, 2)
   assert.equal((await db.query('SELECT FROM stock_movements WHERE org_id=$1', [org])).rowCount, 4)
   assert.equal((await db.query('SELECT FROM physical_actions WHERE org_id=$1', [org])).rowCount, 1)
+  const workshop = randomUUID()
+  const room = randomUUID()
+  await owner.query("INSERT INTO workshops VALUES ($1,$2,'Mix')", [workshop, org])
+  await owner.query("INSERT INTO locations VALUES ($1,$2,$3,'Room')", [org, room, workshop])
+  const master = await deviceLogin(owner, send, org, 'supervisor', workshop)
+  const { operation, version, order } = await transaction(owner, tx =>
+    seedIssuedMix(tx, org, boss, workshop, [{ itemId, quantityPerBatch: '1' }], '8'))
+  const demand = expect(await send('POST', '/production-orders/' + order + '/material-request',
+    header(master.access), { baseVersionId: version }), 201)
+  assert.equal(demand.operationId, operation)
+  const root = '/inventory/material-requests/' + operation
+  const options = async () => expect(await send('GET', root + '/package-options', warehouse), 200).packages
+  const selected = await options()
+  assert.deepEqual(selected.map((p: { packageCode: string }) => p.packageCode).sort(), ['BOX-1', 'Й-1'])
+  const body = { handlingUnitIds: selected.map((p: { handlingUnitId: string }) => p.handlingUnitId) }
+  const dispatch = root + '/dispatches'
+  const issue = (actor = warehouse) => send('POST', dispatch, header(actor), body)
+  for (const number of ['B', 'C']) {
+    expect(await send('POST', dispatch, header(warehouse), { handlingUnitIds: [lot(number).handlingUnitId] }), 409)
+  }
+  expect(await issue(qa), 403)
+  expect(await issue(foreignWarehouse), 404)
+  await owner.query('DELETE FROM employee_workshops WHERE employee_id=$1', [keeper])
+  assert.deepEqual(await options(), [])
+  expect(await issue(), 409)
+  await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, keeper, store])
+
+  // Simulate missing evidence even though the canonical projection sees no active hold.
+  const missing = holds.rows[0].id
+  const { rows: [removed] } = await owner.query('DELETE FROM quality_holds WHERE id=$1 RETURNING position_id', [missing])
+  assert.equal((await options()).length, 1)
+  expect(await issue(), 409)
+  await owner.query("INSERT INTO quality_holds (id,org_id,position_id,reason) VALUES ($1,$2,$3,'opening_unverified')",
+    [missing, org, removed.position_id])
   const position = lot('A').positionId
-  await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'opening_unverified')", [org, position])
+  await owner.query("UPDATE handling_units SET code='Wrong' WHERE id=$1", [lot('A').handlingUnitId])
+  assert.equal((await options()).length, 1)
+  expect(await issue(), 409)
+  await owner.query("UPDATE handling_units SET code=$2 WHERE id=$1", [lot('A').handlingUnitId, lot('A').packageCode])
+
+  const { rows: [extra] } = await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'opening_unverified') RETURNING id", [org, position])
   assert.deepEqual(expect(await decide({}, attempts[accepted]), 201), ack)
   assert.equal((await stock()).find((p: { positionId: string }) => p.positionId === position).availableQuantity, '0')
+  assert.equal((await options()).length, 1)
+  expect(await issue(), 409, 'insufficient_quantity')
+  assert.equal((await db.query('SELECT FROM stock_movements WHERE org_id=$1', [org])).rowCount, 4)
+  await owner.query('DELETE FROM quality_holds WHERE id=$1', [extra.id])
+
+  const evidence = async () => (await db.query(`SELECT event_id,author_id,original,original_hash FROM server_events
+    WHERE org_id=$1 AND kind LIKE 'opening_%' ORDER BY event_id`, [org])).rows
+  const before = await evidence()
+  const issueKeys = [header(warehouse), header(warehouse)]
+  const tls = !!process.env.C218_TEST_TLS_DIR
+  const race = await Promise.all(issueKeys.map(key => send('POST', dispatch, key, body, tls).catch(error => {
+    assert.match(error.message, /Receipt lost after commit/)
+    return undefined
+  })))
+  const issued = race.findIndex(response => tls ? !response : response?.statusCode === 201)
+  assert.ok(issued >= 0)
+  expect(race[1 - issued]!, 409)
+  const result = expect(await restarted('POST', dispatch, issueKeys[issued], body), 201)
+  assert.deepEqual(expect(await send('POST', dispatch, issueKeys[issued], body), 201), result)
+  assert.deepEqual(result.transfers.map((t: { handlingUnitId: string }) => t.handlingUnitId).sort(),
+    [...body.handlingUnitIds].sort())
+  assert.deepEqual(await options(), [])
+  const queue = '/inventory/warehouse-transfers'
+  const { transfers } = expect(await send('GET', queue, master.access), 200)
+  assert.equal(transfers.length, 2)
+  await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'isolation')", [org, position])
+  for (const { transferId, dispatchEventId } of transfers) {
+    const url = queue + '/' + transferId + '/receipts'
+    const input = { operationId: operation, dispatchEventId, locationId: room }
+    const key = header(master.access)
+    if (tls) await assert.rejects(send('POST', url, key, input, true), /Receipt lost after commit/)
+    else expect(await send('POST', url, key, input), 200)
+    const applied = expect(await restarted('POST', url, key, input), 200)
+    assert.equal(applied.processingStatus, 'applied')
+    assert.deepEqual(expect(await send('POST', url, key, input), 200), applied)
+  }
+  assert.deepEqual(await evidence(), before)
+  const delivered = await db.query(`SELECT src.id, h.reason FROM stock_positions src
+    JOIN stock_positions dst USING(org_id,lot_id,handling_unit_id)
+    LEFT JOIN active_quality_holds h ON (h.org_id,h.position_id)=(dst.org_id,dst.id)
+    WHERE src.org_id=$1 AND src.lot_id=$2 AND src.physical_quantity=0
+      AND dst.location_id=$3 AND dst.physical_quantity=2.25`, [org, lotId, room])
+  assert.equal(delivered.rowCount, 2)
+  for (const row of delivered.rows) assert.equal(row.reason, row.id === position ? 'isolation' : null)
+  assert.deepEqual((await db.query(`SELECT kind,count(*)::int AS n FROM stock_movements
+    WHERE org_id=$1 GROUP BY kind ORDER BY kind`, [org])).rows, [
+    { kind: 'opening_inventory', n: 4 }, { kind: 'warehouse_dispatch', n: 2 }, { kind: 'warehouse_transfer_receipt', n: 2 },
+  ])
   await owner.query('DELETE FROM employee_workshops WHERE employee_id=$1', [qaId])
   expect(await decide({}, attempts[accepted]), 404)
   expect(await send('POST', '/inventory/receipts', header(warehouse), { ...inbound, arrivedAt: undefined }), 200)
   await assert.rejects(db.query('DELETE FROM opening_rows WHERE org_id=$1', [org]), { code: '42501' })
+}
+
+async function deviceLogin(owner: Pool, send: Parameters<typeof verifyWarehouseMaterialRequests>[0]['request'],
+  org: string, employeeRole: string, workshop?: string, existing?: string) {
+  const author = existing ?? randomUUID()
+  const id = randomUUID()
+  const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  const login = 'receipt-' + author
+  const password = 'Synthetic-Transfer-Receipt'
+  if (!existing) await owner.query(`INSERT INTO employees (org_id,id,login,name,role,password_hash,must_change_password)
+    VALUES ($1,$2,$3,'Учебный получатель',$4,$5,false)`, [org, author, login, employeeRole, await hashPassword(password)])
+  if (workshop) await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, author, workshop])
+  await owner.query("INSERT INTO devices VALUES ($1,$2,$3,'approved',1)", [id, org, pair.publicKey.export({ type: 'spki', format: 'der' })])
+  const nonce = expect(await send('POST', '/devices/' + id + '/challenge', undefined, {}), 200)
+  const result = expect(await send('POST', '/auth/login', undefined, {
+    organizationId: org, login, password, deviceId: id, challengeId: nonce.challengeId,
+    deviceSignature: sign('sha256', Buffer.from(nonce.nonce, 'base64url'), pair.privateKey).toString('base64'),
+  }), 200)
+  return { access: { authorization: 'Bearer ' + result.sessionToken }, author, device: id,
+    sign: (fields: Buffer) => sign('sha256', fields, pair.privateKey).toString('base64') }
 }
