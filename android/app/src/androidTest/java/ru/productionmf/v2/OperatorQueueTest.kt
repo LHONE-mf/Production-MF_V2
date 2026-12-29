@@ -138,8 +138,6 @@ class OperatorQueueTest {
                             .put("status", "approved").put("reason", "Synthetic operator queue"))
                         office.request("/operations/${fixture.getString("operation")}/assignment", JSONObject()
                             .put("employeeId", employee).put("reason", "Учебное назначение"))
-                        office.request("/operations/${fixture.getString("criticalOperation")}/assignment", JSONObject()
-                            .put("employeeId", employee).put("reason", "Учебный критический замес"))
                     }
                     press("Проверить одобрение")
                     login("queue-master")

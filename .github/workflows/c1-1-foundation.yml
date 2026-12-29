@@ -149,7 +149,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        phase: ${{ fromJSON(github.event_name == 'pull_request' && '["android","android-recovery"]' || '["android"]') }}
+        phase: ${{ fromJSON(github.event_name == 'pull_request' && '["android","android-route","android-recovery"]' || '["android"]') }}
     name: ${{ matrix.phase }}
     timeout-minutes: 32
     steps:
@@ -248,7 +248,7 @@ jobs:
           fi
           adb shell input keyevent 82
           bash "$GITHUB_WORKSPACE/.github/checks/c14-android-server.sh" "$PHASE"
-          if [[ $PHASE != android-recovery ]]; then
+          if [[ $PHASE == android || $PHASE == all ]]; then
             adb install -r "$RUNNER_TEMP/c14-debug/app-debug.apk"
             adb shell am start -W -n ru.productionmf.v2/.MainActivity | grep -qx 'Status: ok'
           fi

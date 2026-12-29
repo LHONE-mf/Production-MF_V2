@@ -289,5 +289,42 @@ export async function checkInitialOrder(openOrders, fixture) {
   assert.equal(routeConfirmation.operations.length, 1)
   const { operationId, workshopId } = routeConfirmation.mixingOperation
   assert.equal(workshopId, fixture.source)
-  return { initialDraft: draft.draftId, initialOrder: orderId, initialVersion: version, criticalOperation: operationId }
+  const assignmentKey = await assignMix(page, tech.page, fixture, {
+    orderId, versionId: version, operationId, workshopId, stage: fixture.criticalStage,
+  }, draft.ownerId)
+  return { initialDraft: draft.draftId, initialOrder: orderId, initialVersion: version, criticalOperation: operationId, assignmentKey }
+}
+
+async function assignMix(page, techPage, fixture, operation, authorId) {
+  const path = '/operations/' + operation.operationId + '/assignment'
+  const body = { employeeId: fixture.first, reason: 'Учебный критический замес' }
+  const tech = await office(techPage)
+  await assert.rejects(tech(path, body), error => error.message.includes(path + ' 403 '))
+
+  const queue = page.getByRole('region', { name: 'Очередь участка' })
+  const row = queue.getByRole('listitem').filter({ hasText: operation.stage }).filter({ hasText: 'ПЗ-3' })
+  const open = row.getByRole('button', { name: 'Открыть назначение' })
+  await open.click()
+  assert.equal(await queue.getByRole('combobox', { name: 'Участок', exact: true }).inputValue(), fixture.source)
+  const form = queue.getByRole('form', { name: 'Первичное назначение' })
+  const operator = form.getByRole('combobox', { name: 'Оператор', exact: true })
+  await operator.selectOption(fixture.first)
+  assert.equal(await operator.locator('option:checked').textContent(), 'Учебный оператор А')
+  await form.getByLabel('Причина назначения').fill(body.reason)
+  const sent = page.waitForResponse(r => r.url() === fixture.origin + '/api/v1' + path && r.request().method() === 'POST')
+  await form.getByRole('button', { name: 'Подтвердить назначение' }).click()
+  const response = await sent
+  assert.equal(response.status(), 200)
+  assert.deepEqual(response.request().postDataJSON(), body)
+  const { assignment, ...receipt } = await response.json()
+  assert.deepEqual(receipt, { ...operation, status: 'planned' })
+  assert.ok(assignment.assignedAt)
+  assert.deepEqual(assignment, { ...body, authorId, assignedAt: assignment.assignedAt })
+  await form.getByText('Назначение подтверждено сервером.').waitFor()
+  await form.getByRole('button', { name: 'Закрыть назначение' }).click()
+  const read = page.waitForResponse(fixture.origin + '/api/v1' + path)
+  await open.click()
+  assert.deepEqual(await (await read).json(), { employeeId: fixture.first, revision: 1 })
+  await queue.getByText('Текущий исполнитель: Учебный оператор А').waitFor()
+  return response.request().headers()['idempotency-key']
 }

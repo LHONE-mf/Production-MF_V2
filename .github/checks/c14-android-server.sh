@@ -155,13 +155,18 @@ case "$ci_phase" in
     run_recovery
     exit 0
     ;;
-  android|all) ;;
+  android|android-route|all) ;;
   *) exit 2 ;;
 esac
 bootstrap_android "$fixture"
 start_server
 connected_status=0
-(cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest) || connected_status=$?
+# The upload/restore checks need the original inbound from ServerFlowTest on their own cluster.
+runner=()
+if [[ $ci_phase == android-route ]]; then
+  runner=(-Pandroid.testInstrumentationRunnerArguments.class=ru.productionmf.v2.ServerFlowTest#enrollSignInAndRecoverOfflineDraftOnTestServer)
+fi
+(cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest "${runner[@]}") || connected_status=$?
 # Only the fixed-format diagnostics from the synthetic inbound test, including on failure.
 adb logcat -d -v raw -s MFInboundTrace:I | sed -n '/^inbound /p'
 # This isolated database has only one inbound before the queue fixture is installed.
@@ -175,6 +180,7 @@ inbound_counts=$(docker exec "$database" psql -XAt -U postgres -d mf_android -v 
 echo "Inbound SQL events|movements|received|applied $inbound_counts"
 if (( connected_status != 0 )); then exit "$connected_status"; fi
 [[ "$inbound_counts" == '1|2|1|1' ]]
+if [[ $ci_phase == android ]]; then exit 0; fi
 # Exercise the operator UI through the installed test APK and the same restricted HTTPS server.
 node .github/checks/c216-android-queue-fixture.mjs > "$state/operator-queue.json"
 queue_org=$(jq -er .organizationId "$state/operator-queue.json")
@@ -228,6 +234,7 @@ done
 check_web_journal() {
   HOME="$state/browser" node .github/checks/c210-measurement-web.mjs "$state/operator-queue.json" "$(command -v google-chrome)" "$@"
 }
+source_cluster=$(queue_database "SELECT system_identifier FROM pg_control_system()")
 check_web_journal initial
 critical_operation=$(jq -er .criticalOperation "$state/operator-queue.json")
 initial_order=$(jq -er .initialOrder "$state/operator-queue.json")
@@ -240,6 +247,28 @@ initial_draft=$(jq -er .initialDraft "$state/operator-queue.json")
   WHERE o.org_id='$queue_org' AND o.id='$initial_order' AND d.id='$initial_draft' AND d.revision=1
     AND o.status='approved' AND o.current_version_id='$initial_version' AND o.approved_version_id='$initial_version'
     AND i.operation_id='$critical_operation'") == 1 ]]
+mix_workshop=$(jq -er .source "$state/operator-queue.json")
+assignment_key=$(jq -er .assignmentKey "$state/operator-queue.json")
+check_mix_assignment() {
+  [[ $(queue_database "SELECT count(*), count(*) FILTER (WHERE x.revision=1 AND x.employee_id='$queue_operator'
+      AND x.crew_employee_ids IS NULL AND x.responsible_employee_id IS NULL
+      AND x.order_id='$initial_order' AND x.order_version_id='$initial_version'
+      AND x.author_id=o.created_by AND x.reason='Учебный критический замес'
+      AND c.request_id='$assignment_key' AND c.actor_scope=x.author_id::text AND c.status_code=200
+      AND a.actor_id=x.author_id AND a.employee_id=x.employee_id AND a.reason=x.reason
+      AND a.detail=jsonb_build_object('orderId',x.order_id,'versionId',x.order_version_id,
+        'operationId',x.operation_id,'workshopId',op.workshop_id) AND op.workshop_id='$mix_workshop')
+    FROM operation_assignments x
+    JOIN production_orders o ON (o.org_id,o.id)=(x.org_id,x.order_id)
+    JOIN operations op ON (op.org_id,op.id)=(x.org_id,x.operation_id)
+    LEFT JOIN command_idempotency c ON c.org_id=x.org_id AND c.operation='operation_assign'
+      AND c.response->>'operationId'=x.operation_id::text
+    LEFT JOIN security_audit a ON a.org_id=x.org_id AND a.action='operation_assigned'
+      AND a.detail->>'operationId'=x.operation_id::text
+    WHERE x.org_id='$queue_org' AND x.operation_id='$critical_operation'") == '1|1' ]]
+  echo "T15 chief assignment: operation=$critical_operation employee=$queue_operator key=$assignment_key one revision, command and audit"
+}
+check_mix_assignment
 [[ "$stock_before" == "$(queue_stock_digest)" ]]
 [[ $(queue_database "SELECT count(*) FROM reservations WHERE org_id='$queue_org'") == 0 ]]
 [[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 0 ]]
@@ -608,7 +637,7 @@ wait "$server_pid"
 server_pid=
 old_epoch=$(queue_database "SELECT sync_epoch FROM app_installation WHERE environment='test'")
 installation=$(queue_database "SELECT id FROM app_installation WHERE environment='test'")
-source_cluster=$(queue_database "SELECT system_identifier FROM pg_control_system()")
+[[ $(queue_database "SELECT system_identifier FROM pg_control_system()") == "$source_cluster" ]]
 submitted=$(submission_digest)
 [[ $submitted =~ ^[0-9a-f]{64}$ ]]
 create_backup
@@ -702,6 +731,7 @@ queue_database "SELECT e.original FROM server_events e
       AND r.original::jsonb#>>'{payload,parameters,snapshot}'=h.original::jsonb->>'snapshot'
       AND c.original::jsonb->>'submissionEventId'=h.event_id::text
       AND NOT EXISTS (SELECT FROM reservations WHERE org_id=q.org_id AND position_id=m.position_id)") == 1 ]]
+  check_mix_assignment
   echo 'T15 HTTPS API 35 → Chromium: source cluster, Android handoff → chief close → QC, one unreserved output'
 )
 docker stop "$database" >/dev/null
