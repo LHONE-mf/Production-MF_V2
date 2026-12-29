@@ -125,7 +125,9 @@ class MixingConsumptionTest {
                     return@use
                 }
                 if (mode == "preparationStart") {
-                    enrollForPreparation(app, fixture)
+                    QueueWindowTrace(scenario).observe("preparation enrollment") {
+                        enrollForPreparation(app, fixture) { ready(Page.Device) }
+                    }
                     signIn("queue-a")
                     press("Параметры запуска · $stage")
                     await("Партия: 18 kg")
@@ -445,11 +447,12 @@ class MixingConsumptionTest {
         }
     }
 
-    private fun QueueDeviceUi.enrollForPreparation(app: Application, fixture: JSONObject) {
+    private fun QueueDeviceUi.enrollForPreparation(app: Application, fixture: JSONObject, deviceReady: () -> Unit) {
         val org = fixture.getString("organizationId")
         type("HTTPS-адрес", fixture.getString("origin"))
         type("UUID организации", org)
         press("Подключиться")
+        deviceReady()
         press("Зарегистрировать устройство")
         await("Проверить одобрение")
         val device = checkNotNull(Vault(app).settings()).deviceId

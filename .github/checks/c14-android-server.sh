@@ -395,6 +395,25 @@ timeout -k 5s 240s adb shell am instrument -w -r -e class "$queue_tests" \
   -e mfOperatorQueueFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
   ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/operator-queue.txt" || queue_status=$?
 echo "Server-backed OperatorQueueTest exit: $queue_status (124 = timeout)"
+# Capture synthetic evidence even when instrumentation fails, before any restore or emulator cleanup.
+queue_window_log() {
+  timeout 10s adb logcat -d -v epoch -s MFQueueWindow:I '*:S' || true
+  timeout 10s adb logcat -d -b events -v epoch |
+    grep -E 'wm_(on_(resume|pause|stop|destroy|create)_called|resume_activity|pause_activity)|am_(crash|anr|proc_died)' |
+    grep -F "$package" | tail -40 || true
+  timeout 10s adb logcat -d -b crash -v threadtime | grep -E 'FATAL EXCEPTION|Process: ru.productionmf|at ru.productionmf|Caused by:' >&2 || true
+  grep '^T15 HTTP ' "$state/queue-proxy.log" || true
+}
+queue_window_log
+queue_database "SELECT now(),'T15 input',t.id,r.action_id,m.arrived_at,m.quantity,l.code,p.physical_quantity
+  FROM transfers t LEFT JOIN warehouse_transfer_receipts r ON (r.org_id,r.transfer_id)=(t.org_id,t.id)
+  LEFT JOIN stock_movements m ON (m.org_id,m.action_id,m.position_id)=(r.org_id,r.action_id,r.position_id)
+  LEFT JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
+  LEFT JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id)
+  WHERE t.org_id='$queue_org' AND t.operation_id='$critical_operation';
+  SELECT now(),'T15 measurement',m.occurred_at,m.event_id,ep.status FROM measurements m
+  JOIN event_processing ep USING(event_id) JOIN start_authorizations a ON (a.org_id,a.id)=(m.org_id,m.authorization_id)
+  WHERE a.org_id='$queue_org' AND a.operation_id='$critical_operation';"
 if (( queue_status != 0 )) || ! grep -Fxq 'OK (4 tests)' "$state/operator-queue.txt"; then
   timeout 10s adb logcat -d -v threadtime -s MFQueueTest:I TestRunner:I '*:S' |
     grep -E 'MFQueueTest.*stage=|TestRunner.*(started:|finished:|failed:)' | tail -100 >&2 || true
@@ -481,7 +500,7 @@ run_consumption_ui() {
   local log="$state/consumption-$mode.txt"
   timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
     -e mfPartial "$mode" -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
-    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$log"
+    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$log" || return 1
   grep -Fxq 'OK (1 test)' "$log"
 }
 
@@ -1020,7 +1039,12 @@ preparation_case() {
   queue_operator=$(jq -er .first "$state/proxy-queue.json")
   [[ $(adb get-serialno) == emulator-* ]]
   adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
-  run_consumption_ui preparationStart
+  echo "T15 preparation enrollment $1 org=$queue_org"
+  run_consumption_ui preparationStart || {
+    queue_window_log
+    queue_database "SELECT now(),status,count(*) FROM devices WHERE org_id='$queue_org' GROUP BY status"
+    return 1
+  }
   before_preparation=$(order_stock)
   run_consumption_ui "$1"
   [[ "$(order_stock)" == "$before_preparation" ]]

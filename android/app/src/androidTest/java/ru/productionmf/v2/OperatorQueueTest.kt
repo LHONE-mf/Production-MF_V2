@@ -56,6 +56,7 @@ class OperatorQueueTest {
             press("Очередь участка")
         }
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            val dialogs = QueueWindowTrace(scenario)
             try {
                 suspend fun probeCount(field: String): Int =
                     WifiApi(application).use { api ->
@@ -214,12 +215,15 @@ class OperatorQueueTest {
                     await("Место фактической приёмки")
                     press("Android mix")
                     await("Выбрано · Android mix")
-                    press("Подтвердить приёмку упаковки")
-                    // The proxy loses the first committed reply. The screen reloads from the server.
-                    awaitGone("Место фактической приёмки")
-                    await("Принята · Android mix")
-                    awaitGone(accept)
-                    assertEquals(sent.copy(receivedLocation = "Android mix"), transfers().single { it.id == sent.id })
+                    dialogs.checkReturn("input[$index] ${sent.id}", Page.TransferReceipts, close = {
+                        press("Подтвердить приёмку упаковки")
+                        // The proxy loses the first committed reply. The screen reloads from the server.
+                        awaitGone("Место фактической приёмки")
+                    }) {
+                        await("Принята · Android mix")
+                        awaitGone(accept)
+                        assertEquals(sent.copy(receivedLocation = "Android mix"), transfers().single { it.id == sent.id })
+                    }
                 }
                 press("На главный экран")
                 press("Очередь участка")
@@ -516,8 +520,11 @@ class OperatorQueueTest {
                 val firstReading = unpack(ordinary)
                 assertEquals(false, firstReading.getBoolean("replayed"))
                 assertEquals(employee, firstReading.getString("authorId"))
-                press("Закрыть")
-                assertMissing("Журнал замеса · $criticalStage")
+                dialogs.checkReturn("measurement ${ordinary.getString("key")}", Page.WorkshopQueue, close = {
+                    press("Закрыть")
+                }) {
+                    assertMissing("Журнал замеса · $criticalStage")
+                }
                 mark("ordinary measurement confirmed")
                 enter("-2.500")
                 val lost = awaitReceipt("measurement", 2, 201).getJSONObject(1)
