@@ -952,6 +952,27 @@ class ServerFlowTest {
         }
     }
 
+    @Test fun retainedOriginal() = runBlocking<Unit> {
+        val args = InstrumentationRegistry.getArguments()
+        val phase = args.getString("retentionPhase")
+        assumeNotNull(phase)
+        val vault = Vault(application)
+        val settings = checkNotNull(vault.settings())
+        awaitWifiServer(settings.origin)
+        WifiApi(application).use { api ->
+            val request = QualityRequest { path, body, key, method ->
+                api.request(settings.origin, path, method, body, checkNotNull(vault.session()), key)
+            }
+            if (phase == "stage") {
+                stageSupplierOriginal(application, settings, request, checkNotNull(args.getString("workshop"))) { login, password ->
+                    vault.queueLogout(settings, checkNotNull(vault.session()))
+                    loginDevice(api, vault, settings, login, password)
+                }
+            }
+            checkRetainedOriginal(application, settings, request, checkNotNull(phase))
+        }
+    }
+
     @Test fun interruptOriginalUpload() = runBlocking<Unit> {
         val caseId = InstrumentationRegistry.getArguments().getString("uploadCase")
         assumeNotNull(caseId)

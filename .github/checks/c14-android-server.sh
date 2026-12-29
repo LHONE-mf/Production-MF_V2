@@ -144,7 +144,63 @@ run_recovery() {
   ack_phase response 4 4
   ack_phase retry 4 4
   ack_phase next 5 5
+  check_retention
   adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
+}
+
+check_retention() {
+  # Same approved device, separate instrumentation processes. Capture accounting after the fixture receipt.
+  local workshop ledger snapshot identity case_id author device file verified
+  workshop=$(jq -er .workshopId "$state/pull.json")
+  retention_phase() {
+    adb shell am instrument -w -e class 'ru.productionmf.v2.ServerFlowTest#retainedOriginal' \
+      -e retentionPhase "$1" -e workshop "$workshop" ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner |
+      tr -d '\r' | tee "$state/retention-$1.txt"
+    grep -Fxq 'OK (1 test)' "$state/retention-$1.txt"
+  }
+  retention_ledger() {
+    local table
+    for table in server_events event_processing stock_movements stock_positions reservations incoming_quality_cases quality_holds quality_reports; do
+      printf "SELECT '%s', count(*), encode(sha256(convert_to(coalesce(string_agg(row_data,'' ORDER BY row_data),''),'UTF8')),'hex') FROM (SELECT to_jsonb(t)::text row_data FROM %s t) s;\n" "$table" "$table"
+    done | docker exec -i "$database" psql -XAt -U postgres -d "$queue_db" -v ON_ERROR_STOP=1
+  }
+  retention_phase stage
+  ledger=$(retention_ledger)
+  [[ -n "$ledger" && $(queue_database "SELECT count(*) FROM file_attachments") == 0 ]]
+  identity=$(adb shell run-as ru.productionmf.v2 cat files/retention | tr -d '\r')
+  [[ $identity =~ ^[0-9a-f-]{36}(\|[0-9a-f-]{36}){3}$ ]]
+  IFS='|' read -r case_id author device file <<< "$identity"
+  retention_state() {
+    queue_database "SELECT f.verified_at, f.sha256, (SELECT count(*) FROM file_chunks WHERE file_id=f.id),
+      (SELECT count(*) FROM security_audit WHERE action='incoming_file_verified'),
+      (SELECT count(*) FROM security_audit WHERE action='incoming_file_verified' AND actor_id=f.author_id
+        AND device_id='$device' AND detail->>'caseId'=f.case_id::text AND detail->>'fileId'=f.id::text)
+      FROM file_attachments f WHERE f.id='$file' AND f.case_id='$case_id' AND f.author_id='$author'
+        AND f.source='supplier' AND (SELECT count(*) FROM file_attachments)=1"
+  }
+  retention_phase partial
+  [[ $(retention_state) =~ ^\|[0-9a-f]{64}\|1\|0\|0$ && $(retention_ledger) == "$ledger" ]]
+  retention_phase lost
+  verified=$(retention_state)
+  [[ $verified =~ ^[^\|]+\|[0-9a-f]{64}\|2\|1\|1$ && $(retention_ledger) == "$ledger" ]]
+  retention_phase confirm
+  [[ $(retention_state) == "$verified" && $(retention_ledger) == "$ledger" ]]
+  echo "T13 retention before backup: case=$case_id author=$author device=$device file=$file verified|sha256|parts|audits|matched=$verified"
+
+  kill "$server_pid"
+  wait "$server_pid" || true
+  server_pid=
+  snapshot=$(docker exec -i -e PGUSER=postgres -e PGDATABASE="$queue_db" "$database" \
+    bash -s -- create /tmp < scripts/c13-server-backup.sh)
+  docker exec -i "$database" bash -s -- verify "$snapshot" < scripts/c13-server-backup.sh
+  queue_db=mf_android_retention
+  docker exec "$database" createdb -U postgres "$queue_db"
+  docker exec "$database" pg_restore --exit-on-error --single-transaction -U postgres -d "$queue_db" "$snapshot/database.dump"
+  export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
+  start_server
+  retention_phase restored
+  [[ $(retention_state) == "$verified" && $(retention_ledger) == "$ledger" ]]
+  echo "T13 retention: both local frames and authenticated GETs match after Test restore, ledger unchanged, no second disk proof"
 }
 
 readonly ci_phase=${1:-all}
