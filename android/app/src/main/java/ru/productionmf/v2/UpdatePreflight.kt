@@ -18,7 +18,9 @@ internal enum class UpdateDeferral(val reason: String) {
     Receipt("Нет полного подтверждения сервера для этого устройства."),
 }
 
-private suspend fun pendingEvents(context: Context, vault: Vault, scope: String) = profileLock(scope).withLock {
+private suspend fun pendingEvents(
+    context: Context, vault: Vault, scope: String, fingerprint: ((String, String) -> String)?,
+) = profileLock(scope).withLock {
     val path = context.getDatabasePath("profile-$scope.db")
     val key = vault.existingPassphrase(scope)
     try {
@@ -27,18 +29,33 @@ private suspend fun pendingEvents(context: Context, vault: Vault, scope: String)
             { _, failure -> throw failure }, null).use { db ->
             check(db.version == 3)
             db.query("""
-                SELECT o.eventId FROM draft_outbox o LEFT JOIN draft_originals e USING(eventId)
+                SELECT o.eventId, ${if (fingerprint == null) "NULL" else "e.original"} FROM draft_outbox o LEFT JOIN draft_originals e USING(eventId)
                 WHERE o.delivery <> 'received' OR e.eventId IS NULL
-                UNION SELECT eventId FROM draft_originals WHERE eventId NOT IN (SELECT eventId FROM draft_outbox)
-                UNION SELECT eventId FROM local_drafts WHERE eventId NOT IN (SELECT eventId FROM draft_originals)
-                UNION SELECT eventId FROM restore_variants
+                UNION ALL SELECT eventId, NULL FROM draft_originals WHERE eventId NOT IN (SELECT eventId FROM draft_outbox)
+                UNION ALL SELECT eventId, NULL FROM local_drafts WHERE eventId NOT IN (SELECT eventId FROM draft_originals)
+                UNION ALL SELECT eventId, NULL FROM restore_variants
             """.trimIndent()).use { rows ->
-                buildList { while (rows.moveToNext()) add(rows.getString(0)) }
+                buildList {
+                    while (rows.moveToNext()) {
+                        val id = rows.getString(0)
+                        val hash = if (rows.isNull(1)) null else fingerprint?.invoke(id, rows.getString(1))
+                        add(id to hash)
+                    }
+                }
             }
         }
     } finally {
         key.fill(0)
     }
+}
+
+internal fun originalFingerprint(id: String, raw: String, author: String, device: String): String {
+    val event = JSONObject(raw)
+    // Only the Android writer's unambiguous representation. JSONObject alone accepts trailing input.
+    check(validUuid(id) && event.toString() == raw && event.get("eventId") == id)
+    check(event.get("authorId") == author && event.get("deviceId") == device)
+    check((event.get("deviceSignature") as String).isNotBlank())
+    return sourceChecksum(canonicalOrderPlan(event))
 }
 
 internal suspend fun updatePreflight(
@@ -56,7 +73,12 @@ internal suspend fun updatePreflight(
         val databases = context.databaseList().filter { it.startsWith("profile-") && it.endsWith(".db") }
         check(databases.toSet() == profiles.map { "profile-$it.db" }.toSet())
         System.loadLibrary("sqlcipher")
-        val queues = profiles.associateWith { pendingEvents(context, vault, it) }
+        val queues = profiles.associateWith { scope ->
+            if (scope != active) pendingEvents(context, vault, scope, null)
+            else pendingEvents(context, vault, scope) { id, raw ->
+                originalFingerprint(id, raw, author, settings.deviceId)
+            }
+        }
 
         failure = UpdateDeferral.Files
         OriginalUploads.verifyLocalFiles(context, settings, author, role, get)
@@ -64,14 +86,15 @@ internal suspend fun updatePreflight(
 
         failure = UpdateDeferral.Queue
         if (queues.any { (scope, ids) -> scope != active && ids.isNotEmpty() }) return@withContext UpdateDeferral.Queue
-        for (id in queues.getValue(active)) {
-            check(validUuid(id))
-            val receipt = get("/sync/events/$id")
+        for ((id, hash) in queues.getValue(active)) {
+            checkNotNull(hash)
+            val receipt = get("/sync/events/$id?original=sha256")
+            check(receipt.get("originalSha256") == hash)
             check(receipt.get("eventId") == id && receipt.get("deliveryStatus") == "received" &&
                 receipt.whole("revision") > 0)
             Instant.parse(receipt.getString("receivedAt"))
         }
-        // GET does not bind the event bytes. Neither a replay nor an empty outbox is device-wide proof.
+        // Individual reads cannot prove an atomic snapshot of all profiles and files.
         UpdateDeferral.Receipt
     } catch (cancelled: CancellationException) {
         throw cancelled

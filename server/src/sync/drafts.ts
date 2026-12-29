@@ -120,12 +120,15 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     return { ...rest, ...(reasonCode ? { reasonCode } : {}), ...(conflictId ? { conflictId } : {}) }
   }
 
-  async function receipt(tx: PoolClient, org: string, author: string, eventId: string, deliveryDevice?: string, kinds?: StoredEvent['type'][]) {
+  async function receipt(tx: PoolClient, org: string, author: string, eventId: string, filter?: {
+    deviceId?: string; kinds: StoredEvent['type'][]; original?: boolean
+  }) {
+    const digest = filter?.original ? `, encode(e.original_hash,'hex') AS "originalSha256"` : ''
     const row = (await tx.query<Receipt>(`
-      SELECT ${receiptColumns} FROM server_events e JOIN event_processing p USING (event_id)
+      SELECT ${receiptColumns}${digest} FROM server_events e JOIN event_processing p USING (event_id)
       WHERE e.org_id=$1 AND e.author_id=$2 AND e.event_id=$3 AND ($4::uuid IS NULL OR e.device_id=$4)
         AND ($5::text[] IS NULL OR e.kind=ANY($5))`,
-    [org, author, eventId, deliveryDevice ?? null, kinds ?? null])).rows[0]
+    [org, author, eventId, filter?.deviceId ?? null, filter?.kinds ?? null])).rows[0]
     return row ? cleanReceipt(row) : notFound()
   }
 
@@ -477,9 +480,13 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     return { scopeRevision: Number(access.access_revision), receipts: rows.map(cleanReceipt) }
   }))
 
-  api.get<{ Params: { eventId: string } }>('/sync/events/:eventId', { schema: { params: object({ eventId: uuid }) } }, async request => {
+  api.get<{ Params: { eventId: string }; Querystring: { original?: 'sha256' } }>('/sync/events/:eventId', {
+    schema: { params: object({ eventId: uuid }), querystring: object({ original: { const: 'sha256' } }, []) },
+  }, async request => {
+    const original = request.query.original === 'sha256'
     const delivery = deliveryToken(request)
     if (delivery) {
+      if (original) return denied()
       const permit = signedValue<Permit>('draft-permit', delivery) ?? badProof()
       const kinds: Event['type'][] = []
       if (permit.scopes.includes(scope)) kinds.push('draft_saved')
@@ -489,15 +496,16 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
         const current = await tx.query("SELECT 1 FROM devices WHERE org_id=$1 AND id=$2 AND status='approved'",
           [permit.organizationId, permit.deviceId])
         if (!current.rowCount) return notApproved()
-        return receipt(tx, permit.organizationId, permit.authorId, request.params.eventId, permit.deviceId, kinds)
+        return receipt(tx, permit.organizationId, permit.authorId, request.params.eventId, { deviceId: permit.deviceId, kinds })
       }, 'read-only')
     }
     return withAccess(request, 'read', 'active', (tx, access) => {
       const kind = access.role === 'chief' ? 'draft_saved' : access.role === 'warehouse' ? 'inventory_inbound'
         : access.device_id && mayReceiveTransfer(access.role) ? 'warehouse_transfer_receipt' : undefined
-      if (!kind) return denied()
-      return receipt(tx, access.org_id, access.employee_id, request.params.eventId,
-        kind === 'warehouse_transfer_receipt' ? access.device_id! : undefined, [kind])
+      if (!kind || (original && kind === 'warehouse_transfer_receipt')) return denied()
+      return receipt(tx, access.org_id, access.employee_id, request.params.eventId, {
+        kinds: [kind], deviceId: original || kind === 'warehouse_transfer_receipt' ? device(access) : undefined, original,
+      })
     })
   })
 

@@ -121,7 +121,10 @@ class PrivateBackupTest {
             override fun databaseList() = super.databaseList().filter { it in names }.toTypedArray()
             override fun getNoBackupFilesDir() = super.getNoBackupFilesDir().resolve(testScope).apply { mkdirs() }
         }
-        val event = DraftOriginal(id(), JSONObject().put("authorId", author).toString())
+        val eventId = id()
+        val envelope = JSONObject().put("eventId", eventId).put("authorId", author)
+            .put("deviceId", settings.deviceId).put("deviceSignature", "synthetic/signature")
+        val event = DraftOriginal(eventId, envelope.toString())
         for (employee in listOf(author, colleague)) vault.registerQueue(settings, employee)
         vault.publishQueueCount(settings, author, 0)
         owner.use { db ->
@@ -140,12 +143,20 @@ class PrivateBackupTest {
         val receipt = JSONObject().put("eventId", id()).put("revision", 1).put("deliveryStatus", "received")
             .put("processingStatus", "waiting_dependency").put("receivedAt", "2026-12-01T00:00:00Z")
         assertEquals(UpdateDeferral.Queue, inspect { receipt })
-        receipt.put("eventId", event.eventId)
+        val hash = sourceChecksum(canonicalOrderPlan(envelope))
+        receipt.put("originalSha256", hash)
+        assertEquals(UpdateDeferral.Queue, inspect { receipt })
+        receipt.put("eventId", event.eventId).remove("originalSha256")
+        assertEquals(UpdateDeferral.Queue, inspect { receipt })
+        receipt.put("originalSha256", sourceChecksum(canonicalOrderPlan(envelope.put("deviceSignature", "changed"))))
+        assertEquals(UpdateDeferral.Queue, inspect { receipt })
+        receipt.put("originalSha256", hash)
         assertEquals(UpdateDeferral.Receipt, inspect { path ->
-            assertEquals("/sync/events/${event.eventId}", path)
+            assertEquals("/sync/events/${event.eventId}?original=sha256", path)
             receipt
         })
         owner.use { db ->
+            assertEquals(event.original, db.drafts().original(event.eventId)?.original)
             assertEquals("queued", db.drafts().outbox(event.eventId)?.delivery)
             db.drafts().status(event.eventId, "received", "waiting_dependency")
         }

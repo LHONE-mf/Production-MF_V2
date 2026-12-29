@@ -5,7 +5,7 @@ import { appendFileSync, cpSync, mkdirSync, readFileSync, readdirSync } from 'no
 import { request } from 'node:https'
 import { fileRecovery } from './c211-t11.files.mjs'
 import { buildApp } from '../server/dist/app.js'
-import { connect, hashPassword, hashSecret, migrate } from '../server/dist/db.js'
+import { canonicalJson, connect, hashPassword, hashSecret, migrate } from '../server/dist/db.js'
 import { manifestHash } from '../server/dist/sync/private-backups.js'
 import { signedDraftFields } from '../server/dist/sync/sync-event.js'
 
@@ -208,8 +208,20 @@ async function ownControls(profile, access) {
   await api('PUT', backup, 200, mobile, { ...archive, events: [event], formatVersion: 1,
     manifestSha256: manifestHash(archive).toString('hex') })
   assert.ok((await api('GET', backup, 200, mobile)).data.originals[0] === archive.originals[0])
-  assert.equal((await api('POST', '/sync/events', 202, delivery, event)).data.processingStatus, 'received')
-  assert.equal((await api('POST', '/sync/events', 200, delivery, event)).data.processingStatus, 'applied')
+  const received = (await api('POST', '/sync/events', 202, delivery, event)).data
+  assert.equal(received.processingStatus, 'received')
+  assert.ok(!('originalSha256' in received))
+  const applied = (await api('POST', '/sync/events', 200, delivery, event)).data
+  assert.equal(applied.processingStatus, 'applied')
+  const path = '/sync/events/' + event.eventId + '?original=sha256'
+  const before = await snapshot(profile.owner)
+  await api('GET', path, 200, mobile) // discard the first response
+  const proof = await api('GET', path, 200, mobile)
+  assert.equal(proof.headers['cache-control'], 'no-store')
+  assert.deepEqual(proof.data, { ...applied, originalSha256: hashSecret(canonicalJson(event)).toString('hex') })
+  await api('GET', path, 403, session)
+  await api('GET', path, 403, delivery)
+  assert.deepEqual(await snapshot(profile.owner), before)
   await api('GET', '/sync/events/' + event.eventId, 200, mobile)
   await api('GET', '/production-orders/drafts/' + event.payload.draftId, 200, mobile)
 }
@@ -262,6 +274,11 @@ try {
   for (let i = 2; i < 30; i++) await test.api('POST', b.challenge, 403, {}, {}, 'device_not_approved')
   await test.api('POST', a.challenge, 429, {}, {}, 'rate_limited')
   await production.api('POST', b.challenge, 200, {}, {})
+  const path = '/sync/events/' + b.event.eventId + '?original=sha256'
+  const other = await mobileAccess(production)
+  await production.api('GET', path, 404, other.mobile)
+  await production.owner.query("UPDATE sessions SET expires_at=now() WHERE device_id=$1", [b.event.deviceId])
+  await production.api('GET', path, 401, b.mobile)
   console.log('SYNTHETIC T11 PASS local controls, labels, independent challenge limits')
 } finally {
   for (const close of cleanup.reverse()) await close()

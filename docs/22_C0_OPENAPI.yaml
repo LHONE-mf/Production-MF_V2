@@ -4192,6 +4192,12 @@ paths:
         schema:
           type: string
           format: uuid
+      - name: original
+        in: query
+        description: Только действующая Android-сессия автора на исходном устройстве для draft_saved и inventory_inbound.
+        schema:
+          type: string
+          enum: [sha256]
       security:
       - bearerSession: []
       - webSession: []
@@ -8442,6 +8448,10 @@ components:
         eventId:
           type: string
           format: uuid
+        originalSha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Только GET с original=sha256. SHA-256 канонического JSON всего исходного конверта с подписью в UTF-8. Получение не означает применения.
         deliveryStatus:
           type: string
           enum:

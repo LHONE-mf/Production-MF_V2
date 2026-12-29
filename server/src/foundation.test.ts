@@ -258,6 +258,9 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal(received.deliveryStatus, 'received')
     assert.equal(received.processingStatus, 'received')
     assert.deepEqual(expect(await readEvent(first.eventId), 200), received)
+    assert.deepEqual(expect(await readEvent(first.eventId + '?original=sha256'), 200), {
+      ...received, originalSha256: hashSecret(canonicalJson(first)).toString('hex'),
+    })
     expect(await request('GET', draftPath, undefined, mobile), 404)
     assert.equal(expect(await submit(second), 202).processingStatus, 'received')
     assert.equal(expect(await submit(second), 200).processingStatus, 'waiting_dependency')
@@ -320,6 +323,12 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const other = webSession(await browserLogin(otherOrg, 'chief', otherPassword))
     expect(await request('GET', draftPath, undefined, other), 404)
     assert.deepEqual(expect(await request('GET', '/items', undefined, other), 200).items, [])
+    const proof = first.eventId + '?original=sha256'
+    expect(await readEvent(proof, other), 403)
+    expect(await readEvent(proof, bearer(operator)), 403)
+    const savedHash = expect(await readEvent(stale.eventId + '?original=sha256'), 200).originalSha256
+    assert.equal(savedHash, hashSecret(canonicalJson(stale)).toString('hex'))
+    assert.notEqual(savedHash, hashSecret(canonicalJson(variant)).toString('hex'))
     expect(await readEvent(first.eventId, other), 404)
     expect(await request('PUT', draftPath, webEdit, header(other)), 404)
     expect(await request('GET', draftPath, undefined, bearer(operator)), 403)
@@ -390,6 +399,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         { status: 'approved', reason: 'Синтетическое устройство другой организации' }, header(other)), 200)
       const foreign = bearer(expect(await androidRequest(await challenge(neighbour), otherPassword, 'chief',
         neighbourKeys, otherOrg, neighbour), 200).sessionToken)
+      expect(await readEvent(proof, foreign), 404)
       expect(await request('GET', route, undefined, foreign), 404)
       assert.deepEqual(expect(await request('GET', '/sync/private-backups', undefined, foreign), 200).items, [])
 
@@ -551,6 +561,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const beforeRevoke = await challenge()
     const revoked = expect(await request('POST', `/devices/${deviceId}/decision`, { status: 'revoked', reason: 'Синтетическая утрата устройства' }, header(chief)), 200)
     assert.equal(revoked.approvalEpoch, 2)
+    expect(await request('GET', '/sync/events/' + heldOriginal.eventId + '?original=sha256', undefined, bearer(androidChief)), 401)
     expect(await request('POST', '/sync/events', heldOriginal, oldDelivery), 403, 'device_not_approved')
     expect(await restoredAfterRevoke(), 202)
     const review = expect(await restoredAfterRevoke(), 200)
@@ -725,6 +736,12 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
           ])
           assert.equal(expect(await post(event), 200).processingStatus, 'applied')
           assert.equal(expect(await request('GET', '/sync/events/' + event.eventId, undefined, mobile), 200).processingStatus, 'applied')
+          for (const original of [event, sameAction]) {
+            const path = '/sync/events/' + original.eventId + '?original=sha256'
+            const proof = expect(await request('GET', path, undefined, mobile), 200)
+            assert.equal(proof.eventId, original.eventId)
+            assert.equal(proof.originalSha256, hashSecret(canonicalJson(original)).toString('hex'))
+          }
           await deliver(signed({ ...input, inputCheckRequired: false }, event.physicalActionId), 'conflict', 'physical_action_mismatch')
           expect(await post({ ...signed({ ...input, quantity: '4' }), eventId: event.eventId }), 403, 'invalid_offline_proof')
           const variant = { ...event, payload: { ...input, quantity: '4' } }
