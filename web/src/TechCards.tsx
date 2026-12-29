@@ -1,4 +1,6 @@
-import { MixOutputs, type MixOutput } from './MixOutputs'
+import { PlanRows, comparisonLabels, targetFields, qualityFields, type Field, type Fields } from './planning/PlanRows'
+import type { CatalogItem as Item } from './warehouse-model'
+import { MixOutputs, type MixOutput } from './planning/MixOutputs'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEventHandler } from 'react'
 import { StageDependenciesEditor, StageDependenciesSummary } from './StageDependencies'
@@ -8,7 +10,9 @@ type Stage = { stage: string; critical: boolean; requirements: string }
 type Material = { itemId: string; quantityPerBatch: string; preparationRequired?: boolean }
 const massUnits = ['мг', 'г', 'кг', 'т', 'mg', 'g', 'kg', 't'] as const
 type MassUnit = typeof massUnits[number]
+const indicator: Field = { key: 'mixingIndicator', label: 'Код показателя замеса', kind: 'indicator' }
 type Requirements = {
+  targets?: Fields[]; criteria?: Fields[];
   mixOutputs?: MixOutput[];
   applicability?: { product: string; format: string; resultKind: 'intermediate' | 'finished'; itemId?: string };
   operations?: Stage[]; stageDependencies?: StageDependency[]; materials?: Material[];
@@ -19,7 +23,6 @@ type Version = {
   reason: string; authorId: string; at: string; decisions: { status: string; severity?: string; reason: string; authorId: string; at: string }[];
 }
 type Card = { cardId: string; code: string; headVersionId: string; defaultPublishedVersionId: string | null; versions: Version[] }
-type Item = { itemId: string; kind: string; sku: string; name: string; unit: string }
 type Edit = { cardId: string; code: string; baseVersionId?: string; sourceVersionId?: string; requirements: Requirements; requiresRecipeBasis?: boolean }
 type Decision = { cardId: string; versionId: string; action: 'publish' | 'withdraw' }
 type Props = {
@@ -41,7 +44,7 @@ export function TechCards({ busy, read, write, run, submit }: Props) {
   async function load() {
     const [next, catalog] = await Promise.all([read<{ cards: Card[] }>(root), read<{ items: Item[] }>('/items')])
     setCards(next.cards)
-    setItems(catalog.items.filter(item => item.kind !== 'finished'))
+    setItems(catalog.items)
   }
   useEffect(() => { void run(load) }, [])
 
@@ -90,6 +93,11 @@ export function TechCards({ busy, read, write, run, submit }: Props) {
           <summary>Требования и история</summary>
           <p>Автор · {version.authorId}</p>
           {version.requirements.applicability && <p>{version.requirements.applicability.product} · {version.requirements.applicability.format}</p>}
+          {version.requirements.applicability?.itemId && <p>Позиция результата · {items.find(item =>
+            item.itemId === version.requirements.applicability?.itemId)?.sku ?? version.requirements.applicability.itemId}</p>}
+          {version.requirements.targets?.map((row, i) => <p key={i}>Цель · {row.field} · {row.mixingIndicator} · {row.value} {row.unit}</p>)}
+          {version.requirements.criteria?.map((row, i) => <p key={i}>Критерий · {row.field} · {row.mixingIndicator}
+            {' · '}{comparisonLabels[String(row.comparison)]} {row.value} {row.unit} · {row.method}</p>)}
           {version.requirements.operations?.map(stage => <p key={stage.stage}>{stage.stage} · {stage.requirements}
             {stage.critical && ' · Критический старт'}</p>)}
           <StageDependenciesSummary dependencies={version.requirements.stageDependencies} />
@@ -100,7 +108,8 @@ export function TechCards({ busy, read, write, run, submit }: Props) {
             const item = items.find(item => item.itemId === material.itemId)
             const basis = version.requirements.recipeBasis
             return <p key={material.itemId}>{item?.sku ?? material.itemId} · Норма {material.quantityPerBatch} {item?.unit}
-              {basis?.mass && basis.unit ? ` на ${basis.mass} ${basis.unit}` : ' · базовая масса не указана'}</p>
+              {basis?.mass && basis.unit ? ` на ${basis.mass} ${basis.unit}` : ' · базовая масса не указана'}
+              {' · Подготовка: '}{material.preparationRequired === undefined ? 'не указано' : material.preparationRequired ? 'нужна' : 'не нужна'}</p>
           })}
           {version.decisions.map(result => <p key={result.status}>{result.status === 'published' ? 'Утверждение' : 'Отзыв'}
             {' · '}{result.reason} · {new Date(result.at).toLocaleString('ru-RU')} · {result.authorId}</p>)}
@@ -141,6 +150,10 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
   edit: Edit; items: Item[]; busy: boolean; close: () => void; submit: Props['submit'];
   onSave: (data: FormData, requirements: Requirements) => Promise<void>;
 }) {
+  const [targets, setTargets] = useState(edit.requirements.targets)
+  const [criteria, setCriteria] = useState(edit.requirements.criteria)
+  const [kind, setKind] = useState(edit.requirements.applicability?.resultKind ?? 'finished')
+  const ingredients = items.filter(item => item.kind !== 'finished')
   const [stages, setStages] = useState(edit.requirements.operations ?? [])
   const [stageDependencies, setStageDependencies] = useState(edit.requirements.stageDependencies)
   const [mixOutputs, setMixOutputs] = useState(edit.requirements.mixOutputs)
@@ -154,7 +167,10 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
     if (Boolean(product) !== Boolean(format)) throw new Error('Заполните изделие и формат вместе')
     const resultKind = data.get('resultKind') as 'intermediate' | 'finished'
     const previous = edit.requirements.applicability
-    const itemId = previous?.resultKind === resultKind && previous.product === product ? previous.itemId : undefined
+    const itemId = edit.baseVersionId
+      ? previous?.resultKind === resultKind && previous.product === product ? previous.itemId : undefined
+      : data.get('resultItem')?.toString() || undefined
+    if (itemId && !product) throw new Error('Для позиции результата укажите изделие и формат')
     const mass = String(data.get('recipeMass')).trim().replace(',', '.')
     const unit = massUnits.find(value => value === data.get('recipeMassUnit'))
     if (Boolean(mass) !== Boolean(unit)) throw new Error('Укажите базовую массу рецептуры и её единицу вместе')
@@ -165,7 +181,7 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
       ...edit.requirements,
       applicability: product ? { product, format, resultKind, itemId } : undefined,
       operations: stages.map(stage => ({ ...stage, stage: stage.stage.trim(), requirements: stage.requirements.trim() })),
-      stageDependencies, mixOutputs,
+      stageDependencies, mixOutputs, targets, criteria,
       recipeBasis: mass && unit ? { mass, unit } : undefined,
       materials: materials.map(material => ({ ...material, quantityPerBatch: material.quantityPerBatch.trim().replace(',', '.') })),
     })
@@ -173,9 +189,15 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
     {!edit.baseVersionId && <label>Код техкарты<input name="code" required maxLength={80} /></label>}
     <label>Изделие<input name="product" maxLength={160} defaultValue={edit.requirements.applicability?.product} /></label>
     <label>Формат<input name="format" maxLength={80} defaultValue={edit.requirements.applicability?.format} /></label>
-    <label>Тип результата<select name="resultKind" defaultValue={edit.requirements.applicability?.resultKind ?? 'finished'}>
+    <label>Тип результата<select name="resultKind" value={kind}
+      onChange={event => setKind(event.target.value as typeof kind)}>
       <option value="finished">Готовое изделие</option><option value="intermediate">Полуфабрикат</option>
     </select></label>
+    {!edit.baseVersionId && <label>Позиция результата<select key={kind} name="resultItem" defaultValue="">
+      <option value="">Не указана</option>
+      {items.filter(item => item.kind === kind).map(item =>
+        <option key={item.itemId} value={item.itemId}>{item.sku} · {item.name} · {item.unit}</option>)}
+    </select></label>}
     {stages.map((stage, index) => <fieldset key={index} disabled={busy}>
       <legend>Операция</legend>
       <label>Стадия<input required maxLength={80} value={stage.stage} onChange={event => changeStage(index, { ...stage, stage: event.target.value })} /></label>
@@ -199,6 +221,12 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
       </select></label>
     </fieldset>
     <MixOutputs rows={mixOutputs} items={items} update={setMixOutputs} />
+    {!edit.baseVersionId && <>
+      <PlanRows label="Целевые параметры" fields={[...targetFields, indicator]} rows={targets ?? []}
+        items={items} maximum={32} update={setTargets} />
+      <PlanRows label="Критерии качества" fields={[...qualityFields, indicator]} rows={criteria ?? []}
+        items={items} maximum={32} update={setCriteria} />
+    </>}
     {materials.map((material, index) => <fieldset key={index} disabled={busy}>
       <legend>Материал</legend>
       <label>Номенклатура<select value={material.itemId} required onChange={event => {
@@ -206,13 +234,18 @@ function CardEditor({ edit, items, busy, close, submit, onSave }: {
         if (itemId !== material.itemId) changeMaterial(index, { itemId, quantityPerBatch: material.quantityPerBatch })
       }}>
         <option value="" disabled>Выберите материал</option>
-        {items.map(item => <option key={item.itemId} value={item.itemId}>{item.sku} · {item.name} · {item.unit}</option>)}
+        {ingredients.map(item => <option key={item.itemId} value={item.itemId}>{item.sku} · {item.name} · {item.unit}</option>)}
       </select></label>
+      {!edit.baseVersionId && <label>Обязательна подготовка<select disabled={!material.itemId}
+        value={String(material.preparationRequired ?? '')} onChange={event => changeMaterial(index, { ...material,
+          preparationRequired: event.target.value === '' ? undefined : event.target.value === 'true' })}>
+        <option value="">Не указано</option><option value="true">Да</option><option value="false">Нет</option>
+      </select></label>}
       <label>Количество материала на базовую массу<input inputMode="decimal" value={material.quantityPerBatch} required maxLength={36}
         onChange={event => changeMaterial(index, { ...material, quantityPerBatch: event.target.value })} /></label>
       <button type="button" className="secondary" onClick={() => setMaterials(materials.filter((_, position) => position !== index))}>Убрать материал</button>
     </fieldset>)}
-    {items.length > 0 && materials.length < 30 && <button type="button" className="secondary" disabled={busy}
+    {ingredients.length > 0 && materials.length < 30 && <button type="button" className="secondary" disabled={busy}
       onClick={() => setMaterials([...materials, { itemId: '', quantityPerBatch: '' }])}>Добавить материал</button>}
     <label>Причина изменения<textarea name="reason" required maxLength={500} /></label>
     <button disabled={busy}>Сохранить черновик</button>

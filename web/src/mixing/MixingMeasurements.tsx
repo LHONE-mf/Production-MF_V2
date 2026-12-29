@@ -1,11 +1,9 @@
+import { indicatorNames } from './indicators'
 import { MixingClose, type CloseDraft } from './MixingClose'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { request, RequestError } from '../api'
 import { requireChiefSession } from '../OperationAssignment'
 
-const indicatorNames = {
-  viscosity: 'Вязкость', density: 'Плотность', grind_fineness: 'Тонкость помола', dry_solids_fraction: 'Доля сухого остатка',
-}
 type Indicator = keyof typeof indicatorNames
 type Reading = {
   measurementPurpose?: 'suspension_mass'

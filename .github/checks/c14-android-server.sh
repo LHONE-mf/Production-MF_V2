@@ -249,6 +249,25 @@ initial_draft=$(jq -er .initialDraft "$state/operator-queue.json")
     AND i.operation_id='$critical_operation'") == 1 ]]
 mix_workshop=$(jq -er .source "$state/operator-queue.json")
 assignment_key=$(jq -er .assignmentKey "$state/operator-queue.json")
+source_card=$(jq -er .cardId "$state/operator-queue.json")
+source_version=$(jq -er .cardVersionId "$state/operator-queue.json")
+card_state() {
+  queue_database "SELECT to_jsonb(v),to_jsonb(d)
+    FROM tech_cards c JOIN tech_card_versions v ON (v.org_id,v.card_id)=(c.org_id,c.id)
+    JOIN tech_card_version_decisions d ON (d.org_id,d.version_id)=(v.org_id,v.id)
+    JOIN production_orders o ON o.org_id=c.org_id AND o.id='$initial_order'
+    WHERE c.org_id='$queue_org' AND c.code='T15' AND c.id='$source_card'
+      AND v.id='$source_version' AND v.version=1 AND v.author_id=o.created_by
+      AND d.author_id=v.author_id AND d.status='published'
+      AND (SELECT count(*) FROM tech_card_versions WHERE card_id=c.id)=1
+      AND (SELECT count(*) FROM tech_card_version_decisions WHERE version_id=v.id)=1
+      AND (SELECT count(*) FROM production_order_versions p
+        WHERE p.org_id=c.org_id AND p.order_id=o.id AND p.tech_card_version_id=v.id
+          AND p.snapshot#>'{plan,requirements}'=(v.requirements - 'applicability'))=2"
+}
+original_card=$(card_state)
+[[ -n $original_card ]]
+echo "T15 Chromium chief: card=$source_card version=$source_version draft → published, QA 403, both PZ versions"
 check_mix_assignment() {
   [[ $(queue_database "SELECT count(*), count(*) FILTER (WHERE x.revision=1 AND x.employee_id='$queue_operator'
       AND x.crew_employee_ids IS NULL AND x.responsible_employee_id IS NULL
@@ -732,6 +751,8 @@ queue_database "SELECT e.original FROM server_events e
       AND c.original::jsonb->>'submissionEventId'=h.event_id::text
       AND NOT EXISTS (SELECT FROM reservations WHERE org_id=q.org_id AND position_id=m.position_id)") == 1 ]]
   check_mix_assignment
+  [[ "$(card_state)" == "$original_card" ]]
+  echo "T15 after QC: unchanged card=$source_card version=$source_version author and decision"
   echo 'T15 HTTPS API 35 → Chromium: source cluster, Android handoff → chief close → QC, one unreserved output'
 )
 docker stop "$database" >/dev/null

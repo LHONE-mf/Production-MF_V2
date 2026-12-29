@@ -1,4 +1,5 @@
-import { MixOutputs, type MixOutput } from './MixOutputs'
+import { PlanRows, comparisonLabels, targetFields, qualityFields, type Field, type Fields } from './planning/PlanRows'
+import { MixOutputs, type MixOutput } from './planning/MixOutputs'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { CatalogItem } from './warehouse-model'
@@ -19,7 +20,6 @@ const actionNames: Record<string, string> = {
 }
 const priorityLabels: Record<string, string> = { low: 'Низкий', normal: 'Обычный', high: 'Высокий' }
 
-type Fields = Record<string, string | boolean | number | undefined>
 type Source = { type: 'experimental' | 'card' | 'copy'; cardId?: string; versionId?: string; orderId?: string }
 export type Planning = {
   source?: Source
@@ -41,19 +41,12 @@ type Read = <T>(path: string) => Promise<T>
 type Write = <T>(path: string, body: object, key: string) => Promise<T>
 type Run = (action: () => Promise<unknown>, success?: string) => Promise<void>
 
-type Field = { key: string; label: string; kind?: 'check' | 'count' | 'item' | 'comparison' | 'decimal' }
 const stageFields: Field[] = [
   { key: 'stage', label: 'Стадия' }, { key: 'requirements', label: 'Требования к стадии' },
   { key: 'critical', label: 'Критическая стадия', kind: 'check' },
 ]
 const materialFields: Field[] = [
   { key: 'itemId', label: 'Материал', kind: 'item' }, { key: 'quantityPerBatch', label: 'Норма материала', kind: 'decimal' },
-]
-const targetFields: Field[] = [
-  { key: 'field', label: 'Показатель' }, { key: 'value', label: 'Значение', kind: 'decimal' }, { key: 'unit', label: 'Единица' },
-]
-const qualityFields: Field[] = [
-  ...targetFields, { key: 'comparison', label: 'Правило сравнения', kind: 'comparison' }, { key: 'method', label: 'Метод проверки' },
 ]
 const batchFields: Field[] = [
   { key: 'mixType', label: 'Вид замеса из требований' },
@@ -64,8 +57,6 @@ const needFields: Field[] = [
   { key: 'itemId', label: 'Полуфабрикат', kind: 'item' }, { key: 'quantity', label: 'Недостающее количество', kind: 'decimal' },
   { key: 'unit', label: 'Единица' },
 ]
-const comparisonLabels: Record<string, string> = { min: 'Не меньше', max: 'Не больше', equal: 'Равно' }
-
 export async function orderReferences(read: Read) {
   const [inventory, cards, orders] = await Promise.all([
     read<{ items: CatalogItem[] }>('/items'),
@@ -75,48 +66,6 @@ export async function orderReferences(read: Read) {
   return { items: inventory.items, cards: cards.cards, orders: orders.orders }
 }
 export type References = Awaited<ReturnType<typeof orderReferences>>
-
-function PlanRows({ label, fields, rows, items, maximum, update }: {
-  label: string; fields: Field[]; rows: Fields[]; items: CatalogItem[]; maximum: number; update: (next: Fields[]) => void
-}) {
-  return <fieldset>
-    <legend>{label}</legend>
-    {rows.map((entry, index) => {
-      const fieldValue = (name: string, value: string | boolean | number | undefined) => {
-        const next = { ...entry, [name]: value }
-        if (name === 'itemId' && value !== entry.itemId) delete next.preparationRequired
-        update(rows.map((row, i) => i === index ? next : row))
-      }
-      return <div key={index} className="plan-row">
-        {fields.map(field => {
-          const value = entry[field.key]
-          if (field.kind === 'check') return <label className="checkbox" key={field.key}>
-            <input type="checkbox" checked={Boolean(value)} onChange={event => fieldValue(field.key, event.target.checked)} />{field.label}
-          </label>
-          if (field.kind === 'item' || field.kind === 'comparison') {
-            const options = field.kind === 'item' ? items.map(item => [item.itemId, item.name + ' · ' + item.unit]) : Object.entries(comparisonLabels)
-            return <label key={field.key}>{field.label}<select value={String(value ?? '')}
-              onChange={event => fieldValue(field.key, event.target.value || undefined)}>
-              <option value="">Выберите</option>
-              {options.map(([key, name]) => <option key={key} value={key}>{name}</option>)}
-            </select></label>
-          }
-          return <label key={field.key}>{field.label}<input
-            type={field.kind === 'count' ? 'number' : 'text'} min={field.kind === 'count' ? '1' : undefined}
-            inputMode={field.kind === 'decimal' ? 'decimal' : undefined}
-            value={typeof value === 'boolean' ? '' : value ?? ''} onChange={event => {
-              const next = event.target.value
-              fieldValue(field.key, !next ? undefined : field.kind === 'count' ? Number(next) : field.kind === 'decimal' ? next.replace(',', '.') : next)
-            }} />
-          </label>
-        })}
-        <button type="button" className="secondary" onClick={() => update(rows.filter((_, i) => i !== index))}>Убрать строку</button>
-      </div>
-    })}
-    {rows.length < maximum && <button type="button" className="secondary"
-      onClick={() => update([...rows, fields.some(field => field.kind === 'check') ? { critical: false } : {}])}>Добавить строку</button>}
-  </fieldset>
-}
 
 export function OrderPlanFields({ plan, update, references, proposed = [], editableSource, chief, linkedCard }: {
   plan: Planning; update: (next: Planning) => void; references: References; proposed?: CatalogItem[];

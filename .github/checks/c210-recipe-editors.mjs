@@ -180,15 +180,107 @@ export async function checkSuspensionChoice(page, receipt) {
   return { draftId, positionId: receipt.positionId }
 }
 
+async function publishSourceCard(page, api, openOrders, requirements) {
+  const path = '/production-orders/tech-cards'
+  const click = name => page.getByRole('button', { name, exact: true }).click()
+  const post = url => page.waitForResponse(r => r.url().endsWith(url) && r.request().method() === 'POST')
+  const { applicability, operations: [stage], recipeBasis, mixOutputs: [output] } = requirements
+  await click('Техкарты')
+  await click('Новая техкарта')
+  const form = page.locator('form.inline-form')
+  const field = name => form.getByLabel(name, { exact: true })
+  await field('Код техкарты').fill('T15')
+  await field('Изделие').fill(applicability.product)
+  await field('Формат').fill(applicability.format)
+  await field('Тип результата').selectOption(applicability.resultKind)
+  await field('Позиция результата').selectOption(applicability.itemId)
+  await click('Добавить операцию')
+  await field('Стадия').fill(stage.stage)
+  await field('Требования').fill(stage.requirements)
+  await field('Критический старт').check()
+  await click('Подтвердить отсутствие зависимостей')
+  await field('Базовая масса рецептуры').fill(recipeBasis.mass)
+  await field('Единица базовой массы').selectOption(recipeBasis.unit)
+  await click('Добавить выход замеса')
+  await field('Вид замеса').fill(output.mixType)
+  await field('Выходная суспензия').selectOption(output.itemId)
+  await field('Обязателен ОТК').selectOption('true')
+  for (const [label, rows] of [['Целевые параметры', requirements.targets], ['Критерии качества', requirements.criteria]]) {
+    const group = form.getByRole('group', { name: label, exact: true })
+    for (const row of rows) {
+      await group.getByText('Добавить строку').click()
+      const inputs = group.locator('.plan-row').last()
+      await inputs.getByLabel('Показатель', { exact: true }).fill(row.field)
+      await inputs.getByLabel('Значение').fill(row.value)
+      await inputs.getByLabel('Единица').fill(row.unit)
+      await inputs.getByLabel('Код показателя замеса').selectOption(row.mixingIndicator)
+      if (row.method) {
+        await inputs.getByLabel('Метод проверки').fill(row.method)
+        await inputs.getByLabel('Правило сравнения').selectOption(row.comparison)
+      }
+    }
+  }
+  for (const [index, material] of requirements.materials.entries()) {
+    await click('Добавить материал')
+    await field('Номенклатура').nth(index).selectOption(material.itemId)
+    const preparation = field('Обязательна подготовка').nth(index)
+    assert.equal(await preparation.inputValue(), '')
+    await preparation.selectOption('false')
+    await field('Количество материала на базовую массу').nth(index).fill(material.quantityPerBatch)
+  }
+  const reason = 'Учебный замес'
+  await field('Причина изменения').fill(reason)
+  const saving = post(path)
+  await click('Сохранить черновик')
+  const saved = await saving
+  assert.equal(saved.status(), 201)
+  const { cardId, versionId, status } = await saved.json()
+  assert.equal(status, 'draft')
+  const body = { cardId, code: 'T15', reason, requirements }
+  assert.deepEqual(saved.request().postDataJSON(), body)
+  const read = async () => (await api(path)).cards.find(card => card.cardId === cardId)
+  const draft = await read()
+  const [source] = draft.versions
+  assert.deepEqual([draft.code, draft.headVersionId, draft.defaultPublishedVersionId], ['T15', versionId, null])
+  assert.deepEqual(draft.versions, [{ versionId, version: 1, baseVersionId: null, status, reason, requirements,
+    authorId: source.authorId, at: source.at, decisions: [] }])
+  const decision = path + '/' + cardId + '/versions/' + versionId + '/decision'
+  const publish = { action: 'publish', reason }
+  const qa = await openOrders('queue-qa')
+  const forbidden = await office(qa.page)
+  for (const [url, data] of [[path], [path, body], [decision, publish]]) {
+    await assert.rejects(forbidden(url, data), error => error.message.includes(url + ' 403 '))
+  }
+  await qa.page.close()
+  const card = page.locator('li').filter({ has: page.getByRole('heading', { name: 'T15', exact: true }) })
+  await card.getByText('Версия 1 · Черновик').waitFor()
+  await card.locator('summary').click()
+  await card.getByText('Позиция результата · F', { exact: true }).waitFor()
+  await card.getByText('Критерий · Вязкость · viscosity · Не больше 1.3000 Па·с · QC-17').waitFor()
+  assert.equal(await card.getByText('Подготовка: не нужна').count(), 2)
+  await card.getByRole('button', { name: 'Утвердить', exact: true }).click()
+  await card.getByLabel('Основание').fill(reason)
+  const publishing = post(decision)
+  await card.getByRole('button', { name: 'Подтвердить', exact: true }).click()
+  const published = await publishing
+  assert.equal(published.status(), 204)
+  assert.deepEqual(published.request().postDataJSON(), publish)
+  await card.getByText('Версия 1 · Утверждена').waitFor()
+  await card.getByText('По умолчанию для нового ПЗ').waitFor()
+  const result = await read()
+  const [entry] = result.versions[0].decisions
+  assert.deepEqual(result, { ...draft, defaultPublishedVersionId: versionId, versions: [{ ...source, status: 'published',
+    decisions: [{ status: 'published', reason, severity: null, authorId: source.authorId, at: entry.at }] }] })
+  return result
+}
+
 export async function checkInitialOrder(openOrders, fixture) {
   const { page, button } = await openOrders()
   const api = await office(page)
   const root = '/production-orders'
-  const cardId = randomUUID()
-  const reason = 'Учебный замес'
   const { applicability, ...requirements } = fixture.initialCard
-  const { versionId } = await api(root + '/tech-cards', { cardId, code: 'T15', reason, requirements: fixture.initialCard })
-  await api(root + '/tech-cards/' + cardId + '/versions/' + versionId + '/decision', { action: 'publish', reason })
+  const sourceCard = await publishSourceCard(page, api, openOrders, fixture.initialCard)
+  const { cardId, defaultPublishedVersionId: versionId } = sourceCard
   await button('Личные черновики ПЗ').click()
   await button('Новый черновик').click()
   await page.getByLabel('Название', { exact: true }).fill('Учебное ПЗ')
@@ -273,7 +365,11 @@ export async function checkInitialOrder(openOrders, fixture) {
     [technologist, 2, 1, applicability.itemId])
   assert.deepEqual([original.versionId, original.authorId, current.baseVersionId, current.cardVersionId],
     [base, draft.ownerId, base, versionId])
+  assert.equal(sourceCard.versions[0].authorId, draft.ownerId)
+  assert.equal(original.cardVersionId, versionId)
+  assert.deepEqual(original.snapshot.plan.requirements, requirements)
   assert.deepEqual(current.snapshot.plan.requirements, requirements)
+  assert.deepEqual((await api(root + '/tech-cards')).cards.find(card => card.cardId === cardId), sourceCard)
   assert.deepEqual(current.snapshot.plan.route, { mixing: true, mixingStage: fixture.criticalStage,
     batches: [{ mixType: 'А', count: 1, mass: '1', unit: 'kg' }] })
   assert.deepEqual(approved.decisions.map(d => [d.action, d.authorId, d.versionId]),
@@ -292,7 +388,7 @@ export async function checkInitialOrder(openOrders, fixture) {
   const assignmentKey = await assignMix(page, tech.page, fixture, {
     orderId, versionId: version, operationId, workshopId, stage: fixture.criticalStage,
   }, draft.ownerId)
-  return { initialDraft: draft.draftId, initialOrder: orderId, initialVersion: version, criticalOperation: operationId, assignmentKey }
+  return { cardId, cardVersionId: versionId, initialDraft: draft.draftId, initialOrder: orderId, initialVersion: version, criticalOperation: operationId, assignmentKey }
 }
 
 async function assignMix(page, techPage, fixture, operation, authorId) {
