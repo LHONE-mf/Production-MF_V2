@@ -205,9 +205,10 @@ conflict=$(jq -er '.conflictId | strings' "$state/error.json")
 [[ "$(verified_curl --cookie "$cookie_jar" "$draft_url" | jq -cS .)" = "$saved" ]]
 
 temporary=$(openssl rand -hex 24)
+employee_key=$(db_query restore_test 'SELECT gen_random_uuid()')
 technologist=$(jq -cn --arg password "$temporary" \
   '{login:"tech",name:"Tech TEST",role:"technologist",temporaryPassword:$password,workshopIds:[]}' |
-  json_request --header "X-CSRF-Token: $csrf" --header "Idempotency-Key: $(db_query restore_test 'SELECT gen_random_uuid()')" \
+  json_request --header "X-CSRF-Token: $csrf" --header "Idempotency-Key: $employee_key" \
     --data-binary @- "$origin/api/v1/employees" | jq -er 'select(.role == "technologist").employeeId')
 cookie_jar="$state/tech.cookies"
 password=$(openssl rand -hex 24)
