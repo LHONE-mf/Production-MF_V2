@@ -57,24 +57,107 @@ class OperatorQueueTest {
         }
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             try {
-                mark("device setup")
-                type("HTTPS-адрес", origin)
-                type("UUID организации", org)
-                press("Подключиться")
-                press("Зарегистрировать устройство")
-                await("Проверить одобрение")
-                val device = checkNotNull(vault.settings()).deviceId
+                suspend fun probeCount(field: String): Int =
+                    WifiApi(application).use { api ->
+                        api.request(origin, "/__queue_probe").getInt(field)
+                    }
+                fun awaitReceipt(reason: String, count: Int, status: Int = 200): JSONArray = runBlocking {
+                    WifiApi(application).use { api ->
+                        checkNotNull(kotlinx.coroutines.withTimeoutOrNull(10_000) {
+                            var receipts = api.request(origin, "/__queue_probe").getJSONArray(reason)
+                            while (receipts.length() < count) {
+                                kotlinx.coroutines.delay(100)
+                                receipts = api.request(origin, "/__queue_probe").getJSONArray(reason)
+                            }
+                            assertEquals(count, receipts.length())
+                            assertEquals(status, receipts.getJSONObject(count - 1).getInt("status"))
+                            receipts
+                        }) { "Нет $count ответов сервера для причины «$reason»" }
+                    }
+                }
+                fun requestMaterials(materialAction: String, quantities: List<String>): JSONObject {
+                    mark("material request UI")
+                    press(materialAction)
+                    await("Отправить запрос")
+                    assertEquals("Material POSTs before explicit submission", 0, runBlocking { probeCount("materialPostsReceived") })
+                    press("Отправить запрос")
+                    mark("await committed POST")
+                    val committed = awaitReceipt("Запрос материалов", 1, 201).getJSONObject(0)
+                    assertEquals(true, committed.getBoolean("waiting"))
+                    assertTrue(committed.getString("key").isNotBlank())
+                    wifi(false)
+                    await("Ожидание актуальной очереди участка…")
+                    assertMissing("Повторить отправку")
+                    mark("offline back")
+                    back()
+                    await("На главный экран")
+                    assertMissing("Запрос материалов для замеса")
+                    wifi(true)
+                    awaitTestServer(application, origin)
+                    mark("reopen after Wi-Fi")
+                    press(materialAction)
+                    await("Повторить отправку")
+                    awaitReceipt("Запрос материалов", 1, 201)
+                    assertEquals("Material POSTs before explicit retry", 1, runBlocking { probeCount("materialPostsReceived") })
+                    mark("retry button available, one committed material request")
+                    press("Повторить отправку")
+                    mark("retry clicked, awaiting second proxy receipt")
+                    val accepted = awaitReceipt("Запрос материалов", 2, 201).getJSONObject(1)
+                    for (field in listOf("key", "path", "body")) {
+                        assertEquals(committed.getString(field), accepted.getString(field))
+                    }
+                    assertEquals(
+                        canonicalOrderPlan(JSONObject(committed.getString("receipt"))),
+                        canonicalOrderPlan(JSONObject(accepted.getString("receipt"))),
+                    )
+                    assertEquals("Material POSTs after retry", 2, runBlocking { probeCount("materialPostsReceived") })
+                    mark("replay matched original, awaiting quantity in dialog")
+                    quantities.forEach { await(it) }
+                    press("Закрыть")
+                    press(materialAction)
+                    quantities.forEach { await(it) }
+                    assertEquals("Reopening must only read the receipt", 2, runBlocking { probeCount("materialPostsReceived") })
+                    mark("quantity visible on replay and reopen")
+                    press("Закрыть")
+                    return accepted
+                }
                 runBlocking {
                     office.request("/auth/login", JSONObject().put("organizationId", org)
                         .put("login", "queue-chief").put("password", password))
-                    office.request("/devices/$device/decision", JSONObject()
-                        .put("status", "approved").put("reason", "Synthetic operator queue"))
-                    office.request("/operations/${fixture.getString("operation")}/assignment", JSONObject()
-                        .put("employeeId", employee).put("reason", "Учебное назначение"))
-                    office.request("/operations/${fixture.getString("criticalOperation")}/assignment", JSONObject()
-                        .put("employeeId", employee).put("reason", "Учебный критический замес"))
                 }
-                press("Проверить одобрение")
+                if (InstrumentationRegistry.getArguments().getString("mfRequestInputs") == "true") {
+                    mark("device setup")
+                    type("HTTPS-адрес", origin)
+                    type("UUID организации", org)
+                    press("Подключиться")
+                    press("Зарегистрировать устройство")
+                    await("Проверить одобрение")
+                    val device = checkNotNull(vault.settings()).deviceId
+                    runBlocking {
+                        office.request("/devices/$device/decision", JSONObject()
+                            .put("status", "approved").put("reason", "Synthetic operator queue"))
+                        office.request("/operations/${fixture.getString("operation")}/assignment", JSONObject()
+                            .put("employeeId", employee).put("reason", "Учебное назначение"))
+                        office.request("/operations/${fixture.getString("criticalOperation")}/assignment", JSONObject()
+                            .put("employeeId", employee).put("reason", "Учебный критический замес"))
+                    }
+                    press("Проверить одобрение")
+                    login("queue-master")
+                    val items = fixture.getJSONArray("inputItems")
+                    val accepted = requestMaterials("Запрос материалов · $criticalStage", listOf(
+                        "${items.getString(0)} · 0.4 kg",
+                        "${items.getString(1)} · 0.6 kg",
+                    ))
+                    assertEquals("/api/v1/production-orders/${fixture.getString("initialOrder")}/material-request",
+                        accepted.getString("path"))
+                    assertEquals(fixture.getString("initialVersion"), JSONObject(accepted.getString("body")).getString("baseVersionId"))
+                    press("На главный экран")
+                    press("Выйти")
+                    await("Вход сотрудника")
+                    application.filesDir.resolve("master-request.json").writeText(
+                        accepted.put("deviceId", device).toString())
+                    return
+                }
                 mark("operator login")
                 login("queue-a")
                 await(stage)
@@ -177,69 +260,9 @@ class OperatorQueueTest {
                     press("Подтвердить перестановку")
                     awaitGone("Подтвердить перестановку")
                 }
-                suspend fun probeCount(field: String): Int =
-                    WifiApi(application).use { api ->
-                        api.request(origin, "/__queue_probe").getInt(field)
-                    }
-                fun awaitReceipt(reason: String, count: Int, status: Int = 200): JSONArray = runBlocking {
-                    WifiApi(application).use { api ->
-                        checkNotNull(kotlinx.coroutines.withTimeoutOrNull(10_000) {
-                            var receipts = api.request(origin, "/__queue_probe").getJSONArray(reason)
-                            while (receipts.length() < count) {
-                                kotlinx.coroutines.delay(100)
-                                receipts = api.request(origin, "/__queue_probe").getJSONArray(reason)
-                            }
-                            assertEquals(count, receipts.length())
-                            assertEquals(status, receipts.getJSONObject(count - 1).getInt("status"))
-                            receipts
-                        }) { "Нет $count ответов сервера для причины «$reason»" }
-                    }
-                }
-                mark("material request UI")
                 val materialAction = "Запрос материалов · $stage"
-                press(materialAction)
-                await("Отправить запрос")
-                assertEquals("Material POSTs before explicit submission", 0, runBlocking { probeCount("materialPostsReceived") })
-                press("Отправить запрос")
-                mark("await committed POST")
-                val committed = awaitReceipt("Запрос материалов", 1, 201).getJSONObject(0)
-                assertEquals(true, committed.getBoolean("waiting"))
-                assertTrue(committed.getString("key").isNotBlank())
-                wifi(false)
-                await("Ожидание актуальной очереди участка…")
-                assertMissing("Повторить отправку")
-                mark("offline back")
-                back()
-                await("На главный экран")
-                assertMissing("Запрос материалов для замеса")
-                wifi(true)
-                awaitTestServer(application, origin)
-                mark("reopen after Wi-Fi")
-                press(materialAction)
-                await("Повторить отправку")
-                awaitReceipt("Запрос материалов", 1, 201)
-                assertEquals("Material POSTs before explicit retry", 1, runBlocking { probeCount("materialPostsReceived") })
-                mark("retry button available, one committed material request")
-                press("Повторить отправку")
-                mark("retry clicked, awaiting second proxy receipt")
-                val accepted = awaitReceipt("Запрос материалов", 2, 201).getJSONObject(1)
-                for (field in listOf("key", "path", "body")) {
-                    assertEquals(committed.getString(field), accepted.getString(field))
-                }
-                assertEquals(
-                    canonicalOrderPlan(JSONObject(committed.getString("receipt"))),
-                    canonicalOrderPlan(JSONObject(accepted.getString("receipt"))),
-                )
-                assertEquals("Material POSTs after retry", 2, runBlocking { probeCount("materialPostsReceived") })
-                mark("replay matched original, awaiting quantity in dialog")
                 val quantity = "${fixture.getString("item")} · 8 kg"
-                await(quantity)
-                press("Закрыть")
-                press(materialAction)
-                await(quantity)
-                assertEquals("Reopening must only read the receipt", 2, runBlocking { probeCount("materialPostsReceived") })
-                mark("quantity visible on replay and reopen")
-                press("Закрыть")
+                val accepted = requestMaterials(materialAction, listOf(quantity))
 
                 mark("reorder checks")
                 val (before, _) = readQueue()

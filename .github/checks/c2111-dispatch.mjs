@@ -1,5 +1,3 @@
-import { generateKeyPairSync, randomUUID, sign } from 'node:crypto'
-import { office } from './c210-recipe-editors.mjs'
 import assert from 'node:assert/strict'
 import { canonicalJson, connect, hashSecret, required } from '../../server/dist/db.js'
 
@@ -152,29 +150,34 @@ export async function checkAfterReceipt(browser, fixture, dispatch) {
   console.log('Chromium HTTPS: original R3-60 receipt restored, only R3-50 offered and unselected')
 }
 
-export async function dispatchInputs(browser, fixture, loseReceipt) {
+export async function dispatchInputs(browser, fixture, loseReceipt, attempt) {
   const { origin, initialOrder: orderId, initialVersion: versionId, criticalOperation: operationId, source } = fixture
   const chief = await openInventory(browser, fixture, 'queue-chief')
-  const api = await office(chief)
-  // Supervisors need an approved device. Use the same signed challenge as assignment recovery.
-  const { organizationId, password } = fixture
-  const deviceId = randomUUID()
-  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
-  await api('/devices', { organizationId, deviceId, publicKey: publicKey.export({ type: 'spki', format: 'der' }).toString('base64') })
-  await api('/devices/' + deviceId + '/decision', { status: 'approved', reason: 'T15 Test' })
-  const { challengeId, nonce } = await api('/devices/' + deviceId + '/challenge', {})
-  const { sessionToken } = await api('/auth/login', { organizationId, deviceId, challengeId, login: 'queue-master', password,
-    deviceSignature: sign('sha256', Buffer.from(nonce, 'base64url'), privateKey).toString('base64') })
-  const request = await chief.evaluate(async ({ sessionToken, orderId, versionId }) => {
-    const response = await fetch('/api/v1/production-orders/' + orderId + '/material-request', {
-      method: 'POST', credentials: 'omit', body: JSON.stringify({ baseVersionId: versionId }),
-      headers: { Authorization: 'Bearer ' + sessionToken, 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
-    })
-    if (response.status !== 201) throw Error('Material request ' + response.status)
-    return response.json()
-  }, { sessionToken, orderId, versionId })
-  assert.deepEqual([request.orderId, request.versionId, request.operationId, request.workshopId, request.authorId],
-    [orderId, versionId, operationId, source, fixture.supervisor])
+  const request = JSON.parse(attempt.receipt)
+  assert.equal(attempt.path, '/api/v1/production-orders/' + orderId + '/material-request')
+  assert.deepEqual(JSON.parse(attempt.body), { baseVersionId: versionId })
+  const context = { orderId, versionId, operationId, workshopId: source }
+  const db = connect(required('DATABASE_URL'))
+  try {
+    const { rows } = await db.query(`SELECT r.at, r.materials, r.author_id, c.request_id, c.response,
+        c.status_code, a.device_id, a.detail
+      FROM material_requests r
+      JOIN command_idempotency c ON c.org_id=r.org_id AND c.actor_scope=r.author_id::text
+        AND c.operation='material_request_create' AND c.response->>'operationId'=r.operation_id::text
+      JOIN security_audit a ON a.org_id=r.org_id AND a.actor_id=r.author_id AND a.action='material_request_created'
+        AND a.detail->>'operationId'=r.operation_id::text
+      JOIN devices d ON (d.org_id,d.id)=(a.org_id,a.device_id) AND d.status='approved'
+      WHERE (r.org_id,r.order_id,r.order_version_id,r.operation_id)=($1,$2,$3,$4)`,
+    [fixture.organizationId, orderId, versionId, operationId])
+    assert.equal(rows.length, 1)
+    const [row] = rows
+    assert.deepEqual([row.request_id, row.status_code, row.response, row.device_id, row.detail],
+      [attempt.key, 201, request, attempt.deviceId, context])
+    assert.equal(row.author_id, fixture.supervisor)
+    assert.deepEqual(request, { ...context, authorId: row.author_id, at: row.at.toISOString(), materials: row.materials })
+    console.log('T15 Android master: lost 201 and exact replay, one request and audit', operationId, attempt.key)
+  } finally { await db.end() }
+  assert.equal(await chief.evaluate(async url => (await fetch(url)).status, attempt.path), 403)
   const path = '/api/v1/inventory/material-requests/' + operationId
   assert.equal(await chief.evaluate(async url => (await fetch(url)).status, path + '/package-options'), 403)
   const page = await openInventory(browser, fixture)

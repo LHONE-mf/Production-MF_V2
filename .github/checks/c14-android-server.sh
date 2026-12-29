@@ -244,18 +244,15 @@ initial_draft=$(jq -er .initialDraft "$state/operator-queue.json")
 [[ $(queue_database "SELECT count(*) FROM reservations WHERE org_id='$queue_org'") == 0 ]]
 [[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 0 ]]
 echo 'T15 Chromium HTTPS: private draft v3 rev1, 403, chief submit, technologist v2 approval, route and issue, unchanged stock'
-check_web_journal inputs
-[[ $(queue_database "SELECT count(*) FROM transfers WHERE org_id='$queue_org' AND operation_id='$critical_operation'") == 2 ]]
-[[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts WHERE org_id='$queue_org'") == 0 ]]
-[[ $(queue_database "SELECT count(*) FROM stock_positions WHERE org_id='$queue_org' AND physical_quantity<>0") == 0 ]]
-stock_before=$(queue_stock_digest)
-lost_input=$(jq -er '.inputs[0].transferId' "$state/operator-queue.json")
-node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 "$state/receipt-keys" "$lost_input" > "$state/queue-proxy.log" 2>&1 &
-proxy_pid=$!
-curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
-  --cacert "$debug_ca" --connect-to '10.0.2.2:3444:127.0.0.1:3444' 'https://10.0.2.2:3444/api/v1/environment' |
-  jq -e '.environment == "test"' >/dev/null
-jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' "$state/operator-queue.json" > "$state/proxy-queue.json"
+start_queue_proxy() {
+  node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 "$state/receipt-keys" "$1" > "$state/queue-proxy.log" 2>&1 &
+  proxy_pid=$!
+  curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
+    --cacert "$debug_ca" --connect-to '10.0.2.2:3444:127.0.0.1:3444' 'https://10.0.2.2:3444/api/v1/environment' |
+    jq -e '.environment == "test"' >/dev/null
+  jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' "$state/operator-queue.json" > "$state/proxy-queue.json"
+}
+start_queue_proxy ""
 [[ $(adb get-serialno) == emulator-* ]]
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk >/dev/null
 adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk >/dev/null
@@ -315,6 +312,25 @@ held=$(adb shell run-as "$package" cat files/held-id | tr -d '\r')
 [[ $(queue_database "SELECT count(*) FROM file_attachments WHERE id IN ('$held','$other')") == 0 ]]
 echo "A5.10 held=$held expired session, logout, switch, invalid permit, changed role, revoked device, SQL manifests=0"
 adb shell pm clear "$package" | grep -Fxq Success
+timeout -k 5s 120s adb shell am instrument -w -r -e class "$package.OperatorQueueTest" \
+  -e mfRequestInputs true -e mfOperatorQueueFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
+  "$package.test/androidx.test.runner.AndroidJUnitRunner" | tr -d '\r' | tee "$state/master.log"
+grep -Fxq 'OK (1 test)' "$state/master.log"
+adb shell run-as "$package" cat files/master-request.json > "$state/master-request.json"
+kill "$proxy_pid"
+wait "$proxy_pid" || true
+proxy_pid=
+[[ "$stock_before" == "$(queue_stock_digest)" ]]
+[[ $(queue_database "SELECT count(*) FROM reservations WHERE org_id='$queue_org'") == 0 ]]
+[[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 0 ]]
+[[ $(queue_database "SELECT count(*) FROM transfers WHERE org_id='$queue_org'") == 2 ]]
+check_web_journal inputs "$state/master-request.json"
+[[ $(queue_database "SELECT count(*) FROM transfers WHERE org_id='$queue_org' AND operation_id='$critical_operation'") == 2 ]]
+[[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts WHERE org_id='$queue_org'") == 0 ]]
+[[ $(queue_database "SELECT count(*) FROM stock_positions WHERE org_id='$queue_org' AND physical_quantity<>0") == 0 ]]
+stock_before=$(queue_stock_digest)
+lost_input=$(jq -er '.inputs[0].transferId' "$state/operator-queue.json")
+start_queue_proxy "$lost_input"
 echo 'Starting server-backed OperatorQueueTest (240-second limit)'
 queue_status=0
 queue_tests=ru.productionmf.v2.OperatorQueueTest,ru.productionmf.v2.OperatorQueueSessionTest

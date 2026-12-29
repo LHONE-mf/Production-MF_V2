@@ -461,11 +461,12 @@ async function checkJournal() {
 try {
   if (process.argv[4] === 'initial') {
     const ids = await checkInitialOrder(openOrders, fixture)
+    fixture.inputItems = fixture.initialCard.materials.map(row => row.itemId)
     delete fixture.initialCard
     writeFileSync(process.argv[2], JSON.stringify({ ...fixture, ...ids }))
   } else if (process.argv[4] === 'inputs') {
     const { dispatchInputs } = await import('./c2111-dispatch.mjs')
-    const inputs = await dispatchInputs(browser, fixture, loseReceipt)
+    const inputs = await dispatchInputs(browser, fixture, loseReceipt, JSON.parse(readFileSync(process.argv[5], 'utf8')))
     writeFileSync(process.argv[2], JSON.stringify({ ...fixture, inputs }))
   } else if (process.argv[4] === 'dispatch') {
     const { checkDispatch } = await import('./c2111-dispatch.mjs')
