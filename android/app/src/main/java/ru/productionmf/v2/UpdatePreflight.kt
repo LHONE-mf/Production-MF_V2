@@ -57,21 +57,9 @@ internal suspend fun updatePreflight(
         check(databases.toSet() == profiles.map { "profile-$it.db" }.toSet())
         System.loadLibrary("sqlcipher")
         val queues = profiles.associateWith { pendingEvents(context, vault, it) }
-        val files = checkNotNull(context.noBackupFilesDir.listFiles()).filter {
-            it.extension == "upload" || it.extension == "tmp"
-        }.toMutableSet()
 
-        // Only the active employee's session may be used for these reads.
         failure = UpdateDeferral.Files
-        val source = uploadSource(role)
-        val owner = source?.let { uploadOwner(settings, author, it) }
-        for ((id, caseId) in vault.updateUploads(owner)) {
-            check(validUuid(caseId))
-            val uploads = OriginalUploads(context, settings, author, checkNotNull(source), caseId)
-            val verified = uploads.verifiedUpload(id, get) ?: return@withContext UpdateDeferral.Files
-            check(files.remove(verified))
-        }
-        if (files.isNotEmpty()) return@withContext UpdateDeferral.Files
+        OriginalUploads.verifyLocalFiles(context, settings, author, role, get)
         if (vault.hasUnresolvedCommands()) return@withContext UpdateDeferral.Inventory
 
         failure = UpdateDeferral.Queue

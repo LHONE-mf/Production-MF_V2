@@ -21,6 +21,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.io.RandomAccessFile
 import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
@@ -171,8 +172,48 @@ class PrivateBackupTest {
         val fileOwner = uploadOwner(settings, author, "supplier")
         assertTrue(vault.awaitingUpload(fileOwner, fileId))
         vault.finishUpload(fileOwner, fileId)
+        viewer = colleague
         assertEquals(UpdateDeferral.Files, inspect())
+        viewer = author
+        for (other in listOf(settings.copy(deviceId = id()), settings.copy(organizationId = id()))) {
+            val failure = runCatching {
+                OriginalUploads.verifyLocalFiles(device, other, author, "warehouse") { throw AssertionError(it) }
+            }.exceptionOrNull()
+            assertTrue(failure is IllegalStateException)
+        }
+        assertEquals(UpdateDeferral.Files, inspect { JSONObject().put("files", JSONArray()) })
+        file.put("authorId", colleague)
+        assertEquals(UpdateDeferral.Files, inspect { response })
+        file.put("authorId", author)
+        assertEquals(UpdateDeferral.Receipt, inspect { path ->
+            assertEquals("/incoming-quality/cases/$caseId/files", path)
+            response
+        })
+        assertFalse(vault.awaitingUpload(fileOwner, fileId))
         assertArrayEquals(bytes, encrypted.readBytes())
+        encrypted.writeBytes(bytes.copyOf(bytes.size - 1))
+        assertEquals(UpdateDeferral.Files, inspect())
+
+        // Synthetic frames under the original AAD, including a #188 manifest without a binding.
+        val scope = sourceChecksum("$fileOwner:$caseId")
+        fun fixture(header: String) {
+            RandomAccessFile(encrypted, "rw").use { output ->
+                output.setLength(0)
+                for ((label, value) in listOf("manifest" to header, "0" to "supplier")) {
+                    val frame = vault.sealUpload("$scope/$fileId/$label", value.toByteArray())
+                    output.writeInt(frame.size)
+                    output.write(frame)
+                }
+            }
+        }
+        fixture("${manifest.json()}\n${id()}")
+        assertEquals(UpdateDeferral.Files, inspect())
+        fixture(manifest.json().toString())
+        val legacy = encrypted.readBytes()
+        assertEquals(UpdateDeferral.Files, inspect())
+        vault.rememberUpload(fileOwner, fileId, caseId)
+        assertEquals(UpdateDeferral.Receipt, inspect { response })
+        assertArrayEquals(legacy, encrypted.readBytes())
         owner.use { db ->
             assertEquals(event.original, db.drafts().original(event.eventId)?.original)
             assertEquals("waiting_dependency", db.drafts().outbox(event.eventId)?.processing)

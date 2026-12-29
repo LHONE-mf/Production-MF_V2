@@ -75,6 +75,7 @@ internal suspend fun checkRetainedOriginal(context: Context, settings: ServerSet
                 return vault.openUpload("$scope/$id/$label", ByteArray(size).also { input.readFully(it) })
             }
             val header = JSONObject(frame("manifest").decodeToString())
+            assertEquals(4, header.length()) // #188 forwards this object to the strict PUT.
             assertEquals(sourceChecksum(source), header.getString("sha256"))
             assertEquals(source.length.toLong(), header.whole("sizeBytes"))
             parts.forEachIndexed { index, part -> assertArrayEquals(part.toByteArray(), frame(index.toString())) }
@@ -107,7 +108,12 @@ internal suspend fun checkRetainedOriginal(context: Context, settings: ServerSet
         "restored" -> Unit
         else -> error("Unknown retention phase")
     }
-    val listed = api(collection).getJSONArray("files").objects().single()
+    val reads = mutableListOf<JSONObject>()
+    OriginalUploads.verifyLocalFiles(context, settings, author, "warehouse") { path ->
+        assertEquals(collection, path)
+        api(path).also { reads.add(it) }
+    }
+    val listed = reads.single().getJSONArray("files").objects().single()
     assertEquals(fileId, listed.getString("fileId"))
     assertEquals(author, listed.getString("authorId"))
     assertEquals("supplier", listed.getString("source"))

@@ -19,6 +19,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -78,6 +80,20 @@ private val transferLock = Mutex()
 internal fun uploadOwner(settings: ServerSettings, author: String, source: String) =
     "${settings.scope}:${settings.deviceId}:$author:$source"
 
+private fun RandomAccessFile.readFrame(vault: Vault, key: String): ByteArray {
+    val length = readInt()
+    require(length in 29..(partSize + 28)) { "Повреждён локальный оригинал" }
+    return vault.openUpload(key, ByteArray(length).also { readFully(it) })
+}
+
+// Android's legacy JSONObject(String) reads the first value and forwards it verbatim to strict PUT.
+// Keep that compact JSON first. The optional second line is local, inside the same GCM frame.
+private fun RandomAccessFile.readManifest(vault: Vault, key: String): Pair<JSONObject, String?> {
+    val text = readFrame(vault, "$key/manifest").decodeToString()
+    val binding = if ('\n' in text) text.substringAfter('\n').also { require(validUuid(it)) } else null
+    return JSONObject(text.substringBefore('\n')) to binding
+}
+
 internal class OriginalUploads(
     private val context: Context, settings: ServerSettings, private val author: String,
     private val source: String, private val caseId: String,
@@ -89,13 +105,11 @@ internal class OriginalUploads(
     private val path = "/incoming-quality/cases/$caseId/files"
     private fun file(id: UUID) = File(directory, "$scope-$id.upload")
 
-    private fun RandomAccessFile.readFrame(key: String): ByteArray {
-        val length = readInt()
-        require(length in 29..(partSize + 28)) { "Повреждён локальный оригинал" }
-        return vault.openUpload("$scope/$key", ByteArray(length).also { readFully(it) })
+    private fun RandomAccessFile.header(id: UUID): JSONObject {
+        val (manifest, bound) = readManifest(vault, "$scope/$id")
+        require(bound == null || bound == caseId)
+        return manifest
     }
-
-    private fun RandomAccessFile.header(id: UUID) = JSONObject(readFrame("$id/manifest").decodeToString())
 
     suspend fun pending(files: List<JSONObject>) = withContext(Dispatchers.IO) {
         val verified = files.filterNot { it.isNull("verifiedAt") }.map { it.getString("fileId") }.toSet()
@@ -144,7 +158,8 @@ internal class OriginalUploads(
                     output.writeInt(sealed.size)
                     output.write(sealed)
                 }
-                writeFrame("manifest", manifest.json().toString().toByteArray())
+                require(validUuid(caseId))
+                writeFrame("manifest", "${manifest.json()}\n$caseId".toByteArray())
                 val hash = MessageDigest.getInstance("SHA-256")
                 requireNotNull(content.openInputStream(uri)) { "Не удалось открыть оригинал" }.use { input ->
                     for (part in 0 until count) {
@@ -187,15 +202,57 @@ internal class OriginalUploads(
             reply.getString("source") == source && reply.whole("sizeBytes") == manifest.whole("sizeBytes") &&
             listOf("sha256", "name", "mediaType").all { reply.getString(it) == manifest.getString(it) }
 
-    internal suspend fun verifiedUpload(id: UUID, get: suspend (String) -> JSONObject): File? {
-        val local = file(id)
-        val manifest = RandomAccessFile(local, "r").use { it.header(id) }
-        val receipt = get(path).getJSONArray("files").objects().singleOrNull {
-            it.getString("fileId") == id.toString()
-        } ?: return null
-        if (!matches(id, manifest, receipt) || receipt.isNull("verifiedAt")) return null
-        java.time.Instant.parse(receipt.getString("verifiedAt"))
-        return local
+    private suspend fun checkedManifest(id: UUID): JSONObject = RandomAccessFile(file(id), "r").use { input ->
+        val manifest = input.header(id)
+        val hash = MessageDigest.getInstance("SHA-256")
+        var remaining = manifest.whole("sizeBytes")
+        require(remaining > 0)
+        var part = 0L
+        while (remaining > 0) {
+            currentCoroutineContext().ensureActive()
+            val bytes = input.readFrame(vault, "$scope/$id/$part")
+            require(bytes.size.toLong() == minOf(remaining, partSize.toLong()))
+            hash.update(bytes)
+            remaining -= bytes.size
+            part++
+        }
+        check(input.filePointer == input.length() && hash.hex() == manifest.getString("sha256"))
+        manifest
+    }
+
+    companion object {
+        internal suspend fun verifyLocalFiles(
+            context: Context, settings: ServerSettings, author: String, role: String?,
+            get: suspend (String) -> JSONObject,
+        ) {
+            val vault = Vault(context)
+            val source = uploadSource(role)
+            val owner = source?.let { uploadOwner(settings, author, it) }
+            val hints = vault.updateUploads(owner).toMutableMap()
+            val seen = mutableSetOf<UUID>()
+            for (local in checkNotNull(context.noBackupFilesDir.listFiles())) {
+                check(local.extension != "tmp")
+                if (local.extension != "upload") continue
+                val scope = local.nameWithoutExtension.substringBefore('-')
+                val id = UUID.fromString(local.nameWithoutExtension.substringAfter('-'))
+                check(seen.add(id))
+                val hint = hints.remove(id)
+                val caseId = hint ?: RandomAccessFile(local, "r").use {
+                    checkNotNull(it.readManifest(vault, "$scope/$id").second)
+                }
+                check(validUuid(caseId))
+                // Neither the filename nor a hint authorizes a request. Recompute the authenticated scope.
+                val uploads = OriginalUploads(context, settings, author, checkNotNull(source), caseId)
+                check(uploads.file(id) == local)
+                val manifest = uploads.checkedManifest(id)
+                val receipt = get(uploads.path).getJSONArray("files").objects().single {
+                    it.getString("fileId") == id.toString()
+                }
+                check(uploads.matches(id, manifest, receipt))
+                java.time.Instant.parse(receipt.getString("verifiedAt"))
+            }
+            check(hints.isEmpty())
+        }
     }
 
     private suspend fun transfer(id: UUID, api: QualityRequest) {
@@ -212,7 +269,7 @@ internal class OriginalUploads(
             // Each full frame has a four-byte length, a 12-byte IV and a 16-byte tag.
             input.seek(input.filePointer + next * (partSize + 32L))
             for (part in next until count) {
-                val bytes = input.readFrame("$id/$part")
+                val bytes = input.readFrame(vault, "$scope/$id/$part")
                 val body = JSONObject().put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
                 val ack = api.request("$route/parts/$part", body, null, "PUT")
                 require(ack.getBoolean("stored") && ack.whole("part") == part)
