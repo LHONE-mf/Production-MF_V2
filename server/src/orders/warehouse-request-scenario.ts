@@ -600,3 +600,109 @@ async function seedPackageOptions(owner: Pool, { org, action, lot, expiredLot, s
   }
   return eligible
 }
+
+const header = (session: Headers) => ({ ...session, 'idempotency-key': randomUUID() })
+
+export async function verifyOpeningClosed(send: ReturnType<typeof scenarioRequests>, warehouse: Headers,
+  whMobile: Headers, itemId: string, location: string) {
+  const opening = { actNumber: 'EXISTING', rows: [{ rowNumber: 1, itemId, unit: 'шт.', locationId: location,
+    manufacturer: 'TEST', lotNumber: 'T', manufacturedOn: '2025-01-01', originalExpiresAt: '2099-01-01T00:00:00Z',
+    quality: 'blocked', packaging: [{ code: 'T', kind: 'Box', quantity: '1' }] }] }
+  expect(await send('POST', '/inventory/opening', header(whMobile), opening), 403)
+  expect(await send('POST', '/inventory/opening', header(warehouse), opening), 409, 'opening_closed')
+}
+
+export async function verifyOpening(owner: Pool, db: Pool,
+  send: ReturnType<typeof scenarioRequests>,
+  login: (org: string, name: string, secret: string) => Promise<Headers>, foreign: Headers) {
+  const [org, store, keeper, boss, itemId, locationId] = Array.from({ length: 6 }, () => randomUUID())
+  const password = 'Synthetic-Inventory-Only'
+  await owner.query("INSERT INTO organizations VALUES ($1,'Opening TEST')", [org])
+  await owner.query("INSERT INTO workshops VALUES ($1,$2,'склад')", [store, org])
+  await owner.query(`INSERT INTO employees (id,org_id,login,name,role,password_hash,must_change_password)
+    VALUES ($1,$3,'keeper','Keeper','warehouse',$4,false), ($2,$3,'boss','Chief','chief',$4,false)`,
+  [keeper, boss, org, await hashPassword(password)])
+  await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, keeper, store])
+  await owner.query("INSERT INTO locations VALUES ($1,$2,$3,'Shelf')", [org, locationId, store])
+  await owner.query("INSERT INTO items (org_id,id,sku,name,kind,unit,created_by) VALUES ($1,$2,'T','Test','raw','g',$3)",
+    [org, itemId, keeper])
+  const warehouse = await login(org, 'keeper', password)
+  const chief = await login(org, 'boss', password)
+  const path = '/inventory/opening'
+  const pack = { code: 'BOX-1', kind: 'Box', quantity: '2.25' }
+  const row = { rowNumber: 1, itemId, locationId, lotNumber: 'A', manufacturer: 'TEST', unit: 'g',
+    manufacturedOn: '2025-01-01', originalExpiresAt: '2099-01-01T00:00:00Z', quality: 'unverified', packaging: [pack] }
+  const second = { ...row, rowNumber: 2, lotNumber: 'B', quality: 'blocked', packaging: [{ ...pack, code: 'BOX-2' }] }
+  const act = { actNumber: 'TEST-1', rows: [row, second] }
+  const stage = (body: object, headers = header(warehouse)) => send('POST', path, headers, body)
+  expect(await stage(act, header(chief)), 403)
+  expect(await send('GET', path, warehouse), 403)
+  for (const change of [{ quality: 'eligible' }, { supplier: 'Fake' }, { rowNumber: 0 }, { manufacturer: ' ' },
+    ...['0', '-1', 'NaN', '1e3'].map(quantity => ({ packaging: [{ ...pack, quantity }] }))]) {
+    expect(await stage({ ...act, rows: [{ ...row, ...change }] }), 400)
+  }
+  for (const change of [{ itemId: randomUUID() }, { unit: 'kg' }, { locationId: randomUUID() }]) {
+    expect(await stage({ ...act, rows: [{ ...row, ...change }] }), 403)
+  }
+  for (const change of [{ rowNumber: 1 }, { lotNumber: 'a' }, { packaging: [pack] }]) {
+    expect(await stage({ ...act, rows: [row, { ...second, ...change }] }), 409)
+  }
+  const keys = [header(warehouse), header(warehouse)]
+  const results = await Promise.all(keys.map(key => stage(act, key)))
+  const winner = results.findIndex(r => r.statusCode === 201)
+  assert.ok(winner >= 0, results.map(r => r.body).join())
+  const { stageId } = expect(results[winner], 201)
+  expect(results[1 - winner], 409)
+  assert.deepEqual(expect(await stage(act, keys[winner]), 201), { stageId })
+  expect(await stage({ ...act, rows: [second] }, keys[winner]), 409, 'idempotency_mismatch')
+  expect(await stage({ ...act, actNumber: 'TEST-2' }), 409)
+  assert.deepEqual(expect(await send('GET', path, chief), 200), { stageId, authorId: keeper, act, confirmationId: null })
+  expect(await send('GET', path, foreign), 404)
+  const stock = async () => expect(await send('GET', '/inventory', chief), 200)
+  assert.deepEqual(await stock(), [])
+  assert.equal((await db.query('SELECT * FROM stock_movements WHERE org_id=$1', [org])).rowCount, 0)
+  const confirm = (headers: Record<string, string>, id = stageId) => send('POST', path + '/confirm', headers, { stageId: id })
+  expect(await confirm(header(warehouse)), 403)
+  expect(await confirm(header(foreign)), 409)
+  expect(await confirm(header(chief), randomUUID()), 409)
+  await owner.query('DELETE FROM employee_workshops WHERE employee_id=$1', [keeper])
+  expect(await confirm(header(chief)), 403)
+  await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, keeper, store])
+  const approvals = [header(chief), header(chief)]
+  const posted = await Promise.all(approvals.map(key => confirm(key)))
+  const index = posted.findIndex(r => r.statusCode === 201)
+  assert.ok(index >= 0, posted.map(r => r.body).join())
+  const receipt = expect(posted[index], 201)
+  expect(posted[1 - index], 409)
+  assert.deepEqual(expect(await confirm(approvals[index]), 201), receipt)
+  expect(await confirm(approvals[index], randomUUID()), 409, 'idempotency_mismatch')
+  assert.equal(expect(await send('GET', path, chief), 200).confirmationId, receipt.confirmationId)
+  const positions = await stock()
+  assert.equal(positions.length, 2)
+  for (const p of positions) {
+    assert.equal(p.availableQuantity, '0')
+    assert.equal(p.physicalQuantity, '2.25')
+    assert.equal(p.qualityReason, p.lotNumber === 'A' ? 'opening_unverified' : 'opening_blocked')
+  }
+  const inbound = { itemId, locationId, lotId: randomUUID(), positionId: randomUUID(), lotNumber: 'Delayed',
+    supplier: 'Test', quantity: pack.quantity, arrivedAt: '2025-01-01T00:00:00Z',
+    packaging: [{ ...pack, code: 'Later', handlingUnitId: randomUUID() }] }
+  expect(await send('POST', '/inventory/receipts', header(warehouse), inbound), 409)
+  expect(await send('POST', '/inventory/receipts', header(warehouse),
+    { ...inbound, arrivedAt: undefined, manufacturer: row.manufacturer, lotNumber: row.lotNumber,
+      manufacturedOn: row.manufacturedOn, originalExpiresAt: row.originalExpiresAt }), 409)
+  const facts = await db.query(`SELECT r.row_number FROM opening_rows r JOIN stock_positions p USING (org_id,lot_id)
+    JOIN stock_movements m ON (m.org_id,m.position_id)=(p.org_id,p.id)
+    JOIN physical_actions a ON (a.org_id,a.action_id)=(m.org_id,m.action_id)
+    JOIN server_events e ON (e.org_id,e.event_id)=(a.org_id,a.event_id)
+    WHERE r.org_id=$1 AND r.stage_id=$2 AND r.act_number='TEST-1' AND e.author_id=$3 AND e.event_id=$4
+      AND m.kind='opening_inventory' AND m.quantity=p.physical_quantity AND m.supplier IS NULL AND m.arrived_at IS NULL
+    ORDER BY r.row_number`, [org, stageId, boss, receipt.confirmationId])
+  assert.deepEqual(facts.rows, [{ row_number: 1 }, { row_number: 2 }])
+  assert.equal((await db.query('SELECT * FROM stock_movements WHERE org_id=$1', [org])).rowCount, 2)
+  assert.equal((await owner.query(`SELECT 1 FROM security_audit a JOIN server_events e
+    ON e.org_id=a.org_id AND e.event_id::text=a.detail->>'eventId' AND e.author_id=a.actor_id AND e.kind=a.action
+    WHERE a.org_id=$1 AND a.action IN ('opening_staged','opening_inventory')`, [org])).rowCount, 2)
+  expect(await send('POST', '/inventory/receipts', header(warehouse), { ...inbound, arrivedAt: undefined }), 200)
+  await assert.rejects(db.query('DELETE FROM opening_rows WHERE org_id=$1', [org]), { code: '42501' })
+}

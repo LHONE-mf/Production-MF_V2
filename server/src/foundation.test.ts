@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import type { PoolClient } from 'pg'
 import { buildApp } from './app.js'
-import { openWarehouseScenarioApp, verifyWarehouseMaterialRequests, type Response as ScenarioResponse } from './orders/warehouse-request-scenario.js'
+import { openWarehouseScenarioApp, verifyOpening, verifyOpeningClosed, verifyWarehouseMaterialRequests, type Response as ScenarioResponse } from './orders/warehouse-request-scenario.js'
 import { verifyRawMaterialDemand } from './orders/raw-material-demand-scenario.js'
 import { verifyCrewAssignment } from './orders/operation-crew-scenario.js'
 import { verifyOperationReassignment } from './operation-reassignment-scenario.js'
@@ -39,7 +39,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   const installation = await owner.query('SELECT * FROM app_installation')
   await migrate(owner, 'test', role)
   assert.deepEqual((await owner.query('SELECT * FROM app_installation')).rows, installation.rows)
-  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 30)
+  assert.equal((await owner.query('SELECT count(*)::int AS count FROM c11_migrations')).rows[0].count, 31)
   assert.equal((await owner.query("SELECT count(*)::int AS count FROM production_orders")).rows[0].count, 0)
   await assert.rejects(migrate(owner, 'production', role), /different environment/)
   const initial = await Promise.allSettled([
@@ -827,6 +827,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     const itemId = randomUUID()
     expect(await request('POST', '/items', { itemId, sku: 'QA-C213', name: 'Синтетический материал',
       kind: 'material', unit: 'шт.' }, header(whMobile)), 201)
+    await verifyOpeningClosed(warehouseScenarioRequest, warehouse, whMobile, itemId, location)
     const versionPath = '/incoming-quality/items/' + itemId + '/versions'
     const queue = '/incoming-quality/cases'
     const version = { baseRevision: 0, required: true, program: 'TEST-PROGRAM',
@@ -1968,6 +1969,12 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
         ...verifySignals(process.env.C218_TEST_TLS_DIR ? app.listeningOrigin : undefined, warehouseScenarioRequest, session),
       }))
     })
+  })
+
+  await t.test('one sealed warehouse count, distinct chief confirmation and permanent quality holds', async () => {
+    const login = async (id: string, name: string, secret: string) =>
+      webSession(await browserLogin(id, name, secret, browserOrigin, '192.0.2.211'))
+    await verifyOpening(owner, db, warehouseScenarioRequest, login, await login(otherOrg, 'chief', otherPassword))
   })
 })
 test('draft signature vectors preserve v1 and cover the canonical v3 plan', () => {

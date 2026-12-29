@@ -14,6 +14,81 @@ security:
 - bearerSession: []
 - webSession: []
 paths:
+  /inventory/opening:
+    get:
+      operationId: readOpeningInventory
+      tags: [inventory]
+      security: [{ webSession: [] }]
+      description: Начальник сверяет неизменяемый акт своей организации до подтверждения.
+      parameters:
+      - { name: X-CSRF-Token, in: header, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Первичный акт и ссылка на подтверждение, если оно уже состоялось.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stageId, authorId, act, confirmationId]
+                properties:
+                  stageId: { type: string, format: uuid }
+                  authorId: { type: string, format: uuid }
+                  act: { $ref: '#/components/schemas/OpeningAct' }
+                  confirmationId: { type: [string, 'null'], format: uuid }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+    post:
+      operationId: stageOpeningInventory
+      tags: [inventory]
+      security: [{ webSession: [] }]
+      description: Кладовщик передаёт один полный акт. Повтор строки или партии, второй акт и открытие после начала учёта запрещены.
+      parameters:
+      - { name: X-CSRF-Token, in: header, required: true, schema: { type: string } }
+      - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OpeningAct' }
+      responses:
+        '201':
+          description: Акт сохранён без движения и остатка. Идентификатор относится только к этому оригиналу.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OpeningReference' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '409': { $ref: '#/components/responses/E409' }
+  /inventory/opening/confirm:
+    post:
+      operationId: confirmOpeningInventory
+      tags: [inventory]
+      security: [{ webSession: [] }]
+      description: Начальник подтверждает именно прочитанный акт целиком. Каждая упаковка даёт одно движение opening_inventory под блокировкой качества.
+      parameters:
+      - { name: X-CSRF-Token, in: header, required: true, schema: { type: string } }
+      - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OpeningReference' }
+      responses:
+        '201':
+          description: Идентификатор единственного подтверждения и физического действия.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [confirmationId]
+                properties:
+                  confirmationId: { type: string, format: uuid }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '409': { $ref: '#/components/responses/E409' }
   /items:
     get:
       operationId: listCatalogItems
@@ -3265,7 +3340,8 @@ paths:
       operationId: recordOnlineInbound
       tags: [inventory]
       description: Кладовщик регистрирует поступление на назначенном участке. Текущий приход получает время сервера.
-        Явно указанное время передаётся на разбор ОТК.
+        Явно указанное время передаётся на разбор ОТК. После начальной инвентаризации партия из акта
+        или отсутствие доказательства прихода строго после подтверждения вызывает конфликт opening_overlap.
       security:
       - webSession: []
       parameters:
@@ -5978,6 +6054,49 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
   schemas:
+    OpeningReference:
+      type: object
+      additionalProperties: false
+      required: [stageId]
+      properties:
+        stageId: { type: string, format: uuid }
+    OpeningAct:
+      type: object
+      additionalProperties: false
+      required: [actNumber, rows]
+      description: Одна строка на партию. Текстовые идентификаторы без внешних пробелов и управляющих символов. Количество задаётся по каждой упаковке в единице справочника.
+      properties:
+        actNumber: { type: string, minLength: 1, maxLength: 120 }
+        rows:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [rowNumber, itemId, unit, locationId, manufacturer, lotNumber, manufacturedOn, originalExpiresAt, quality, packaging]
+            properties:
+              rowNumber: { type: integer, minimum: 1, maximum: 2147483647 }
+              itemId: { type: string, format: uuid }
+              unit: { type: string, minLength: 1, maxLength: 32 }
+              locationId: { type: string, format: uuid }
+              manufacturer: { type: string, minLength: 1, maxLength: 160 }
+              lotNumber: { type: string, minLength: 1, maxLength: 120 }
+              manufacturedOn: { type: string, format: date }
+              originalExpiresAt: { type: string, format: date-time }
+              quality: { type: string, enum: [blocked, unverified] }
+              packaging:
+                type: array
+                minItems: 1
+                maxItems: 40
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [code, kind, quantity]
+                  properties:
+                    code: { type: string, minLength: 1, maxLength: 120 }
+                    kind: { type: string, minLength: 1, maxLength: 80 }
+                    quantity: { type: string, maxLength: 36, pattern: '^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$' }
     ErrorCode:
       type: string
       enum:

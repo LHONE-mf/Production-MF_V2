@@ -1,3 +1,4 @@
+import { singleWarehouse, warehouseSites, placePackage } from './documents/placement.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
@@ -9,12 +10,6 @@ import { publishedCard } from './documents/tech-cards.js'
 const uuid = { type: 'string', pattern: uuidPattern }
 const warehouseDispatchCommand = 'warehouse_dispatch'
 const warehouseDamage = 'warehouse_damage'
-const warehouseSites = "SELECT id FROM workshops WHERE org_id=$1 AND translate(btrim(code),'СКЛАД','склад')='склад'"
-
-async function singleWarehouse(tx: PoolClient, org: string) {
-  const { rows } = await tx.query<{ id: string }>(warehouseSites, [org])
-  return rows.length === 1 ? rows[0].id : null
-}
 const text = (maxLength: number) => ({
   type: 'string', minLength: 1, maxLength, pattern: '^(?=[\\s\\S]*\\S)[^\\u0000\\uD800-\\uDFFF]+$',
 })
@@ -83,7 +78,6 @@ export async function applyInbound(
     'SELECT input_hash FROM physical_actions WHERE (org_id,action_id)=($1,$2)', [org, actionId],
   )).rows[0]
   if (prior) return prior.input_hash.equals(fingerprint) ? undefined : 'physical_action_mismatch'
-
   const packaged = input.packaging
   const totals = (await tx.query<{ valid: boolean }>(`
     SELECT SUM(value::numeric)=$2::numeric AS valid FROM unnest($1::text[]) x(value)`,
@@ -92,6 +86,12 @@ export async function applyInbound(
 
   const manufacturer = (input.manufacturer ?? input.supplier).trim()
   const number = (input.supplierLot ?? input.lotNumber).trim()
+  // The act may cover old, unverified or relabelled deliveries of the same lot.
+  if ((await tx.query(`SELECT 1 FROM server_events e WHERE e.org_id=$1 AND e.kind='opening_inventory'
+    AND ($2::timestamptz IS NULL OR e.received_at >= $2 OR EXISTS (
+      SELECT 1 FROM lots l WHERE l.org_id=e.org_id AND l.created_event_id=e.event_id AND l.item_id=$3
+        AND lower(l.manufacturer)=lower($4) AND lower(l.number)=lower($5)))`,
+  [org, arrivedAt, input.itemId, manufacturer, number])).rowCount) return 'opening_overlap'
   const existing = (await tx.query<{ id: string; matches: boolean }>(`
     SELECT id, manufactured_on IS NOT DISTINCT FROM $5::date AND
                original_expires_at IS NOT DISTINCT FROM $6::timestamptz AS matches
@@ -113,10 +113,7 @@ export async function applyInbound(
       [org, actionId, eventId, fingerprint])
     for (const [index, unit] of packaged.entries()) {
       const position = index === 0 ? input.positionId : randomUUID()
-      await tx.query('INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,$4,$5)',
-        [org, unit.handlingUnitId, lotId, unit.code.trim(), unit.kind.trim()])
-      await tx.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
-        VALUES ($1,$2,$3,$4,$5,$6)`, [org, position, lotId, unit.handlingUnitId, input.locationId, unit.quantity])
+      await placePackage(tx, org, lotId, input.locationId, position, unit)
       await tx.query(`INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity,supplier,arrived_at)
         VALUES ($1,$2,$3,$4,'inventory_inbound',$5,$6,$7)`,
       [org, randomUUID(), position, actionId, unit.quantity, input.supplier.trim(), input.arrivedAt])
@@ -154,7 +151,7 @@ const stockProjection = `
   ) h ON true
   CROSS JOIN LATERAL (SELECT CASE
     WHEN lot.original_expires_at <= statement_timestamp() THEN 'restricted'
-    WHEN h.reason IN ('production_pending','incoming_pending','incoming_time_review','incoming_legacy_review') THEN 'unknown'
+    WHEN h.reason IN ('opening_unverified','production_pending','incoming_pending','incoming_time_review','incoming_legacy_review') THEN 'unknown'
     WHEN h.reason IS NOT NULL THEN 'restricted' ELSE 'eligible' END AS state,
     CASE WHEN lot.original_expires_at <= statement_timestamp() THEN 'expired' ELSE h.reason END AS reason) q`
 

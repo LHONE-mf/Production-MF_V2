@@ -17,6 +17,7 @@ import { registerCatalog } from './catalog.js'
 import { registerIncomingQuality } from './incoming-quality.js'
 import { registerWarehouseTransferReceipts } from './orders/warehouse-transfer-receipts.js'
 import { registerInventory } from './inventory.js'
+import { registerOpening } from './documents/opening.js'
 import { registerProductionOrders } from './orders/production-orders.js'
 import { registerTechCards } from './documents/tech-cards.js'
 import { decodeBase64, login, ownProfile, password, registerIdentityRoutes, revokeEmployee } from './identity/routes.js'
@@ -330,6 +331,7 @@ export async function buildApp(options: {
     registerDraftSync(api, { receiptChanged: signals.receiptChanged, db, environment, instanceId: instance.id, syncEpoch: instance.sync_epoch, backupKey, mac, fail, withAccess, command, profile })
     registerCatalog(api, { fail, withAccess, command })
     registerInventory(api, { fail, withAccess, command })
+    registerOpening(api, { fail, withAccess, command })
     registerWarehouseTransferReceipts(api, { fail, withAccess, command }, options.receiptWarningSeconds)
     registerIncomingQuality(api, { fail, withAccess, command })
     registerTechCards(api, { fail, withAccess, command })
