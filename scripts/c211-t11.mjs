@@ -76,7 +76,10 @@ function backups(admin, name, login, role, options) {
   const destination = state + '/snapshots'
   mkdirSync(destination)
   const env = { PGHOST: state, PGPORT: '5432', PGUSER: 'fixture', PGDATABASE: name, PATH: process.env.PATH }
-  const backup = (...args) => execFileSync('scripts/c13-server-backup.sh', args, { env, encoding: 'utf8', stdio: 'pipe' })
+  const onDatabase = database => (...args) => execFileSync('scripts/c13-server-backup.sh', args, {
+    env: { ...env, PGDATABASE: database }, encoding: 'utf8', stdio: 'pipe',
+  })
+  const backup = onDatabase(name)
   // Failure after pg_dump must not publish a snapshot.
   assert.throws(() => backup('create', destination, state + '/missing-root'), { status: 1, stdout: '' })
   assert.deepEqual(readdirSync(destination), [])
@@ -97,7 +100,7 @@ function backups(admin, name, login, role, options) {
     const restored = await buildApp({ ...options, db: pool(login, target) })
     cleanup.push(() => restored.close())
     const url = await restored.listen({ host: '127.0.0.1', port: 0 })
-    return { api: client(url, options.https.cert), owner: pool('fixture', target) }
+    return { api: client(url, options.https.cert), owner: pool('fixture', target), backup: onDatabase(target) }
   }
 
   function checkCorruption(path) {
@@ -106,7 +109,7 @@ function backups(admin, name, login, role, options) {
     appendFileSync(damaged + '/database.dump', 'corrupt')
     assert.throws(() => backup('verify', damaged), { status: 1 })
   }
-  return { capture, restore, checkCorruption }
+  return { capture, restore, checkCorruption, backup, onDatabase, destination }
 }
 
 async function seed(owner, environment, api, origin) {
@@ -250,9 +253,25 @@ async function maintenance(test, { signedDraft, delivery, mobile }) {
   await app.close()
   const point = await snapshot(owner)
   await assert.rejects(receive(api), { code: 'ECONNREFUSED' })
+  const { rows: [{ id, sync_epoch }] } = await owner.query('SELECT id, sync_epoch FROM app_installation')
+  const evidence = path => ['preflight', path, hashSecret(readFileSync(path + '/SHA256SUMS')).toString('hex'), id, sync_epoch]
   const pathToCopy = copies.capture()
+  const args = evidence(pathToCopy)
   await assert.rejects(send(api, 202), { code: 'ECONNREFUSED' })
+  const compare = () => copies.backup(...args)
+  const match = { status: 3, stdout: 'Test snapshot matches only. Rollback NOT authorized.\n', stderr: '' }
+  const mismatch = { status: 1, stderr: 'Source differs from backup\n' }
+  assert.throws(compare, match)
+  for (const [index, value] of [[2, '0'.repeat(64)], [3, randomUUID()], [4, randomUUID()], [4, '']]) {
+    assert.throws(() => copies.backup(...args.with(index, value)), { status: 1, stdout: '' })
+  }
+  assert.throws(() => copies.onDatabase('unavailable')(...args), { status: 2, stdout: '' })
+  mkdirSync(state + '/external')
+  const external = copies.backup('create', copies.destination, state + '/external').trim()
+  assert.throws(() => copies.backup(...evidence(external)), { status: 1, stdout: '' })
   const old = await copies.restore(pathToCopy)
+  // Same installation and epoch, even identical rows, but a different database.
+  assert.throws(() => old.backup(...args), mismatch)
   assert.deepEqual(await snapshot(old.owner), point)
   assert.deepEqual(await snapshot(owner), point)
   assert.deepEqual((await old.api('GET', test.file + '/parts/0', 200, test.qa)).data, test.part)
@@ -261,11 +280,22 @@ async function maintenance(test, { signedDraft, delivery, mobile }) {
   assert.deepEqual(pending.originals, [original])
   assert.deepEqual(pending.queue, [{ eventId, state: 'pending' }])
 
+  // Only damage a separate disposable copy. Keep the original point for the ID checks below.
+  const control = await copies.restore(pathToCopy)
+  const controlArgs = evidence(control.backup('create', copies.destination).trim())
+  assert.throws(() => control.backup(...controlArgs), match)
+  const changed = await control.owner.query("UPDATE server_events SET original=original || ' ' WHERE event_id=$1", [caseId])
+  assert.equal(changed.rowCount, 1)
+  assert.throws(() => control.backup(...controlArgs), mismatch)
+  assert.throws(compare, match)
+
   const reopened = await buildApp(options)
   cleanup.push(() => reopened.close())
   const live = client(await reopened.listen({ host: '127.0.0.1', port: 0 }), options.https.cert)
   assert.equal((await receive(live)).data.processingStatus, 'applied')
+  assert.throws(compare, mismatch)
   assert.equal((await send(live, 202)).data.processingStatus, 'received')
+  assert.throws(compare, mismatch)
   assert.equal((await send(live, 200)).data.processingStatus, 'applied')
   const path = '/sync/events/' + eventId + '?original=sha256'
   const proof = await live('GET', path, 200, mobile)
@@ -274,6 +304,8 @@ async function maintenance(test, { signedDraft, delivery, mobile }) {
   const accepted = db => db.query('SELECT event_id FROM server_events WHERE event_id IN ($1,$2)', [key['idempotency-key'], eventId])
   assert.equal((await accepted(owner)).rowCount, 2)
   assert.equal((await accepted(old.owner)).rowCount, 0)
+  assert.throws(compare, mismatch)
+  console.log('SYNTHETIC T17 PASS preflight: match only, wrong DB, ID, epoch, manifest, missing DB, external files, changed original, stale point')
   console.log('SYNTHETIC T17 PASS closed HTTPS, restored point, reopened receipt and signed draft missing from old copy', eventId)
 }
 
