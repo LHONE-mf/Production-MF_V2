@@ -126,15 +126,14 @@ json_request() {
     --header "Origin: $origin" --header 'Content-Type: application/json' "$@"
 }
 activate_account() {
-  local temporary_csrf
   temporary_csrf=$(json_request --data-binary @- "$origin/api/v1/auth/login" |
     jq -er 'select(.status == "password_change_required").csrfToken')
-  jq -cn --arg password "$password" '{newPassword: $password}' |
+  csrf=$(jq -cn --arg password "$password" '{newPassword: $password}' |
     json_request --header "X-CSRF-Token: $temporary_csrf" --data-binary @- "$origin/api/v1/auth/password" |
-    jq -er --arg role "$1" 'select(.status == "active" and .role == $role).csrfToken'
+    jq -er --arg role "$1" 'select(.status == "active" and .role == $role).csrfToken')
 }
 password=$(openssl rand -hex 24)
-csrf=$(jq -c '{organizationId, login, password: .temporaryPassword}' <<< "$bootstrap_result" | activate_account chief)
+activate_account chief <<< "$(jq -c '{organizationId, login, password: .temporaryPassword}' <<< "$bootstrap_result")"
 draft_id=$(db_query source_test 'SELECT gen_random_uuid()')
 event_id=$(db_query source_test 'SELECT gen_random_uuid()')
 draft_url="$origin/api/v1/production-orders/drafts/$draft_id"
@@ -154,12 +153,15 @@ environment >/dev/null
 [[ "$(db_query source_test 'SELECT count(*) FROM server_events')" = 1 ]]
 [[ "$(db_query source_test 'SELECT count(*) FROM server_changes')" = 1 ]]
 source_test logs --no-color app db > "$state/service.log"
-if { printf '%s\n' "$password" "$csrf" "$temporary_csrf"; jq -r .temporaryPassword <<< "$bootstrap_result";
+{ printf '%s\n' "$password" "$csrf" "$temporary_csrf"; jq -r .temporaryPassword <<< "$bootstrap_result";
   awk '$6 == "mf_session" {print $7}' "$cookie_jar";
   sed -nE 's/^(TEST_DB_OWNER_PASSWORD|TEST_DB_APP_PASSWORD|TEST_APP_SECRET)=//p' "$state/test.env";
-} | grep -qFf - "$state/service.log"; then
+} > "$state/patterns"
+if grep -qFf "$state/patterns" "$state/service.log"; then
   printf '%s\n' 'Unexpected synthetic credential in service logs' >&2
   exit 1
+else
+  [[ $? = 1 ]]
 fi
 printf '%s\n' 'TEST login, password change, persisted draft, idempotent replay and log redaction passed.'
 
@@ -209,8 +211,7 @@ technologist=$(jq -cn --arg password "$temporary" \
     --data-binary @- "$origin/api/v1/employees" | jq -er 'select(.role == "technologist").employeeId')
 cookie_jar="$state/tech.cookies"
 password=$(openssl rand -hex 24)
-jq -c --arg password "$temporary" '{organizationId, login:"tech", password:$password}' <<< "$bootstrap_result" |
-  activate_account technologist >/dev/null
+activate_account technologist <<< "$(jq -c --arg password "$temporary" '{organizationId, login:"tech", password:$password}' <<< "$bootstrap_result")"
 expect_error 403 permission_denied
 
 check_empty_facts restore_test ",'sessions','command_idempotency','production_order_drafts','server_events','event_processing','server_changes'"
