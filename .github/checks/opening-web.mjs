@@ -40,6 +40,11 @@ try {
   await owner.query("INSERT INTO locations VALUES ($1,$2,$3,'Shelf')", [org, locationId, store])
   await owner.query("INSERT INTO items (org_id,id,sku,name,kind,unit,created_by) VALUES ($1,$2,'T','Test','raw','g',$3)",
     [org, itemId, keeper])
+  const workshop = randomUUID()
+  const outside = randomUUID()
+  await owner.query("INSERT INTO workshops VALUES ($1,$2,'Workshop')", [workshop, org])
+  await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, keeper, workshop])
+  await owner.query("INSERT INTO locations VALUES ($1,$2,$3,'Room')", [org, outside, workshop])
   app = await start()
   browser = await chromium.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/chromium',
@@ -86,6 +91,10 @@ try {
     await click(page, button)
     const ack = await (await first).json()
     await page.getByText('Нет квитанции запроса.', { exact: false }).waitFor()
+    if (name === 'boss') {
+      await page.getByText('Результат подтверждения неизвестен.', { exact: false }).waitFor()
+      assert.equal(await page.getByText(/ожидает подтверждения|ещё не учтены/i).count(), 0)
+    }
     await app.close()
     app = await start()
     await page.reload()
@@ -129,6 +138,18 @@ try {
   await form.getByText(/3.75 g под ограничением/).waitFor()
   const count = async table => (await db.query('SELECT 1 FROM ' + table + ' WHERE org_id=$1', [org])).rowCount
   assert.equal(await count('server_events'), 0)
+  await click(form, 'Вернуться к вводу')
+  await form.getByLabel('Место хранения').first().selectOption(outside)
+  await click(form, 'Сверить акт')
+  const denied = clerk.waitForResponse(origin + path)
+  await click(form, 'Передать неизменяемый акт')
+  assert.equal((await denied).status(), 403)
+  await form.getByRole('alert').waitFor()
+  assert.equal(await count('server_events'), 0)
+  await click(form, 'Обновить статус акта')
+  await form.getByLabel('Место хранения').first().selectOption(locationId)
+  assert.equal(await form.getByLabel('Номер акта').inputValue(), 'TEST-1')
+  await click(form, 'Сверить акт')
   const { stageId } = await lost(clerk, 'keeper', 'Передать неизменяемый акт')
   assert.deepEqual(await read(clerk, path + '/receipt'), { stageId, confirmationId: null })
   assert.equal(await read(clerk, path), 403)

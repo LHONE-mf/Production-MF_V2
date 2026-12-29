@@ -198,8 +198,9 @@ export function OpeningInventory({ chief, csrf, refresh, ...lookups }: Lookups &
     } catch (problem) {
       if (signal.aborted) return
       if (problem instanceof RequestError && [401, 403].includes(problem.status)) {
+        if (!pending) sessionStorage.removeItem(storage.current)
         show(undefined)
-        report('Нет доступа. Проверьте сессию и статус акта.')
+        report(problem.message + '. Проверьте сессию и статус акта.')
       } else if (problem instanceof RequestError && [400, 409, 413].includes(problem.status) && !pending) {
         sessionStorage.removeItem(storage.current)
         save(undefined)
@@ -228,7 +229,8 @@ export function OpeningInventory({ chief, csrf, refresh, ...lookups }: Lookups &
       <p>Идентификатор акта · {receipt.stageId}</p>
       {'authorId' in receipt && <p>Автор · {receipt.authorId}</p>}
       <p role="status">{receipt.confirmationId ? 'Подтверждено с блокировкой · ' + receipt.confirmationId :
-        'Ожидает подтверждения начальника. Остатки по акту ещё не учтены.'}</p>
+        chief && (busy || pending) ? 'Результат подтверждения неизвестен. Обновите статус акта.' :
+        'На момент проверки акт ожидает подтверждения начальника.'}</p>
     </>}
     {editing && <div hidden={receipt !== null || !!preview || !!pending}>
       <p>Внесите все партии одним актом до начала учёта. До отправки ввод хранится только на этой странице. Одна строка на партию, количество по каждой упаковке.</p>
