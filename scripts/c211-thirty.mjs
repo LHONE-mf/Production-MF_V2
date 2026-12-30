@@ -296,7 +296,7 @@ async function route({ locationId, dest, itemId, finished, suspension, workshopI
         : { quantity: singleBatch ? '18' : '3', lossObserved: '0' })
     }
     const receipt = t02
-      ? await lostConsumptionAck(path + '/consume', input, a, teammate, operationId)
+      ? await lostConsumptionAck(path, input, a, teammate, master, operationId)
       : await send(a, path + '/consume', input)
     const { movementId, eventId, receivedAt } = receipt
     const authorId = me.employee.employeeId
@@ -652,14 +652,14 @@ async function runThirty() {
   console.log('Mixed: 30 employees, six roles in five organizations, five applied -3 kg, each 17 physical / 15 reserved')
 }
 
-async function lostConsumptionAck(path, input, operator, teammate, operationId) {
+async function lostConsumptionAck(inputsPath, input, operator, teammate, master, operationId) {
   const proxy = fork('.github/checks/c216-android-queue-proxy.mjs', [state + '/cert', '0'], {
     env: { PORT: '38473', TLS_KEY_FILE: state + '/key', TLS_CERT_FILE: state + '/cert' }
   })
   try {
     const [port] = await once(proxy, 'message', { signal: AbortSignal.timeout(5000) })
     const endpoint = 'https://127.0.0.1:' + port
-    const post = async (headers, body, status) => (await rest('POST', path, status, headers, body, endpoint)).body
+    const post = async (headers, body, status) => (await rest('POST', inputsPath + '/consume', status, headers, body, endpoint)).body
     const first = headersWithKey(operator)
     await assert.rejects(post(first, input, 201), { code: 'ECONNRESET' })
     const { body: { consumption } } = await rest('GET', '/__queue_probe', 200, {}, undefined, endpoint)
@@ -679,18 +679,54 @@ async function lostConsumptionAck(path, input, operator, teammate, operationId) 
     const other = await identity(teammate)
     assert.equal(authorId, writer.authorId)
     assert.notEqual(authorId, other.authorId)
-    const original = async () => {
-      const { rows: [event] } = await db.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [eventId])
+    const original = async id => {
+      const { rows: [event] } = await db.query('SELECT original,original_hash FROM server_events WHERE event_id=$1', [id])
       assert.deepEqual(event.original_hash, hashSecret(event.original))
       return event.original
     }
     // A separate connection must see the committed debit before any retry.
     await checkDebit(receipt, input, authorId, operationId)
-    const saved = await original()
+    const saved = await original(eventId)
     assert.deepEqual(JSON.parse(saved), { type: 'material_consumed', eventId, ...writer, requestId: lost.key,
       physicalActionId: input.physicalActionId, versionId: input.versionId, occurredAt: input.occurredAt, payload })
     assert.deepEqual(await post(first, input, 201), receipt)
     assert.deepEqual(await post(headersWithKey(operator), input, 201), receipt)
+
+    // Operator observation only. This is not a supervisor's reserve reconciliation.
+    const observation = { consumptionEventId: eventId, versionId: input.versionId, handlingUnitId: input.handlingUnitId,
+      unit: input.unit, actualRemaining: '17', remeasured: false, occurredAt: new Date().toISOString() }
+    const confirmationKey = headersWithKey(operator)
+    const confirm = async () => (await rest('POST', inputsPath + '/confirm-remaining', 201, confirmationKey, observation)).body
+    const confirmed = await confirm()
+    const observed = await original(confirmed.eventId)
+    assert.deepEqual(JSON.parse(observed), { type: 'remaining_confirmed', eventId: confirmed.eventId,
+      ...writer, operationId, requestId: confirmationKey['Idempotency-Key'], occurredAt: observation.occurredAt,
+      startAuthorizationId: receipt.startAuthorizationId, payload: observation })
+
+    // A distinct action balances physical stock (17 - 1 = 16) but expects the pre-draw reserve.
+    // The failed reserve update must roll back the preceding stock update.
+    const late = { ...input, physicalActionId: randomUUID(), quantity: '1', remainingObserved: '16' }
+    assert.equal((await post(headersWithKey(master), late, 403)).code, 'permission_denied')
+    // In this disposable database only, nextval survives rollback and witnesses the attempted debit.
+    await owner.query(`
+      CREATE SEQUENCE attempted_debit;
+      GRANT USAGE ON SEQUENCE attempted_debit TO mf_thirty;
+      CREATE FUNCTION observe_debit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        PERFORM nextval('attempted_debit');
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER observe_debit AFTER UPDATE OF physical_quantity ON stock_positions
+        FOR EACH ROW WHEN (OLD.physical_quantity = 17 AND NEW.physical_quantity = 16)
+        EXECUTE FUNCTION observe_debit()`)
+    const lateKey = headersWithKey(teammate)
+    const stale = await post(lateKey, late, 409)
+    assert.equal(stale.code, 'version_stale')
+    assert.equal((await owner.query('SELECT is_called FROM attempted_debit')).rows[0].is_called, true)
+    await checkDebit(receipt, input, authorId, operationId)
+    assert.deepEqual(await post(lateKey, late, 409), stale)
+    await checkDebit(receipt, input, authorId, operationId)
+    assert.equal((await db.query('SELECT 1 FROM physical_actions WHERE action_id=$1', [late.physicalActionId])).rowCount, 0)
 
     const rejected = headersWithKey(teammate)
     const conflict = { ...input, quantity: '4', remainingObserved: '16' }
@@ -719,8 +755,16 @@ async function lostConsumptionAck(path, input, operator, teammate, operationId) 
       assert.deepEqual(await post(rejected, body, 409), denial)
       await checkConflicts()
     }
-    assert.equal(await original(), saved)
+    assert.deepEqual(await confirm(), confirmed)
+    assert.equal(await original(confirmed.eventId), observed)
+    const confirmations = await db.query(`
+      SELECT event_id, author_id, device_id, status FROM server_events JOIN event_processing USING(event_id)
+      WHERE kind='remaining_confirmed'`)
+    assert.deepEqual(confirmations.rows, [{ event_id: confirmed.eventId, author_id: writer.authorId,
+      device_id: writer.deviceId, status: 'applied' }])
+    assert.equal(await original(eventId), saved)
     await checkDebit(receipt, input, authorId, operationId)
+    console.log('T14 partial HTTPS: operator confirmation preserved, supervisor 403, stale reserve 409 twice, 17/15 kg')
     console.log('T02 HTTPS: lost 201, two replays, two authors, two variants and conflict audits, one debit, 17/15 kg')
     return receipt
   } finally {
