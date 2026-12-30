@@ -262,7 +262,27 @@ export async function inputEvents(fixture, inputs, received = false) {
           event.payload.operationId], [sent.event_id, [sent.event_id], input.quantity, fixture.first, input.transferId, fixture.criticalOperation])
       }
     }
-    return rows
+    const { rows: originals } = await db.query(`SELECT e.event_id, e.original, e.original_hash, e.author_id, a.login
+      FROM server_events e JOIN employees a ON (a.org_id,a.id)=(e.org_id,e.author_id)
+      JOIN event_processing ep ON ep.event_id=e.event_id AND ep.status='applied'
+      WHERE e.org_id=$1 AND e.kind IN ('opening_staged','opening_quality_decided')
+      ORDER BY e.event_id`, [fixture.organizationId])
+    assert.equal(originals.length, 3)
+    const act = originals.find(e => e.event_id === fixture.opening[0].stageId)
+    assert.equal(act.login, 'queue-store')
+    for (const e of originals) {
+      const expected = e === act ? 'opening_staged' : 'opening_quality_decided'
+      assert.deepEqual(e.original_hash, hashSecret(e.original))
+      const { type, authorId, eventId, payload } = JSON.parse(e.original)
+      assert.deepEqual([type, authorId, eventId], [expected, e.author_id, e.event_id])
+      if (e === act) continue
+      const row = fixture.opening.find(r => r.decisionId === eventId)
+      assert.equal(e.login, 'queue-inspector')
+      assert.deepEqual(payload, { stageId: act.event_id, actNumber: 'T15', rowNumber: row.rowNumber,
+        lotId: row.lotId, number: 'QC-T15-' + row.rowNumber, inspectedOn: '2025-03-01',
+        validity: 'valid', conclusion: 'positive', holdIds: [row.holdId] })
+    }
+    return { rows, originals }
   } finally {
     await db.end()
   }

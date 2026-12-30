@@ -813,6 +813,28 @@ export async function verifyOpening(owner: Pool, db: Pool,
   const evidence = async () => (await db.query(`SELECT event_id,author_id,original,original_hash FROM server_events
     WHERE org_id=$1 AND kind LIKE 'opening_%' ORDER BY event_id`, [org])).rows
   const before = await evidence()
+  // The picker already has both IDs. Break one link at a time behind the live API.
+  const ledger = async () => (await db.query(`SELECT
+    (SELECT jsonb_agg(p ORDER BY id) FROM stock_positions p WHERE org_id=$1) AS positions,
+    (SELECT jsonb_agg(m ORDER BY id) FROM stock_movements m WHERE org_id=$1) AS movements,
+    (SELECT count(*) FROM transfers WHERE org_id=$1) AS transfers`, [org])).rows
+  const intactStock = await ledger()
+  assert.deepEqual(before.map(e => e.event_id).sort(), [stageId, receipt.confirmationId, ack.decisionId].sort())
+  for (const event of before) {
+    const damaged = event.event_id === stageId
+    await owner.query('UPDATE server_events SET original=$2,author_id=$3 WHERE event_id=$1',
+      [event.event_id, damaged ? event.original + ' ' : event.original, damaged ? event.author_id : master.author])
+    try {
+      assert.deepEqual(await options(), [])
+      expect(await issue(), 409, 'insufficient_quantity')
+      assert.deepEqual(await ledger(), intactStock)
+    } finally {
+      await owner.query('UPDATE server_events SET original=$2,author_id=$3 WHERE event_id=$1',
+        [event.event_id, event.original, event.author_id])
+    }
+    assert.deepEqual(await options(), selected)
+    assert.deepEqual(await evidence(), before)
+  }
   const issueKeys = [header(warehouse), header(warehouse)]
   const tls = !!process.env.C218_TEST_TLS_DIR
   const race = await Promise.all(issueKeys.map(key => send('POST', dispatch, key, body, tls).catch(error => {

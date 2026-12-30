@@ -923,6 +923,7 @@ queue_database "SELECT e.original FROM server_events e
   check_mix_assignment
   check_device_approval
   [[ "$(card_state)" == "$original_card" ]]
+  [[ $(input_sources) == "$original_inputs" ]]
   echo "T15 after QC: unchanged card=$source_card version=$source_version author and decision"
   echo 'T15 HTTPS API 35 → Chromium: source cluster, Android handoff → chief close → QC, one unreserved output'
 )
