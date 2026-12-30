@@ -92,8 +92,8 @@ export function signedDraftFields(event: DraftEvent): Buffer {
   return Buffer.from(fields.join('\0'), 'utf8')
 }
 
-export function signedEventFields(event: Event | Reconciliation): Buffer {
-  if (event.type === 'reserve_reconciled') {
+export function signedEventFields(event: Event | ReserveEvent): Buffer {
+  if (event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
     const { deviceSignature, ...envelope } = event
     return Buffer.from(canonicalJson(envelope))
   }
@@ -107,10 +107,20 @@ export function signedEventFields(event: Event | Reconciliation): Buffer {
 }
 
 const amount = { type: 'string', maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
-export const pushSchema = { oneOf: [...eventSchema.oneOf, object({
-  ...eventFields, envelopeVersion: { const: 1 }, type: { const: 'reserve_reconciled' },
+const reserveFields = {
+  ...eventFields, envelopeVersion: { const: 1 },
   versionId: uuid, startAuthorizationId: uuid,
   dependencies: { type: 'array', items: uuid, minItems: 1, maxItems: 1 },
+}
+export const pushSchema = { oneOf: [...eventSchema.oneOf, object({
+  ...reserveFields, type: { const: 'material_consumed' }, physicalActionId: uuid,
+  payload: object({
+    operationId: uuid, reservationId: uuid, positionId: uuid, lotId: uuid, handlingUnitId: uuid,
+    unit: string(32, 1), expectedReservedRemaining: amount, quantity: amount,
+    remainingObserved: amount, lossObserved: { const: '0' },
+  }),
+}), object({
+  ...reserveFields, type: { const: 'reserve_reconciled' },
   payload: object({
     reservationId: uuid, reason: string(1000, 1), unit: string(32, 1),
     physicalQuantity: amount, reservedRemaining: amount, actualRemaining: amount,
@@ -124,3 +134,10 @@ export type Reconciliation = Envelope & {
   payload: { reservationId: string; reason: string; unit: string; physicalQuantity: string
     reservedRemaining: string; actualRemaining: string; stage: 'measured' | 'acknowledged' }
 }
+
+export type LateConsumption = Envelope & {
+  type: 'material_consumed'; versionId: string; startAuthorizationId: string; physicalActionId: string
+  payload: { operationId: string; reservationId: string; positionId: string; lotId: string; handlingUnitId: string
+    unit: string; expectedReservedRemaining: string; quantity: string; remainingObserved: string; lossObserved: '0' }
+}
+export type ReserveEvent = Reconciliation | LateConsumption

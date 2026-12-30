@@ -1,7 +1,9 @@
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret } from '../db.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
-import type { Reconciliation } from './sync-event.js'
+import { assignedOperator } from '../orders/operation-assignments.js'
+import { reservedMixingInputs } from '../inventory.js'
+import type { ReserveEvent, LateConsumption } from './sync-event.js'
 import { remainingBases } from '../orders/mixing/mixing-consumption.js'
 import { requireWorkshop } from '../orders/workshop-queue.js'
 
@@ -15,14 +17,18 @@ export async function reconciliationPosition(tx: PoolClient, actor: AuthorizedAc
     WHERE (r.org_id,r.id)=($1,$2) AND a.used_at IS NOT NULL`, [actor.org_id, reservation])
   if (!line) return fail(404, 'not_found', 'Резерв не найден')
   await requireWorkshop(tx, actor, line.workshop_id, fail)
+  if (actor.role === 'operator' && !await assignedOperator(tx, actor, line.operation_id)) {
+    return fail(403, 'permission_denied', 'Требуется назначение оператора на участке')
+  }
   return line
 }
 
 // Runs under the organization write lock, in the same transaction as receipt.
 // This slice documents a discrepancy. Neither step posts or releases stock.
-export async function reconcile(tx: PoolClient, actor: AuthorizedActor, event: Reconciliation,
+export async function reconcile(tx: PoolClient, actor: AuthorizedActor, event: ReserveEvent,
   line: Awaited<ReturnType<typeof reconciliationPosition>>, fail: RouteAccess['fail']) {
   const { org_id: org } = actor
+  if (event.type === 'material_consumed') return recordLateConsumption(tx, actor, event, line, fail)
   const { payload, eventId, dependencies: [basis] } = event
   const { reservationId, stage, physicalQuantity, reservedRemaining, actualRemaining, unit, reason } = payload
   const stale = () => fail(409, 'version_stale', 'Проверьте основание сверки, остаток и резерв')
@@ -73,4 +79,43 @@ export async function reconcile(tx: PoolClient, actor: AuthorizedActor, event: R
   await tx.query("UPDATE event_processing SET status='applied', revision=revision+1 WHERE event_id=$1", [eventId])
   await audit(tx, org, 'reserve_reconciled', { actor: actor.employee_id, device: actor.device_id, reason,
     detail: { eventId, reservationId, basis, stage } })
+}
+
+// A phone can cite the applied draw, but cannot know the later measurement ID.
+async function recordLateConsumption(tx: PoolClient, actor: AuthorizedActor, event: LateConsumption,
+  line: Awaited<ReturnType<typeof reconciliationPosition>>, fail: RouteAccess['fail']) {
+  const { org_id: org } = actor
+  const { payload, eventId, versionId, physicalActionId, dependencies: [draw] } = event
+  const { operationId, reservationId, positionId, lotId, handlingUnitId, unit } = payload
+  const stale = () => fail(409, 'version_stale', 'Проверьте основание расхода, упаковку и остаток резерва')
+  if (line.id !== event.startAuthorizationId || line.order_version_id !== versionId ||
+      line.operation_id !== operationId || line.position_id !== positionId) return stale()
+  const sources = await reservedMixingInputs(tx, org, operationId, versionId)
+  const source = sources.find(row => row.reservationId === reservationId)
+  if (!source || source.lotId !== lotId || source.handlingUnitId !== handlingUnitId || source.unit !== unit) return stale()
+
+  const { rows: [measurement] } = await tx.query(`
+    SELECT e.event_id,e.original,e.original_hash FROM server_events e
+    JOIN event_processing ep USING(event_id)
+    JOIN quality_holds h ON (h.org_id,h.id)=(e.org_id,e.event_id)
+    JOIN server_events d ON (d.org_id,d.event_id)=(e.org_id,e.dependency_id)
+    WHERE (e.org_id,e.dependency_id,h.position_id)=($1,$2,$3)
+      AND h.reason='reserve_dispute' AND e.kind='reserve_reconciled' AND ep.status='applied'
+      AND $4::timestamptz BETWEEN d.received_at AND (e.original::jsonb->>'occurredAt')::timestamptz
+      AND $5::numeric>0 AND $5::numeric<=$6::numeric AND $6::numeric=$7::numeric
+      AND (e.original::jsonb#>>'{payload,reservedRemaining}')::numeric=$7::numeric
+      AND (e.original::jsonb#>>'{payload,physicalQuantity}')::numeric=$9::numeric
+      AND $5::numeric+$8::numeric=$9::numeric`,
+  [org, draw, positionId, event.occurredAt, payload.quantity, payload.expectedReservedRemaining,
+    source.reservedRemaining, payload.remainingObserved, source.physicalQuantity])
+  if (!measurement) return stale()
+  const prior = JSON.parse(measurement.original)
+  if (!hashSecret(canonicalJson(prior)).equals(measurement.original_hash) || prior.payload.stage !== 'measured' ||
+      prior.payload.reservationId !== reservationId || prior.startAuthorizationId !== line.id ||
+      prior.versionId !== versionId || prior.payload.unit !== unit) return stale()
+
+  await tx.query(`UPDATE event_processing SET status='conflict', revision=revision+1,
+    reason_code='version_stale', conflict_id=event_id WHERE event_id=$1`, [eventId])
+  await audit(tx, org, 'material_consumed_conflict', { actor: actor.employee_id, device: actor.device_id,
+    detail: { eventId, physicalActionId, reservationId, measurementId: measurement.event_id } })
 }

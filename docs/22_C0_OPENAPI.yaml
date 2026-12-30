@@ -7707,6 +7707,10 @@ components:
         lossObserved: { type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
     Consumption:
       type: object
+      description: >-
+        Для позднего подписанного расхода T14 назначенный оператор использует допуск material.consume,
+        одну зависимость от проведённого расхода и подпись канонического JSON без deviceSignature.
+        Только расход без потерь до измерения мастером. Квитанция received/conflict без проводки.
       properties:
         operationId:
           type: string
@@ -7717,6 +7721,12 @@ components:
         reservationId:
           type: string
           format: uuid
+        lotId: { type: string, format: uuid }
+        handlingUnitId: { type: string, format: uuid }
+        unit: { type: string, minLength: 1, maxLength: 32 }
+        expectedReservedRemaining:
+          type: string
+          pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
         quantity:
           type: string
           pattern: ^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$
@@ -8507,6 +8517,21 @@ components:
           required:
           - physicalActionId
           - versionId
+          if:
+            properties:
+              payload:
+                anyOf:
+                - required: [expectedReservedRemaining]
+                - required: [handlingUnitId]
+          then:
+            required: [startAuthorizationId, deviceId, offlineProof, deviceSignature]
+            properties:
+              dependencies: { minItems: 1, maxItems: 1 }
+              files: { maxItems: 0 }
+              payload:
+                required: [reservationId, lotId, handlingUnitId, unit, expectedReservedRemaining]
+                properties:
+                  lossObserved: { const: '0' }
       - if:
           properties:
             type:
@@ -8572,6 +8597,31 @@ components:
           properties:
             payload:
               $ref: '#/components/schemas/ReserveReconciled'
+          if:
+            properties:
+              payload:
+                anyOf:
+                - required: [stage]
+                - required: [physicalQuantity]
+                - required: [reservedRemaining]
+                - required: [actualRemaining]
+          then:
+            required: [versionId, startAuthorizationId]
+            properties:
+              dependencies: { minItems: 1, maxItems: 1 }
+              files: { maxItems: 0 }
+              payload:
+                required: [stage, unit, physicalQuantity, reservedRemaining, actualRemaining]
+            if:
+              properties:
+                payload:
+                  properties:
+                    stage: { const: measured }
+            then:
+              required: [deviceId, offlineProof, deviceSignature]
+            else:
+              not:
+                required: [deviceId]
       - if:
           properties:
             type:

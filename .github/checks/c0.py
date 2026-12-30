@@ -56,6 +56,27 @@ receipt = push["requestBody"]["content"]["application/json"]["example"]
 for field in ("physicalActionId", "offlineProof"):
     assert not event_validator.is_valid({k: v for k, v in receipt.items() if k != field})
 assert not event_validator.is_valid({**receipt, "payload": {**receipt["payload"], "quantity": "0"}})
+basis = receipt["eventId"]
+document = {k: v for k, v in receipt.items() if k != "physicalActionId"}
+historical = {"reservationId": basis, "reason": "Сверка"}
+document.update(type="reserve_reconciled", payload=historical)
+assert event_validator.is_valid(document)
+measured = {**historical, "stage": "measured", "unit": "kg", "physicalQuantity": "17",
+            "reservedRemaining": "15", "actualRemaining": "16"}
+document.update(versionId=basis, startAuthorizationId=basis, dependencies=[basis], payload=measured)
+expense = {**document, "type": "material_consumed", "physicalActionId": basis, "payload": {
+    "operationId": basis, "reservationId": basis, "positionId": basis, "lotId": basis, "handlingUnitId": basis,
+    "unit": "kg", "expectedReservedRemaining": "15", "quantity": "1", "remainingObserved": "16", "lossObserved": "0",
+}}
+for event in (document, expense):
+    assert event_validator.is_valid(event)
+    for field in event["payload"]:
+        assert not event_validator.is_valid({**event, "payload": {k: v for k, v in event["payload"].items() if k != field}})
+    assert not event_validator.is_valid({**event, "dependencies": []})
+    assert not event_validator.is_valid({k: v for k, v in event.items() if k != "startAuthorizationId"})
+ack = {k: v for k, v in document.items() if k not in ("deviceId", "deviceSignature", "offlineProof")}
+assert not event_validator.is_valid(ack)
+assert event_validator.is_valid({**ack, "payload": {**measured, "stage": "acknowledged"}})
 draft = {
     **{k: v for k, v in receipt.items() if k != "physicalActionId"},
     "type": "draft_saved", "payload": {
@@ -115,4 +136,4 @@ for number in range(20, 27):
     for link in re.findall(r"\]\((\d[^)#]+)", text) if path.suffix == ".md" else []:
         assert (docs / link).is_file(), link
 
-print(f"OpenAPI 3.1, {len(operations)} operations, {examples} examples, 18 event and receipt schema checks and 83 trace rows: OK")
+print(f"OpenAPI 3.1, {len(operations)} operations, {examples} examples, event and receipt schema checks and 83 trace rows: OK")

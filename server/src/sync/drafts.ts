@@ -13,7 +13,7 @@ import { normalizeItem } from '../catalog.js'
 import { applyInbound, webInboundSchema, canReadInventory, inventorySnapshot } from '../inventory.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 import { bootMarkerSchema, editSchema, pushSchema, orderDraftEnvelope, signedEventFields, supportsEventVersion } from './sync-event.js'
-import type { DraftEvent, Edit, Event, InboundEvent, Reconciliation, Spec } from './sync-event.js'
+import type { DraftEvent, Edit, Event, InboundEvent, ReserveEvent, Spec } from './sync-event.js'
 
 const day = 86_400_000
 const uuid = { type: 'string', pattern: uuidPattern }
@@ -25,7 +25,7 @@ const cursorSchema = string(1024, 1)
 const draftBodyLimit = 48 * 1024
 const writeLimit = { rateLimit: { max: 180, timeWindow: '1 minute' } }
 
-type StoredEvent = Event | TransferReceiptEvent | Reconciliation
+type StoredEvent = Event | TransferReceiptEvent | ReserveEvent
 const eventAuditPrefix = (event: StoredEvent) => event.type === 'draft_saved' ? 'draft_event_' : event.type + '_'
 
 type Draft = { draftId: string; revision: number; ownerId: string; updatedAt: string; spec: Spec }
@@ -59,7 +59,9 @@ const scope = 'drafts.write'
 const inboundScope = 'inventory.inbound'
 const capturedInboundScope = 'inventory.inbound.v2'
 const reconcileScope = 'reserve.reconcile'
-const permissionFor = (event: Event | Reconciliation) => event.type === 'reserve_reconciled' ? reconcileScope
+const consumptionScope = 'material.consume'
+const permissionFor = (event: Event | ReserveEvent) => event.type === 'reserve_reconciled' ? reconcileScope
+  : event.type === 'material_consumed' ? consumptionScope
   : event.type === 'draft_saved' ? scope : inboundScope
 const mayWriteEvent = (role: string, event: Event) => role === (event.type === 'draft_saved' ? 'chief' : 'warehouse')
 
@@ -88,7 +90,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     return access.device_id ?? denied()
   }
 
-  function deviceProof(event: Event | Reconciliation, permitToken?: string) {
+  function deviceProof(event: Event | ReserveEvent, permitToken?: string) {
     const proof = event.offlineProof ?? badProof()
     const permit = signedValue<Permit>('draft-permit', proof.signedPermit) ?? badProof()
     if (permit.environment !== environment || permit.instanceId !== instanceId ||
@@ -97,7 +99,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     return permit
   }
 
-  async function verifyOrigin(tx: PoolClient, event: Event | Reconciliation, permit: Permit, allowRevoked = false) {
+  async function verifyOrigin(tx: PoolClient, event: Event | ReserveEvent, permit: Permit, allowRevoked = false) {
     const found = (await tx.query<{ status: string; public_key: Buffer }>(
       'SELECT status,public_key FROM devices WHERE org_id=$1 AND id=$2',
       [permit.organizationId, permit.deviceId],
@@ -200,7 +202,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
         return receipt(tx, org, author, id)
       }
 
-      if (event.type === 'reserve_reconciled') return finish('conflict', 'version_stale')
+      if (event.type === 'reserve_reconciled' || event.type === 'material_consumed') return finish('conflict', 'version_stale')
       if (current.blocked_at) return finish('conflict', 'account_blocked')
       const allowed = event.type === 'warehouse_transfer_receipt' ? mayReceiveTransfer(current.role) && current.status === 'approved' && current.approval_epoch === event.approvalEpoch : mayWriteEvent(current.role, event)
       if (!allowed || current.must_change_password || current.access_revision !== row.scope_revision) {
@@ -352,14 +354,15 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       originals.set(request, text)
       parseJson(request, text, done)
     })
-    events.post<{ Body: Event | Reconciliation }>('/sync/events', { config: writeLimit, bodyLimit: draftBodyLimit, schema: { body: pushSchema } }, async (request, reply) => {
+    events.post<{ Body: Event | ReserveEvent }>('/sync/events', { config: writeLimit, bodyLimit: draftBodyLimit, schema: { body: pushSchema } }, async (request, reply) => {
       const event = request.body
-      if (event.type === 'reserve_reconciled') {
+      if (event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
         const outcome = await withAccess(request, 'write', 'active', async (tx, access) => {
-          const measured = event.payload.stage === 'measured'
-          if (access.role !== (measured ? 'supervisor' : 'chief') || access.employee_id !== event.authorId ||
+          const late = event.type === 'material_consumed'
+          const measured = !late && event.payload.stage === 'measured'
+          if (access.role !== (late ? 'operator' : measured ? 'supervisor' : 'chief') || access.employee_id !== event.authorId ||
               access.device_id !== (event.deviceId ?? null)) return denied()
-          if (measured) {
+          if (late || measured) {
             const permit = deviceProof(event)
             const proof = event.offlineProof!
             const time = Date.parse(permit.issuedAt) + proof.elapsedMillis
@@ -527,13 +530,15 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       }, 'read-only')
     }
     return withAccess(request, 'read', 'active', async (tx, access) => {
-      if (access.role === 'supervisor' || access.role === 'chief') {
+      if (access.role === 'supervisor' || access.role === 'chief' || access.role === 'operator') {
+        const kind = access.role === 'operator' ? 'material_consumed' : 'reserve_reconciled'
         const { rows: [record] } = await tx.query(`SELECT original::jsonb#>>'{payload,reservationId}' AS reservation
-          FROM server_events WHERE (org_id,author_id,event_id,kind)=($1,$2,$3,'reserve_reconciled')
-          AND device_id IS NOT DISTINCT FROM $4`, [access.org_id, access.employee_id, request.params.eventId, access.device_id])
+          FROM server_events WHERE (org_id,author_id,event_id,kind)=($1,$2,$3,$5)
+          AND device_id IS NOT DISTINCT FROM $4 AND original::jsonb ? 'envelopeVersion'`,
+        [access.org_id, access.employee_id, request.params.eventId, access.device_id, kind])
         if (record) {
           await reconciliationPosition(tx, access, record.reservation, fail)
-          return receipt(tx, access.org_id, access.employee_id, request.params.eventId, { kinds: ['reserve_reconciled'], original })
+          return receipt(tx, access.org_id, access.employee_id, request.params.eventId, { kinds: [kind], original })
         }
       }
       const kind = access.role === 'chief' ? 'draft_saved' : access.role === 'warehouse' ? 'inventory_inbound'
@@ -558,7 +563,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
           approvalEpoch: Number(access.approval_epoch), scopeRevision: Number(access.access_revision),
           issuedAt: new Date(now).toISOString(), expiresAt: new Date(now + day).toISOString(), bootMarker,
           scopes: ['profile.read', ...(access.role === 'chief' ? [scope] : access.role === 'warehouse' ? [inboundScope, capturedInboundScope]
-            : access.role === 'supervisor' ? [reconcileScope] : [])],
+            : access.role === 'supervisor' ? [reconcileScope] : access.role === 'operator' ? [consumptionScope] : [])],
         }
         return { status: 200, body: { ...permit, signedPermit: signValue('draft-permit', permit) } }
       })
