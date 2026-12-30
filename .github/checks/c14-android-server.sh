@@ -11,7 +11,9 @@ fixture=android/app/src/androidTest/assets/mf-c14-server.json
 cp "$debug_config" "$state/network_security_config.xml"
 server_pid=
 proxy_pid=
+probe_pid=
 cleanup() {
+  if [[ -n $probe_pid ]]; then kill "$probe_pid" 2>/dev/null || true; fi
   if [[ -n $proxy_pid ]]; then kill "$proxy_pid" 2>/dev/null || true; fi
   if [[ -n $server_pid ]]; then kill "$server_pid" 2>/dev/null || true; fi
   docker stop "$database" >/dev/null 2>&1 || true
@@ -282,12 +284,47 @@ start_server
 connected_status=0
 # The upload/restore checks need the original inbound from ServerFlowTest on their own cluster.
 runner=(-Pandroid.testInstrumentationRunnerArguments.mfOriginalProof=required)
-if [[ $ci_phase == android-route ]]; then
+if [[ $ci_phase != android-route ]]; then
+  if [[ $ci_phase == android ]]; then
+    for suite in OfflinePermitTest ReserveInputTest WifiPolicyTest; do
+      report="android/app/build/test-results/testDebugUnitTest/TEST-ru.productionmf.v2.$suite.xml"
+      grep '<testcase ' "$report"
+      for count in skipped failures errors; do grep -q "$count=\"0\"" "$report"; done
+    done
+  fi
+  # Same emulator host, independent self-signed certificate absent from the debug trust store.
+  openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=SYNTHETIC' \
+    -addext 'subjectAltName=IP:10.0.2.2' -keyout "$state/probe.key" -out "$state/probe.pem" 2>/dev/null
+  node --input-type=module - "$state" <<'JS' > "$state/probe.log" &
+import { readFileSync } from 'node:fs'
+import { createServer } from 'node:https'
+const read = ext => readFileSync(process.argv[2] + '/probe.' + ext)
+const probe = createServer({ key: read('key'), cert: read('pem') }, (_, response) => {
+  console.log('HTTP')
+  response.end('{}')
+})
+probe.on('connection', () => console.log('TCP'))
+probe.on('secureConnection', () => console.log('TLS accepted'))
+probe.on('tlsClientError', () => console.log('TLS rejected'))
+probe.listen(0, '127.0.0.1', () => console.log(probe.address().port))
+JS
+  probe_pid=$!
+  for attempt in {1..50}; do [[ -s $state/probe.log ]] && break; sleep 0.1; done
+  probe_port=$(head -1 "$state/probe.log")
+  [[ $probe_port =~ ^[0-9]+$ ]]
+  runner+=("-Pandroid.testInstrumentationRunnerArguments.mfUntrustedPort=$probe_port")
+else
   runner=(-Pandroid.testInstrumentationRunnerArguments.class=ru.productionmf.v2.ServerFlowTest#enrollSignInAndRecoverOfflineDraftOnTestServer)
 fi
 (cd android && ./gradlew --no-daemon :app:connectedDebugAndroidTest "${runner[@]}") || connected_status=$?
 # Only the fixed-format diagnostics from the synthetic inbound test, including on failure.
 adb logcat -d -v raw -s MFInboundTrace:I | sed -n '/^inbound /p'
+if [[ -n $probe_pid ]]; then
+  kill -0 "$probe_pid"
+  cat "$state/probe.log"
+  [[ $(tail -n +2 "$state/probe.log") == $'TCP\nTLS rejected' ]]
+  echo 'T10 Wi-Fi off/on: one TCP connection, rejected TLS, HTTP requests=0'
+fi
 # This isolated database has only one inbound before the queue fixture is installed.
 inbound_counts=$(docker exec "$database" psql -XAt -U postgres -d mf_android -v ON_ERROR_STOP=1 -c "
   SELECT (SELECT count(*) FROM server_events WHERE kind='inventory_inbound'),

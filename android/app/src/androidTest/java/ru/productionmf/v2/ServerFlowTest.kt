@@ -130,6 +130,14 @@ class ServerFlowTest {
 
             switchWifi(false)
             awaitWifi(false)
+            val args = InstrumentationRegistry.getArguments()
+            val probe = args.getString("mfUntrustedPort")?.let { "https://10.0.2.2:$it" }
+            suspend fun probeFailure(endpoint: String) = WifiApi(application).use { api ->
+                runCatching { api.request(endpoint, "/auth/login", "POST", JSONObject()) }.exceptionOrNull()
+            }
+            if (args.getString("mfOriginalProof") == "required") {
+                assertTrue(probeFailure(checkNotNull(probe)) is WifiUnavailable)
+            }
             val proposed = CatalogItem(UUID.randomUUID().toString(), "ANDROID-CI-PRIVATE", "Пробная позиция", "finished", "шт.")
             val initialPlan = """{"source":{"type":"experimental"}}"""
             act("офлайн-сохранение черновика v3") { saveDraft(null, null, DraftSpec("Android CI offline draft", "", proposedItems = listOf(proposed), orderPlan = initialPlan)) {} }
@@ -147,6 +155,7 @@ class ServerFlowTest {
 
             switchWifi(true)
             awaitWifiServer(origin)
+            if (probe != null) assertTrue(probeFailure(probe) is javax.net.ssl.SSLHandshakeException)
             phase = "доставка оригинала v3 после восстановления Wi-Fi"
             awaitState { it.drafts.singleOrNull()?.status == "Подтверждено сервером" }
             val server = office.request("/production-orders/drafts/${draft.version.id}")
@@ -159,7 +168,6 @@ class ServerFlowTest {
                 api.confirm(chiefSettings)
                 val token = withContext(Dispatchers.IO) { checkNotNull(Vault(application).session()) }
                 // android-route selects this method explicitly. Keep the extra read in the full android suite.
-                val args = InstrumentationRegistry.getArguments()
                 if (args.getString("mfOriginalProof") == "required" || !args.containsKey("class")) {
                     val author = server.getString("ownerId")
                     val profile = ProfileStore(application, Vault(application), chiefSettings, author)
@@ -300,7 +308,15 @@ class ServerFlowTest {
             assertTrue(loggedOut.pendingInbound.isEmpty())
             assertTrue("Warehouse original changed", signedOriginal == warehouseStore.use { it.drafts().original(received.eventId)?.original })
 
+            act("вход ОТК без Wi-Fi") { login(qaLogin, qaPassword) }
+            val refused = withTimeout(90_000) { model.state.first { !it.busy } }
+            assertEquals(WifiUnavailable().message, refused.error)
+            assertEquals(Page.Login, refused.page)
+            assertNull(refused.profile)
+            assertTrue(refused.pendingInbound.isEmpty() && refused.drafts.isEmpty())
+            assertNull(vault.session())
             val recovering = ProfileStore(application, Vault(application), activeSettings, warehouseAuthor)
+            assertEquals(signedOriginal, recovering.use { it.drafts().original(received.eventId)?.original })
             checkConcurrentSelection(recovering, warehouseStore, received.eventId)
 
             switchWifi(true)
@@ -1219,6 +1235,9 @@ class ServerFlowTest {
                     press(fixture.getString("option"))
                     try {
                         if (operator) {
+                            val basis = model.reserveOptions().single()
+                            assertEquals("15", basis.pack.quantity)
+                            assertEquals("17", basis.physical)
                             wifi(false)
                             withTimeout(40_000) {
                                 while (true) {
@@ -1227,6 +1246,10 @@ class ServerFlowTest {
                                     delay(100)
                                 }
                             }
+                            val excess = ReserveInput(basis, remaining = "1", amount = "16", reason = "")
+                            val failure = runCatching { model.recordReserve(excess) }.exceptionOrNull()
+                            assertTrue(failure is IllegalArgumentException)
+                            assertTrue(store.use { it.drafts().reserveOriginals().isEmpty() })
                             type("Израсходовано", "1")
                         } else type("Проверки и причина", "Checked package and logs")
                         type("Фактический остаток", "16")

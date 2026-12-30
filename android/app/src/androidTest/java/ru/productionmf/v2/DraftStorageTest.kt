@@ -35,14 +35,33 @@ class DraftStorageTest {
             .put("instanceId", settings.instanceId).put("approvalEpoch", 1).put("scopeRevision", 0)
             .put("scopes", JSONArray(listOf("profile.read", "drafts.write"))), anchor)
         val id = id()
-        store.saveDraft(DraftEdit(id, 0, null, DraftSpec("Черновик", "Сохранён без Wi-Fi")), permit) { anchor }
+        val edit = DraftEdit(id, 0, null, DraftSpec("Черновик", "Сохранён без Wi-Fi"))
+        val expiry = anchor.copy(elapsed = anchor.elapsed + permitDay, wall = anchor.wall + permitDay)
+        val last = expiry.copy(elapsed = expiry.elapsed - 1, wall = expiry.wall - 1)
+        store.saveDraft(edit, permit) { last }
         // ProfileStore closes SQLCipher after each operation. A new Vault and Room instance reopen the same file.
         val before = store.use { it.drafts().pending(10).single() }
         val reopened = ProfileStore(context, Vault(context), settings, author)
+        val event = JSONObject(before.original)
+        assertEquals(author, event.getString("authorId"))
+        assertEquals(permitDay - 1, event.getJSONObject("offlineProof").getLong("elapsedMillis"))
+        assertEquals(permit.issuedAt + permitDay - 1, Instant.parse(event.getString("occurredAt")).toEpochMilli())
+        val restored = OfflinePermit.restore(settings, JSONObject(permit.stored().toString()))
+        suspend fun denied(profile: ProfileStore, access: OfflinePermit, now: PermitClock) {
+            val failure = runCatching { profile.saveDraft(edit.copy(id = id()), access) { now } }.exceptionOrNull()
+            assertTrue(failure is IllegalArgumentException)
+        }
+        denied(reopened, restored, expiry)
+        denied(reopened, restored, last.copy(boot = "43"))
+        denied(reopened, restored, last.copy(wall = last.wall - 120_001))
+        val readOnly = JSONObject(permit.stored().toString())
+        readOnly.getJSONObject("claims").put("scopes", JSONArray(listOf("profile.read")))
+        denied(reopened, OfflinePermit.restore(settings, readOnly), last)
         assertEquals(before, reopened.use { it.drafts().pending(10).single() })
         assertEquals(id, reopened.draftViews().single().version.id)
         assertEquals("Сохранено локально", reopened.draftViews().single().status)
         val replacement = ProfileStore(context, Vault(context), settings, id())
+        denied(replacement, restored, last)
         assertTrue(replacement.draftViews().isEmpty())
         assertTrue(replacement.use { it.drafts().pending(10) }.isEmpty())
     }

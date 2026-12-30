@@ -276,6 +276,16 @@ class OperatorQueueTest {
 
                 wifi(false)
                 await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
+                assertTrue(checkNotNull(operatorPermit()).time(permitClock(application)) != null)
+                val offlineStart = runBlocking {
+                    WifiApi(application).use { api ->
+                        runCatching {
+                            criticalStart(api, vault, operatorSettings, operatorSession, employee,
+                                fixture.getString("criticalOperation"), StartAction.Check, null)
+                        }.exceptionOrNull()
+                    }
+                }
+                assertTrue(offlineStart is WifiUnavailable)
                 assertMissing(stage)
                 press("На главный экран")
                 press("Выйти")

@@ -234,6 +234,7 @@ internal suspend fun ProfileStore.draftViews() = use { db ->
 internal data class DraftEdit(val id: String, val base: Int, val dependency: String?, val spec: DraftSpec)
 
 internal suspend fun ProfileStore.saveDraft(edit: DraftEdit, permit: OfflinePermit, clock: () -> PermitClock) {
+    require(permit.canWrite && permit.author == employeeId)
     edit.spec.validate()
     require(validUuid(edit.id) && edit.base in 0 until Int.MAX_VALUE)
     use { db ->

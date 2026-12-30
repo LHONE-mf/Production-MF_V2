@@ -1,8 +1,9 @@
+import { verifyLateDelivery } from './sync/late-delivery-scenario.js'
 import { verifyExperimentalMixOutputs } from './documents/mix-output-scenario.js'
 import { receiveSignedRaw } from './sync/raw-receipt-scenario.js'
 import { verifySignals } from './sync/signals-scenario.js'
 import assert from 'node:assert/strict'
-import { createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
+import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
 import { checkSupplierFile } from './documents/supplier-file-scenario.js'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -314,11 +315,12 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal(expect(await submit(variant), 409).conflictId, mismatch.conflictId)
     assert.equal((await owner.query('SELECT count(*)::integer AS count FROM event_variants WHERE event_id=$1', [stale.eventId])).rows[0].count, 1)
 
-    const invalidTime = event(3, 'Свидетельство времени')
-    const lateProof = signEvent({ ...invalidTime,
-      occurredAt: permit.expiresAt, offlineProof: { ...invalidTime.offlineProof!, elapsedMillis: 86_400_000 } })
-    expect(await submit(lateProof), 202)
-    assert.equal(expect(await submit(lateProof), 200).reasonCode, 'invalid_offline_proof')
+    const future = event(3, 'Свидетельство времени')
+    const futureProof = signEvent({ ...future,
+      occurredAt: new Date(Date.parse(permit.issuedAt) + 43_200_000).toISOString(),
+      offlineProof: { ...future.offlineProof!, elapsedMillis: 43_200_000 } })
+    expect(await submit(futureProof), 202)
+    assert.equal(expect(await submit(futureProof), 200).reasonCode, 'invalid_offline_proof')
 
     const other = webSession(await browserLogin(otherOrg, 'chief', otherPassword))
     expect(await request('GET', draftPath, undefined, other), 404)
@@ -506,18 +508,9 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     expect(await submit(large), 202)
     assert.equal(expect(await submit(large), 200).processingStatus, 'applied')
 
-    const { signedPermit: _signature, ...oldClaims } = permit
-    const issuedAt = new Date(Date.now() - 90_000_000).toISOString()
-    const expiresAt = new Date(Date.parse(issuedAt) + 86_400_000).toISOString()
-    const encoded = Buffer.from(JSON.stringify({ ...oldClaims, issuedAt, expiresAt })).toString('base64url')
-    const signature = createHmac('sha256', appOptions.signingSecret)
-      .update(`${permit.instanceId}:draft-permit:${encoded}`).digest('base64url')
-    const delayed = event(0, 'Достоверная поздняя доставка')
-    const delayedSigned = signEvent({ ...delayed, occurredAt: issuedAt,
-      payload: { ...delayed.payload, draftId: randomUUID() },
-      offlineProof: { ...delayed.offlineProof!, signedPermit: encoded + '.' + signature } })
-    expect(await submit(delayedSigned), 202)
-    assert.equal(expect(await submit(delayedSigned), 200).processingStatus, 'applied')
+    await verifyLateDelivery(db, warehouseScenarioRequest, permit, appOptions.signingSecret,
+      event(0, 'Достоверная поздняя доставка'), signEvent)
+    t.diagnostic('T04 late draft-delivery: 86399999 applied once, 86400000 rejected, both originals retained')
 
     await owner.query('UPDATE employees SET blocked_at=clock_timestamp() WHERE id=$1', [authorId])
     try {
