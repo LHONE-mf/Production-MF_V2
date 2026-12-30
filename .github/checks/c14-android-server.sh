@@ -617,6 +617,14 @@ if (( queue_status != 0 )) || ! grep -Fxq 'OK (4 tests)' "$state/operator-queue.
     "$state/queue-proxy.log" | tail -30 >&2 || true
   exit 1
 fi
+# Match the two targets read by Android to the credited positions, independently of the queue response.
+targets=$(sed -n 's/^INSTRUMENTATION_STATUS: mfDamageTarget=//p' "$state/operator-queue.txt" | LC_ALL=C sort)
+[[ $(grep -c '^INSTRUMENTATION_STATUS: mfDamageTarget=' "$state/operator-queue.txt") == 2 ]]
+expected_targets=$(queue_database "SELECT t.id,r.position_id,p.location_id,r.action_id FROM transfers t
+  JOIN warehouse_transfer_receipts r ON (r.org_id,r.transfer_id)=(t.org_id,t.id)
+  JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
+  WHERE t.org_id='$queue_org' AND t.operation_id='$critical_operation' ORDER BY t.id")
+[[ "$targets" == "$expected_targets" ]]
 assignment_state() {
   queue_database "SELECT md5(string_agg(data, ',' ORDER BY data)) FROM (
     SELECT to_jsonb(e)::text AS data FROM server_events e WHERE org_id='$queue_org'

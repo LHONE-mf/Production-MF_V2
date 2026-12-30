@@ -33,6 +33,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeNotNull
 import org.junit.Rule
 import org.junit.Test
@@ -433,12 +434,18 @@ class LiveTransferReceiptTest {
                 } else {
                     acceptOnScreen(sent, place)
                 }
-                val received = loadTransferReceipts(wifi, settings, token).transfers.single { it.id == id }
+                val received = loadTransferReceipts(wifi, settings, token, vault).transfers.single { it.id == id }
                 val target = checkNotNull(received.target)
-                assertEquals(place.id, target.location)
-                assertEquals("58", target.physical)
-                assertEquals(if (damage) "2" else "1", target.revision)
-                assertEquals(sent.copy(receivedLocation = place.code, target = target, balance = "Принято 58 · расхождение 2 · изолировано при приёмке 5 г"), received)
+                assertTrue(validUuid(target.position) && validUuid(target.receipt))
+                val expected = DamageTarget(target.position, place.id, target.receipt, if (damage) "2" else "1",
+                    "58", if (damage) "8" else "5", pending = null)
+                if (replay) {
+                    assertEquals(args.getString("mfReceiptKey"), target.receipt)
+                    assertEquals(sent, received)
+                }
+                if (damage) assertEquals(checkNotNull(sent.target).copy(revision = "2", isolated = "8"), target)
+                assertEquals(sent.copy(receivedLocation = place.code, target = expected,
+                    balance = "Принято 58 · расхождение 2 · изолировано при приёмке 5 г"), received)
             }
         }
     }

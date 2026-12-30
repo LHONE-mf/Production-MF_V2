@@ -212,12 +212,12 @@ class OperatorQueueTest {
                     }
                 }
                 val inputs = fixture.getJSONArray("inputs")
-                fun transfers() = runBlocking {
+                fun transferQueue() = runBlocking {
                     WifiApi(application).use { api ->
-                        loadTransferReceipts(api, checkNotNull(vault.settings()), checkNotNull(vault.session())).transfers
+                        loadTransferReceipts(api, checkNotNull(vault.settings()), checkNotNull(vault.session()), vault)
                     }
                 }
-                assertTrue(transfers().none { it.operationId == fixture.getString("criticalOperation") })
+                assertTrue(transferQueue().transfers.none { it.operationId == fixture.getString("criticalOperation") })
                 val receiptWatch = dialogs.watchReceipts()
                 scope(source, empty)
                 press("Обновить очередь")
@@ -241,10 +241,13 @@ class OperatorQueueTest {
                 }
                 android.util.Log.i("MFQueueWindow", "scope restored revision=$expectedRevision earlyLabel=$earlyLabel")
 
-                val incoming = transfers().filter { it.operationId == fixture.getString("criticalOperation") }
+                val beforeReceipt = transferQueue()
+                val room = beforeReceipt.locations.single { it.workshopId == source && it.code == "Android mix" }
+                val incoming = beforeReceipt.transfers.filter { it.operationId == fixture.getString("criticalOperation") }
                 assertEquals(2, incoming.size)
                 assertTrue(incoming.all { it.orderNumber == "3" && it.receivedLocation == null })
-                val receivedIds = mutableSetOf<String>()
+                assertTrue(incoming.all { it.target == null })
+                val expectedTransfers = incoming.associateBy { it.id }.toMutableMap()
                 press("На главный экран")
                 press("Приёмка упаковок")
                 assertEquals(2, inputs.length())
@@ -269,12 +272,29 @@ class OperatorQueueTest {
                     }) {
                         await("Принята · Android mix")
                         awaitGone(accept)
-                        receivedIds.add(sent.id)
-                        val current = transfers().filter { it.operationId == sent.operationId }
-                        assertEquals(incoming.map {
-                            if (it.id in receivedIds) it.copy(receivedLocation = "Android mix") else it
-                        }.associateBy { it.id }, current.associateBy { it.id })
+                        fun currentTransfers() = transferQueue().transfers.filter { it.operationId == sent.operationId }
+                        val current = currentTransfers()
                         assertEquals(2, current.size)
+                        val target = checkNotNull(current.single { it.id == sent.id }.target)
+                        assertTrue(validUuid(target.position) && validUuid(target.receipt))
+                        assertTrue(target.position != input.getString("positionId"))
+                        assertTrue(expectedTransfers.values.none {
+                            it.target?.position == target.position || it.target?.receipt == target.receipt
+                        })
+                        // The runner matches both generated IDs to the committed PostgreSQL receipt.
+                        instrumentation.sendStatus(2, android.os.Bundle().apply {
+                            putString("mfDamageTarget", "${sent.id}|${target.position}|${target.location}|${target.receipt}")
+                        })
+                        val expectedTarget = DamageTarget(target.position, room.id, target.receipt, "0",
+                            input.getString("quantity"), "0", pending = null)
+                        expectedTransfers[sent.id] = sent.copy(receivedLocation = "Android mix", target = expectedTarget)
+                        assertEquals(expectedTransfers, current.associateBy { it.id })
+                        press("Обновить отправки")
+                        await("Принята · Android mix")
+                        awaitGone(accept)
+                        val refreshed = currentTransfers()
+                        assertEquals(2, refreshed.size)
+                        assertEquals(expectedTransfers, refreshed.associateBy { it.id })
                     }
                 }
                 receiptWatch.cancel()
