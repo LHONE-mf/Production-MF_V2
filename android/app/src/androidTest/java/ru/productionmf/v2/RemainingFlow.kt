@@ -804,7 +804,24 @@ internal fun QueueDeviceUi.checkPreparationPreflight(app: Application, fixture: 
     if (crew) {
         fillPreparation("Android mix", true)
         press("Записать наблюдение онлайн")
-        awaitContaining("Квитанция подготовки ")
+        val second = fixture.getString("second")
+        try {
+            awaitContaining("Квитанция подготовки ")
+        } catch (missing: AssertionError) {
+            val state = vault.criticalStart(settings, second, address)
+            val statuses = preparationPosts(app, fixture).objects()
+                .filter { it.getString("path") == "/api/v1$path" }.map { it.getInt("status") }
+            throw AssertionError("Preparation conflict: ${trace()}, POST=$statuses, " +
+                "pending=${state?.has("pending")}, confirmed=${state?.optJSONArray("confirmed")?.length()}", missing)
+        }
+        val record = checkNotNull(vault.criticalStart(settings, second, address))
+        assertFalse(record.has("pending"))
+        val receipt = record.getJSONArray("confirmed").objects().single().getJSONObject("receipt")
+        assertEquals(second, receipt.getString("authorId"))
+        assertEquals(fixture.getString("item"), receipt.getString("itemId"))
+        val posted = preparationPosts(app, fixture).objects().single { it.getString("path") == "/api/v1$path" }
+        assertEquals(201, posted.getInt("status"))
+        assertEquals(receipt.getString("eventId"), JSONObject(posted.getString("receipt")).getString("eventId"))
         press("Закрыть")
     }
     press("На главный экран")

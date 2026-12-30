@@ -169,8 +169,10 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     (submission ? 'POST' : incoming.url === '/api/v1/environment' ? 'environment'
       : incoming.url.endsWith('/measurements') && incoming.method === 'GET' ? 'journal' : null)
   if (recovery) recoveryTrace.push(recovery)
+  const preparationCheck = preflight && (preparation || batchRead ||
+    incoming.url.endsWith('/mixing-inputs') || incoming.url === '/api/v1/environment')
   const upstream = request({ host: '127.0.0.1', port: Number(process.env.PORT), method: incoming.method,
-    ...(recovery && { agent: false }),
+    ...((recovery || preparationCheck) && { agent: false }),
     path: incoming.url, headers: incoming.headers, ca,
     checkServerIdentity: (_, cert) => checkServerIdentity('10.0.2.2', cert) }, response => {
     if (recovery) recoveryTrace.push(recovery + ' ' + response.statusCode)
@@ -298,6 +300,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   })
   upstream.on('error', error => {
     if (recovery) recoveryTrace.push(recovery + ' ' + error.code)
+    if (preparationCheck) preflight.push('upstream ' + error.code)
     if (queueMove) process.stderr.write(`Queue upstream: ${error.code}\n`)
     outgoing.destroy()
   })
