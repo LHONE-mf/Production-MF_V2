@@ -42,7 +42,7 @@ export async function investigation(tx: PoolClient, org: string, ackId: string, 
     const event = JSON.parse(row.original)
     if (!hashSecret(canonicalJson(event)).equals(row.original_hash) || event.eventId.toLowerCase() !== row.event_id ||
         event.type !== row.kind || event.authorId !== row.author_id || (event.deviceId ?? null) !== row.device_id ||
-        event.versionId !== version || event.payload.reservationId !== reservation ||
+        event.versionId !== version || event.payload.reservationId.toLowerCase() !== reservation ||
         (event.startAuthorizationId ?? event.payload.startAuthorizationId) !== start) return stale()
     return { eventId: row.event_id, authorId: row.author_id, deviceId: row.device_id, occurredAt: event.occurredAt,
       type: event.type, physicalActionId: event.physicalActionId ?? null, payload: event.payload,
@@ -54,7 +54,8 @@ export async function investigation(tx: PoolClient, org: string, ackId: string, 
   const source = (await reservedMixingInputs(tx, org, operation, version)).find(s => s.reservationId === reservation)
   if (!source || !hold || fact?.status !== 'applied' || fact.payload.stage !== 'measured' ||
       ack?.status !== 'applied' || ack.payload.stage !== 'acknowledged' || debit?.status !== 'applied' ||
-      source.positionId !== position || source.lotId !== debit.payload.lotId || source.handlingUnitId !== debit.payload.handlingUnitId ||
+      source.positionId !== position || source.lotId !== debit.payload.lotId.toLowerCase() ||
+      source.handlingUnitId !== debit.payload.handlingUnitId.toLowerCase() ||
       source.unit !== fact.payload.unit || !(await tx.query(
         'SELECT WHERE $1::numeric=$2::numeric AND $3::numeric=$4::numeric',
         [physical, fact.payload.physicalQuantity, reserved, fact.payload.reservedRemaining])).rowCount) return stale()

@@ -293,7 +293,7 @@ async function route({ locationId, dest, itemId, finished, suspension, workshopI
   const consume = async () => {
     const input = {
       versionId, reservationId: source.reservationId, positionId: source.positionId,
-      handlingUnitId: pack, lotId: rawLot, physicalActionId: randomUUID(), unit,
+      handlingUnitId: pack, lotId: t02 ? rawLot.toUpperCase() : rawLot, physicalActionId: randomUUID(), unit,
       expectedReservedRemaining: '18', remainingObserved: singleBatch ? '2' : '17',
       occurredAt: new Date().toISOString(),
       ...(withLoss ? { quantity: '16', lossObserved: '2', lossReason: 'Потери при пересыпании' }
@@ -793,7 +793,7 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
     await checkDebit(debit, debit, debit.authorId, debit.operationId, events)
   }
   await stock('2')
-  const late = { versionId, reservationId, positionId, lotId: debit.lotId, handlingUnitId: debit.handlingUnitId,
+  const late = { versionId, reservationId, positionId, lotId: debit.lotId.toLowerCase(), handlingUnitId: debit.handlingUnitId,
     unit, quantity: '1', remainingObserved: '16', lossObserved: '0', expectedReservedRemaining: '15',
     physicalActionId: randomUUID(), occurredAt: debit.occurredAt }
   const { body: phone } = await rest('POST', '/auth/offline-permit', 200, headersWithKey(operator), { bootMarker: '1' })
