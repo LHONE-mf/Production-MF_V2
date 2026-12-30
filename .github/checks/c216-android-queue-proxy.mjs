@@ -4,6 +4,7 @@ import { checkServerIdentity } from 'node:tls'
 
 const [caFile, port, receiptKeys] = process.argv.slice(2)
 let loseInput = process.argv[5]
+let loseDamage = true
 const ca = readFileSync(caFile)
 // Separate listener lifetime for the two-draft API 35 test. Never log cursors or envelopes.
 const t13 = process.env.MF_T13 === '1'
@@ -228,6 +229,15 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
         process.stdout.write('T09 regular 409\n')
       }
       if (incoming.url === '/api/v1/sync/snapshot') process.stdout.write(`T09 snapshot ${response.statusCode}\n`)
+    }
+    if (receiptKeys && incoming.url === "/api/v1/inventory/received-damage" && incoming.method === "POST" && response.statusCode === 200) {
+      appendFileSync(receiptKeys, "damage " + incoming.headers["idempotency-key"] + "\n")
+      if (loseDamage) {
+        loseDamage = false
+        response.resume()
+        outgoing.destroy()
+        return
+      }
     }
     if (loseInput && transfer?.[1] === loseInput && incoming.method === 'POST' && response.statusCode === 200) {
       loseInput = null

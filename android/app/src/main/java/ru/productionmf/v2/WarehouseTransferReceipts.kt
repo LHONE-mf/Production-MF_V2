@@ -39,6 +39,7 @@ internal data class IncomingTransfer(
 )
 internal data class DamageTarget(
     val position: String, val location: String, val receipt: String, val revision: String, val physical: String, val isolated: String,
+    val pending: String? = null,
 )
 internal data class ReceiptLocation(val id: String, val workshopId: String, val code: String)
 internal data class OverdueReceipts(val workshopCode: String, val count: Int)
@@ -99,27 +100,39 @@ internal fun ReceiptIndicator(statuses: List<TransferStatus>, stale: Boolean, de
 
 private const val transferPath = "/inventory/warehouse-transfers"
 
-internal suspend fun loadTransferReceipts(wifi: WifiApi, settings: ServerSettings, token: String): TransferReceiptQueue {
+private fun damageOwner(settings: ServerSettings, receiver: String, receipt: String) =
+    "${settings.scope}:${settings.deviceId}:$receiver:$receipt"
+
+internal suspend fun loadTransferReceipts(
+    wifi: WifiApi, settings: ServerSettings, token: String, vault: Vault? = null,
+): TransferReceiptQueue {
     wifi.confirm(settings)
     val result = wifi.request(settings.origin, transferPath, token = token)
     fun <T> JSONArray.rows(read: (JSONObject) -> T) = List(length()) { index -> read(getJSONObject(index)) }
+    val transfers = result.getJSONArray("transfers").rows { row ->
+        IncomingTransfer(
+            row.getString("transferId"), row.getString("dispatchEventId"), row.getString("operationId"),
+            row.getString("workshopId"), row.getString("workshopCode"), row.getString("orderNumber"),
+            row.getString("packageCode"), row.getString("lotNumber"), row.getString("itemName"),
+            row.getString("quantity") + " " + row.getString("unit"),
+            if (row.isNull("receivedLocation")) null else row.getString("receivedLocation"),
+            result.optString("receiverId"), row.optBoolean("divisible"),
+            if (row.isNull("receivedQuantity") || (row.getString("unresolvedQuantity").toBigDecimal().signum() == 0 &&
+                row.getString("damagedQuantity").toBigDecimal().signum() == 0)) null
+            else "Принято ${row.getString("receivedQuantity")} · расхождение ${row.getString("unresolvedQuantity")} · " +
+                "изолировано при приёмке ${row.getString("damagedQuantity")} ${row.getString("unit")}",
+            if (row.isNull("positionId")) null else DamageTarget(row.getString("positionId"),
+                row.getString("locationId"), row.getString("receiptId"), row.getString("damageRevision"),
+                row.getString("physicalQuantity"), row.getString("isolatedQuantity")),
+        )
+    }
     return TransferReceiptQueue(
-        result.getJSONArray("transfers").rows { row ->
-            IncomingTransfer(
-                row.getString("transferId"), row.getString("dispatchEventId"), row.getString("operationId"),
-                row.getString("workshopId"), row.getString("workshopCode"), row.getString("orderNumber"),
-                row.getString("packageCode"), row.getString("lotNumber"), row.getString("itemName"),
-                row.getString("quantity") + " " + row.getString("unit"),
-                if (row.isNull("receivedLocation")) null else row.getString("receivedLocation"),
-                result.optString("receiverId"), row.optBoolean("divisible"),
-                if (row.isNull("receivedQuantity") || (row.getString("unresolvedQuantity").toBigDecimal().signum() == 0 &&
-                    row.getString("damagedQuantity").toBigDecimal().signum() == 0)) null
-                else "Принято ${row.getString("receivedQuantity")} · расхождение ${row.getString("unresolvedQuantity")} · " +
-                    "изолировано при приёмке ${row.getString("damagedQuantity")} ${row.getString("unit")}",
-                if (row.isNull("positionId")) null else DamageTarget(row.getString("positionId"),
-                    row.getString("locationId"), row.getString("receiptId"), row.getString("damageRevision"),
-                    row.getString("physicalQuantity"), row.getString("isolatedQuantity")),
-            )
+        withContext(Dispatchers.IO) {
+            transfers.map { transfer ->
+                val target = transfer.target ?: return@map transfer
+                val owner = damageOwner(settings, transfer.receiver, target.receipt)
+                transfer.copy(target = target.copy(pending = vault?.pendingDamage(owner)))
+            }
         },
         result.getJSONArray("locations").rows { row ->
             ReceiptLocation(row.getString("locationId"), row.getString("workshopId"), row.getString("code"))
@@ -131,7 +144,7 @@ internal suspend fun loadTransferReceipts(wifi: WifiApi, settings: ServerSetting
 }
 
 internal suspend fun sendTransferReceipt(
-    wifi: WifiApi, settings: ServerSettings, token: String, command: TransferReceiptCommand,
+    wifi: WifiApi, settings: ServerSettings, token: String, command: TransferReceiptCommand, vault: Vault? = null,
 ): String {
     wifi.confirm(settings)
     val transfer = command.transfer
@@ -146,9 +159,21 @@ internal suspend fun sendTransferReceipt(
         val report = JSONObject().put("positionId", target.position).put("locationId", target.location)
             .put("sourceId", target.receipt).put("damageRevision", target.revision).put("quantity", amounts.damage)
             .put("reason", amounts.description).put("deviceSignature", signature)
-        val ack = wifi.request(settings.origin, "/inventory/received-damage", "POST", report, token = token,
-            idempotencyKey = command.key)
-        require(ack.getString("eventId") == command.key && ack.getString("processingStatus") == "applied")
+        val owner = damageOwner(settings, transfer.receiver, target.receipt)
+        val data = JSONArray(listOf(command.key, target.revision, amounts.damage, amounts.description)).toString()
+        val store = checkNotNull(vault)
+        withContext(Dispatchers.IO) { store.rememberDamage(owner, data) }
+        try {
+            val ack = wifi.request(settings.origin, "/inventory/received-damage", "POST", report, token = token,
+                idempotencyKey = command.key)
+            require(ack.getString("eventId") == command.key && ack.getString("processingStatus") == "applied")
+        } catch (rejection: ApiRejected) {
+            if (rejection.status == 409 || rejection.status == 400) {
+                withContext(Dispatchers.IO) { store.finishDamage(owner, data) }
+            }
+            throw rejection
+        }
+        withContext(Dispatchers.IO) { store.finishDamage(owner, data) }
         return "applied"
     }
     val body = JSONObject().put("operationId", transfer.operationId)
@@ -199,9 +224,7 @@ internal fun TransferReceiptScreen(
                 val loaded = read()
                 currentCoroutineContext().ensureActive()
                 queue = loaded
-                keys.keys.removeAll { (id, revision) ->
-                    loaded.transfers.none { it.id == id && (it.receivedLocation == null || it.target?.revision == revision) }
-                }
+                keys.keys.removeAll { (id, _) -> loaded.transfers.none { it.id == id && it.receivedLocation == null } }
                 if (loaded.overdueReceipts == null) return@LaunchedEffect
             } catch (errorResult: CancellationException) {
                 throw errorResult
@@ -253,7 +276,16 @@ internal fun TransferReceiptScreen(
                 Text("Принята · ${transfer.receivedLocation}")
                 transfer.target?.let { target ->
                     Text("Физически ${target.physical} · сейчас изолировано ${target.isolated}")
-                    if (target.physical.toBigDecimal().signum() > 0) {
+                    if (target.pending != null) {
+                        val saved = JSONArray(target.pending)
+                        Text("Нет подтверждения · ${saved.getString(2)} · ${saved.getString(3)} · ${saved.getString(0)}")
+                        OutlinedButton(enabled = command == null, onClick = {
+                            val original = transfer.copy(target = target.copy(revision = saved.getString(1)))
+                            val place = ReceiptLocation(target.location, transfer.workshopId, transfer.receivedLocation)
+                            val values = ReceiptAmounts(target.physical, saved.getString(2), saved.getString(3))
+                            command = TransferReceiptCommand(original, place, saved.getString(0), values, damageOnly = true)
+                        }) { Text("Повторить с тем же ID · ${transfer.packageCode}") }
+                    } else if (target.physical.toBigDecimal().signum() > 0) {
                         OutlinedButton(enabled = command == null, onClick = { selected = transfer }) {
                             Text("Повреждение · ${transfer.packageCode}")
                         }
@@ -285,8 +317,7 @@ internal fun TransferReceiptScreen(
                         OutlinedButton(enabled = command == null && edit.valid(target.physical) && edit.description.isNotBlank(),
                             onClick = {
                                 val place = ReceiptLocation(target.location, transfer.workshopId, checkNotNull(transfer.receivedLocation))
-                                val key = keys.getOrPut(Triple(transfer.id, target.revision, edit)) { UUID.randomUUID().toString() }
-                                command = TransferReceiptCommand(transfer, place, key, edit, damageOnly = true)
+                                command = TransferReceiptCommand(transfer, place, UUID.randomUUID().toString(), edit, damageOnly = true)
                             }) { Text("Изолировать") }
                     },
                     dismissButton = { OutlinedButton(enabled = command == null, onClick = { selected = null }) { Text("Отмена") } },

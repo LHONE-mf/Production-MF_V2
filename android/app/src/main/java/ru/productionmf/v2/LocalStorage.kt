@@ -170,6 +170,20 @@ class Vault(context: Context) {
         check(preferences.edit().putString(name, seal(name, bytes, key)).commit())
     }
 
+    internal fun pendingDamage(owner: String) = read("damage.${digest(owner)}")?.decodeToString()
+
+    @Synchronized
+    internal fun rememberDamage(owner: String, data: String) {
+        val existing = pendingDamage(owner)
+        if (existing == null) save("damage.${digest(owner)}", data.toByteArray())
+        else check(existing == data)
+    }
+
+    @Synchronized
+    internal fun finishDamage(owner: String, data: String) {
+        if (pendingDamage(owner) == data) check(preferences.edit().remove("damage.${digest(owner)}").commit())
+    }
+
     fun settings(): ServerSettings? = read("server")?.let { ServerSettings.from(JSONObject(it.decodeToString())) }
     fun saveSettings(settings: ServerSettings) = save("server", settings.json().toString().toByteArray())
     fun session(): String? = read("session")?.decodeToString()

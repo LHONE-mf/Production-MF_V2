@@ -398,11 +398,11 @@ export async function qualityRevisions(tx: PoolClient, devices: AuthorizedActor[
     ({ id, org_id, employee_id, chief: role === 'chief' }))
   if (!readers.length) return new Map<string, string>()
   const { rows } = await tx.query<{ id: string; revision: string }>(`
-    SELECT reader.id, encode(sha256(convert_to(string_agg(p.id::text || ':' || q.reason, ',' ORDER BY p.id),'UTF8')),'hex') AS revision
+    SELECT reader.id, encode(sha256(convert_to(string_agg(p.id::text || ':' || COALESCE(q.reason,'') || ':' || isolated.quantity::text, ',' ORDER BY p.id),'UTF8')),'hex') AS revision
     ${stockProjection}
     JOIN jsonb_to_recordset($1::jsonb) AS reader(id uuid, org_id uuid, employee_id uuid, chief boolean)
       ON ${locationAccess('reader.org_id', 'reader.chief', 'reader.employee_id')}
-    WHERE q.state <> 'eligible' GROUP BY reader.id`, [JSON.stringify(readers)])
+    WHERE q.state <> 'eligible' OR isolated.quantity>0 GROUP BY reader.id`, [JSON.stringify(readers)])
   return new Map(rows.map(row => [row.id, row.revision]))
 }
 

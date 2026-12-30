@@ -378,6 +378,9 @@ class LiveTransferReceiptTest {
                 compose.onNodeWithText("Повреждено дополнительно").performTextReplacement("3")
                 compose.onNodeWithText("Описание повреждения").performTextReplacement("Прокол после получения")
                 compose.onNodeWithText("Изолировать").performClick()
+                await("Повторить с тем же ID · R3-60")
+                await("Физически 58 · сейчас изолировано 8")
+                tap("Повторить с тем же ID · R3-60")
                 await("Повреждение зарегистрировано.")
                 await("Физически 58 · сейчас изолировано 8")
                 return@use

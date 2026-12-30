@@ -397,11 +397,11 @@ class FoundationModel internal constructor(
     }
 
     internal suspend fun readTransferReceipts(): TransferReceiptQueue = withReceiptSession { settings, secret ->
-        loadTransferReceipts(wifi, settings, secret)
+        loadTransferReceipts(wifi, settings, secret, vault)
     }
 
     internal suspend fun confirmTransferReceipt(command: TransferReceiptCommand): String = withReceiptSession { settings, secret ->
-        sendTransferReceipt(wifi, settings, secret, command)
+        sendTransferReceipt(wifi, settings, secret, command, vault)
     }
 
     private suspend fun <T> withReceiptSession(action: suspend (ServerSettings, String) -> T): T {

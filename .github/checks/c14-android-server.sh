@@ -1152,6 +1152,8 @@ receive_package replay -e mfReceiptKey "$receipt_key"
   WHERE m.org_id='$queue_org' AND h.code='R3-60' AND m.kind='warehouse_transfer_receipt'") == 1 ]]
 echo "R3-60 Android: master accepted Chromium dispatch via UI, one +58 g credit, 2 unresolved, 5 isolated, stock unchanged on same-key replay"
 receive_package damage
+mapfile -t damage_keys < <(awk '$1 == "damage" {print $2}' "$state/receipt-keys")
+[[ ${#damage_keys[@]} == 2 && ${damage_keys[0]} =~ ^[0-9a-f-]{36}$ && ${damage_keys[0]} == "${damage_keys[1]}" ]]
 check_web_journal damage
 [[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts r JOIN stock_positions p
   ON (p.org_id,p.id)=(r.org_id,r.position_id)
