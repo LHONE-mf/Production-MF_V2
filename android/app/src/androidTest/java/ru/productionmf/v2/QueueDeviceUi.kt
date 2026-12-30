@@ -13,6 +13,13 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 
+// A newly published profile can expose actions before the first sync for this session finishes.
+internal fun FoundationModel.queueReady(role: String): Boolean {
+    val current = state.value
+    return current.page == Page.WorkshopQueue && current.profile?.role == role && !current.busy &&
+        current.syncError == null && current.receiptNetwork == queueNetworkChanges.value
+}
+
 // Drive the installed app through Android accessibility with its normal Compose recomposer.
 internal class QueueDeviceUi(private val automation: UiAutomation, private val packageName: String) {
     fun wifi(enabled: Boolean) {

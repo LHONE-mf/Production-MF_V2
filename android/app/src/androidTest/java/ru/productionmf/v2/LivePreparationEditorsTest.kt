@@ -285,8 +285,11 @@ class LivePreparationOrderTest {
         }
         awaitText("Очередь участка")
         compose.onNodeWithText("Очередь участка").performScrollTo().performClick()
-        awaitText("Запрос материалов · Замес")
-        compose.onNodeWithText("Запрос материалов · Замес").performScrollTo().performClick()
+        val action = "Запрос материалов · Замес"
+        compose.waitUntil(40_000) {
+            model.queueReady("supervisor") && compose.onAllNodesWithText(action).fetchSemanticsNodes().size == 1
+        }
+        compose.onNodeWithText(action).performScrollTo().performClick()
         awaitText("Отправить запрос")
         compose.onNodeWithText("Отправить запрос").performClick()
         // None of R3–R8 has stock in this workshop. All six demand lines must reach the request.

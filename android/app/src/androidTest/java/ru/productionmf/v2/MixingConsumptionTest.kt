@@ -102,7 +102,8 @@ class MixingConsumptionTest {
                         }
                         throw AssertionError("${failure.message}. home=[$home] atFailure=[${failed.queueSummary()} sync=$sync]", failure)
                     }
-                    await(stage)
+                    if (mode == "false" && login == "queue-a") await(stage) { model.queueReady("operator") }
+                    else await(stage)
                     if (login == "queue-master") {
                         instrumentation.sendStatus(2, Bundle().apply {
                             putString("masterQueue", "home=[$home] atStage=[${model.state.value.queueSummary()}]")
