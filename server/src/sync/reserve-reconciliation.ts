@@ -105,12 +105,21 @@ async function recordLateConsumption(tx: PoolClient, actor: AuthorizedActor, eve
     WHERE (e.org_id,e.dependency_id,h.position_id)=($1,$2,$3)
       AND h.reason='reserve_dispute' AND e.kind='reserve_reconciled' AND ep.status='applied'
       AND $4::timestamptz BETWEEN d.received_at AND (e.original::jsonb->>'occurredAt')::timestamptz
-      AND $5::numeric>0 AND $5::numeric<=$6::numeric AND $6::numeric=$7::numeric
-      AND (e.original::jsonb#>>'{payload,reservedRemaining}')::numeric=$7::numeric
-      AND (e.original::jsonb#>>'{payload,physicalQuantity}')::numeric=$9::numeric
-      AND $5::numeric+$8::numeric=$9::numeric`,
+      AND $5::numeric>0 AND $5::numeric<=$6::numeric
+      AND (e.original::jsonb#>>'{payload,reservedRemaining}')::numeric=$6::numeric
+      AND (e.original::jsonb#>>'{payload,physicalQuantity}')::numeric=$5::numeric+$8::numeric
+      -- A competing phone ID may arrive after the chief posted this action. Keep it as evidence only.
+      AND (($6::numeric=$7::numeric AND $5::numeric+$8::numeric=$9::numeric) OR EXISTS (
+        SELECT FROM stock_movements m JOIN physical_actions a USING(org_id,action_id)
+        JOIN server_events j ON (j.org_id,j.event_id)=(a.org_id,a.event_id)
+        JOIN event_processing p ON p.event_id=j.event_id
+        WHERE (m.org_id,m.position_id,m.reservation_id,m.action_id)=($1,$3,$10,$11)
+          AND m.kind='accounting_adjusted' AND j.kind=m.kind AND p.status='applied'
+          AND j.original::jsonb#>>'{payload,spec,measurementId}'=e.event_id::text
+          AND (j.original::jsonb#>>'{payload,spec,reserveAfter}')::numeric=$7::numeric
+          AND (j.original::jsonb#>>'{payload,spec,physicalAfter}')::numeric=$9::numeric))`,
   [org, draw, positionId, event.occurredAt, payload.quantity, payload.expectedReservedRemaining,
-    source.reservedRemaining, payload.remainingObserved, source.physicalQuantity])
+    source.reservedRemaining, payload.remainingObserved, source.physicalQuantity, reservationId, physicalActionId])
   if (!measurement) return stale()
   const prior = JSON.parse(measurement.original)
   if (!hashSecret(canonicalJson(prior)).equals(measurement.original_hash) || prior.payload.stage !== 'measured' ||

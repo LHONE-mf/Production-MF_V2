@@ -960,6 +960,7 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
   assert.deepEqual((await db.query('SELECT reason FROM active_quality_holds WHERE position_id=$1 ORDER BY reason',
     [positionId])).rows, [{ reason: 'isolation' }, { reason: 'reserve_dispute' }])
   console.log('T14 HTTPS: signed measurement, chief ACK, late signed conflicts, 17/15/0 kg, independent isolation, one debit')
+  const originals = [measurement, ack, signed, competing, decision]
   const included = evidence.inclusion === 'included'
   const physicalAfter = included ? '16' : '15'
   const proposal = { reviewEventId: decision.eventId, conflictId: signed.eventId, reservationId,
@@ -1016,7 +1017,15 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
     assert.equal(changed.code, 'idempotency_mismatch')
     assert.deepEqual(await send(chief, modify({ difference: '2' }), 409), changed)
     assert.deepEqual(await send(chief, adjustment), saved)
-    assert.equal((await card()).proposal, null)
+    const delayed = signExpense({ ...expense, eventId: randomUUID() })
+    const retained = await send(operator, delayed)
+    assert.deepEqual([retained.processingStatus, retained.conflictId], ['conflict', delayed.eventId])
+    assert.deepEqual(await send(operator, delayed), retained)
+    originals.push(adjustment, delayed)
+    const posted = await card()
+    assert.equal(posted.proposal, null)
+    assert.equal(posted.documents.find(d => d.eventId === delayed.eventId).status, 'conflict')
+    await send(chief, { ...adjustment, eventId: randomUUID(), payload: { ...adjustment.payload, conflictId: delayed.eventId } }, 409)
     assert.deepEqual(await send(operator, signed), receipt)
     assert.deepEqual(await send(operator, competing), rival)
     const row = (await rest('GET', '/inventory?locationId=' + location, 200, chief)).body.find(r => r.positionId === positionId)
@@ -1033,7 +1042,7 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
       [positionId])).rows, [{ reason: 'isolation' }, { reason: 'reserve_dispute' }])
     console.log('T14 accounting_adjusted', evidence.inclusion, physicalAfter, 'kg, reserve 14, mix 4, free 0')
   }
-  for (const event of [measurement, ack, signed, competing, decision, ...(reviewed.proposal ? [adjustment] : [])]) {
+  for (const event of originals) {
     const { rows } = await db.query('SELECT original,original_hash,author_id,device_id FROM server_events WHERE event_id=$1',
       [event.eventId])
     assert.deepEqual(rows, [{ original: JSON.stringify(event), original_hash: hashSecret(canonicalJson(event)),
