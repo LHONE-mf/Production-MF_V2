@@ -8,6 +8,8 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
@@ -291,9 +293,49 @@ class LivePreparationOrderTest {
         compose.waitUntil(40_000) {
             model.queueReady("supervisor") && compose.onAllNodesWithText(action).fetchSemanticsNodes().size == 1
         }
-        compose.onNodeWithText(action).performScrollTo().performClick()
-        awaitText("Отправить запрос")
-        compose.onNodeWithText("Отправить запрос").performClick()
+        val session = model.queueSessionIdentity
+        val network = model.queueNetworkChanges.value
+        val send = "Отправить запрос"
+        val dialogText = hasAnyAncestor(isDialog()) and SemanticsMatcher.keyIsDefined(SemanticsProperties.Text)
+        var last = ""
+        fun observe(phase: String): Boolean {
+            val labels = compose.onAllNodes(dialogText, useUnmergedTree = true).fetchSemanticsNodes()
+                .flatMap { it.config[SemanticsProperties.Text] }.map { text ->
+                    when (text.text) {
+                        "Запрос материалов для замеса" -> "title"
+                        "Ожидание актуальной очереди участка…" -> "waitingQueue"
+                        "Загрузка квитанции…" -> "loading"
+                        "Подтверждённая квитанция не найдена." -> "missing"
+                        "Проверить квитанцию" -> "check"
+                        "Повторить отправку" -> "retry"
+                        "Не удалось получить ответ по Wi-Fi." -> "wifi"
+                        "Не удалось подтвердить подлинность HTTPS-сервера." -> "tls"
+                        "Операция или доступ к ней больше недоступны." -> "denied"
+                        send -> "send"
+                        else -> "other"
+                    }
+                }
+            val count = compose.onAllNodesWithText(send).fetchSemanticsNodes().size
+            val state = model.state.value
+            val trace = "$phase page=${state.page} ready=${model.queueReady("supervisor")} " +
+                "sameSession=${session === model.queueSessionIdentity} networkDelta=${model.queueNetworkChanges.value - network} " +
+                "syncError=${state.syncError != null} action=${compose.onAllNodesWithText(action).fetchSemanticsNodes().size} " +
+                "dialog=$labels submit=$count"
+            if (trace != last) {
+                InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString("materialForm", trace) })
+                last = trace
+            }
+            if (phase == "before") {
+                assertEquals(0, count)
+                assertTrue("Unexpected dialog before click", "title" !in labels)
+            }
+            return count == 1 && labels.count { it == "title" } == 1 && "missing" in labels && "send" in labels
+        }
+        compose.onNodeWithText(action).performScrollTo()
+        observe("before")
+        compose.onNodeWithText(action).assertIsDisplayed().assertIsEnabled().performClick()
+        compose.waitUntil(40_000) { observe("after") }
+        compose.onNodeWithText(send).assertIsDisplayed().assertIsEnabled().performClick()
         // None of R3–R8 has stock in this workshop. All six demand lines must reach the request.
         val body = hasAnyAncestor(isDialog()) and hasAnyAncestor(hasScrollAction())
         val accepted = "Запрос принят · "

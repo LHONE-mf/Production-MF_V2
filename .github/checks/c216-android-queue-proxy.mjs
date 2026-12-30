@@ -123,8 +123,15 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     appendFileSync(receiptKeys, transfer[1] + ' ' + incoming.headers['idempotency-key'] + '\n')
   }
   const queueMove = incoming.method === 'PATCH' && /^\/api\/v1\/operations\/[a-f0-9-]+\/queue$/.test(incoming.url)
-  const materialRequest = incoming.method === 'POST' &&
-    /^\/api\/v1\/production-orders\/[a-f0-9-]+\/material-request$/.test(incoming.url)
+  const materialPath = /^\/api\/v1\/production-orders\/[a-f0-9-]+\/material-request$/.test(incoming.url)
+  const materialRequest = incoming.method === 'POST' && materialPath
+  const stage = materialPath ? 'request' : incoming.url.startsWith('/api/v1/operations?workshopId=') ? 'queue'
+    : incoming.url === '/api/v1/environment' ? 'environment' : incoming.url === '/api/v1/me' ? 'profile' : null
+  if (stage) {
+    const trace = status => console.log('Material form', stage, incoming.method, status, new Date().toISOString())
+    trace('start')
+    outgoing.once('close', () => trace(outgoing.writableFinished ? outgoing.statusCode : 'aborted'))
+  }
   const critical = incoming.method === 'POST' && incoming.url.match(/^\/api\/v1\/operations\/[a-f0-9-]+\/critical-start(\/confirm)?(\?recover=true)?$/)
   const measurement = incoming.method === 'POST' && incoming.url.endsWith('/measurements')
   const consumption = incoming.method === 'POST' && incoming.url.endsWith('/mixing-inputs/consume')

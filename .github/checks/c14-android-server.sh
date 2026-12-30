@@ -1094,9 +1094,19 @@ order_stock() {
 }
 before_order=$(order_stock)
 # Reopen the same technologist session before the next fixture clears the emulator profile.
+form_start=$(wc -l < "$state/queue-proxy.log")
+form_status=0
 timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.LivePreparationOrderTest \
-  -e mfRecipeOrder "$(base64 -w 0 "$state/proxy-queue.json")" ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/recipe-order.txt"
+  -e mfRecipeOrder "$(base64 -w 0 "$state/proxy-queue.json")" ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/recipe-order.txt" || form_status=$?
+awk -v start="$form_start" 'NR > start && /^Material form /' "$state/queue-proxy.log" | tee "$state/form-http.txt"
+if ((form_status)); then exit "$form_status"; fi
 grep -Fxq 'OK (1 test)' "$state/recipe-order.txt"
+grep -q 'materialForm=after .*submit=1' "$state/recipe-order.txt"
+awk '$3=="request" && $4=="GET" && $5==404 {missing=1}
+     $3=="request" && $4=="POST" && $5=="start" {if (!missing) exit 1; posts++}
+     $3=="request" && $4=="POST" && $5==201 {accepted=1}
+     $3=="request" && $4=="GET" && $5==200 && accepted {readback=1}
+     END {if (posts!=1 || !readback) exit 1}' "$state/form-http.txt"
 [[ "$before_order" == "$(order_stock)" ]]
 echo "Android order: stale demand refused, approved revision supplies six lines to supervisor request, positions/movements/reservations/transfers unchanged"
 check_web_journal dispatch "$state/dispatch.json"

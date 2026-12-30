@@ -34,6 +34,41 @@ import org.junit.Test
 class MaterialRetryTest {
     @get:Rule val compose = createComposeRule()
 
+    @Test fun openMaterialRequestSurvivesQueueRefreshUntilAccessIsWithdrawn() {
+        val routes = NetworkRoutes()
+        val profile = mutableStateOf(Profile("Мастер", "supervisor", listOf("Цех")))
+        val row = QueueOperation("Замес", "order", operationId = "operation", materialRequestVersion = "version")
+        val queue = OperatorQueueSnapshot(listOf(QueueWorkshop("site", "Цех")), "site", listOf(row))
+        val response = CompletableDeferred<MaterialRequestReceipt?>()
+        val reads = mutableListOf<String?>()
+        var refreshes = 0
+        compose.setContent {
+            Column {
+                WorkshopQueueScreen(profile.value, routes.changes, requestMaterials = { target, key ->
+                    assertEquals(MaterialRequestTarget("order", "version", "operation", "site"), target)
+                    reads += key
+                    response.await()
+                }) {
+                    refreshes++
+                    if (profile.value.assignmentIds == null) queue else queue.copy(revision = "2")
+                }
+            }
+        }
+        compose.onNodeWithText("Запрос материалов · Замес").performClick()
+        compose.onNodeWithText("Загрузка квитанции…").assertExists()
+        compose.runOnIdle { profile.value = profile.value.copy(assignmentIds = emptySet()) }
+        compose.onNodeWithText("Загрузка квитанции…").assertExists()
+        compose.runOnIdle {
+            assertEquals(2, refreshes)
+            response.complete(null)
+        }
+        compose.onNodeWithText("Отправить запрос").assertIsDisplayed()
+        compose.runOnIdle { profile.value = profile.value.copy(role = "operator") }
+        compose.onNodeWithText("Отправить запрос").assertDoesNotExist()
+        compose.onNodeWithText("Запрос материалов для замеса").assertDoesNotExist()
+        compose.runOnIdle { assertEquals(listOf<String?>(null), reads) }
+    }
+
     @Test fun receiptAndRetryReadTheSameKeyWithoutParentRecomposition() {
         val revision = NetworkRoutes().changes
         val target = MaterialRequestTarget("order", "version", "operation", "workshop")
