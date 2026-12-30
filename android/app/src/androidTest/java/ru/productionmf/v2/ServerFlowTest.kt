@@ -1164,6 +1164,92 @@ class ServerFlowTest {
         return settings
     }
 
+    @Test fun signedReserveFlow() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        val encoded = args.getString("mfReserve")
+        assumeNotNull(encoded)
+        val fixture = JSONObject(String(Base64.decode(checkNotNull(encoded), Base64.DEFAULT), Charsets.UTF_8))
+        val phase = args.getString("phase")
+        val origin = fixture.getString("origin")
+        val org = fixture.getString("org")
+        val device = fixture.getString("device")
+        val vault = Vault(application)
+        val ui = QueueDeviceUi(instrumentation.uiAutomation, application.packageName)
+        ui.awaitTestServer(application, origin)
+        WifiApi(application).use { api ->
+            val env = api.request(origin, "/environment")
+            val settings = ServerSettings(origin, "test", env.getString("instanceId"), org, device)
+            if (phase == "register") {
+                api.request(origin, "/devices", "POST", JSONObject().put("organizationId", org)
+                    .put("deviceId", device).put("publicKey", DeviceIdentity.publicKey(device)),
+                    idempotencyKey = UUID.randomUUID().toString())
+                return@use
+            }
+            val operator = phase != "master"
+            val store = ProfileStore(application, vault, settings, fixture.getString("author"))
+            suspend fun original() = store.use { it.drafts().reserveOriginals().single() }
+            val saved = application.filesDir.resolve("reserve.sha256")
+            if (phase != "capture") assertEquals(saved.readText(), sourceChecksum(original().original))
+            val login = if (operator) "test-operator" else "test-supervisor"
+            loginDevice(api, vault, settings, login, fixture.getString("password"))
+            if (phase == "lost" || phase == "retry") {
+                val sync = DraftSync(application, api, vault, settings, checkNotNull(vault.session()))
+                val id = original().eventId
+                try {
+                    sync.refresh(null, true, {}, { profile, _ -> assertEquals("operator", profile.role) }, {})
+                    check(phase == "retry")
+                } catch (error: IOException) {
+                    if (phase != "lost" || error is ApiRejected || error is SSLException) throw error
+                }
+                val status = store.use { checkNotNull(it.drafts().outbox(id)) }
+                assertEquals(if (phase == "lost") "pending" else "conflict", status.processing)
+                assertEquals(saved.readText(), sourceChecksum(original().original))
+                if (phase == "retry") {
+                    assertEquals("received", status.delivery)
+                    val receipt = api.request(origin, "/sync/events/$id?original=sha256", token = vault.session())
+                    assertEquals(originalFingerprint(id, original().original, store.employeeId, device), receipt.getString("originalSha256"))
+                }
+                return@use
+            }
+            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                lateinit var model: FoundationModel
+                scenario.onActivity { model = ViewModelProvider(it)[FoundationModel::class.java] }
+                with(ui) {
+                    press(if (operator) "Отложенный расход" else "Сверка резерва")
+                    press(fixture.getString("option"))
+                    try {
+                        if (operator) {
+                            wifi(false)
+                            withTimeout(40_000) {
+                                while (true) {
+                                    try { api.confirm(settings) } catch (_: WifiUnavailable) { break }
+                                    catch (failure: IOException) { if (failure is SSLException || failure is ApiRejected) throw failure }
+                                    delay(100)
+                                }
+                            }
+                            type("Израсходовано", "1")
+                        } else type("Проверки и причина", "Checked package and logs")
+                        type("Фактический остаток", "16")
+                        press(if (operator) "Подписать расход в очередь" else "Подписать замер по Wi-Fi")
+                        await("Оригинал сохранён на устройстве")
+                        if (operator) {
+                            val row = original()
+                            saved.writeText(sourceChecksum(row.original))
+                            assertEquals("pending", store.use { it.drafts().outbox(row.eventId)?.processing })
+                        } else {
+                            assertMissing("Конфликт · расход не проведён", substring = true)
+                            withTimeout(40_000) {
+                                while (model.reserveRecords().single().label.startsWith("Нет квитанции")) delay(100)
+                            }
+                            assertTrue(model.reserveRecords().single().label.startsWith("Документ принят"))
+                        }
+                    } finally { if (operator) wifi(true) }
+                }
+            }
+        }
+        Unit
+    }
+
     private suspend fun deviceToken(api: WifiApi, settings: ServerSettings, login: String, password: String): String {
         val origin = settings.origin
         val device = settings.deviceId

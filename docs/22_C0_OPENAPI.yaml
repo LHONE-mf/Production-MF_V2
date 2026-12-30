@@ -4371,6 +4371,24 @@ paths:
           $ref: '#/components/responses/E429'
         '503':
           $ref: '#/components/responses/E503'
+  /sync/reconciliations:
+    get:
+      operationId: listReserveReconciliations
+      tags: [sync]
+      description: На телефоне последние основания расхода начатых операций своего участка (для оператора только назначения). В личной веб-сессии начальника документы measured организации и ID acknowledged. Без подписей и допусков.
+      responses:
+        "200":
+          description: Автор текущего сеанса и доступные основания или документы.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authorId, records]
+                properties:
+                  authorId: {type: string, format: uuid}
+                  records: {type: array, items: {type: object}}
+        "403":
+          description: Нет доступа к сверке.
   /sync/investigations/{ackId}:
     get:
       operationId: readReserveInvestigation
@@ -4391,6 +4409,7 @@ paths:
                 required: [snapshot, documents, measurement, draw, reservation, start, version, holds]
                 properties:
                   snapshot: {type: string, pattern: '^[a-f0-9]{64}$'}
+                  unchanged: {type: boolean, description: После проводки состав доказательств совпадает с принятым расчётом. Не является разрешением на снятие спора.}
                   documents:
                     type: array
                     items: {type: object}

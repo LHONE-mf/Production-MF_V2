@@ -299,11 +299,19 @@ inbound_counts=$(docker exec "$database" psql -XAt -U postgres -d mf_android -v 
 echo "Inbound SQL events|movements|received|applied $inbound_counts"
 if (( connected_status != 0 )); then exit "$connected_status"; fi
 [[ "$inbound_counts" == '1|2|1|1' ]]
-if [[ $ci_phase == android ]]; then exit 0; fi
 # Exercise the operator UI through the installed test APK and the same restricted HTTPS server.
 if ! command -v certutil >/dev/null; then
   sudo apt-get -qq update
   sudo apt-get -y install --no-install-recommends libnss3-tools
+fi
+if [[ $ci_phase == android || $ci_phase == all ]]; then
+  adb install -r android/app/build/outputs/apk/debug/app-debug.apk >/dev/null
+  adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk >/dev/null
+  adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
+  PATH="/usr/lib/postgresql/16/bin:$PATH" CHROME_BIN="$(command -v google-chrome)" \
+  T14_CLIENTS=android T14_CA="$debug_ca" T14_KEY="$state/ca.key" scripts/c211-thirty.sh --t02
+  adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
+  if [[ $ci_phase == android ]]; then exit 0; fi
 fi
 for nss in "$state/browser/.pki/nssdb" "$state/browser/.local/share/pki/nssdb"; do
   mkdir -p "$nss"

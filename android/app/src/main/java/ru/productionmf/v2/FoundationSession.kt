@@ -71,7 +71,7 @@ internal class FoundationSession(
         val current = checkNotNull(active)
         val id = withContext(Dispatchers.IO) {
             val permit = current.permit
-            if (permit?.canQueue == true) {
+            if (permit != null && (permit.canQueue || permit.reserveAccess)) {
                 val store = ProfileStore(context, vault, settings, permit.author)
                 try {
                     vault.publishQueueCount(settings, permit.author, store.use { it.drafts().awaitingDelivery() })

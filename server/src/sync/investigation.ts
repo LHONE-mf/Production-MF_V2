@@ -77,7 +77,14 @@ export async function investigation(tx: PoolClient, org: string, ackId: string, 
   const review = documents.find(d => d.type === 'conflict_reviewed')
   const late = documents.find(d => d.eventId === review?.payload.conflictId)
   const evidence = review?.payload.evidence
-  const outcome = { ...card, snapshot }
+  // Compare the signed proposal to the same evidence with only its own movement removed.
+  const spec = posted?.payload.spec
+  const unchanged = !!posted && !posted.variants.length && hashSecret(canonicalJson({
+    ...card, physical: spec.physicalBefore, reserved: spec.reserveBefore,
+    documents: documents.filter(d => d !== posted), draws: card.draws.filter(id => id !== posted.eventId),
+    movements: card.movements.filter((id: string) => id !== posted.eventId),
+  })).toString('hex') === spec.snapshot
+  const outcome = { ...card, snapshot, unchanged }
   if (posted || !review || review.variants.length || !late || late.status !== 'conflict' ||
       late.conflictId !== late.eventId || late.physicalActionId !== evidence.physicalActionId ||
       evidence.inclusion === 'physical_check_required' || !coverage.balanced || coverage.drawEvents.length !== 1 ||
@@ -179,7 +186,7 @@ export async function releaseDispute(tx: PoolClient, actor: AuthorizedActor, eve
   const { eventId, dependencies: [adjustment], payload } = event
   const { reason, reconciliationEventId, conflictId, reservationId } = payload
   if (!reason.trim()) return fail(400, 'invalid_request', 'Укажите основание снятия блокировки')
-  const { proposal, snapshot, ...card } = await investigation(tx, org, reconciliationEventId, fail)
+  const { proposal, snapshot, unchanged, ...card } = await investigation(tx, org, reconciliationEventId, fail)
   const posted = card.documents.find(d => d.type === 'accounting_adjusted')
   const sources = [...card.documents.map(d => d.eventId), ...card.confirmations]
   const variants = card.documents.flatMap(d => d.variants.map((v: { id: string }) => v.id))
@@ -196,12 +203,8 @@ export async function releaseDispute(tx: PoolClient, actor: AuthorizedActor, eve
   if (originals.rowCount !== variants.length) return stale()
   if (originals.rows.some(v => !hashSecret(canonicalJson(JSON.parse(v.original))).equals(v.original_hash))) return stale()
 
-  // Remove only the confirmed movement to compare today's evidence with the exact proposal accepted by the chief.
   const spec = posted.payload.spec
-  const before = { ...card, physical: spec.physicalBefore, reserved: spec.reserveBefore,
-    documents: card.documents.filter(d => d !== posted), draws: card.draws.filter(id => id !== adjustment),
-    movements: card.movements.filter((id: string) => id !== adjustment) }
-  if (hashSecret(canonicalJson(before)).toString('hex') !== spec.snapshot || !(await tx.query(`
+  if (!unchanged || !(await tx.query(`
     SELECT FROM stock_movements m JOIN physical_actions f USING(org_id,action_id)
     JOIN server_events e ON (e.org_id,e.event_id,e.original_hash)=(f.org_id,f.event_id,f.input_hash)
     JOIN stock_positions p ON (p.org_id,p.id)=(m.org_id,m.position_id)

@@ -90,6 +90,8 @@ internal suspend fun pushDraftOriginals(
         if (!maySend()) break
         val event = JSONObject(original.original)
         require(event.getString("authorId") == store.employeeId)
+        val reserve = event.getString("type") in setOf("material_consumed", "reserve_reconciled")
+        if (reserve && sessionToken == null) continue
         val ticket = outbox.restoreTicket
         val token = if (ticket != null) "restored-delivery.$ticket"
         else {
@@ -112,6 +114,11 @@ internal suspend fun pushDraftOriginals(
                 if (status in setOf("waiting_dependency", "conflict", "rejected")) require(reason != null)
                 status to reason
             } catch (error: ApiRejected) {
+                if (reserve && error.status == 409 && error.code == "version_stale") {
+                    store.use { it.drafts().status(original.eventId, null, "pending", error.code) }
+                    changed()
+                    break
+                }
                 val reason = error.permanentReason(event.getString("type"))
                 if (reason != null) {
                     store.use { it.drafts().status(original.eventId, null, "rejected", reason) }
@@ -148,10 +155,10 @@ internal suspend fun deliverClosedQueues(
         val store = ProfileStore(context, vault, scope.settings, scope.author)
         try {
             vault.publishQueueCount(scope.settings, scope.author, store.use { it.drafts().awaitingDelivery() })
-            if (store.use { it.drafts().pendingCount() } == 0) continue
+            if (store.use { it.drafts().backgroundPending() } == 0) continue
             send(scope, store)
             vault.publishQueueCount(scope.settings, scope.author, store.use { it.drafts().awaitingDelivery() })
-            if (store.use { it.drafts().pendingCount() } > 0) retry = true
+            if (store.use { it.drafts().backgroundPending() } > 0) retry = true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

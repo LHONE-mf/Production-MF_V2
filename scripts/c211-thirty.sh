@@ -10,6 +10,24 @@ pg_ctl -D "$state/pg" -l "$state/postgres.log" -o "-c listen_addresses='' -k $st
 trap 'pg_ctl -D "$state/pg" -m fast -w stop && rm -rf -- "$state"' EXIT
 openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=TEST' -addext 'subjectAltName=IP:127.0.0.1,IP:10.0.2.2' \
   -keyout "$state/key" -out "$state/cert" 2>/dev/null
+if [[ -n ${T14_CLIENTS:-} ]]; then
+  if [[ $T14_CLIENTS == android ]]; then
+    cp "$T14_CA" "$state/ca.pem"
+    cp "$T14_KEY" "$state/ca.key"
+  else
+    cp "$state/cert" "$state/ca.pem"
+    cp "$state/key" "$state/ca.key"
+  fi
+  openssl req -new -newkey rsa:2048 -noenc -subj /CN=TEST -keyout "$state/key" -out "$state/request" 2>/dev/null
+  echo "subjectAltName=IP:127.0.0.1,IP:10.0.2.2" > "$state/ext"
+  openssl x509 -req -in "$state/request" -CA "$state/ca.pem" -CAkey "$state/ca.key" -CAcreateserial -days 1 -extfile "$state/ext" -out "$state/cert"
+  export T14_HOME="$state/browser"
+  for nss in "$T14_HOME/.pki/nssdb" "$T14_HOME/.local/share/pki/nssdb"; do
+    mkdir -p "$nss"
+    certutil -N -d "sql:$nss" --empty-password
+    certutil -A -d "sql:$nss" -n T14 -t "C,," -i "$state/ca.pem"
+  done
+fi
 node scripts/c211-thirty.mjs "$state" "$@"
 if [[ ${T14_RELEASE:-} == 1 ]]; then
   export PGHOST="$state" PGUSER=fixture

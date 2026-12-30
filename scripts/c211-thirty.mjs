@@ -10,6 +10,7 @@ import { buildApp } from '../server/dist/app.js'
 import { canonicalJson, connect, hashSecret, hashPassword, migrate, transaction } from '../server/dist/db.js'
 
 const state = process.argv[2]
+const clients = process.env.T14_CLIENTS
 const t02 = process.argv[3] === '--t02'
 const shared = process.argv[3] === '--shared-reserve'
 const extraOperators = shared ? Array.from({ length: 24 }, () => 'operator-' + randomUUID()) : []
@@ -19,7 +20,7 @@ const preparationRequired = fillMode || withLoss || process.argv[3] === '--singl
 const singleBatch = preparationRequired || process.argv[3] === '--single-batch'
 assert.equal(process.argv.length, t02 || shared || singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--t02|--shared-reserve|--single-batch|--single-batch-preparation|--single-batch-loss|--single-batch-mode]')
 assert.match(state, /^\/tmp\/mf-thirty\.[a-zA-Z0-9]{8}$/)
-const ca = readFileSync(state + '/cert')
+const ca = readFileSync(state + (clients ? '/ca.pem' : '/cert'))
 const origin = 'https://127.0.0.1:38473'
 const headersWithKey = headers => ({ ...headers, 'Idempotency-Key': randomUUID() })
 
@@ -146,7 +147,7 @@ async function secondShift(fixture) {
   return session
 }
 
-async function route({ locationId, dest, itemId, finished, suspension, workshopId, wh, qa, tech, a, master, chief, teammate, crew, signers }) {
+async function route({ organizationId, password, locationId, dest, itemId, finished, suspension, workshopId, wh, qa, tech, a, master, chief, teammate, crew, signers }) {
   const get = async (h, path) => (await rest('GET', path, 200, h)).body
   const send = async (h, path, data, status = 201, method = 'POST', key = randomUUID()) => (await rest(method, path, status, { ...h, 'Idempotency-Key': key }, data)).body
   chief['X-MF-Draft-Plan'] = '3'
@@ -341,7 +342,8 @@ async function route({ locationId, dest, itemId, finished, suspension, workshopI
   const inspect = async () => assert.deepEqual((await get(a, path)).sources, sources)
   if (t02) {
     const debit = await consume()
-    await checkReconciliation(debit, master, signers, chief, dest, a)
+    if (clients) await clientRoute(debit, master, signers, chief, a, organizationId, password, dest)
+    else await checkReconciliation(debit, master, signers, chief, dest, a)
     return debit
   }
   if (crew) return sharedReserve({ crew, readers, master, path, source, versionId, operationId, get })
@@ -510,10 +512,15 @@ try {
   await owner.query('CREATE ROLE mf_thirty LOGIN')
   await migrate(owner, 'test', 'mf_thirty')
   app = await buildApp({
-    db, environment: 'test', webOrigin: origin, signingSecret: randomBytes(48),
-    https: { key: readFileSync(state + '/key'), cert: ca, minVersion: 'TLSv1.2' }
+    db, webRoot: clients ? 'web/dist' : undefined, environment: 'test', webOrigin: origin, signingSecret: randomBytes(48),
+    https: { key: readFileSync(state + '/key'), cert: readFileSync(state + '/cert'), minVersion: 'TLSv1.2' }
   })
+  let loseExpense = clients === "android"
   if (t02) app.addHook('onSend', async (request, reply, payload) => {
+    if (loseExpense && request.url === "/api/v1/sync/events" && request.body.type === "material_consumed" && reply.statusCode === 200) {
+      loseExpense = false
+      reply.raw.destroy()
+    }
     if (request.headers['x-test-drop'] && reply.statusCode === 200) reply.raw.destroy()
     return payload
   })
@@ -666,7 +673,7 @@ async function runThirty() {
 }
 
 async function lostConsumptionAck(inputsPath, input, operator, teammate, master, operationId) {
-  const proxy = fork('.github/checks/c216-android-queue-proxy.mjs', [state + '/cert', '0'], {
+  const proxy = fork('.github/checks/c216-android-queue-proxy.mjs', [state + (clients ? '/ca.pem' : '/cert'), '0'], {
     env: { PORT: '38473', TLS_KEY_FILE: state + '/key', TLS_CERT_FILE: state + '/cert' }
   })
   try {
@@ -817,6 +824,11 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
     payload: { reservationId, stage: 'measured', physicalQuantity: '17', reservedRemaining: '15', unit,
       actualRemaining: '16', reason: 'Сверены расход и упаковка, повторное взвешивание' } }
   const measurement = signMeasurement(fact)
+  if (clients) {
+    await send(master, measurement)
+    await send(operator, signed)
+    return
+  }
   await send(operator, measurement, 403)
   const membership = await owner.query('DELETE FROM employee_workshops WHERE employee_id=$1 RETURNING workshop_id', [fact.authorId])
   await send(master, measurement, 404)
@@ -1146,5 +1158,51 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
   if (!reviewed.proposal) {
     await send(chief, adjustment, 409)
     assert.equal((await db.query("SELECT FROM stock_movements WHERE kind='accounting_adjusted'")).rowCount, 0)
+  }
+}
+
+async function clientRoute(debit, master, signers, chief, operator, org, password, location) {
+  const inbox = async headers => (await rest('GET', '/sync/reconciliations', 200, headers)).body
+  for (const access of [operator, master]) {
+    const { records } = await inbox(access)
+    assert.equal(records.length, 1)
+    assert.equal(records[0].draw, debit.eventId)
+    assert.equal(records[0].reservationId, debit.reservationId)
+  }
+  if (clients === 'android') await androidRoute(org, password, chief, debit.authorId, (await inbox(operator)).records[0])
+  else await checkReconciliation(debit, master, signers, chief, location, operator)
+  assert.equal((await inbox(chief)).records.length, 1)
+  const { chiefRoute } = await import('./t14-web.mjs')
+  const inclusion = process.env.T14_INCLUSION || 'included'
+  const expected = await chiefRoute(origin, org, password, inclusion)
+  const { rows } = await db.query(`SELECT e.original,e.original_hash,p.status FROM server_events e JOIN event_processing p USING(event_id)
+    WHERE e.org_id=$1 AND e.kind='material_consumed' AND e.dependency_id=$2`, [org, debit.eventId])
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].status, 'conflict')
+  assert.deepEqual(rows[0].original_hash, hashSecret(canonicalJson(JSON.parse(rows[0].original))))
+  const { rows: [balance] } = await db.query(`SELECT r.quantity-r.remaining AS used FROM reservations r WHERE id=$1`, [debit.reservationId])
+  const stock = (await rest('GET', '/inventory?lotId=' + debit.lotId, 200, chief)).body.find(r => r.positionId === debit.positionId)
+  assert.deepEqual([stock.physicalQuantity, stock.reservedQuantity, balance.used, stock.availableQuantity].map(Number), expected)
+  assert.equal((await owner.query("SELECT FROM security_audit WHERE org_id=$1 AND action='material_consumed_conflict'", [org])).rowCount, 1)
+  console.log('T14', clients, '→ Chromium', inclusion, expected)
+}
+
+async function androidRoute(org, password, chief, author, source) {
+  const { promisify } = await import('node:util')
+  const { execFile } = await import('node:child_process')
+  const device = randomUUID()
+  const fixture = { origin: 'https://10.0.2.2:38473', org, password, device, author,
+    option: source.stage + ' · ' + source.packageCode + ' · партия ' + source.lotNumber }
+  for (const phase of ['register', 'capture', 'master', 'lost', 'retry']) {
+    const { stdout } = await promisify(execFile)('adb', ['shell', 'am', 'instrument', '-w', '-e', 'class',
+      'ru.productionmf.v2.ServerFlowTest#signedReserveFlow', '-e', 'phase', phase,
+      '-e', 'mfReserve', Buffer.from(JSON.stringify(fixture)).toString('base64'),
+      'ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner'])
+    assert.match(stdout, /OK \(1 test\)/)
+    console.log('T14 instrumentation', phase)
+    if (phase === 'register') await rest('POST', '/devices/' + device + '/decision', 200, headersWithKey(chief),
+      { status: 'approved', reason: 'Synthetic T14' })
+    if (phase === 'lost' || phase === 'retry') assert.equal((await db.query(
+      "SELECT FROM server_events WHERE org_id=$1 AND device_id=$2 AND kind='material_consumed'", [org, device])).rowCount, 1)
   }
 }

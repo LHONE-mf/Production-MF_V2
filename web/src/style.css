@@ -70,3 +70,5 @@ button.danger { background: #fdf3f2; color: #972921; border-color: #efcac7; }
 .opening { overflow-wrap: anywhere; }
 .opening fieldset { min-width: 0; display: grid; gap: .75rem; }
 .opening h2 { margin: 0; }
+.reconciliation { overflow-wrap: anywhere; }
+.reconciliation form { margin-top: 1rem; max-width: 44rem; }

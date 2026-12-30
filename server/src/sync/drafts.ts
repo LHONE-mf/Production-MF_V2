@@ -1,5 +1,5 @@
 import { investigation } from './investigation.js'
-import { reconcile, reconciliationPosition } from './reserve-reconciliation.js'
+import { reconcile, reconciliationPosition, reconciliationInbox } from './reserve-reconciliation.js'
 import { personalAssignments } from '../orders/workshop-queue.js'
 import { randomUUID, timingSafeEqual, verify } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
@@ -497,6 +497,9 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       return reply.code(409).send({ ...result, code: result.reasonCode, message })
     },
   )
+
+  api.get('/sync/reconciliations', request => withAccess(request, 'read', 'active',
+    (tx, actor) => reconciliationInbox(tx, actor, fail)))
 
   api.get<{ Params: { ackId: string } }>('/sync/investigations/:ackId', {
     schema: { params: object({ ackId: uuid }) },

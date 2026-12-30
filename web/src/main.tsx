@@ -1,3 +1,4 @@
+import { Reconciliation } from './mixing/Reconciliation'
 import { OpeningQuality } from './warehouse/OpeningQuality'
 import { OpeningInventory } from './warehouse/OpeningInventory'
 import { ProductionQuality } from './mixing/ProductionQuality'
@@ -46,7 +47,7 @@ function App() {
   const [devices, setDevices] = useState<Device[]>([])
   const [catalog, setCatalog] = useState<CatalogItem[]>()
   const [inventory, setInventory] = useState<Inventory>()
-  const [tab, setTab] = useState<'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory' | 'cards' | 'quality' | 'productionQuality' | 'orders'>('employees')
+  const [tab, setTab] = useState<'reconciliation' | 'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory' | 'cards' | 'quality' | 'productionQuality' | 'orders'>('employees')
   const [receiptFiles, setReceiptFiles] = useState<string>()
   const [damagePosition, setDamagePosition] = useState<string>()
   const [edit, setEdit] = useState<string>()
@@ -195,6 +196,7 @@ function App() {
         <div className="section-bar">
           <nav aria-label="Управление">
             {session.role === 'chief' && <>
+            <button className={tab === 'reconciliation' ? 'selected' : 'secondary'} onClick={() => setTab('reconciliation')}>Сверки</button>
             <button className={tab === 'employees' ? 'selected' : 'secondary'} aria-pressed={tab === 'employees'} onClick={() => setTab('employees')}>Сотрудники</button>
             <button className={tab === 'devices' ? 'selected' : 'secondary'} aria-pressed={tab === 'devices'} onClick={() => setTab('devices')}>Устройства</button>
             <button className={tab === 'drafts' ? 'selected' : 'secondary'} aria-pressed={tab === 'drafts'} onClick={() => setTab('drafts')}>Личные черновики ПЗ</button>
@@ -222,6 +224,7 @@ function App() {
             tab === 'catalog' ? loadCatalog : tab === 'inventory' ? loadInventory : refresh,
           )} disabled={busy}>Обновить</button>}
         </div>
+        {tab === 'reconciliation' && session.role === 'chief' && <Reconciliation key={session.csrfToken} csrf={session.csrfToken} run={run} busy={busy} />}
         {tab === 'drafts' && session.role === 'chief' && <PersonalDraft csrf={session.csrfToken} busy={busy} submit={submit} run={run}
           openOrders={() => setTab('orders')} />}
         {tab === 'orders' && <ProductionOrders key={session.csrfToken} chief={session.role === 'chief'} busy={busy} read={request} run={run}

@@ -137,3 +137,52 @@ async function recordLateConsumption(tx: PoolClient, actor: AuthorizedActor, eve
   await audit(tx, org, 'material_consumed_conflict', { actor: actor.employee_id, device: actor.device_id,
     detail: { eventId, physicalActionId, reservationId, measurementId: measurement.event_id, priorReleaseId: measurement.release_id } })
 }
+
+// Discover existing documents without sharing the device's permit or exposing another operator's queue.
+export async function reconciliationInbox(tx: PoolClient, actor: AuthorizedActor, fail: RouteAccess['fail']) {
+  const { org_id: org, role, device_id: device } = actor
+  if (role === 'chief' && !device) {
+    const { rows } = await tx.query(`
+      SELECT m.original, m.original_hash, k.event_id AS ack, o.stage, a.operation_id AS operation
+      FROM server_events m JOIN event_processing p USING(event_id)
+      JOIN start_authorizations a ON a.org_id=m.org_id AND a.id::text=m.original::jsonb->>'startAuthorizationId'
+      JOIN operations o ON (o.org_id,o.id)=(a.org_id,a.operation_id)
+      LEFT JOIN server_events k ON k.org_id=m.org_id AND k.kind=m.kind AND k.dependency_id=m.event_id
+      WHERE m.org_id=$1 AND m.kind='reserve_reconciled' AND p.status='applied'
+        AND m.original::jsonb#>>'{payload,stage}'='measured' ORDER BY m.received_at DESC`, [org])
+    return { authorId: actor.employee_id, records: rows.map(row => {
+      const original = JSON.parse(row.original)
+      const { eventId, versionId, startAuthorizationId, authorId, occurredAt, payload } = original
+      if (!hashSecret(canonicalJson(original)).equals(row.original_hash)) {
+        return fail(409, 'version_stale', 'Проверьте оригинал сверки')
+      }
+      return { eventId, versionId, startAuthorizationId, authorId, occurredAt, payload,
+        ack: row.ack, stage: row.stage, operation: row.operation }
+    }) }
+  }
+  if (!device || (role !== 'operator' && role !== 'supervisor')) {
+    return fail(403, 'permission_denied', 'Требуется личный доступ к сверке')
+  }
+  const { rows } = await tx.query(`
+    SELECT DISTINCT o.id, o.stage, a.order_version_id AS version
+    FROM operations o JOIN employee_workshops w USING(org_id,workshop_id)
+    JOIN start_authorizations a ON (a.org_id,a.operation_id)=(o.org_id,o.id)
+    JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
+    JOIN stock_movements s ON (s.org_id,s.reservation_id)=(r.org_id,r.id)
+    WHERE o.org_id=$1 AND w.employee_id=$2 AND a.used_at IS NOT NULL AND r.remaining>0 AND s.kind='consumption'
+      AND NOT EXISTS (SELECT FROM closed_operations c WHERE (c.org_id,c.operation_id)=(o.org_id,o.id))
+      AND NOT EXISTS (SELECT FROM server_events e WHERE e.org_id=o.org_id AND e.kind='mixing_submitted'
+        AND e.original::jsonb->>'startAuthorizationId'=a.id::text)`, [org, actor.employee_id])
+  const records = []
+  for (const { id, stage, version } of rows) {
+    if (role === 'operator' && !await assignedOperator(tx, actor, id)) continue
+    const coverage = await remainingBases(tx, org, id, version, fail)
+    for (const source of await reservedMixingInputs(tx, org, id, version)) {
+      const draw = coverage.sources.find(s => s.handlingUnitId === source.handlingUnitId)
+      if (!draw || !source.eligible || coverage.adjusted) continue
+      records.push({ ...source, stage, operationId: id, versionId: version,
+        startAuthorizationId: coverage.startAuthorizationId, draw: draw.eventId })
+    }
+  }
+  return { authorId: actor.employee_id, records }
+}

@@ -38,8 +38,15 @@ data class ConfirmedDraft(@PrimaryKey val id: String, val revision: Int, val jso
 @Entity(tableName = "sync_cursors")
 data class LocalCursor(@PrimaryKey val stream: String, val cursor: String)
 
+// These two envelopes require the original author's active session, including for retries.
+private const val reserveFilter = """(original GLOB '*"type":"material_consumed"*'
+    OR original GLOB '*"type":"reserve_reconciled"*')"""
+
 @Dao
 interface DraftDao {
+    @Query("SELECT * FROM draft_originals WHERE $reserveFilter ORDER BY ordinal DESC")
+    suspend fun reserveOriginals(): List<DraftOriginal>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveLocal(draft: LocalDraft)
 
@@ -65,13 +72,17 @@ interface DraftDao {
         WHERE o.processing <> 'applied' ORDER BY e.ordinal""")
     suspend fun outstanding(): List<DraftOriginal>
 
+    @Query("""SELECT COUNT(*) FROM draft_outbox JOIN draft_originals USING(eventId)
+        WHERE processing IN ('pending', 'received', 'waiting_dependency') AND NOT $reserveFilter""")
+    suspend fun backgroundPending(): Int
+
     @Query("SELECT COUNT(*) FROM draft_outbox WHERE delivery IN ('local', 'queued')")
     suspend fun awaitingDelivery(): Int
 
     @Query("SELECT COUNT(*) FROM draft_outbox WHERE processing IN ('pending', 'received', 'waiting_dependency')")
     suspend fun pendingCount(): Int
 
-    @Query("SELECT e.* FROM draft_originals e JOIN draft_outbox o ON o.eventId=e.eventId WHERE o.backupId IS NULL ORDER BY e.ordinal LIMIT :limit")
+    @Query("SELECT e.* FROM draft_originals e JOIN draft_outbox o ON o.eventId=e.eventId WHERE o.backupId IS NULL AND NOT $reserveFilter ORDER BY e.ordinal LIMIT :limit")
     suspend fun awaitingBackup(limit: Int): List<DraftOriginal>
 
     @Query("UPDATE draft_outbox SET backupId = :backupId, restoreTicket = COALESCE(:ticket,restoreTicket) WHERE eventId = :id")

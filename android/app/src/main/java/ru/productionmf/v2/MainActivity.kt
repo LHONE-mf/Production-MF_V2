@@ -238,6 +238,37 @@ class FoundationModel internal constructor(
         if (!ui.value.busy && token != null) ui.update { it.copy(page = Page.Home) }
     }
 
+    internal suspend fun reserveRecords() = withReserveSession { _, _, _, store ->
+        store.use { it.drafts().reserveHistory() }
+    }
+
+    internal suspend fun reserveOptions() = withReserveSession { settings, secret, current, _ ->
+        reserveBases(wifi, settings, secret, current)
+    }
+
+    internal suspend fun recordReserve(input: ReserveInput) = withReserveSession { settings, secret, current, store ->
+        if (input.amount == null) check(input.basis in reserveBases(wifi, settings, secret, current))
+        else check(ui.value.profile?.assignmentIds?.contains(input.basis.operation) == true)
+        withContext(Dispatchers.IO) { vault.registerQueue(settings, current.author) }
+        store.captureReserve(input, current) {
+            check(session.owns(secret, current))
+            permitClock(getApplication())
+        }
+        if (input.amount == null) startSync()
+    }
+
+    private suspend fun <T> withReserveSession(
+        action: suspend (ServerSettings, String, OfflinePermit, ProfileStore) -> T,
+    ): T {
+        val secret = checkNotNull(token)
+        val current = checkNotNull(permit)
+        val settings = checkNotNull(ui.value.settings)
+        check(current.reserveAccess && current.time(permitClock(getApplication())) != null)
+        val result = action(settings, secret, current, ProfileStore(getApplication(), vault, settings, current.author))
+        check(session.owns(secret, current))
+        return result
+    }
+
     internal val queueNetworkChanges get() = wifi.networkChanges
     private val criticalStartLock = Mutex()
 
@@ -798,6 +829,10 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     if (canReadWorkshopQueue(ui.profile?.role)) {
                         Button(enabled = !ui.busy, onClick = model::openWorkshopQueue) { Text("Очередь участка") }
                         Button(enabled = !ui.busy, onClick = model::openTransferReceipts) { Text("Приёмка упаковок") }
+                    }
+                    if (ui.profile?.role in setOf("operator", "supervisor")) key(model.queueSessionIdentity, ui.profile?.role) {
+                        ReserveControls(ui.profile?.role == "operator", model::reserveOptions, model::recordReserve,
+                            model::reserveRecords, model::refresh)
                     }
                     if (ui.profile?.role in techCardRoles) Button(enabled = !ui.busy, onClick = model::openOrders) { Text("ПЗ") }
                     if (ui.draftAccess) Button(enabled = !ui.busy, onClick = model::openDrafts) { Text("Личные черновики ПЗ") }

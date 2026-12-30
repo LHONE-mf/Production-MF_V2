@@ -49,6 +49,10 @@ internal class OfflinePermit private constructor(
     val canCaptureInbound = claims.getJSONArray("scopes").let { scopes ->
         (0 until scopes.length()).any { scopes.getString(it) == "inventory.inbound.v2" }
     }
+    fun allows(scope: String) = claims.getJSONArray("scopes").let { values ->
+        (0 until values.length()).any { values.getString(it) == scope }
+    }
+    val reserveAccess get() = allows("reserve.reconcile") || allows("material.consume")
     val canQueue get() = canWrite || canInbound
 
     fun matches(access: CriticalAccess) = author == access.author && scopeRevision == access.scopeRevision &&
@@ -208,7 +212,7 @@ internal class DraftSync(
             PrivateBackup(api, settings, sessionToken).upload(store)
         }
         if (current.canQueue || known?.canQueue == true || store.use { it.drafts().pendingCount() > 0 }) {
-            push(store, deliveryOnly = !current.canQueue, changed = localChanged)
+            push(store, deliveryOnly = !current.canQueue && !current.reserveAccess, changed = localChanged)
             if (role in inventoryRoles) {
                 refreshInventory(store, current)
                 localChanged()
