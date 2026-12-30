@@ -163,6 +163,7 @@ internal fun TransferReceiptScreen(
     var error by remember(network, visible) { mutableStateOf("") }
     var notice by remember(network, visible) { mutableStateOf("") }
     var selected by remember(network, visible) { mutableStateOf<IncomingTransfer?>(null) }
+    var amounts by remember(selected) { mutableStateOf<ReceiptAmounts?>(null) }
     var location by remember(selected) { mutableStateOf<ReceiptLocation?>(null) }
     var command by remember(network, visible) { mutableStateOf<TransferReceiptCommand?>(null) }
     val keys = remember { mutableMapOf<Triple<String, String, ReceiptAmounts?>, String>() }
@@ -233,7 +234,6 @@ internal fun TransferReceiptScreen(
         }
         selected?.let { transfer ->
             val total = transfer.amount.substringBefore(' ')
-            var amounts by remember(transfer) { mutableStateOf<ReceiptAmounts?>(null) }
             AlertDialog(
                 onDismissRequest = { if (command == null) selected = null },
                 title = { Text("Место фактической приёмки") },
@@ -246,16 +246,16 @@ internal fun TransferReceiptScreen(
                         }
                         if (transfer.divisible) {
                             val edit = amounts
-                            if (edit == null) OutlinedButton(onClick = { amounts = ReceiptAmounts(total, "0", "") }) {
+                            if (edit == null) OutlinedButton(enabled = command == null, onClick = { amounts = ReceiptAmounts(total, "0", "") }) {
                                 Text("Недостача или повреждение")
                             } else {
                                 Text("Отправлено ${transfer.amount}. Повреждённое входит в принятое.")
                                 OutlinedTextField(edit.quantity, { amounts = edit.copy(quantity = it) },
-                                    label = { Text("Фактически принято") })
+                                    enabled = command == null, label = { Text("Фактически принято") })
                                 OutlinedTextField(edit.damage, { amounts = edit.copy(damage = it) },
-                                    label = { Text("Из них повреждено") })
+                                    enabled = command == null, label = { Text("Из них повреждено") })
                                 OutlinedTextField(edit.description, { amounts = edit.copy(description = it) },
-                                    label = { Text("Описание повреждения") })
+                                    enabled = command == null, label = { Text("Описание повреждения") })
                                 if (!edit.valid(total)) Text("Проверьте количества и описание повреждения.")
                             }
                         }

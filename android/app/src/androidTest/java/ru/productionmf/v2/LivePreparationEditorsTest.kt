@@ -6,6 +6,7 @@ import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -437,14 +438,15 @@ class ReceiptWarningTest {
         val vault = Vault(context)
         val settings = checkNotNull(vault.settings()).copy(origin = checkNotNull(args.getString("mfDirect")))
         val token = checkNotNull(vault.session())
-        val allowRefresh = CompletableDeferred<Unit>()
+        val statuses = mutableStateOf(emptyList<TransferStatus>())
+        var allowRefresh = CompletableDeferred<Unit>()
         var refreshing = false
         WifiApi(context).use { api ->
             ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
                 scenario.onActivity { activity ->
                     activity.setContent {
                         Column {
-                            TransferReceiptScreen(emptyList(), api.networkChanges, {
+                            TransferReceiptScreen(statuses.value, api.networkChanges, {
                                 if (refreshing) allowRefresh.await()
                                 val queue = loadTransferReceipts(api, settings, token)
                                 assertEquals(Looper.getMainLooper(), Looper.myLooper())
@@ -471,6 +473,23 @@ class ReceiptWarningTest {
                 }
                 allowRefresh.complete(Unit)
                 checkQueue()
+                if (phase == "pending") {
+                    compose.onNodeWithText("Принять · Учебная упаковка B").performClick()
+                    compose.onNodeWithText("Недостача или повреждение").performScrollTo().performClick()
+                    compose.onNodeWithText("Фактически принято").performScrollTo().performTextReplacement("2.8")
+                    compose.onNodeWithText("Из них повреждено").performScrollTo().performTextReplacement("0.5")
+                    compose.onNodeWithText("Описание повреждения").performScrollTo().performTextReplacement("Надрыв")
+                    compose.runOnIdle {
+                        allowRefresh = CompletableDeferred()
+                        statuses.value = listOf(TransferStatus(UUID.randomUUID().toString(), "applied", null))
+                    }
+                    compose.waitUntil(40_000) {
+                        compose.onAllNodesWithText("Загрузка отправок…").fetchSemanticsNodes().isNotEmpty()
+                    }
+                    allowRefresh.complete(Unit)
+                    checkQueue()
+                    for (value in listOf("2.8", "0.5", "Надрыв")) compose.onAllNodesWithText(value).assertCountEquals(1)
+                }
             }
         }
     }
