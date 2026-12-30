@@ -181,7 +181,7 @@ export async function releaseDispute(tx: PoolClient, actor: AuthorizedActor, eve
   if (!reason.trim()) return fail(400, 'invalid_request', 'Укажите основание снятия блокировки')
   const { proposal, snapshot, ...card } = await investigation(tx, org, reconciliationEventId, fail)
   const posted = card.documents.find(d => d.type === 'accounting_adjusted')
-  const sources = card.documents.map(d => d.eventId)
+  const sources = [...card.documents.map(d => d.eventId), ...card.confirmations]
   const variants = card.documents.flatMap(d => d.variants.map((v: { id: string }) => v.id))
   const stale = () => fail(409, 'version_stale', 'Проверьте решение, проводку и ограничения позиции')
   if (!posted || posted.eventId !== adjustment || posted.variants.length || posted.payload.conflictId !== conflictId ||
@@ -191,7 +191,9 @@ export async function releaseDispute(tx: PoolClient, actor: AuthorizedActor, eve
       canonicalJson(sources) !== canonicalJson(payload.sources) || canonicalJson(variants) !== canonicalJson(payload.variants) ||
       card.documents.some(d => d.type === event.type)) return stale()
 
-  const originals = await tx.query('SELECT original,original_hash FROM event_variants WHERE id=ANY($1::uuid[])', [variants])
+  // The card carries confirmation IDs but no reviewed variants of those observations.
+  const originals = await tx.query('SELECT original,original_hash FROM event_variants WHERE event_id=ANY($1::uuid[])', [sources])
+  if (originals.rowCount !== variants.length) return stale()
   if (originals.rows.some(v => !hashSecret(canonicalJson(JSON.parse(v.original))).equals(v.original_hash))) return stale()
 
   // Remove only the confirmed movement to compare today's evidence with the exact proposal accepted by the chief.

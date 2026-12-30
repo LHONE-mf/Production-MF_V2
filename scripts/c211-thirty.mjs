@@ -978,7 +978,8 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
     return { ...ack, type: 'reserve_released', eventId: randomUUID(), dependencies: [adjustment.eventId],
       occurredAt: new Date().toISOString(), payload: { reservationId, reconciliationEventId: ack.eventId,
         conflictId: signed.eventId, snapshot: basis.snapshot, accountingOnly: true,
-        sources: basis.documents.map(d => d.eventId), variants: basis.documents.flatMap(d => d.variants.map(v => v.id)),
+        sources: [...basis.documents.map(d => d.eventId), ...basis.confirmations],
+        variants: basis.documents.flatMap(d => d.variants.map(v => v.id)),
         reason: 'Проверены все оригиналы и варианты, снимаю спор только со свободного количества' } }
   }
   await send(chief, release(reviewed), 409)
@@ -1033,6 +1034,19 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
       for (const change of [{ conflictId: rival.eventId }, { snapshot: reviewed.snapshot }, { sources: [] }]) {
         await send(chief, { ...discharge, payload: { ...discharge.payload, ...change } }, 409)
       }
+      const confirmPath = '/operations/' + debit.operationId + '/mixing-inputs/confirm-remaining'
+      const observation = { consumptionEventId: eventId, versionId, handlingUnitId: debit.handlingUnitId,
+        unit, actualRemaining: '13', remeasured: true, occurredAt: new Date().toISOString() }
+      if (process.env.T14_NEW_FACT === 'confirmation') {
+        const { rows: [prior] } = await db.query("SELECT original::jsonb->>'requestId' AS key FROM server_events WHERE event_id=$1",
+          [corrected.confirmations[0]])
+        const changed = await rest('POST', confirmPath, 409, { ...operator, 'Idempotency-Key': prior.key }, observation)
+        assert.equal(changed.body.code, 'idempotency_mismatch')
+        await send(chief, discharge, 409)
+        assert.deepEqual((await card()).holds, held)
+        console.log('T14 release rejected after confirmation variant')
+        return
+      }
       if (process.env.T14_NEW_FACT) {
         const added = signExpense({ ...expense, eventId: randomUUID() })
         assert.equal((await send(operator, added)).processingStatus, 'conflict')
@@ -1071,6 +1085,12 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
       assert.deepEqual((await card()).restrictions, corrected.restrictions.filter(id => id !== fact.eventId))
       assert.deepEqual((await owner.query("SELECT actor_id FROM security_audit WHERE action='reserve_released'")).rows,
         [{ actor_id: decision.authorId }])
+      if (included) {
+        const fresh = await rest('POST', confirmPath, 201, headersWithKey(operator), observation)
+        const reopened = await card()
+        assert.ok(reopened.confirmations.includes(fresh.body.eventId))
+        assert.deepEqual(reopened.holds, held)
+      }
       originals.push(discharge)
       console.log('T14 reserve_released', free.availableQuantity, 'kg, active reserve 14')
     } else await send(chief, discharge, 409)

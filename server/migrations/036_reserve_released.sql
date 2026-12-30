@@ -32,7 +32,9 @@ AND (h.reason <> 'reserve_dispute' OR h.incoming_case_id IS NOT NULL OR NOT EXIS
       'conflictId',m.late_event_id,'accountingOnly',true)
     -- New conflict IDs and variants are outside the chief's verified evidence set.
     AND NOT EXISTS (SELECT FROM server_events late WHERE late.org_id=e.org_id
-      AND late.kind='material_consumed' AND late.dependency_id=measurement.dependency_id
+      AND ((late.kind='material_consumed' AND late.dependency_id=measurement.dependency_id)
+        OR (late.kind='remaining_confirmed'
+          AND lower(late.original::jsonb#>>'{payload,consumptionEventId}')=measurement.dependency_id::text))
       AND NOT (request->'sources' ? late.event_id::text))
     AND NOT EXISTS (SELECT FROM event_variants v WHERE
       (v.event_id=e.event_id OR request->'sources' ? v.event_id::text)
