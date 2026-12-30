@@ -619,7 +619,8 @@ export async function verifyOpeningClosed(send: ReturnType<typeof scenarioReques
 }
 
 export async function verifyOpening(owner: Pool, db: Pool,
-  send: ReturnType<typeof scenarioRequests>, raceAndReplay: Awaited<ReturnType<typeof openWarehouseScenarioApp>>['raceAndReplay'],
+  send: ReturnType<typeof scenarioRequests>, deviceAuth: ReturnType<typeof scenarioRequests>,
+  raceAndReplay: Awaited<ReturnType<typeof openWarehouseScenarioApp>>['raceAndReplay'],
   login: (org: string, name: string, secret: string) => Promise<Headers>, foreign: Headers, foreignQa: Headers, foreignWarehouse: Headers) {
   const [org, store, keeper, boss, itemId, locationId] = Array.from({ length: 6 }, () => randomUUID())
   const password = 'Synthetic-Inventory-Only'
@@ -775,7 +776,7 @@ export async function verifyOpening(owner: Pool, db: Pool,
   const room = randomUUID()
   await owner.query("INSERT INTO workshops VALUES ($1,$2,'Mix')", [workshop, org])
   await owner.query("INSERT INTO locations VALUES ($1,$2,$3,'Room')", [org, room, workshop])
-  const master = await deviceLogin(owner, send, org, 'supervisor', workshop)
+  const master = await deviceLogin(owner, deviceAuth, org, 'supervisor', workshop)
   const { operation, version, order } = await transaction(owner, tx =>
     seedIssuedMix(tx, org, boss, workshop, [{ itemId, quantityPerBatch: '1' }], '8'))
   const demand = expect(await send('POST', '/production-orders/' + order + '/material-request',
@@ -852,7 +853,7 @@ export async function verifyOpening(owner: Pool, db: Pool,
   const { transfers } = expect(await send('GET', queue, master.access), 200)
   assert.equal(transfers.length, 2)
   await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'isolation')", [org, position])
-  const operator = await deviceLogin(owner, send, org, 'operator', workshop)
+  const operator = await deviceLogin(owner, deviceAuth, org, 'operator', workshop)
   const balances = async () => (await db.query(`
     SELECT t.id, trim_scale(p.physical_quantity)::text AS source,
       trim_scale(dst.physical_quantity)::text AS room, r.action_id, e.author_id

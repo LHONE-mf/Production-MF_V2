@@ -1973,7 +1973,8 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   await t.test('sealed count, chief confirmation, scoped opening protocol, request, dispatch and receipt', async () => {
     const login = async (id: string, name: string, secret: string) =>
       webSession(await browserLogin(id, name, secret, browserOrigin, '192.0.2.211'))
-    await verifyOpening(owner, db, warehouseScenarioRequest, raceAndReplay, login, await login(otherOrg, 'chief', otherPassword),
+    // Keep device logins on the same test instance as the other production roles, independent of warehouse login traffic.
+    await verifyOpening(owner, db, warehouseScenarioRequest, productionRequest, raceAndReplay, login, await login(otherOrg, 'chief', otherPassword),
       await login(organizationId, 'test-qa', 'Synthetic-Role-qa-Changed'), await login(otherOrg, 'warehouse', 'Synthetic-Foreign-Warehouse'))
   })
 })
