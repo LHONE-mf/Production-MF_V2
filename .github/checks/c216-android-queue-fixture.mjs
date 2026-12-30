@@ -18,7 +18,9 @@ try {
   const [itemB, lotB] = [randomUUID(), randomUUID()]
   const [position, adjacent] = [randomUUID(), randomUUID()].sort()
   const stage = 'Учебная выданная операция'
-  let initialCard
+  let initialCard, opening
+  const [warehouse, keeper, shelf] = Array.from({ length: 3 }, randomUUID)
+  const route = process.argv[2] === '--opening'
   const cases = [
     { order, version, operation, event, draft, stage, priority: 'normal', critical: false },
     ...['normal', 'high'].map(priority => {
@@ -49,7 +51,31 @@ try {
       await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
         VALUES ($1,$2,'F','Изделие','finished','шт',$3),($1,gen_random_uuid(),'S','Проба','intermediate','kg',$3),
                ($1,gen_random_uuid(),'S2','Проба','intermediate','kg',$3)`, [org, randomUUID(), chief])
+      await tx.query(`INSERT INTO employees (org_id,id,name,login,role,password_hash,must_change_password)
+        VALUES ($1,$2,'Учебный кладовщик','queue-store','warehouse',$3,false)`, [org, keeper, passwordHash])
+      await tx.query("INSERT INTO workshops (org_id,id,code) VALUES ($1,$2,'Склад')", [org, warehouse])
+      await tx.query("INSERT INTO locations (org_id,id,workshop_id,code) VALUES ($1,$2,$3,'Полка отправки')", [org, shelf, warehouse])
+      await tx.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$3)', [org, keeper, warehouse])
+      if (route) {
+        const inspector = randomUUID()
+        await tx.query(`INSERT INTO employees (org_id,id,name,login,role,password_hash,must_change_password)
+          VALUES ($1,$2,'ОТК склада','queue-inspector','qa',$3,false)`, [org, inspector, passwordHash])
+        await tx.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, inspector, warehouse])
+      }
     }
+    await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
+      VALUES ($1,$2,'android-mix','Учебное сырьё','raw','kg',$3)`, [org, item, chief])
+    if (twoItems) {
+      await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
+        VALUES ($1,$2,'android-mix-b','Учебное сырьё Б','raw','kg',$3)`, [org, itemB, chief])
+    }
+  })
+  // Opening closes on the first order or lot. Install unrelated queue cases only after the UI cutover.
+  if (route) {
+    const { openStock } = await import('./opening-web.route.mjs')
+    opening = await openStock({ origin: required('WEB_ORIGIN'), organizationId: org, password }, shelf, item, itemB)
+  }
+  await transaction(db, async tx => {
     for (const [index, entry] of cases.entries()) {
       const { order, version, operation, event, draft, stage, priority, critical } = entry
       const plan = { priority, requirements: { operations: [{ stage, ...(critical && { critical: true }) }], stageDependencies: [] } }
@@ -101,16 +127,12 @@ try {
         plan.requirements.materials = preparation ? [{ itemId: item, quantityPerBatch: '1' }] : [
           { itemId: item, quantityPerBatch: '0.84' }, { itemId: itemB, quantityPerBatch: '0.16' },
         ]
-        await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
-          VALUES ($1,$2,'android-mix','Учебное сырьё','raw','kg',$3)`, [org, item, chief])
         await tx.query("INSERT INTO locations (org_id,id,workshop_id,code) VALUES ($1,$2,$3,'Android mix')",
           [org, location, source])
         await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
           VALUES ($1,$2,$3,$5,'Test',false,$4)`, [org, lot, item, event, preparation ? 'Android mix' : 'Учебная партия'])
-        if (twoItems) {
-          await tx.query(`INSERT INTO items (org_id,id,sku,name,kind,unit,created_by)
-            VALUES ($1,$2,'android-mix-b','Учебное сырьё Б','raw','kg',$3)`, [org, itemB, chief])
-          if (preparation) await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
+        if (preparation && twoItems) {
+          await tx.query(`INSERT INTO lots (org_id,id,item_id,number,manufacturer,input_check_required,created_event_id)
             VALUES ($1,$2,$3,'Android mix B','Test',false,$4)`, [org, lotB, itemB, event])
         }
         if (preparation) {
@@ -137,15 +159,7 @@ try {
     }
 
     if (preparation) return
-    const warehouse = randomUUID()
-    const keeper = randomUUID()
-    const shelf = randomUUID()
     const target = cases[1]
-    await tx.query(`INSERT INTO employees (org_id,id,name,login,role,password_hash,must_change_password)
-      VALUES ($1,$2,'Учебный кладовщик','queue-store','warehouse',$3,false)`, [org, keeper, passwordHash])
-    await tx.query("INSERT INTO workshops (org_id,id,code) VALUES ($1,$2,'Склад')", [org, warehouse])
-    await tx.query("INSERT INTO locations (org_id,id,workshop_id,code) VALUES ($1,$2,$3,'Полка отправки')", [org, shelf, warehouse])
-    await tx.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$3)', [org, keeper, warehouse])
     await tx.query(`INSERT INTO material_requests (org_id,order_id,order_version_id,operation_id,author_id,at,materials)
       VALUES ($1,$2,$3,$4,$5,statement_timestamp(),$6)`,
     [org, target.order, target.version, target.operation, supervisor, JSON.stringify([{ itemId: item, quantity: '5', unit: 'kg' }])])
@@ -167,7 +181,7 @@ try {
         VALUES ($1,$2,$3,$4,$5,$6,statement_timestamp())`, [org, transferId, target.operation, sourcePosition, source, quantity])
     }
   })
-  process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, second, operation, password, stage, supervisor, item,
+  process.stdout.write(JSON.stringify({ origin: required('WEB_ORIGIN'), organizationId: org, source, empty, first, second, operation, password, stage, supervisor, item, opening,
     ...(crew && { itemB }), ...(preparation ? { criticalOperation: cases[2].operation } : { initialCard }), criticalStage: cases[2].stage }))
 } finally {
   await db.end()

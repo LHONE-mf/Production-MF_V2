@@ -1,3 +1,4 @@
+import { fillRow } from './opening-web.form.mjs'
 import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -152,22 +153,8 @@ try {
   const form = clerk.locator('.opening')
   await form.getByLabel('Номер акта').fill('TEST-1')
   for (const [i, quality] of ['unverified', 'blocked', 'unverified'].entries()) {
-    if (i) await click(form, 'Добавить строку')
-    const row = form.locator('form > fieldset').nth(i)
-    await row.getByLabel('Строка акта').fill(String(i + 1))
-    await row.getByLabel('Материал').selectOption(itemId)
-    await row.getByLabel('Место хранения').selectOption(locationId)
-    await row.getByLabel('Производитель').fill('Factory')
-    await row.getByLabel('Номер партии').fill('LOT-' + i)
-    await row.getByLabel('Изготовлено').fill('2025-01-01')
-    await row.getByLabel('Срок годности').fill(i === 2 ? '2025-02-01T00:00' : '2099-01-01T00:00')
-    await row.getByLabel('Состояние').selectOption(quality)
-    if (!i) await click(row, 'Добавить упаковку')
-    for (const [j, amount] of (i ? ['3'] : ['1,25', '2.5']).entries()) {
-      await row.getByLabel('Код').nth(j).fill('box-' + i + j)
-      await row.getByLabel('Вид').nth(j).fill('Box')
-      await row.getByLabel('Количество').nth(j).fill(amount)
-    }
+    await fillRow(form, i, { itemId, locationId, lotNumber: 'LOT-' + i, quality, expired: i === 2,
+      packs: (i ? ['3'] : ['1,25', '2.5']).map((amount, j) => ['box-' + i + j, amount]) })
   }
   await click(form, 'Обновить статус акта')
   await form.getByLabel('Номер акта').waitFor()

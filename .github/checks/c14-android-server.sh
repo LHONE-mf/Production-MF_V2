@@ -301,7 +301,16 @@ if (( connected_status != 0 )); then exit "$connected_status"; fi
 [[ "$inbound_counts" == '1|2|1|1' ]]
 if [[ $ci_phase == android ]]; then exit 0; fi
 # Exercise the operator UI through the installed test APK and the same restricted HTTPS server.
-node .github/checks/c216-android-queue-fixture.mjs > "$state/operator-queue.json"
+if ! command -v certutil >/dev/null; then
+  sudo apt-get -qq update
+  sudo apt-get -y install --no-install-recommends libnss3-tools
+fi
+for nss in "$state/browser/.pki/nssdb" "$state/browser/.local/share/pki/nssdb"; do
+  mkdir -p "$nss"
+  certutil -N --empty-password -d "sql:$nss"
+  certutil -A -d "sql:$nss" -n mf-test -t 'C,,' -i "$debug_ca"
+done
+HOME="$state/browser" CHROME_BIN="$(command -v google-chrome)" node .github/checks/c216-android-queue-fixture.mjs --opening > "$state/operator-queue.json"
 queue_org=$(jq -er .organizationId "$state/operator-queue.json")
 queue_operation=$(jq -er .operation "$state/operator-queue.json")
 queue_operator=$(jq -er .first "$state/operator-queue.json")
@@ -341,15 +350,6 @@ queue_stock_digest() {
   JOIN stock_positions sent ON (sent.org_id,sent.id)=(t.org_id,t.source_position_id)
   WHERE placed.org_id='$queue_org' AND placed.handling_unit_id=sent.handling_unit_id") == 0 ]]
 stock_before=$(queue_stock_digest)
-if ! command -v certutil >/dev/null; then
-  sudo apt-get -qq update
-  sudo apt-get -y install --no-install-recommends libnss3-tools
-fi
-for nss in "$state/browser/.pki/nssdb" "$state/browser/.local/share/pki/nssdb"; do
-  mkdir -p "$nss"
-  certutil -N --empty-password -d "sql:$nss"
-  certutil -A -d "sql:$nss" -n mf-test -t 'C,,' -i "$debug_ca"
-done
 check_web_journal() {
   HOME="$state/browser" node .github/checks/c210-measurement-web.mjs "$state/operator-queue.json" "$(command -v google-chrome)" "$@"
 }
@@ -533,7 +533,9 @@ queue_database "SELECT jsonb_agg(jsonb_build_object('actor',a.actor_id,'device',
 check_web_journal inputs "$state/master-request.json"
 [[ $(queue_database "SELECT count(*) FROM transfers WHERE org_id='$queue_org' AND operation_id='$critical_operation'") == 2 ]]
 [[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts WHERE org_id='$queue_org'") == 0 ]]
-[[ $(queue_database "SELECT count(*) FROM stock_positions WHERE org_id='$queue_org' AND physical_quantity<>0") == 0 ]]
+control=$(jq -er '.opening[2].positionId' "$state/operator-queue.json")
+[[ $(queue_database "SELECT count(*), count(*) FILTER (WHERE id='$control' AND physical_quantity=3)
+  FROM stock_positions WHERE org_id='$queue_org' AND physical_quantity<>0") == '1|1' ]]
 stock_before=$(queue_stock_digest)
 lost_input=$(jq -er '.inputs[0].transferId' "$state/operator-queue.json")
 start_queue_proxy "$lost_input"
@@ -809,7 +811,7 @@ submission_digest() {
   queue_database "SELECT encode(sha256(convert_to(jsonb_build_array(
     (SELECT jsonb_agg(jsonb_build_array(e,ep) ORDER BY e.event_id)
       FROM server_events e JOIN event_processing ep USING(event_id)
-      WHERE e.org_id='$queue_org' AND e.kind IN ('inventory_inbound','warehouse_dispatch','warehouse_transfer_receipt','mixing_submitted','measurement_recorded',
+      WHERE e.org_id='$queue_org' AND e.kind IN ('inventory_inbound','opening_staged','opening_inventory','opening_quality_decided','warehouse_dispatch','warehouse_transfer_receipt','mixing_submitted','measurement_recorded',
         'critical_start_authorized','material_consumed','remaining_confirmed')),
     (SELECT jsonb_agg(c ORDER BY request_id) FROM command_idempotency c
       WHERE org_id='$queue_org' AND operation='mixing_submitted'),

@@ -1,3 +1,5 @@
+import { openInventory } from './opening-web.form.mjs'
+import { openingRows } from './opening-web.route.mjs'
 import assert from 'node:assert/strict'
 import { canonicalJson, connect, hashSecret, required } from '../../server/dist/db.js'
 
@@ -22,17 +24,6 @@ async function receivePackages(page, origin, item, lot, packages) {
   assert.equal((await response.json()).processingStatus, 'applied')
   await page.getByText('Поступление подтверждено сервером', { exact: true }).waitFor()
   return response.request().postDataJSON()
-}
-
-async function openInventory(browser, fixture, login = 'queue-store') {
-  const page = await browser.newPage()
-  await page.goto(fixture.origin)
-  await page.locator('[name=organizationId]').fill(fixture.organizationId)
-  await page.locator('[name=login]').fill(login)
-  await page.locator('[name=password]').fill(fixture.password)
-  await page.getByRole('button', { name: 'Войти', exact: true }).click()
-  await page.getByText('Выйти', { exact: true }).waitFor()
-  return page
 }
 
 export async function checkDispatch(browser, fixture) {
@@ -176,8 +167,7 @@ export async function dispatchInputs(browser, fixture, loseReceipt, attempt) {
   const path = '/api/v1/inventory/material-requests/' + operationId
   assert.equal(await chief.evaluate(async url => (await fetch(url)).status, path + '/package-options'), 403)
   const page = await openInventory(browser, fixture)
-  const a = await receivePackages(page, origin, 'android-mix · Учебное сырьё', 'Android mix', [['Android mix', '0.4']])
-  const b = await receivePackages(page, origin, 'android-mix-b · Учебное сырьё Б', 'Android mix B', [['Android mix B', '1.6']])
+  const [a, b] = fixture.opening
   assert.deepEqual(request.materials, [
     { itemId: a.itemId, quantity: '0.4', unit: 'kg' }, { itemId: b.itemId, quantity: '0.6', unit: 'kg' },
   ])
@@ -186,8 +176,16 @@ export async function dispatchInputs(browser, fixture, loseReceipt, attempt) {
   const history = page.waitForResponse(endpoint)
   await card.locator('summary').click()
   assert.deepEqual(await (await history).json(), { receipts: [] })
+  const options = page.waitForResponse(origin + path + '/package-options')
   await card.getByText('Подобрать упаковки', { exact: true }).click()
-  for (const input of [a, b]) await card.getByRole('checkbox', { name: new RegExp('^' + input.lotNumber + ' ·') }).check()
+  const { packages } = await (await options).json()
+  assert.equal(packages.length, 2)
+  for (const { itemId, handlingUnitId, packageCode, quantity } of [a, b]) {
+    assert.ok(packages.some(p => p.itemId === itemId && p.handlingUnitId === handlingUnitId && p.packageCode === packageCode))
+    const name = packageCode + ' · партия ' + packageCode + ' · Полка отправки · ' + quantity + ' kg'
+    await card.getByRole('checkbox', { name, exact: true }).check()
+  }
+  assert.equal(await card.getByRole('checkbox').count(), 2)
   const attempts = await loseReceipt(page, endpoint)
   const confirm = card.getByText('Подтвердить отправку', { exact: true })
   const sent = page.waitForResponse(endpoint)
@@ -199,7 +197,7 @@ export async function dispatchInputs(browser, fixture, loseReceipt, attempt) {
   await card.getByText('Ответ об отправке не получен.', { exact: false }).waitFor()
   await card.getByText(/^Отправлено на участок А · Выдано/).waitFor()
   const inputs = [a, b].map(input => {
-    const [{ code, handlingUnitId, quantity }] = input.packaging
+    const { packageCode: code, handlingUnitId, quantity } = input
     const transfer = receipt.transfers.find(t => t.handlingUnitId === handlingUnitId)
     assert.deepEqual(transfer, { transferId: transfer.transferId, handlingUnitId, packageCode: code,
       lotId: input.lotId, quantity, unit: 'kg' })
@@ -221,6 +219,7 @@ export async function dispatchInputs(browser, fixture, loseReceipt, attempt) {
 export async function inputEvents(fixture, inputs, received = false) {
   const db = connect(required('DATABASE_URL'))
   try {
+    assert.deepEqual(await openingRows(db, fixture), fixture.opening)
     const { rows } = await db.query(`SELECT h.id, p.id AS position, l.item_id, p.lot_id, m.id AS movement,
         m.kind, trim_scale(m.quantity)::text AS quantity, m.action_id, e.event_id, e.author_id, e.device_id,
         e.original, e.original_hash, e.dependency_id, a.login
@@ -241,11 +240,14 @@ export async function inputEvents(fixture, inputs, received = false) {
         const mobile = row.kind === 'warehouse_transfer_receipt'
         assert.deepEqual([row.item_id, row.lot_id, original.type, original.authorId, original.eventId],
           [input.itemId, input.lotId, row.kind, row.author_id, row.event_id])
-        assert.equal(row.login, mobile ? 'queue-a' : 'queue-store')
+        assert.equal(row.login, mobile ? 'queue-a' : row.kind === 'opening_inventory' ? 'queue-chief' : 'queue-store')
         assert.equal(row.device_id, mobile ? original.deviceId : null)
         assert.deepEqual(row.original_hash, hashSecret(row.kind === 'warehouse_dispatch' ? row.original : canonicalJson(original)))
       }
-      const arrival = events.find(r => r.kind === 'inventory_inbound')
+      const arrival = events.find(r => r.kind === 'opening_inventory')
+      const source = fixture.opening.find(r => r.handlingUnitId === input.handlingUnitId)
+      assert.deepEqual([arrival.movement, arrival.event_id, JSON.parse(arrival.original).payload],
+        [source.movementId, source.confirmationId, { stageId: source.stageId }])
       const sent = events.find(r => r.kind === 'warehouse_dispatch')
       assert.deepEqual([arrival.position, arrival.quantity, sent.position, sent.quantity, sent.action_id],
         [input.positionId, input.quantity, input.positionId, '-' + input.quantity, input.transferId])
