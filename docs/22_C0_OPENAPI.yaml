@@ -3337,8 +3337,9 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [transfers, locations]
+                required: [transfers, locations, receiverId]
                 properties:
+                  receiverId: {type: string, format: uuid}
                   transfers:
                     type: array
                     items: { $ref: '#/components/schemas/WarehouseTransferForReceipt' }
@@ -3355,7 +3356,14 @@ paths:
       description: >
         Оператор или мастер принимающего участка подтверждает фактическое получение одной целой упаковки
         в существующее место этого участка. Сервер записывает автора и время подтверждения, переносит исходную
-        упаковку и партию в остаток в количестве отправки и сохраняет ограничения качества.
+        упаковку и партию в остаток в фактическом количестве и сохраняет ограничения качества.
+        Без группы quantity, damagedQuantity, deviceSignature действует прежнее подтверждение всей отправки.
+        Для делимого содержимого 0 < quantity <= отправлено, 0 <= damagedQuantity <= quantity.
+        Разность остаётся открытой до отдельного решения. Повреждение входит в приход и исключается из доступности.
+        При ненулевом повреждении обязательно описание, при нуле оно отсутствует.
+        Подпись SHA256withECDSA (DER, Base64) над UTF-8 полями через NUL без конечного разделителя:
+        warehouse_transfer_receipt, Idempotency-Key, receiverId, deviceId, dispatchEventId, transferId,
+        operationId, locationId, quantity, damagedQuantity, damageDescription (или пустая строка). UUID строчные.
         Каждая упаковка приходуется один раз. Остальные упаковки продолжают ожидать приёмки.
         Подтверждение, пришедшее до зависимой отправки, не увеличивает остаток до её применения.
       security:
@@ -3371,10 +3379,19 @@ paths:
               type: object
               additionalProperties: false
               required: [operationId, dispatchEventId, locationId]
+              dependentRequired:
+                quantity: [damagedQuantity, deviceSignature]
+                damagedQuantity: [quantity, deviceSignature]
+                damageDescription: [quantity, damagedQuantity, deviceSignature]
+                deviceSignature: [quantity, damagedQuantity]
               properties:
                 operationId: {type: string, format: uuid}
                 dispatchEventId: {type: string, format: uuid}
                 locationId: {type: string, format: uuid}
+                quantity: {type: string, maxLength: 36, pattern: '^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$'}
+                damagedQuantity: {type: string, maxLength: 36, pattern: '^(0|[1-9][0-9]*)(\.[0-9]+)?$'}
+                damageDescription: {type: string, minLength: 1, maxLength: 400}
+                deviceSignature: {type: string, minLength: 1, maxLength: 256}
       responses:
         '200':
           description: Приёмка применена. Повтор неизменного подтверждения возвращает исходную квитанцию.
@@ -7472,6 +7489,7 @@ components:
         physicalQuantity:
           type: string
           pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+        isolatedQuantity: {type: string, description: Повреждено при приёмке внутри физического остатка}
         reservedQuantity:
           type: string
           pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
@@ -7547,6 +7565,12 @@ components:
         receivedAt: {type: [string, 'null'], format: date-time}
         receivedBy: {type: [string, 'null'], format: uuid}
         receivedLocation: {type: [string, 'null']}
+        divisible: {type: boolean}
+        receiptId: {type: [string, 'null'], format: uuid}
+        receivedQuantity: {type: [string, 'null']}
+        unresolvedQuantity: {type: [string, 'null']}
+        damagedQuantity: {type: [string, 'null']}
+        damageDescription: {type: [string, 'null']}
     WarehouseDispatchReceipt:
       type: object
       required: [operationId, destinationWorkshopId, destinationWorkshopCode, dispatchedAt, transfers]
@@ -7703,6 +7727,7 @@ components:
         packageCode: { type: string }
         unit: { type: string }
         physicalQuantity: { type: string }
+        isolatedQuantity: { type: string }
         reservedRemaining: { type: string }
         eligible: { type: boolean, description: Качество и физический остаток допускают предварительную сверку. }
     RemainingConfirmation:

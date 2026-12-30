@@ -1130,11 +1130,13 @@ receipt_key=$(receipt_keys)
   JOIN stock_movements m ON (m.org_id,m.action_id,m.position_id)=(r.org_id,r.action_id,r.position_id)
   WHERE t.org_id='$queue_org' AND t.id='$dispatch_id' AND r.action_id='$receipt_key'
     AND e.kind='warehouse_transfer_receipt' AND ep.status='applied' AND receiver.login='queue-master'
-    AND e.original::jsonb->'payload'=jsonb_build_object('transferId',t.id,'operationId',t.operation_id,'locationId',l.id)
+    AND e.original::jsonb->'payload'=jsonb_build_object('transferId',t.id,'operationId',t.operation_id,'locationId',l.id,
+      'quantity','58','damagedQuantity','5','damageDescription','Разрыв')
+    AND length(e.original::jsonb->>'deviceSignature')>0
     AND (placed.lot_id,placed.handling_unit_id)=(sent.lot_id,sent.handling_unit_id)
     AND l.workshop_id=t.destination_workshop_id AND l.code='Android mix' AND sent.physical_quantity=0
-    AND m.kind='warehouse_transfer_receipt' AND m.quantity=t.sent_quantity AND m.quantity=60
-    AND placed.physical_quantity=60 AND NOT EXISTS (
+    AND m.kind='warehouse_transfer_receipt' AND t.sent_quantity=60 AND m.quantity=58
+    AND placed.physical_quantity=58 AND NOT EXISTS (
       SELECT FROM reservations x WHERE x.org_id=placed.org_id AND x.position_id=placed.id)") == 1 ]]
 check_shortfall received
 after_receipt=$(order_stock)
@@ -1148,7 +1150,7 @@ receive_package replay -e mfReceiptKey "$receipt_key"
   ON (p.org_id,p.id)=(m.org_id,m.position_id) JOIN handling_units h
   ON (h.org_id,h.id)=(p.org_id,p.handling_unit_id)
   WHERE m.org_id='$queue_org' AND h.code='R3-60' AND m.kind='warehouse_transfer_receipt'") == 1 ]]
-echo "R3-60 Android: master accepted Chromium dispatch via UI, one +60 g credit, stock unchanged on same-key replay"
+echo "R3-60 Android: master accepted Chromium dispatch via UI, one +58 g credit, 2 unresolved, 5 isolated, stock unchanged on same-key replay"
 # A5.13. Pin synthetic dispatch IDs to deliver the confirmations first.
 IFS='|' read -r delayed dependency late applied conflict missed unit position < <(
   queue_database "SELECT gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),

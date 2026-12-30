@@ -108,14 +108,14 @@ export async function investigation(tx: PoolClient, org: string, ackId: string, 
       (a.org_id,a.order_id,a.order_version_id,a.order_version_id)
     WHERE (r.org_id,r.id)=($6,$7) AND po.status='approved'
       AND $8::numeric-$1::numeric=$4::numeric AND $4::numeric>0 AND $3::numeric>$4::numeric
-      AND $1::numeric-$2::numeric >= $3::numeric-$4::numeric
+      AND $1::numeric-$2::numeric-$10::numeric >= $3::numeric-$4::numeric
       AND r.quantity-r.remaining=$5::numeric AND $8::numeric >= r.remaining
       AND NOT EXISTS (SELECT FROM reservations WHERE org_id=r.org_id AND position_id=r.position_id AND id<>r.id AND remaining>0)
       AND NOT EXISTS (SELECT FROM physical_actions WHERE org_id=r.org_id AND action_id=$9)
       AND NOT EXISTS (SELECT FROM closed_operations WHERE org_id=r.org_id AND operation_id=a.operation_id)
       AND NOT EXISTS (SELECT FROM server_events WHERE org_id=r.org_id AND kind='mixing_submitted'
         AND original::jsonb->>'startAuthorizationId'=a.id::text)`,
-  [measured, difference, reserved, quantity, consumedBefore, org, reservation, physical, late.physicalActionId])
+  [measured, difference, reserved, quantity, consumedBefore, org, reservation, physical, late.physicalActionId, source.isolatedQuantity])
   const proposal = amounts && { reviewEventId: review.eventId, conflictId: late.eventId, reservationId: reservation,
     spec: { snapshot, ackId: ackId.toLowerCase(), measurementId: measurement, drawId: draw, operationId: operation,
       positionId: position, inclusion: evidence.inclusion, unit, physicalBefore: physical, measured, difference,

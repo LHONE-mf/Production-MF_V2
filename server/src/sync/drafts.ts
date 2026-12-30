@@ -6,8 +6,8 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, lockOrganization, transaction, uuidPattern } from '../db.js'
 import type { Environment } from '../db.js'
-import { applyTransferReceipt, canReceiveAt, mayReceiveTransfer } from '../orders/warehouse-transfer-receipts.js'
-import type { TransferReceiptEvent } from '../orders/warehouse-transfer-receipts.js'
+import { receiptFields, applyTransferReceipt, canReceiveAt, mayReceiveTransfer } from '../orders/warehouse-transfer-receipts.js'
+import type { ReceiptAmounts, TransferReceiptEvent } from '../orders/warehouse-transfer-receipts.js'
 import { registerPrivateBackups } from './private-backups.js'
 import type { PrivateBackupOptions } from './private-backups.js'
 import { normalizeItem } from '../catalog.js'
@@ -452,10 +452,15 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     return reply.code(result.processingStatus === 'applied' ? 200 : 409).send(result)
   })
 
-  api.post<{ Params: { transferId: string }; Body: { operationId: string; locationId: string; dispatchEventId: string } }>(
+  const destination = { operationId: uuid, locationId: uuid, dispatchEventId: uuid }
+  const measured = { ...destination, quantity: { ...string(36), pattern: '^([1-9][0-9]*(\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)$' },
+    damagedQuantity: { ...string(36), pattern: '^(0|[1-9][0-9]*)(\\.[0-9]+)?$' }, deviceSignature: string(256, 1) }
+  api.post<{ Params: { transferId: string }; Body: { operationId: string; locationId: string; dispatchEventId: string }
+    & Partial<ReceiptAmounts> & { deviceSignature?: string } }>(
     '/inventory/warehouse-transfers/:transferId/receipts', {
       config: writeLimit, schema: {
-        params: object({ transferId: uuid }), body: object({ operationId: uuid, locationId: uuid, dispatchEventId: uuid }),
+        params: object({ transferId: uuid }), body: { oneOf: [object(destination),
+          object({ ...measured, damageDescription: string(400, 1) }, Object.keys(measured))] },
       },
     }, async (request, reply) => {
       const key = request.headers['idempotency-key']
@@ -465,7 +470,12 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       const eventId = key.toLowerCase()
       const dependency = request.body.dispatchEventId.toLowerCase()
       if (eventId === dependency) return fail(400, 'invalid_request', 'Идентификаторы отправки и приёмки должны различаться')
+      const { quantity, damagedQuantity, damageDescription, deviceSignature } = request.body
+      if (damagedQuantity && (/^0(\.0+)?$/.test(damagedQuantity) ? damageDescription !== undefined : !damageDescription?.trim())) {
+        return fail(400, 'invalid_request', 'Описание требуется только при повреждении')
+      }
       const payload = {
+        ...(quantity ? { quantity, damagedQuantity, ...(damageDescription ? { damageDescription } : {}) } : {}),
         transferId: request.params.transferId.toLowerCase(),
         operationId: request.body.operationId.toLowerCase(),
         locationId: request.body.locationId.toLowerCase(),
@@ -485,6 +495,17 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
             ? (JSON.parse(old.original) as TransferReceiptEvent).approvalEpoch : access.approval_epoch,
           occurredAt: old ? (JSON.parse(old.original) as TransferReceiptEvent).occurredAt : new Date().toISOString(),
           dependencies: [dependency], payload,
+        }
+        if (deviceSignature) {
+          const { rows: [device] } = await tx.query('SELECT public_key FROM devices WHERE org_id=$1 AND id=$2',
+            [access.org_id, access.device_id])
+          const signature = Buffer.from(deviceSignature, 'base64')
+          if (signature.toString('base64') !== deviceSignature ||
+              !verify('sha256', receiptFields(event), { key: device.public_key, type: 'spki', format: 'der' }, signature)) badProof()
+          // ECDSA can sign identical fields differently on a retry. Preserve the first proof.
+          const prior: TransferReceiptEvent | undefined = old && JSON.parse(old.original)
+          event.deviceSignature = prior?.deviceSignature && receiptFields(prior).equals(receiptFields(event))
+            ? prior.deviceSignature : deviceSignature
         }
         return { access, accepted: await receive(tx, access.org_id, event, access.access_revision) }
       })

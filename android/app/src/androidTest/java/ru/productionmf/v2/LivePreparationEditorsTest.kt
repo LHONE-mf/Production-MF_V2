@@ -378,9 +378,14 @@ class LiveTransferReceiptTest {
             await("Место фактической приёмки")
             compose.onNodeWithText(place.code).performClick()
             await("Выбрано · ${place.code}")
+            tap("Недостача или повреждение")
+            compose.onNodeWithText("Фактически принято").performScrollTo().performTextReplacement("58")
+            compose.onNodeWithText("Из них повреждено").performScrollTo().performTextReplacement("5")
+            compose.onNodeWithText("Описание повреждения").performScrollTo().performTextReplacement("Разрыв")
             compose.onNodeWithText("Подтвердить приёмку упаковки").performClick()
             await("Приёмка подтверждена.")
             await(accepted, 4)
+            await("Принято 58 · расхождение 2 · изолировано 5 г")
             await("R3-60 · Сырьё 3")
             await("Принять · Учебная упаковка B")
             assertEquals(0, compose.onAllNodesWithText("Принять · R3-60").fetchSemanticsNodes().size)
@@ -407,13 +412,14 @@ class LiveTransferReceiptTest {
                 val place = queue.locations.single { it.workshopId == sent.workshopId && it.code == "Android mix" }
                 assertEquals(if (replay) place.code else null, sent.receivedLocation)
                 if (replay) {
-                    val command = TransferReceiptCommand(sent, place, checkNotNull(args.getString("mfReceiptKey")))
+                    val command = TransferReceiptCommand(sent, place, checkNotNull(args.getString("mfReceiptKey")),
+                        ReceiptAmounts("58", "5", "Разрыв"))
                     assertEquals("applied", sendTransferReceipt(wifi, settings, token, command))
                 } else {
                     acceptOnScreen(sent, place)
                 }
                 val received = loadTransferReceipts(wifi, settings, token).transfers.single { it.id == id }
-                assertEquals(sent.copy(receivedLocation = place.code), received)
+                assertEquals(sent.copy(receivedLocation = place.code, balance = "Принято 58 · расхождение 2 · изолировано 5 г"), received)
             }
         }
     }

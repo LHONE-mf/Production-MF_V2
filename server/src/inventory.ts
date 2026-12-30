@@ -130,7 +130,7 @@ type WarehouseOption = {
   lotNumber: string; locationCode: string; quantity: string; unit: string;
 }
 
-const availableQuantity = `CASE WHEN q.state='eligible' THEN GREATEST(p.physical_quantity-reserved.quantity,0) ELSE 0 END`
+const availableQuantity = `CASE WHEN q.state='eligible' THEN GREATEST(p.physical_quantity-isolated.quantity-reserved.quantity,0) ELSE 0 END`
 const stockProjection = `
   FROM stock_positions p JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id)
   JOIN lots lot ON (lot.org_id,lot.id)=(p.org_id,p.lot_id)
@@ -140,6 +140,11 @@ const stockProjection = `
     SELECT COALESCE(sum(remaining),0) AS quantity FROM reservations r
     WHERE (r.org_id,r.position_id)=(p.org_id,p.id) AND r.remaining>0
   ) reserved
+  CROSS JOIN LATERAL (
+    SELECT COALESCE(sum((e.original::jsonb#>>'{payload,damagedQuantity}')::numeric),0) AS quantity
+    FROM warehouse_transfer_receipts r JOIN server_events e ON (e.org_id,e.event_id)=(r.org_id,r.action_id)
+    WHERE (r.org_id,r.position_id)=(p.org_id,p.id)
+  ) isolated
   LEFT JOIN LATERAL (
     SELECT reason FROM active_quality_holds h WHERE (h.org_id,h.position_id)=(p.org_id,p.id)
     ORDER BY CASE reason WHEN 'incoming_negative' THEN 1 WHEN 'incoming_time_review' THEN 2
@@ -214,7 +219,7 @@ export async function criticalMaterialReservation(
       JOIN demand d ON (d.item_id,d.unit)=(i.id,i.unit)
       LEFT JOIN reservations mine ON (mine.org_id,mine.position_id,mine.authorization_id)=(p.org_id,p.id,$4)
       WHERE (l.org_id,l.workshop_id)=($1,$2) AND q.state='eligible' AND ${matchesSource}
-        AND ($4 IS NULL OR (mine.remaining=mine.quantity AND p.physical_quantity>=reserved.quantity))
+        AND ($4 IS NULL OR (mine.remaining=mine.quantity AND p.physical_quantity-isolated.quantity>=reserved.quantity))
     ), distribution AS (
       SELECT *,CASE WHEN $4::uuid IS NOT NULL THEN capacity ELSE least(capacity,greatest(needed-COALESCE(
         sum(capacity) OVER (PARTITION BY item_id ORDER BY position_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0),0)) END AS allocated
@@ -237,11 +242,12 @@ export async function reservedMixingInputs(tx: PoolClient, org: string, operatio
   const { rows } = await tx.query<{
     reservationId: string; positionId: string; itemId: string; lotId: string; lotNumber: string;
     handlingUnitId: string; packageCode: string; unit: string; physicalQuantity: string; reservedRemaining: string;
-    eligible: boolean;
+    eligible: boolean; isolatedQuantity: string;
   }>(`
     SELECT r.id AS "reservationId",p.id AS "positionId",i.id AS "itemId",lot.id AS "lotId",lot.number AS "lotNumber",
       hu.id AS "handlingUnitId",hu.code AS "packageCode",i.unit,p.physical_quantity::text AS "physicalQuantity",
-      r.remaining::text AS "reservedRemaining",q.state='eligible' AND p.physical_quantity>=reserved.quantity AS eligible
+      isolated.quantity::text AS "isolatedQuantity", r.remaining::text AS "reservedRemaining",
+      q.state='eligible' AND p.physical_quantity-isolated.quantity>=reserved.quantity AS eligible
     ${stockProjection}
     JOIN reservations r ON (r.org_id,r.position_id)=(p.org_id,p.id)
     JOIN start_authorizations a ON (a.org_id,a.id)=(r.org_id,r.authorization_id)
@@ -347,7 +353,7 @@ async function locations(tx: PoolClient, access: AuthorizedActor) {
 async function stock(tx: PoolClient, access: AuthorizedActor, filter: { lotId?: string; locationId?: string; warehouseId?: string | null } = {}) {
   const { rows } = await tx.query(`
     SELECT p.id AS "positionId", p.lot_id AS "lotId", p.handling_unit_id AS "handlingUnitId", p.location_id AS "locationId",
-      p.physical_quantity::text AS "physicalQuantity", reserved.quantity::text AS "reservedQuantity",
+      p.physical_quantity::text AS "physicalQuantity", reserved.quantity::text AS "reservedQuantity", isolated.quantity::text AS "isolatedQuantity",
       (${availableQuantity})::text AS "availableQuantity",
       q.state AS "qualityState", i.unit, i.sku, i.name, i.id AS "itemId", l.code AS "locationCode",
       hu.code AS "packageCode", lot.number AS "lotNumber", lot.manufacturer,
@@ -465,7 +471,7 @@ export function registerInventory(api: FastifyInstance, { withAccess, command, f
         JOIN warehouse w ON w.id=l.workshop_id
         WHERE l.org_id=$1 AND (SELECT count(*) FROM warehouse)=1
           AND ($3::uuid[] IS NULL OR hu.id=ANY($3))
-          AND q.state='eligible' AND reserved.quantity=0
+          AND q.state='eligible' AND reserved.quantity=0 AND isolated.quantity=0
           AND EXISTS (
             SELECT 1 FROM saved, jsonb_to_recordset(saved.materials) AS d("itemId" uuid, unit text)
             WHERE (d."itemId",d.unit)=(i.id,i.unit)

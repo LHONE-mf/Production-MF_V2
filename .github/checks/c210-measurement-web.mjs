@@ -149,7 +149,7 @@ async function checkShortfall(dispatch, phase) {
   assert.deepEqual(context, { orderId, versionId, operationId, workshopId: fixture.source })
   assert.equal(materials.length, 6)
   // Dispatch alone gives no credit. Receipt changes the shortfall, never the approved demand.
-  const [creditedQuantity, shortfallQuantity] = phase === 'sent' ? ['0', '103'] : ['60', '43']
+  const [creditedQuantity, shortfallQuantity] = phase === 'sent' ? ['0', '103'] : ['53', '50']
   assert.deepEqual(materials.filter(row => row.itemId === itemId),
     [{ itemId, unit: 'г', quantity: '103', creditedQuantity, shortfallQuantity }])
   const panel = page.getByRole('region', { name: 'Исходная потребность' })

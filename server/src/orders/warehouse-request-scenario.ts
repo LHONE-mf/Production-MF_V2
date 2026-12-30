@@ -42,10 +42,12 @@ export async function openWarehouseScenarioApp(
       return receipt
     } finally { await fresh.close() }
   }
-  async function raceAndReplay(path: string, actors: [Headers, Headers], body: object, status: number, conflict?: string) {
+  async function raceAndReplay(path: string, actors: [Headers, Headers], body: object, status: number, conflict?: string,
+    proof?: (key: string, index: number) => string) {
     const keys = actors.map(header)
-    const responses = await Promise.all(keys.map(key =>
-      warehouseScenarioRequest('POST', path, key, body, !!https).catch(error => {
+    const inputs = keys.map((key, index) => proof ? { ...body, deviceSignature: proof(key['idempotency-key'], index) } : body)
+    const responses = await Promise.all(keys.map((key, index) =>
+      warehouseScenarioRequest('POST', path, key, inputs[index], !!https).catch(error => {
         assert.match(error.message, /Receipt lost after commit/)
         return undefined
       })))
@@ -53,7 +55,7 @@ export async function openWarehouseScenarioApp(
     assert.ok(winner >= 0, responses.map(response => response?.body).join())
     expect(responses[1 - winner]!, 409, conflict)
     const key = keys[winner]
-    const ack = await replayTogether(path, key, body, status)
+    const ack = await replayTogether(path, key, inputs[winner], status)
     if (!https) assert.deepEqual(ack, expect(responses[winner]!, status))
     return { winner, key, ack }
   }
@@ -382,7 +384,7 @@ export async function verifyWarehouseMaterialRequests({
   ) => request('POST', queue + '/' + transfer.transferId + '/receipts',
     { ...access, 'idempotency-key': key }, { operationId: transfer.operationId, dispatchEventId: transfer.dispatchEventId, locationId })
   const arriving = await readQueue(operator.access)
-  assert.deepEqual(await readQueue(supervisor.access), { ...arriving, overdueReceipts: [] })
+  assert.deepEqual(await readQueue(supervisor.access), { ...arriving, receiverId: supervisor.author, overdueReceipts: [] })
   assert.equal(arriving.transfers.length, 2)
   assert.ok(arriving.transfers.every((row: { receivedAt: unknown }) => row.receivedAt === null))
   assert.deepEqual((await readQueue(otherWorkshop.access)).transfers, [])
@@ -395,6 +397,17 @@ export async function verifyWarehouseMaterialRequests({
   expect(await sendReceipt(chosen, foreign.access), 404)
   expect(await sendReceipt(chosen, operator.access, room), 404)
   expect(await sendReceipt(chosen, warehouse), 403)
+  const target = queue + '/' + unreceived.transferId + '/receipts'
+  const { transferId, dispatchEventId, operationId } = unreceived
+  assert.equal(unreceived.divisible, false)
+  for (const [quantity, damagedQuantity] of [['0.5','0'], ['4','0.5'], ['5','0'], ['4','5']]) {
+    const key = header(operator.access)
+    const description = damagedQuantity === '0' ? '' : 'Повреждение'
+    const deviceSignature = operator.sign(Buffer.from(['warehouse_transfer_receipt', key['idempotency-key'], operator.author,
+      operator.device, dispatchEventId, transferId, operationId, recipientLocation, quantity, damagedQuantity, description].join('\0')))
+    expect(await request('POST', target, key, { operationId, dispatchEventId, locationId: recipientLocation,
+      quantity, damagedQuantity, damageDescription: description || undefined, deviceSignature }), 409, 'receipt_quantity_mismatch')
+  }
   const receivedStock = async () => (await owner.query(`
     SELECT trim_scale(COALESCE(SUM(physical_quantity),0))::text AS quantity
     FROM stock_positions WHERE (org_id,location_id)=($1,$2)`, [organizationId, recipientLocation])).rows[0].quantity
@@ -593,8 +606,8 @@ async function seedPackageOptions(owner: Pool, { org, action, lot, expiredLot, s
   ]
   for (const row of cases) {
     const position = randomUUID()
-    await owner.query(`INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,$4,'package')`,
-      [org, row.id, row.lot, row.code])
+    await owner.query(`INSERT INTO handling_units (org_id,id,lot_id,code,kind) VALUES ($1,$2,$3,$4,$5)`,
+      [org, row.id, row.lot, row.code, row.code === 'PICK-4' ? 'Рулон' : 'package'])
     await owner.query(`INSERT INTO stock_positions (org_id,id,lot_id,handling_unit_id,location_id,physical_quantity)
       VALUES ($1,$2,$3,$4,$5,$6)`, [org, position, row.lot, row.id, row.location, row.physical])
     await owner.query(`INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity,supplier,arrived_at)
@@ -636,13 +649,13 @@ export async function verifyOpening(owner: Pool, db: Pool,
   const warehouse = await login(org, 'keeper', password)
   const chief = await login(org, 'boss', password)
   const path = '/inventory/opening'
-  const pack = { code: 'Й-1', kind: 'Box', quantity: '2.25' }
+  const pack = { code: 'Й-1', kind: 'Box', quantity: '300' }
   const row = { rowNumber: 1, itemId, locationId, lotNumber: 'A', manufacturer: 'ТЕСТОВЫЙ', unit: 'g',
     manufacturedOn: '2025-01-01', originalExpiresAt: '2099-01-01T00:00:00Z', quality: 'unverified',
     packaging: [pack, { ...pack, code: 'BOX-1' }] }
-  const second = { ...row, rowNumber: 2, lotNumber: 'B', quality: 'blocked', packaging: [{ ...pack, code: 'BOX-2' }] }
+  const second = { ...row, rowNumber: 2, lotNumber: 'B', quality: 'blocked', packaging: [{ ...pack, code: 'BOX-2', quantity: '2.25' }] }
   const expired = { ...row, rowNumber: 3, lotNumber: 'C', originalExpiresAt: '2025-03-01T00:00:00Z',
-    packaging: [{ ...pack, code: 'BOX-3' }] }
+    packaging: [{ ...pack, code: 'BOX-3', quantity: '2.25' }] }
   const act = { actNumber: 'TEST-1', rows: [row, second, expired] }
   const stage = (body: object, headers = header(warehouse)) => send('POST', path, headers, body)
   expect(await stage(act, header(chief)), 403)
@@ -691,7 +704,7 @@ export async function verifyOpening(owner: Pool, db: Pool,
   assert.equal(positions.length, 4)
   for (const p of positions) {
     assert.equal(p.availableQuantity, '0')
-    assert.equal(p.physicalQuantity, '2.25')
+    assert.equal(p.physicalQuantity, p.lotNumber === 'A' ? pack.quantity : '2.25')
     assert.equal(p.qualityReason, p.lotNumber === 'A' ? 'opening_unverified' : p.lotNumber === 'B' ? 'opening_blocked' : 'expired')
   }
   const inbound = { itemId, locationId, lotId: randomUUID(), positionId: randomUUID(), lotNumber: 'Delayed',
@@ -768,7 +781,7 @@ export async function verifyOpening(owner: Pool, db: Pool,
   assert.deepEqual((await db.query(`SELECT original,original_hash FROM server_events WHERE org_id=$1
     AND kind='opening_quality_decided'`, [org])).rows, [{ original, original_hash: hashSecret(original) }])
   await assert.rejects(db.query('UPDATE server_events SET original=$1 WHERE event_id=$2', ['{}', ack.decisionId]), { code: '42501' })
-  for (const p of await stock()) assert.equal(p.availableQuantity, p.lotNumber === 'A' ? '2.25' : '0')
+  for (const p of await stock()) assert.equal(p.availableQuantity, p.lotNumber === 'A' ? pack.quantity : '0')
   assert.equal((await db.query('SELECT FROM transferable_quality_holds WHERE org_id=$1', [org])).rowCount, 2)
   assert.equal((await db.query('SELECT FROM stock_movements WHERE org_id=$1', [org])).rowCount, 4)
   assert.equal((await db.query('SELECT FROM physical_actions WHERE org_id=$1', [org])).rowCount, 1)
@@ -867,7 +880,7 @@ export async function verifyOpening(owner: Pool, db: Pool,
     id: transferId, source: '0', room: null, action_id: null, author_id: null,
   })).sort((a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id))
   assert.deepEqual(await balances(), expected)
-  for (const { transferId, dispatchEventId } of transfers) {
+  for (const { transferId, dispatchEventId, packageCode } of transfers) {
     const url = queue + '/' + transferId + '/receipts'
     const input = { operationId: operation, dispatchEventId, locationId: room }
     // A generic C0 receipt must never be silently credited as a whole package.
@@ -875,11 +888,30 @@ export async function verifyOpening(owner: Pool, db: Pool,
       expect(await send('POST', url, header(master.access), { ...input, ...extra }), 400)
     }
     assert.deepEqual(await balances(), expected)
-    const { winner, key, ack } = await raceAndReplay(url, [master.access, operator.access], input, 200, 'transfer_already_received')
+    const held = packageCode === lot('A').packageCode
+    const measured = held ? { quantity: '298', damagedQuantity: '0' }
+      : { quantity: '300', damagedQuantity: '5', damageDescription: 'Разрыв' }
+    const proof = (id: string, index: number, values = measured) => {
+      const actor = [master, operator][index]
+      return actor.sign(Buffer.from(['warehouse_transfer_receipt', id, actor.author, actor.device, dispatchEventId,
+        transferId, operation, room, values.quantity, values.damagedQuantity, values.damageDescription ?? ''].join('\0')))
+    }
+    const body = { ...input, ...measured }
+    const invalid = header(master.access)
+    expect(await send('POST', url, invalid, { ...body, deviceSignature: proof(randomUUID(), 0) }), 403)
+    const { winner, key, ack } = await raceAndReplay(url, [master.access, operator.access], body, 200, 'transfer_already_received', proof)
+    const changed = { ...measured, quantity: '297' }
+    expect(await send('POST', url, key, { ...input, ...changed, deviceSignature: proof(ack.eventId, winner, changed) }), 409, 'idempotency_mismatch')
+    const result = expect(await send('GET', queue, master.access), 200).transfers.find((t: { transferId: string }) => t.transferId === transferId)
+    assert.deepEqual([result.receiptId, result.receivedQuantity, result.unresolvedQuantity, result.damagedQuantity],
+      [ack.eventId, measured.quantity, held ? '2' : '0', measured.damagedQuantity])
+    const placed = (await stock()).find((p: { locationId: string; packageCode: string }) => p.locationId === room && p.packageCode === packageCode)
+    assert.deepEqual([placed.physicalQuantity, placed.isolatedQuantity, placed.availableQuantity],
+      [measured.quantity, measured.damagedQuantity, held ? '0' : '295'])
     assert.equal(ack.processingStatus, 'applied')
     assert.equal(ack.eventId, key['idempotency-key'])
     Object.assign(expected.find((row: { id: string }) => row.id === transferId), {
-      room: '2.25', action_id: ack.eventId, author_id: [master, operator][winner].author,
+      room: measured.quantity, action_id: ack.eventId, author_id: [master, operator][winner].author,
     })
     assert.deepEqual(await balances(), expected)
     assert.deepEqual(await options(), [])
@@ -889,7 +921,7 @@ export async function verifyOpening(owner: Pool, db: Pool,
     JOIN stock_positions dst USING(org_id,lot_id,handling_unit_id)
     LEFT JOIN active_quality_holds h ON (h.org_id,h.position_id)=(dst.org_id,dst.id)
     WHERE src.org_id=$1 AND src.lot_id=$2 AND src.physical_quantity=0
-      AND dst.location_id=$3 AND dst.physical_quantity=2.25`, [org, lotId, room])
+      AND dst.location_id=$3 AND dst.physical_quantity IN (298,300)`, [org, lotId, room])
   assert.equal(delivered.rowCount, 2)
   for (const row of delivered.rows) assert.equal(row.reason, row.id === position ? 'isolation' : null)
   assert.deepEqual((await db.query(`SELECT kind,count(*)::int AS n FROM stock_movements

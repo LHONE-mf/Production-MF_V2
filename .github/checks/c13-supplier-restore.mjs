@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash, randomBytes, verify } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
+import { receiptFields } from '../../server/dist/orders/warehouse-transfer-receipts.js'
 import { signedEventFields } from '../../server/dist/sync/sync-event.js'
 import { buildApp } from '../../server/dist/app.js'
 import { canonicalJson, connect, hashSecret, required } from '../../server/dist/db.js'
@@ -67,7 +68,21 @@ try {
     assert.equal(original.authorId, event.author_id)
     const signed = event.kind === 'warehouse_transfer_receipt' ? canonicalJson(original) : event.original
     assert.deepEqual(event.original_hash, hashSecret(signed))
+    if (event.kind === 'warehouse_transfer_receipt') {
+      const { rows: [device] } = await db.query('SELECT public_key FROM devices WHERE org_id=$1 AND id=$2', [org, event.device_id])
+      assert.equal(original.deviceId, event.device_id)
+      assert.ok(verify('sha256', receiptFields(original), { key: device.public_key, type: 'spki', format: 'der' },
+        Buffer.from(original.deviceSignature, 'base64')))
+    }
   }
+  assert.deepEqual(opening.receipts.map(r => {
+    const event = opening.events.find(e => e.event_id === r.action_id)
+    const credit = opening.movements.find(m => m.action_id === r.action_id)
+    const transfer = opening.transfers.find(t => t.id === r.transfer_id)
+    const { quantity, damagedQuantity } = JSON.parse(event.original).payload
+    assert.deepEqual([credit.position_id, credit.quantity, transfer.sent_quantity], [r.position_id, quantity, '300'])
+    return [quantity, damagedQuantity]
+  }).sort(), [['298', '0'], ['300', '5']])
   const sent = ['warehouse_dispatch', 'warehouse_dispatch', 'warehouse_transfer_receipt', 'warehouse_transfer_receipt']
   for (const receipt of opening.receipts) {
     const attempts = opening.events.filter(e => e.kind === 'warehouse_transfer_receipt' &&

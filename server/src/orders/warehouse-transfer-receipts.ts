@@ -4,10 +4,22 @@ import type { PoolClient } from 'pg'
 import { hashSecret } from '../db.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 
-export type TransferReceiptInput = { transferId: string; operationId: string; locationId: string }
+export type ReceiptAmounts = { quantity: string; damagedQuantity: string; damageDescription?: string }
+export type TransferReceiptInput = { transferId: string; operationId: string; locationId: string } & Partial<ReceiptAmounts>
+
+// Free-text packaging. Unknown kinds and units (including rolls) stay whole.
+const divisible = `lower(hu.kind) IN ('box','пакет','коробка','канистра','мешок','package')
+  AND lower(i.unit) IN ('г','g','кг','kg','л','l','мл','ml','шт','шт.')`
+
+export function receiptFields(event: TransferReceiptEvent) {
+  const { transferId, operationId, locationId, quantity, damagedQuantity, damageDescription } = event.payload
+  return Buffer.from([event.type, event.eventId, event.authorId, event.deviceId, event.dependencies[0],
+    transferId, operationId, locationId, quantity, damagedQuantity, damageDescription ?? ''].join('\0'))
+}
+
 export type TransferReceiptEvent = {
   type: 'warehouse_transfer_receipt'; eventId: string; authorId: string; occurredAt: string;
-  dependencies: [string]; payload: TransferReceiptInput; deviceId: string; approvalEpoch: string
+  dependencies: [string]; payload: TransferReceiptInput; deviceId: string; approvalEpoch: string; deviceSignature?: string
 }
 
 export function mayReceiveTransfer(role: string) {
@@ -38,16 +50,23 @@ export async function applyTransferReceipt(tx: PoolClient, org: string, event: T
   if (!dispatch || dispatch.status === 'received' || dispatch.status === 'waiting_dependency') return 'dependency_missing'
   if (dispatch.kind !== 'warehouse_dispatch' || dispatch.status !== 'applied') return 'transfer_mismatch'
 
-  const { rows: [sent] } = await tx.query<{ source: string; lot: string; unit: string; quantity: string; received: boolean }>(`
+  const { rows: [sent] } = await tx.query<{ source: string; lot: string; unit: string; quantity: string; received: boolean; valid: boolean }>(`
     SELECT t.source_position_id AS source,p.lot_id AS lot,p.handling_unit_id AS unit,
-      t.sent_quantity::text AS quantity,r.transfer_id IS NOT NULL AS received
+      COALESCE($6::numeric,t.sent_quantity)::text AS quantity,r.transfer_id IS NOT NULL AS received,
+      $6::numeric IS NULL OR ($6::numeric<=t.sent_quantity AND $7::numeric<=$6::numeric
+        AND ((${divisible}) OR ($6=t.sent_quantity AND $7 IN (0,$6)))
+        AND (lower(i.unit) NOT IN ('шт','шт.') OR (trunc($6::numeric)=$6 AND trunc($7::numeric)=$7))) AS valid
     FROM transfers t JOIN physical_actions a ON (a.org_id,a.action_id)=(t.org_id,t.id)
     JOIN stock_positions p ON (p.org_id,p.id)=(t.org_id,t.source_position_id)
+    JOIN handling_units hu ON (hu.org_id,hu.id)=(p.org_id,p.handling_unit_id)
+    JOIN lots lot ON (lot.org_id,lot.id)=(p.org_id,p.lot_id)
+    JOIN items i ON (i.org_id,i.id)=(lot.org_id,lot.item_id)
     JOIN locations l ON (l.org_id,l.workshop_id)=(t.org_id,t.destination_workshop_id)
     LEFT JOIN warehouse_transfer_receipts r ON (r.org_id,r.transfer_id)=(t.org_id,t.id)
     WHERE (t.org_id,t.id,t.operation_id,l.id,a.event_id)=($1,$2,$3,$4,$5)`,
-  [org, transferId, operationId, locationId, dependency])
+  [org, transferId, operationId, locationId, dependency, payload.quantity, payload.damagedQuantity])
   if (!sent) return 'transfer_mismatch'
+  if (!sent.valid) return 'receipt_quantity_mismatch'
   if (sent.received) return 'transfer_already_received'
   if ((await tx.query('SELECT 1 FROM physical_actions WHERE (org_id,action_id)=($1,$2)', [org, eventId])).rowCount) {
     return 'physical_action_mismatch'
@@ -88,7 +107,10 @@ export function registerWarehouseTransferReceipts(
         t.destination_workshop_id AS "workshopId", w.code AS "workshopCode", po.number::text AS "orderNumber",
         i.name AS "itemName", i.unit, hu.code AS "packageCode", lot.number AS "lotNumber",
         t.sent_quantity::text AS quantity, t.dispatched_at AS "dispatchedAt", m.arrived_at AS "receivedAt",
-        e.author_id AS "receivedBy", l.code AS "receivedLocation"
+        e.author_id AS "receivedBy", l.code AS "receivedLocation", (${divisible}) AS divisible,
+        m.quantity::text AS "receivedQuantity", (t.sent_quantity-m.quantity)::text AS "unresolvedQuantity",
+        CASE WHEN r.action_id IS NOT NULL THEN COALESCE(e.original::jsonb#>>'{payload,damagedQuantity}','0') END AS "damagedQuantity",
+        e.original::jsonb#>>'{payload,damageDescription}' AS "damageDescription", r.action_id AS "receiptId"
       FROM transfers t
       JOIN employee_workshops ew ON (ew.org_id,ew.workshop_id)=(t.org_id,t.destination_workshop_id)
       JOIN workshops w ON (w.org_id,w.id)=(t.org_id,t.destination_workshop_id)
@@ -110,7 +132,7 @@ export function registerWarehouseTransferReceipts(
       SELECT l.id AS "locationId",l.workshop_id AS "workshopId",l.code
       FROM locations l JOIN employee_workshops ew USING (org_id,workshop_id)
       WHERE (l.org_id,ew.employee_id)=($1,$2) ORDER BY l.code,l.id`, scope)
-    if (!warningSeconds || actor.role !== 'supervisor') return { transfers, locations }
+    if (!warningSeconds || actor.role !== 'supervisor') return { receiverId: actor.employee_id, transfers, locations }
 
     // Before dispatch there is no transfer row. Resolve the receiving workshop from the
     // operation and location, as for canReceiveAt. Never expose another user's outbox.
@@ -126,6 +148,6 @@ export function registerWarehouseTransferReceipts(
         AND p.status='waiting_dependency' AND p.reason_code='dependency_missing'
         AND extract(epoch FROM transaction_timestamp()-e.received_at) >= $3::numeric
       GROUP BY w.id,w.code ORDER BY w.code,w.id`, [...scope, warningSeconds])
-    return { transfers, locations, overdueReceipts }
+    return { receiverId: actor.employee_id, transfers, locations, overdueReceipts }
   }))
 }
