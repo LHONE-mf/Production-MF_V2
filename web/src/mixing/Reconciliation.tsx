@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { request } from '../api'
 
 type Measurement = {
   eventId: string; versionId: string; startAuthorizationId: string; authorId: string; occurredAt: string
+  packageCode: string; lotNumber: string; orderNumber: string; draw: string; quantity: string
   ack: string | null; stage: string; operation: string
   payload: { physicalQuantity: string; reservedRemaining: string; actualRemaining: string; unit: string; reservationId: string; reason: string }
 }
@@ -67,12 +68,33 @@ export function Reconciliation({ csrf, busy, run }: {
   const [list, setList] = useState<Inbox>()
   const [selected, select] = useState<Measurement>()
   const [detail, show] = useState<{ card: Card; stock: Stock }>()
-  const read = <T,>(path: string) => request<T>(path, { cache: 'no-store' })
-  async function load(id?: string) {
+  const current = useRef<AbortController | undefined>(undefined)
+  function clear() {
+    current.current?.abort()
     select(undefined)
     show(undefined)
     setList(undefined)
+  }
+  useLayoutEffect(() => {
+    const channel = new BroadcastChannel('mf-session-changed')
+    channel.onmessage = clear
+    window.addEventListener('pagehide', clear)
+    window.addEventListener('offline', clear)
+    document.addEventListener('visibilitychange', clear)
+    return () => {
+      current.current?.abort()
+      channel.close()
+      window.removeEventListener('pagehide', clear)
+      window.removeEventListener('offline', clear)
+      document.removeEventListener('visibilitychange', clear)
+    }
+  }, [])
+  async function load(id?: string) {
+    clear()
+    const { signal } = current.current = new AbortController()
+    const read = <T,>(path: string) => request<T>(path, { cache: 'no-store', csrf, signal })
     const inbox = await read<Inbox>('/sync/reconciliations')
+    if (signal.aborted) return
     setList(inbox)
     const row = inbox.records.find(r => r.eventId === id)
     if (row?.ack) {
@@ -80,6 +102,7 @@ export function Reconciliation({ csrf, busy, run }: {
       const lot = card.documents.find(d => d.eventId === card.draw)?.payload.lotId
       const stock = (await read<Stock[]>('/inventory?lotId=' + lot)).find(s => s.positionId === card.position)
       if (!stock || card.measurement !== row.eventId) throw Error('Проверьте позицию и документ')
+      if (signal.aborted) return
       show({ card, stock })
     }
     select(row)
@@ -121,11 +144,13 @@ export function Reconciliation({ csrf, busy, run }: {
       variants: card.documents.flatMap(d => d.variants.map(v => v.id)),
     })
     else return
+    const signal = current.current?.signal
+    if (!signal || signal.aborted) return
     try {
-      const result = await request<{ eventId: string; processingStatus: string }>('/sync/events', { method: 'POST', csrf, body })
+      const result = await request<{ eventId: string; processingStatus: string }>('/sync/events', { method: 'POST', csrf, body, signal })
       if (result.eventId !== base.eventId || result.processingStatus !== 'applied') throw Error('Проверьте статус документа')
     } finally {
-      await load(row.eventId)
+      if (!signal.aborted) await load(row.eventId)
     }
   }
 
@@ -135,10 +160,13 @@ export function Reconciliation({ csrf, busy, run }: {
     {list?.records.length === 0 && <p>Документов пока нет</p>}
     <div className="actions">{list?.records.map(r => <button key={r.eventId} disabled={busy}
       className={selected === r ? 'selected' : 'secondary'} onClick={() => run(() => load(r.eventId))}>
-      {r.ack ? 'Карточка' : 'Новый замер'} · {r.stage} · {r.occurredAt}</button>)}</div>
+      {r.ack ? 'Карточка' : 'Новый замер'} · ПЗ-{r.orderNumber} · {r.stage} · {r.packageCode} · {r.occurredAt}</button>)}</div>
     {selected && <article key={card?.snapshot ?? selected.eventId}>
       <h2>Замер {selected.payload.actualRemaining} {selected.payload.unit} · по учёту {selected.payload.physicalQuantity}
         {' '}· резерв {selected.payload.reservedRemaining}</h2>
+      <p>ПЗ-{selected.orderNumber} · версия {selected.versionId}</p>
+      <p>Партия {selected.lotNumber} · упаковка {selected.packageCode}</p>
+      <p>Исходный расход {selected.quantity} {selected.payload.unit} · {selected.draw}</p>
       <p>{selected.payload.reason}</p>
       <p>Мастер {selected.authorId} · операция {selected.operation} · резерв {selected.payload.reservationId}</p>
       {detail && <Evidence {...detail} />}

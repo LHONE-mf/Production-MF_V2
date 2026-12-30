@@ -238,8 +238,8 @@ class FoundationModel internal constructor(
         if (!ui.value.busy && token != null) ui.update { it.copy(page = Page.Home) }
     }
 
-    internal suspend fun reserveRecords() = withReserveSession { _, _, _, store ->
-        store.use { it.drafts().reserveHistory() }
+    internal suspend fun reserveRecords() = withReserveSession { _, _, current, store ->
+        store.use { it.drafts().reserveHistory(checkNotNull(current.reserveType)) }
     }
 
     internal suspend fun reserveOptions() = withReserveSession { settings, secret, current, _ ->
@@ -263,7 +263,7 @@ class FoundationModel internal constructor(
         val secret = checkNotNull(token)
         val current = checkNotNull(permit)
         val settings = checkNotNull(ui.value.settings)
-        check(current.reserveAccess && current.time(permitClock(getApplication())) != null)
+        check(current.reserveType != null && current.time(permitClock(getApplication())) != null)
         val result = action(settings, secret, current, ProfileStore(getApplication(), vault, settings, current.author))
         check(session.owns(secret, current))
         return result

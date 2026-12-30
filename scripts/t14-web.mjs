@@ -1,7 +1,7 @@
 import { chromium } from 'playwright-core'
 import assert from 'node:assert/strict'
 
-export async function chiefRoute(origin, organizationId, password, inclusion) {
+export async function chiefRoute(origin, organizationId, password, inclusion, variant) {
   const browser = await chromium.launch({ env: { ...process.env, HOME: process.env.T14_HOME }, executablePath: process.env.CHROME_BIN || '/usr/bin/chromium', args: ['--no-proxy-server'] })
   try {
     const page = await browser.newPage()
@@ -15,20 +15,31 @@ export async function chiefRoute(origin, organizationId, password, inclusion) {
     await button('Сверки')
     await button('Обновить сверки')
     await page.getByRole('button', { name: /Новый замер/ }).click()
-    async function confirm(name) {
+    async function confirm(name, expectedStatus = 200) {
       await page.getByLabel('Основание').fill('Сверены оригиналы, журнал и остатки упаковки')
       await page.getByRole('checkbox').check()
       const response = page.waitForResponse(r => r.url().endsWith('/sync/events') && r.request().method() === 'POST')
       await button(name)
       const ack = await response
-      assert.equal(ack.status(), 200, await ack.text())
+      assert.equal(ack.status(), expectedStatus, await ack.text())
+      if (expectedStatus === 409) return assert.equal((await ack.json()).code, 'version_stale')
       assert.equal((await ack.json()).processingStatus, 'applied')
     }
+    await page.getByText(/Исходный расход 3 kg/).waitFor()
     await confirm('Подтвердить документ')
-    await page.getByLabel('Поздний расход').selectOption({ index: 1 })
-    await page.getByLabel('Проверки и доказательства').fill('Журнал и весы')
-    await page.getByLabel('Качество и прослеживаемость').fill(inclusion === 'physical_check_required' ? 'Нужна проверка' : 'Влияние исключено')
-    await page.getByLabel('Вывод').selectOption(inclusion)
+    async function review() {
+      await page.getByLabel('Поздний расход').selectOption({ index: 1 })
+      await page.getByLabel('Проверки и доказательства').fill('Журнал и весы')
+      await page.getByLabel('Качество и прослеживаемость').fill(inclusion === 'physical_check_required' ? 'Нужна проверка' : 'Влияние исключено')
+      await page.getByLabel('Вывод').selectOption(inclusion)
+    }
+    await review()
+    if (variant) {
+      const id = await variant('2')
+      await confirm('Записать вывод', 409)
+      await page.getByText('Вариант ' + id, { exact: false }).waitFor()
+      await review()
+    }
     await confirm('Записать вывод')
     if (inclusion !== 'physical_check_required') {
       await confirm('Провести корректировку')

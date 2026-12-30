@@ -45,22 +45,36 @@ private suspend fun DraftDao.readyForDelivery(original: DraftOriginal): Boolean 
 }
 
 // Blocked edits must not consume the delivery window. Ordinals stay stable when a row is rejected.
-internal suspend fun DraftDao.deliveryBatch(): List<Pair<DraftOriginal, DraftOutbox>> {
+internal suspend fun DraftDao.deliveryBatch(reserveType: String? = null): List<Pair<DraftOriginal, DraftOutbox>> {
     val ready = mutableListOf<Pair<DraftOriginal, DraftOutbox>>()
     val limit = 25
+    val retryAfter = cursor("reserveRetry")?.toLongOrNull() ?: 0L
+    val deferred = mutableListOf<Pair<DraftOriginal, DraftOutbox>>()
+    val wrap = mutableListOf<Pair<DraftOriginal, DraftOutbox>>()
     for (waiting in listOf(false, true)) {
         var after = 0L
         while (ready.size < limit) {
             val page = pending(limit, after, waiting)
             for (row in page) {
-                if (readyForDelivery(row)) ready += row to checkNotNull(outbox(row.eventId))
+                if (!readyForDelivery(row)) continue
+                val type = JSONObject(row.original).optString("type")
+                val reserve = type == "material_consumed" || type == "reserve_reconciled"
+                if (reserve && type != reserveType) continue
+                val entry = row to checkNotNull(outbox(row.eventId))
+                if (reserve && entry.second.reasonCode != null) {
+                    val retry = if (row.ordinal > retryAfter) deferred else wrap
+                    if (retry.size < limit) retry += entry
+                } else ready += entry
                 if (ready.size == limit) return ready
             }
             if (page.size < limit) break
             after = page.last().ordinal
         }
     }
-    return ready
+    // A missing measurement can last indefinitely. Rotate retries after new work, across restarts.
+    val retries = (deferred + wrap).take(limit - ready.size)
+    retries.lastOrNull()?.let { cursor(LocalCursor("reserveRetry", it.first.ordinal.toString())) }
+    return ready + retries
 }
 
 internal fun ApiRejected.permanentReason(type: String): String? = when {
@@ -74,6 +88,7 @@ internal fun ApiRejected.permanentReason(type: String): String? = when {
 internal suspend fun pushDraftOriginals(
     store: ProfileStore, api: WifiApi, settings: ServerSettings, sessionToken: String? = null,
     maySend: () -> Boolean = { true },
+    reserveType: String? = null,
     changed: suspend () -> Unit = {},
 ) = deliveryLock.withLock {
     if (!maySend()) return@withLock
@@ -81,7 +96,7 @@ internal suspend fun pushDraftOriginals(
         db.withTransaction {
             val dao = db.drafts()
             val before = dao.pendingCount()
-            val batch = dao.deliveryBatch()
+            val batch = dao.deliveryBatch(reserveType)
             batch to (dao.pendingCount() != before)
         }
     }
@@ -91,12 +106,12 @@ internal suspend fun pushDraftOriginals(
         val event = JSONObject(original.original)
         require(event.getString("authorId") == store.employeeId)
         val reserve = event.getString("type") in setOf("material_consumed", "reserve_reconciled")
-        if (reserve && sessionToken == null) continue
+        if (reserve) check(sessionToken != null && event.getString("type") == reserveType)
         val ticket = outbox.restoreTicket
         val token = if (ticket != null) "restored-delivery.$ticket"
         else {
             require(event.getString("deviceId") == settings.deviceId)
-            sessionToken ?: "draft-delivery." + event.getJSONObject("offlineProof").getString("signedPermit")
+            sessionToken.takeIf { reserve || reserveType == null } ?: "draft-delivery." + event.getJSONObject("offlineProof").getString("signedPermit")
         }
         val proof = ticket?.let {
             withContext(Dispatchers.IO) { DeviceIdentity.signBytes(settings.deviceId, restoredProof(it, original).toByteArray()) }
@@ -114,7 +129,9 @@ internal suspend fun pushDraftOriginals(
                 if (status in setOf("waiting_dependency", "conflict", "rejected")) require(reason != null)
                 status to reason
             } catch (error: ApiRejected) {
-                if (reserve && error.status == 409 && error.code == "version_stale") {
+                if (reserve && ((error.status == 409 && error.code == "version_stale") ||
+                        (error.status == 403 && error.code == "permission_denied") ||
+                        (error.status == 404 && error.code == "not_found"))) {
                     store.use { it.drafts().status(original.eventId, null, "pending", error.code) }
                     changed()
                     break

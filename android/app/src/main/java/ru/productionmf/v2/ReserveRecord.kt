@@ -77,8 +77,9 @@ internal data class ReserveInput(val basis: ReserveBasis, val remaining: String,
 
 internal data class ReserveStatus(val draw: String, val label: String)
 
-internal suspend fun DraftDao.reserveHistory() = reserveOriginals().map {
+internal suspend fun DraftDao.reserveHistory(type: String) = reserveOriginals().mapNotNull {
     val event = JSONObject(it.original)
+    if (event.getString("type") != type) return@mapNotNull null
     val payload = event.getJSONObject("payload")
     val receipt = checkNotNull(outbox(it.eventId))
     val state = when {
@@ -95,7 +96,7 @@ internal suspend fun DraftDao.reserveHistory() = reserveOriginals().map {
 internal suspend fun ProfileStore.captureReserve(input: ReserveInput, permit: OfflinePermit, clock: () -> PermitClock) =
     use { db -> db.withTransaction {
         val dao = db.drafts()
-        check(employeeId == permit.author && dao.reserveHistory().none { it.draw == input.basis.draw })
+        check(employeeId == permit.author && dao.reserveHistory(checkNotNull(permit.reserveType)).none { it.draw == input.basis.draw })
         val original = input.original(permit, checkNotNull(permit.time(clock())))
         dao.append(original)
         dao.queue(DraftOutbox(original.eventId, "queued", "pending"))

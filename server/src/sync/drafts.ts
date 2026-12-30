@@ -499,14 +499,14 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
   )
 
   api.get('/sync/reconciliations', request => withAccess(request, 'read', 'active',
-    (tx, actor) => reconciliationInbox(tx, actor, fail)))
+    (tx, actor) => reconciliationInbox(tx, actor, fail), { bindWebSession: !request.headers.authorization }))
 
   api.get<{ Params: { ackId: string } }>('/sync/investigations/:ackId', {
     schema: { params: object({ ackId: uuid }) },
   }, request => withAccess(request, 'read', 'chief', async (tx, access) => {
     if (access.device_id) return denied()
     return investigation(tx, access.org_id, request.params.ackId, fail)
-  }))
+  }, { bindWebSession: request.headers['x-csrf-token'] !== undefined }))
 
   api.get('/sync/transfer-receipts', request => withAccess(request, 'read', 'active', async (tx, access) => {
     if (!access.device_id || !mayReceiveTransfer(access.role)) return denied()

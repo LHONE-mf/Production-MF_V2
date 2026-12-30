@@ -143,21 +143,29 @@ export async function reconciliationInbox(tx: PoolClient, actor: AuthorizedActor
   const { org_id: org, role, device_id: device } = actor
   if (role === 'chief' && !device) {
     const { rows } = await tx.query(`
-      SELECT m.original, m.original_hash, k.event_id AS ack, o.stage, a.operation_id AS operation
+      SELECT m.original, m.original_hash, k.event_id AS ack, o.stage, a.operation_id AS operation,
+        po.number::text AS "orderNumber", hu.code AS "packageCode", lot.number AS "lotNumber",
+        d.event_id AS draw, d.original AS debit, d.original_hash AS digest
       FROM server_events m JOIN event_processing p USING(event_id)
       JOIN start_authorizations a ON a.org_id=m.org_id AND a.id::text=m.original::jsonb->>'startAuthorizationId'
       JOIN operations o ON (o.org_id,o.id)=(a.org_id,a.operation_id)
+      JOIN production_orders po ON (po.org_id,po.id)=(a.org_id,a.order_id)
+      JOIN server_events d ON (d.org_id,d.event_id)=(m.org_id,m.dependency_id) AND d.kind='material_consumed'
+      JOIN stock_positions pos ON pos.org_id=d.org_id AND pos.id::text=lower(d.original::jsonb#>>'{payload,positionId}')
+      JOIN handling_units hu ON (hu.org_id,hu.lot_id,hu.id)=(pos.org_id,pos.lot_id,pos.handling_unit_id)
+      JOIN lots lot ON (lot.org_id,lot.id)=(hu.org_id,hu.lot_id)
       LEFT JOIN server_events k ON k.org_id=m.org_id AND k.kind=m.kind AND k.dependency_id=m.event_id
       WHERE m.org_id=$1 AND m.kind='reserve_reconciled' AND p.status='applied'
         AND m.original::jsonb#>>'{payload,stage}'='measured' ORDER BY m.received_at DESC`, [org])
     return { authorId: actor.employee_id, records: rows.map(row => {
       const original = JSON.parse(row.original)
       const { eventId, versionId, startAuthorizationId, authorId, occurredAt, payload } = original
-      if (!hashSecret(canonicalJson(original)).equals(row.original_hash)) {
+      if (!hashSecret(canonicalJson(original)).equals(row.original_hash) || !hashSecret(row.debit).equals(row.digest)) {
         return fail(409, 'version_stale', 'Проверьте оригинал сверки')
       }
       return { eventId, versionId, startAuthorizationId, authorId, occurredAt, payload,
-        ack: row.ack, stage: row.stage, operation: row.operation }
+        ack: row.ack, stage: row.stage, operation: row.operation, orderNumber: row.orderNumber,
+        packageCode: row.packageCode, lotNumber: row.lotNumber, draw: row.draw, quantity: JSON.parse(row.debit).payload.quantity }
     }) }
   }
   if (!device || (role !== 'operator' && role !== 'supervisor')) {

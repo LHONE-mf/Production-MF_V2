@@ -160,6 +160,39 @@ class DraftStorageTest {
         }
     }
 
+    @Test fun reserveRetriesRotateAndRespectTheActiveRole() = runBlocking {
+        val expense = "material_consumed"
+        val measure = "reserve_reconciled"
+        val last = store.use { db ->
+            val dao = db.drafts()
+            suspend fun add(type: String, reason: String? = null): String {
+                val event = id()
+                val raw = JSONObject().put("type", type).put("dependencies", JSONArray()).toString()
+                dao.append(DraftOriginal(event, raw))
+                dao.queue(DraftOutbox(event, "queued", "pending", reasonCode = reason))
+                return event
+            }
+            repeat(25) { add(expense, "version_stale") }
+            val tail = add(expense, "version_stale")
+            val supervisor = add(measure)
+            val inbound = add("inventory_inbound")
+            assertEquals(listOf(inbound), dao.deliveryBatch().map { it.first.eventId })
+            assertEquals(listOf(supervisor, inbound), dao.deliveryBatch(measure).map { it.first.eventId })
+            assertEquals(1, dao.backgroundPending())
+            assertEquals(listOf(inbound), dao.awaitingBackup(25).map { it.eventId })
+            val fresh = add(expense)
+            val batch = dao.deliveryBatch(expense)
+            assertEquals(25, batch.size)
+            assertEquals(listOf(inbound, fresh), batch.take(2).map { it.first.eventId })
+            assertFalse(batch.any { it.first.eventId == tail })
+            tail
+        }
+        store.use { db ->
+            assertTrue(db.drafts().deliveryBatch(expense).any { it.first.eventId == last })
+            assertEquals(29, db.drafts().pendingCount())
+        }
+    }
+
     @Test fun aFullPageOfBlockedEditsDoesNotHideIndependentWork() = runBlocking {
         store.use { db ->
             val dao = db.drafts()

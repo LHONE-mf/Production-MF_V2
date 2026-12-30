@@ -4375,7 +4375,12 @@ paths:
     get:
       operationId: listReserveReconciliations
       tags: [sync]
-      description: На телефоне последние основания расхода начатых операций своего участка (для оператора только назначения). В личной веб-сессии начальника документы measured организации и ID acknowledged. Без подписей и допусков.
+      description: На телефоне последние основания расхода начатых операций своего участка (для оператора только назначения). В личной веб-сессии начальника с X-CSRF-Token документы measured организации и ID acknowledged. Без подписей и допусков.
+      parameters:
+      - name: X-CSRF-Token
+        in: header
+        description: Обязателен для веб-сессии.
+        schema: {type: string}
       responses:
         "200":
           description: Автор текущего сеанса и доступные основания или документы.

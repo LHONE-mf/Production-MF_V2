@@ -827,7 +827,12 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
   if (clients) {
     await send(master, measurement)
     await send(operator, signed)
-    return
+    return async quantity => {
+      const changed = signExpense({ ...expense, payload: { ...expense.payload, quantity, remainingObserved: String(17 - Number(quantity)) } })
+      const mismatch = await send(operator, changed, 409)
+      assert.equal(mismatch.code, 'idempotency_mismatch')
+      return mismatch.conflictId
+    }
   }
   await send(operator, measurement, 403)
   const membership = await owner.query('DELETE FROM employee_workshops WHERE employee_id=$1 RETURNING workshop_id', [fact.authorId])
@@ -1169,12 +1174,17 @@ async function clientRoute(debit, master, signers, chief, operator, org, passwor
     assert.equal(records[0].draw, debit.eventId)
     assert.equal(records[0].reservationId, debit.reservationId)
   }
-  if (clients === 'android') await androidRoute(org, password, chief, debit.authorId, (await inbox(operator)).records[0])
-  else await checkReconciliation(debit, master, signers, chief, location, operator)
-  assert.equal((await inbox(chief)).records.length, 1)
+  const variant = clients === 'android'
+    ? await androidRoute(org, password, chief, debit.authorId, (await inbox(operator)).records[0])
+    : await checkReconciliation(debit, master, signers, chief, location, operator)
+  await rest('GET', '/sync/reconciliations', 403, { cookie: chief.cookie })
+  const list = await inbox(chief)
+  assert.equal(list.records.length, 1)
+  assert.equal(list.records[0].draw, debit.eventId)
+  assert.equal(JSON.stringify(list).includes('signedPermit'), false)
   const { chiefRoute } = await import('./t14-web.mjs')
   const inclusion = process.env.T14_INCLUSION || 'included'
-  const expected = await chiefRoute(origin, org, password, inclusion)
+  const expected = await chiefRoute(origin, org, password, inclusion, variant)
   const { rows } = await db.query(`SELECT e.original,e.original_hash,p.status FROM server_events e JOIN event_processing p USING(event_id)
     WHERE e.org_id=$1 AND e.kind='material_consumed' AND e.dependency_id=$2`, [org, debit.eventId])
   assert.equal(rows.length, 1)
@@ -1184,6 +1194,13 @@ async function clientRoute(debit, master, signers, chief, operator, org, passwor
   const stock = (await rest('GET', '/inventory?lotId=' + debit.lotId, 200, chief)).body.find(r => r.positionId === debit.positionId)
   assert.deepEqual([stock.physicalQuantity, stock.reservedQuantity, balance.used, stock.availableQuantity].map(Number), expected)
   assert.equal((await owner.query("SELECT FROM security_audit WHERE org_id=$1 AND action='material_consumed_conflict'", [org])).rowCount, 1)
+  if (variant && inclusion !== 'physical_check_required') {
+    await variant('3')
+    const after = await rest('GET', '/inventory?lotId=' + debit.lotId, 200, chief)
+    assert.equal(after.body.find(r => r.positionId === debit.positionId).availableQuantity, '0')
+    assert.equal((await db.query("SELECT FROM stock_movements WHERE kind='accounting_adjusted'")).rowCount, 1)
+    console.log('T14 new variant after release → blocked, one adjustment')
+  }
   console.log('T14', clients, '→ Chromium', inclusion, expected)
 }
 
@@ -1200,6 +1217,11 @@ async function androidRoute(org, password, chief, author, source) {
       'ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner'])
     assert.match(stdout, /OK \(1 test\)/)
     console.log('T14 instrumentation', phase)
+    if (phase === 'retry') {
+      const { stdout: checksum } = await promisify(execFile)('adb', ['shell', 'run-as', 'ru.productionmf.v2', 'cat', 'files/reserve.sha256'])
+      const result = await db.query("SELECT original FROM server_events WHERE org_id=$1 AND device_id=$2 AND kind='material_consumed'", [org, device])
+      assert.equal(hashSecret(result.rows[0].original).toString('hex'), checksum.trim())
+    }
     if (phase === 'register') await rest('POST', '/devices/' + device + '/decision', 200, headersWithKey(chief),
       { status: 'approved', reason: 'Synthetic T14' })
     if (phase === 'lost' || phase === 'retry') assert.equal((await db.query(
