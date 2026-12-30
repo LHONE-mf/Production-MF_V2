@@ -42,6 +42,12 @@ const results: Record<string, string> = {
 const value = (form: FormData, key: string) => String(form.get(key) ?? '').trim()
 const iso = (date: string) => new Date(date).toISOString()
 const today = () => new Date().toISOString().slice(0, 10)
+const damagePath = '/inventory/received-damage'
+type Damage = {
+  sourceId: string; positionId: string; locationId: string; package: string; location: string; quantity: string
+  unit: string; reason: string; author: string; occurredAt: string; writeoffId: string | null
+  writeoffReason: string | null; writtenAt: string | null; approver: string | null
+}
 const base = '/incoming-quality'
 const id = () => crypto.randomUUID()
 const newField = () => ({ id: id(), field: '', unit: '', criterion: '', method: '' })
@@ -122,6 +128,10 @@ export function IncomingQuality({ isQa, busy, read, write, send, run, submit, it
   submit: Submit; items: CatalogItem[]; positions: Inventory['positions'];
 }) {
   const [files, setFiles] = useState<Original[]>([])
+  const [damage, setDamage] = useState<Damage[]>()
+  async function loadDamage() {
+    setDamage(await read<Damage[]>(damagePath))
+  }
   const [queue, setQueue] = useState<QualityCase[]>([])
   const [lot, setLot] = useState('')
   const [entry, setEntry] = useState<QualityCase>()
@@ -168,6 +178,24 @@ export function IncomingQuality({ isQa, busy, read, write, send, run, submit, it
   useEffect(() => { void run(() => loadQueue('')) }, [])
 
   return <>
+    <section className="card">
+      <h2>Повреждения и журнал списаний</h2>
+      <button disabled={busy} onClick={() => void run(loadDamage)}>Обновить повреждения</button>
+      {damage?.length === 0 && <p>Повреждений нет.</p>}
+      {damage?.map(row => <article key={row.sourceId}>
+        <h3>{row.package} · {row.location} · {row.quantity} {row.unit}</h3>
+        <p>{row.reason} · {row.occurredAt} · автор {row.author}</p>
+        <p>Изоляция {row.sourceId}</p>
+        {row.writeoffId ? <p>Списано · {row.writeoffReason} · {row.writtenAt} · {row.approver} · {row.writeoffId}</p>
+          : <form onSubmit={submit(async data => {
+            const { positionId, locationId, sourceId, quantity } = row
+            await mutate(damagePath + '/writeoff', { positionId, locationId, sourceId, quantity, reason: value(data, 'reason') }, loadDamage)
+          })}>
+            <label>Основание списания<input required name="reason" maxLength={400} disabled={busy}/></label>
+            <button disabled={busy}>Утвердить списание {row.quantity} {row.unit}</button>
+          </form>}
+      </article>)}
+    </section>
     <section className="card">
       <h2>Партии входного контроля</h2>
       <div className="quality-fields">

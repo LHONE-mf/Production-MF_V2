@@ -3410,6 +3410,96 @@ paths:
         '409': { $ref: '#/components/responses/E409' }
         '429': { $ref: '#/components/responses/E429' }
         '503': { $ref: '#/components/responses/E503' }
+  /inventory/received-damage:
+    get:
+      operationId: receivedDamageJournal
+      tags: [inventory]
+      security: [{webSession: []}]
+      description: ОТК видит повреждения своих участков, начальник — организации. Журнал включает списанные записи.
+      responses:
+        '200':
+          description: Повреждения при приёмке и после неё
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [sourceId, positionId, locationId, quantity, reason, author, occurredAt, writeoffId]
+                  properties:
+                    sourceId: {type: string, format: uuid}
+                    positionId: {type: string, format: uuid}
+                    locationId: {type: string, format: uuid}
+                    quantity: {type: string}
+                    reason: {type: string}
+                    author: {type: string, format: uuid}
+                    occurredAt: {type: string, format: date-time}
+                    writeoffId: {type: [string, 'null'], format: uuid}
+                    writeoffReason: {type: [string, 'null']}
+                    approver: {type: [string, 'null'], format: uuid}
+                    writtenAt: {type: [string, 'null'], format: date-time}
+        '403': {description: Нет полномочий}
+    post:
+      operationId: recordReceivedDamage
+      tags: [inventory]
+      security: [{bearerSession: []}]
+      description: >
+        Оператор или мастер участка в сети регистрирует дополнительное повреждение в позиции приёмки sourceId.
+        SHA256withECDSA (DER, Base64) над UTF-8 полями через NUL без конечного разделителя —
+        quality_hold_recorded, Idempotency-Key, receiverId, deviceId, positionId, locationId, sourceId,
+        quantity, reason, damageRevision. Время присваивает сервер. ID записи равен ключу команды.
+      parameters:
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [positionId, locationId, sourceId, quantity, reason, damageRevision, deviceSignature]
+              properties:
+                positionId: {type: string, format: uuid}
+                locationId: {type: string, format: uuid}
+                sourceId: {type: string, format: uuid}
+                quantity: {type: string, maxLength: 36, pattern: '^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$'}
+                reason: {type: string, minLength: 1, maxLength: 400}
+                damageRevision: {type: string, pattern: '^[0-9]{1,18}$'}
+                deviceSignature: {type: string, maxLength: 256}
+      responses:
+        '200': {description: Изоляция применена или подтверждён повтор}
+        '403': {description: Нет полномочий или неверная подпись}
+        '409': {description: Изменились данные или ключ уже занят}
+  /inventory/received-damage/writeoff:
+    post:
+      operationId: approveReceivedWriteoff
+      tags: [inventory]
+      security: [{webSession: []}]
+      description: >
+        ОТК участка или начальник отдельным quality_decided/writeoff утверждает списание ровно одной
+        действующей изоляции sourceId. Для повреждения при получении sourceId равен ID приёмки.
+        Решение, физическое действие и отрицательное движение применяются атомарно.
+      parameters:
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      - {name: X-CSRF-Token, in: header, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [positionId, locationId, sourceId, quantity, reason]
+              properties:
+                positionId: {type: string, format: uuid}
+                locationId: {type: string, format: uuid}
+                sourceId: {type: string, format: uuid}
+                quantity: {type: string, maxLength: 36, pattern: '^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$'}
+                reason: {type: string, minLength: 1, maxLength: 400}
+      responses:
+        '200': {description: Списание применено или подтверждён повтор}
+        '403': {description: Нет полномочий}
+        '409': {description: Нет такой открытой изоляции либо не совпадает количество или ключ}
   /inventory/positions/{positionId}/damage:
     post:
       operationId: markWarehousePackageDamage
@@ -7489,7 +7579,7 @@ components:
         physicalQuantity:
           type: string
           pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
-        isolatedQuantity: {type: string, description: Повреждено при приёмке внутри физического остатка}
+        isolatedQuantity: {type: string, description: Остаётся изолированным из-за повреждений внутри физического остатка}
         reservedQuantity:
           type: string
           pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
@@ -7569,6 +7659,11 @@ components:
         receiptId: {type: [string, 'null'], format: uuid}
         receivedQuantity: {type: [string, 'null']}
         unresolvedQuantity: {type: [string, 'null']}
+        positionId: {type: [string, 'null'], format: uuid}
+        locationId: {type: [string, 'null'], format: uuid}
+        damageRevision: {type: string, description: Число зарегистрированных повреждений позиции включая списанные}
+        physicalQuantity: {type: [string, 'null']}
+        isolatedQuantity: {type: string}
         damagedQuantity: {type: [string, 'null']}
         damageDescription: {type: [string, 'null']}
     WarehouseDispatchReceipt:

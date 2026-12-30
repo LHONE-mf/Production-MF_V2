@@ -372,6 +372,16 @@ class LiveTransferReceiptTest {
             tap("Приёмка упаковок")
             await("R3-60 · Сырьё 3")
             await("ПЗ ${sent.orderNumber} · А · Выдано · партия R3-v4 · 60 г")
+            if (sent.receivedLocation != null) {
+                tap("Повреждение · R3-60")
+                await("Повреждено дополнительно")
+                compose.onNodeWithText("Повреждено дополнительно").performTextReplacement("3")
+                compose.onNodeWithText("Описание повреждения").performTextReplacement("Прокол после получения")
+                compose.onNodeWithText("Изолировать").performClick()
+                await("Повреждение зарегистрировано.")
+                await("Физически 58 · сейчас изолировано 8")
+                return@use
+            }
             // Both mix inputs and training package A are here. Training package B is still waiting.
             val accepted = "Принята · ${place.code}"
             await(accepted, 3)
@@ -386,7 +396,7 @@ class LiveTransferReceiptTest {
             compose.onNodeWithText("Подтвердить приёмку упаковки").performClick()
             await("Приёмка подтверждена.")
             await(accepted, 4)
-            await("Принято 58 · расхождение 2 · изолировано 5 г")
+            await("Принято 58 · расхождение 2 · изолировано при приёмке 5 г")
             await("R3-60 · Сырьё 3")
             await("Принять · Учебная упаковка B")
             assertEquals(0, compose.onAllNodesWithText("Принять · R3-60").fetchSemanticsNodes().size)
@@ -402,6 +412,7 @@ class LiveTransferReceiptTest {
         val settings = checkNotNull(vault.settings())
         val token = checkNotNull(vault.session())
         val replay = args.getString("mfPhase") == "replay"
+        val damage = args.getString("mfPhase") == "damage"
         runBlocking {
             WifiApi(context).use { wifi ->
                 val queue = loadTransferReceipts(wifi, settings, token)
@@ -411,7 +422,7 @@ class LiveTransferReceiptTest {
                 assertEquals("Сырьё 3", sent.item)
                 assertEquals("60 г", sent.amount)
                 val place = queue.locations.single { it.workshopId == sent.workshopId && it.code == "Android mix" }
-                assertEquals(if (replay) place.code else null, sent.receivedLocation)
+                assertEquals(if (replay || damage) place.code else null, sent.receivedLocation)
                 if (replay) {
                     val command = TransferReceiptCommand(sent, place, checkNotNull(args.getString("mfReceiptKey")),
                         ReceiptAmounts("58", "5", "Разрыв"))
@@ -420,7 +431,11 @@ class LiveTransferReceiptTest {
                     acceptOnScreen(sent, place)
                 }
                 val received = loadTransferReceipts(wifi, settings, token).transfers.single { it.id == id }
-                assertEquals(sent.copy(receivedLocation = place.code, balance = "Принято 58 · расхождение 2 · изолировано 5 г"), received)
+                val target = checkNotNull(received.target)
+                assertEquals(place.id, target.location)
+                assertEquals("58", target.physical)
+                assertEquals(if (damage) "2" else "1", target.revision)
+                assertEquals(sent.copy(receivedLocation = place.code, target = target, balance = "Принято 58 · расхождение 2 · изолировано при приёмке 5 г"), received)
             }
         }
     }

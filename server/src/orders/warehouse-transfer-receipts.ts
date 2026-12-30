@@ -1,7 +1,7 @@
-import { randomUUID } from 'node:crypto'
+import { randomUUID, verify } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
-import { hashSecret } from '../db.js'
+import { canonicalJson, hashSecret, uuidPattern } from '../db.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 
 export type ReceiptAmounts = { quantity: string; damagedQuantity: string; damageDescription?: string }
@@ -94,11 +94,12 @@ export async function applyTransferReceipt(tx: PoolClient, org: string, event: T
 }
 
 export function registerWarehouseTransferReceipts(
-  api: FastifyInstance, { withAccess, fail }: RouteAccess, warningSeconds?: string,
+  api: FastifyInstance, { withAccess, command, fail }: RouteAccess, warningSeconds?: string,
 ) {
   if (warningSeconds !== undefined && (!/^[1-9]\d*$/.test(warningSeconds) || !Number.isSafeInteger(Number(warningSeconds)))) {
     throw new Error('RECEIPT_WARNING_SECONDS must be a positive whole number of seconds')
   }
+  registerDamage(api, { withAccess, command, fail })
   api.get('/inventory/warehouse-transfers', request => withAccess(request, 'read', 'active', async (tx, actor: AuthorizedActor) => {
     if (!actor.device_id || !mayReceiveTransfer(actor.role)) return fail(403, 'permission_denied', 'Недостаточно полномочий')
     const scope = [actor.org_id, actor.employee_id]
@@ -110,7 +111,9 @@ export function registerWarehouseTransferReceipts(
         e.author_id AS "receivedBy", l.code AS "receivedLocation", (${divisible}) AS divisible,
         m.quantity::text AS "receivedQuantity", (t.sent_quantity-m.quantity)::text AS "unresolvedQuantity",
         CASE WHEN r.action_id IS NOT NULL THEN COALESCE(e.original::jsonb#>>'{payload,damagedQuantity}','0') END AS "damagedQuantity",
-        e.original::jsonb#>>'{payload,damageDescription}' AS "damageDescription", r.action_id AS "receiptId"
+        e.original::jsonb#>>'{payload,damageDescription}' AS "damageDescription", r.action_id AS "receiptId", r.position_id AS "positionId", placed.location_id AS "locationId",
+        placed.physical_quantity::text AS "physicalQuantity", damage.revision AS "damageRevision",
+        damage.isolated::text AS "isolatedQuantity"
       FROM transfers t
       JOIN employee_workshops ew ON (ew.org_id,ew.workshop_id)=(t.org_id,t.destination_workshop_id)
       JOIN workshops w ON (w.org_id,w.id)=(t.org_id,t.destination_workshop_id)
@@ -122,6 +125,8 @@ export function registerWarehouseTransferReceipts(
       JOIN lots lot ON (lot.org_id,lot.id)=(p.org_id,p.lot_id)
       JOIN items i ON (i.org_id,i.id)=(lot.org_id,lot.item_id)
       LEFT JOIN warehouse_transfer_receipts r ON (r.org_id,r.transfer_id)=(t.org_id,t.id)
+      CROSS JOIN LATERAL (SELECT count(*)::text AS revision,COALESCE(sum(quantity) FILTER (WHERE writeoff_id IS NULL),0) AS isolated
+        FROM received_damage WHERE (org_id,position_id)=(r.org_id,r.position_id)) damage
       LEFT JOIN stock_movements m ON (m.org_id,m.action_id,m.position_id)=(r.org_id,r.action_id,r.position_id)
       LEFT JOIN server_events e ON (e.org_id,e.event_id)=(r.org_id,r.action_id)
       LEFT JOIN stock_positions placed ON (placed.org_id,placed.id)=(r.org_id,r.position_id)
@@ -150,4 +155,104 @@ export function registerWarehouseTransferReceipts(
       GROUP BY w.id,w.code ORDER BY w.code,w.id`, [...scope, warningSeconds])
     return { receiverId: actor.employee_id, transfers, locations, overdueReceipts }
   }))
+}
+
+type Damage = { positionId: string; locationId: string; sourceId: string; quantity: string; reason: string }
+type Observation = Damage & { damageRevision: string; deviceSignature: string }
+
+function registerDamage(api: FastifyInstance, { withAccess, command, fail }: RouteAccess) {
+  const uuid = { type: 'string', pattern: uuidPattern }
+  const fields = { positionId: uuid, locationId: uuid, sourceId: uuid,
+    quantity: { type: 'string', maxLength: 36, pattern: '^([1-9][0-9]*(\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)$' },
+    reason: { type: 'string', maxLength: 400, pattern: '^(?=[\\s\\S]*\\S)[^\\u0000\\uD800-\\uDFFF]+$' } }
+  const scope = `p.org_id=$1 AND ($2 OR EXISTS (SELECT FROM employee_workshops ew
+    WHERE (ew.org_id,ew.workshop_id,ew.employee_id)=(p.org_id,l.workshop_id,$3)))`
+  const denied = () => fail(403, 'permission_denied', 'Недостаточно полномочий')
+  const decision = (a: AuthorizedActor) => !a.device_id && ['qa', 'chief'].includes(a.role)
+  api.get('/inventory/received-damage', request => withAccess(request, 'read', 'inventory', async (tx, actor) => {
+    if (!decision(actor)) return denied()
+    return (await tx.query(`SELECT d.hold_id AS "sourceId",p.id AS "positionId",l.id AS "locationId",
+      l.code AS location,hu.code AS package,i.unit,d.quantity::text,d.reason,d.writeoff_id AS "writeoffId",
+      e.author_id AS author,e.original::jsonb->>'occurredAt' AS "occurredAt",
+      w.author_id AS approver,w.original::jsonb#>>'{payload,reason}' AS "writeoffReason",
+      w.original::jsonb->>'occurredAt' AS "writtenAt"
+      FROM received_damage d JOIN stock_positions p ON (p.org_id,p.id)=(d.org_id,d.position_id)
+      JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id)
+      JOIN handling_units hu ON (hu.org_id,hu.id)=(p.org_id,p.handling_unit_id)
+      JOIN lots lot ON (lot.org_id,lot.id)=(p.org_id,p.lot_id)
+      JOIN items i ON (i.org_id,i.id)=(lot.org_id,lot.item_id)
+      JOIN server_events e ON (e.org_id,e.event_id)=(d.org_id,d.hold_id)
+      LEFT JOIN server_events w ON (w.org_id,w.event_id)=(d.org_id,d.writeoff_id)
+      WHERE ${scope} ORDER BY d.writeoff_id IS NOT NULL,e.event_id`,
+    [actor.org_id, actor.role === 'chief', actor.employee_id])).rows
+  }))
+
+  for (const writeoff of [false, true]) {
+    const kind = writeoff ? 'quality_decided' : 'quality_hold_recorded'
+    const properties = writeoff ? fields : { ...fields, damageRevision: { type: 'string', pattern: '^[0-9]{1,18}$' },
+      deviceSignature: { type: 'string', maxLength: 256 } }
+    api.post<{ Body: Observation }>('/inventory/received-damage' + (writeoff ? '/writeoff' : ''), {
+      schema: { body: { type: 'object', additionalProperties: false, properties, required: Object.keys(properties) } },
+    }, async (request, reply) => {
+      const result = await withAccess(request, 'write', 'inventory', async (tx, actor) => {
+        const { org_id: org, employee_id: authorId, device_id: deviceId } = actor
+        if (writeoff ? !decision(actor) : !deviceId || !actor.approval_epoch || !mayReceiveTransfer(actor.role)) return denied()
+        const { positionId, locationId, sourceId, quantity, reason, damageRevision, deviceSignature } = request.body
+        const eventId = String(request.headers['idempotency-key']).toLowerCase()
+        if (!new RegExp(uuidPattern).test(eventId)) return fail(400, 'invalid_request', 'Требуется Idempotency-Key (UUID)')
+        const input = [positionId, locationId, sourceId, quantity, reason]
+        if (!writeoff) {
+          input.push(damageRevision)
+          const { rows: [device] } = await tx.query('SELECT public_key FROM devices WHERE org_id=$1 AND id=$2', [org, deviceId])
+          const signed = Buffer.from([kind, eventId, authorId, deviceId, ...input].join('\0'))
+          const proof = Buffer.from(deviceSignature, 'base64')
+          if (proof.toString('base64') !== deviceSignature ||
+            !verify('sha256', signed, { key: device.public_key, type: 'spki', format: 'der' }, proof)) return denied()
+        }
+        const { rows: [stock] } = await tx.query(`SELECT p.lot_id, p.physical_quantity=$6::numeric AS whole,
+          (${divisible}) AS divisible,
+          (lower(i.unit) NOT IN ('шт','шт.') OR trunc($6::numeric)=$6) AND p.physical_quantity >= COALESCE((SELECT sum(remaining) FROM reservations WHERE (org_id,position_id)=(p.org_id,p.id)),0)
+            + d.isolated + CASE WHEN $7 THEN 0 ELSE $6::numeric END AS enough,d.revision
+          FROM stock_positions p JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id)
+          JOIN handling_units hu ON (hu.org_id,hu.id)=(p.org_id,p.handling_unit_id)
+          JOIN lots lot ON (lot.org_id,lot.id)=(p.org_id,p.lot_id)
+          JOIN items i ON (i.org_id,i.id)=(lot.org_id,lot.item_id)
+          CROSS JOIN LATERAL (SELECT count(*)::text AS revision,COALESCE(sum(quantity) FILTER (WHERE writeoff_id IS NULL),0) AS isolated
+            FROM received_damage WHERE (org_id,position_id)=(p.org_id,p.id)) d
+          WHERE ${scope} AND (p.id,l.id)=($4,$5) FOR UPDATE OF p`,
+        [org, actor.role === 'chief', authorId, positionId, locationId, quantity, writeoff])
+        if (!stock) return fail(404, 'not_found', 'Позиция не найдена')
+        return command(tx, request, org, authorId, kind, [deviceId, ...input], async () => {
+          const source = writeoff
+            ? await tx.query(`SELECT FROM received_damage WHERE (org_id,position_id,hold_id,quantity)=($1,$2,$3,$4)
+                AND writeoff_id IS NULL`, [org, positionId, sourceId, quantity])
+            : await tx.query('SELECT FROM warehouse_transfer_receipts WHERE (org_id,position_id,action_id)=($1,$2,$3)',
+              [org, positionId, sourceId])
+          if (!source.rowCount || !stock.enough || (!stock.divisible && !stock.whole) ||
+            (!writeoff && stock.revision !== damageRevision)) return fail(409, 'stock_conflict', 'Сверьте остаток и изоляцию')
+          const original = canonicalJson({ type: kind, eventId, authorId, occurredAt: new Date().toISOString(),
+            dependencies: [sourceId], ...(writeoff ? { physicalActionId: eventId }
+              : { deviceId, deviceSignature, approvalEpoch: actor.approval_epoch }),
+            payload: { positionId, locationId, quantity, reason, lotId: stock.lot_id,
+              ...(writeoff ? { kind: 'writeoff', holdId: sourceId } : { damageRevision }) } })
+          const hash = hashSecret(original)
+          const inserted = await tx.query(`INSERT INTO server_events
+            (org_id,event_id,author_id,device_id,dependency_id,original,original_hash,scope_revision,kind)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING`,
+          [org, eventId, authorId, deviceId, sourceId, original, hash, actor.access_revision, kind])
+          if (!inserted.rowCount) return fail(409, 'idempotency_mismatch', 'Ключ уже использован')
+          await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [eventId])
+          if (writeoff) {
+            await tx.query('INSERT INTO physical_actions (org_id,action_id,event_id,input_hash) VALUES ($1,$2,$2,$3)', [org, eventId, hash])
+            await tx.query(`INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity)
+              VALUES ($1,$2,$3,$4,'writeoff',-$5::numeric)`, [org, randomUUID(), positionId, eventId, quantity])
+            await tx.query('UPDATE stock_positions SET physical_quantity=physical_quantity-$3 WHERE (org_id,id)=($1,$2)',
+              [org, positionId, quantity])
+          }
+          return { status: 200, body: { eventId, processingStatus: 'applied' } }
+        })
+      })
+      return reply.code(result.status).send(result.body)
+    })
+  }
 }

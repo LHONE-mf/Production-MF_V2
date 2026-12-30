@@ -1151,6 +1151,14 @@ receive_package replay -e mfReceiptKey "$receipt_key"
   ON (h.org_id,h.id)=(p.org_id,p.handling_unit_id)
   WHERE m.org_id='$queue_org' AND h.code='R3-60' AND m.kind='warehouse_transfer_receipt'") == 1 ]]
 echo "R3-60 Android: master accepted Chromium dispatch via UI, one +58 g credit, 2 unresolved, 5 isolated, stock unchanged on same-key replay"
+receive_package damage
+check_web_journal damage
+[[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts r JOIN stock_positions p
+  ON (p.org_id,p.id)=(r.org_id,r.position_id)
+  WHERE r.action_id='$receipt_key' AND p.physical_quantity=55
+    AND (SELECT sum(quantity) FROM stock_movements WHERE position_id=p.id)=55
+    AND (SELECT sum(quantity) FROM received_damage WHERE position_id=p.id AND writeoff_id IS NULL)=5
+    AND (SELECT count(*) FROM stock_movements WHERE position_id=p.id AND kind='writeoff' AND quantity=-3)=1") == 1 ]]
 # A5.13. Pin synthetic dispatch IDs to deliver the confirmations first.
 IFS='|' read -r delayed dependency late applied conflict missed unit position < <(
   queue_database "SELECT gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),

@@ -269,7 +269,7 @@ function App() {
               <strong>{row.name} · {row.sku}</strong>
               <p className="muted">{row.lotNumber} · {row.packageCode} · {row.locationCode}</p>
               <p>Физически {row.physicalQuantity} · Зарезервировано {row.reservedQuantity} · Доступно {row.availableQuantity} {row.unit}</p>
-              {Number(row.isolatedQuantity) > 0 && <p>Изолировано при приёмке {row.isolatedQuantity} {row.unit}</p>}
+              {Number(row.isolatedQuantity) > 0 && <p>Изолировано из-за повреждений {row.isolatedQuantity} {row.unit}</p>}
               {row.warehouseDamaged
                 ? <span className="badge warning">Упаковка повреждена</span>
                 : row.qualityReason && <span className="badge warning">{qualityReasons[row.qualityReason] ?? 'Выдача заблокирована'}</span>}

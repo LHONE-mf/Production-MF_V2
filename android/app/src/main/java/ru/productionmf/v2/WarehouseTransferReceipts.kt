@@ -35,7 +35,10 @@ internal data class IncomingTransfer(
     val id: String, val eventId: String, val operationId: String, val workshopId: String,
     val workshopCode: String, val orderNumber: String, val packageCode: String, val lotNumber: String,
     val item: String, val amount: String, val receivedLocation: String?,
-    val receiver: String, val divisible: Boolean, val balance: String?,
+    val receiver: String, val divisible: Boolean, val balance: String?, val target: DamageTarget?,
+)
+internal data class DamageTarget(
+    val position: String, val location: String, val receipt: String, val revision: String, val physical: String, val isolated: String,
 )
 internal data class ReceiptLocation(val id: String, val workshopId: String, val code: String)
 internal data class OverdueReceipts(val workshopCode: String, val count: Int)
@@ -54,7 +57,7 @@ internal data class ReceiptAmounts(val quantity: String, val damage: String, val
     }
 }
 internal data class TransferReceiptCommand(
-    val transfer: IncomingTransfer, val location: ReceiptLocation, val key: String, val amounts: ReceiptAmounts? = null,
+    val transfer: IncomingTransfer, val location: ReceiptLocation, val key: String, val amounts: ReceiptAmounts? = null, val damageOnly: Boolean = false,
 )
 
 data class TransferStatus(val eventId: String, val state: String, val reason: String?)
@@ -112,7 +115,10 @@ internal suspend fun loadTransferReceipts(wifi: WifiApi, settings: ServerSetting
                 if (row.isNull("receivedQuantity") || (row.getString("unresolvedQuantity").toBigDecimal().signum() == 0 &&
                     row.getString("damagedQuantity").toBigDecimal().signum() == 0)) null
                 else "Принято ${row.getString("receivedQuantity")} · расхождение ${row.getString("unresolvedQuantity")} · " +
-                    "изолировано ${row.getString("damagedQuantity")} ${row.getString("unit")}",
+                    "изолировано при приёмке ${row.getString("damagedQuantity")} ${row.getString("unit")}",
+                if (row.isNull("positionId")) null else DamageTarget(row.getString("positionId"),
+                    row.getString("locationId"), row.getString("receiptId"), row.getString("damageRevision"),
+                    row.getString("physicalQuantity"), row.getString("isolatedQuantity")),
             )
         },
         result.getJSONArray("locations").rows { row ->
@@ -129,6 +135,22 @@ internal suspend fun sendTransferReceipt(
 ): String {
     wifi.confirm(settings)
     val transfer = command.transfer
+    if (command.damageOnly) {
+        val target = checkNotNull(transfer.target)
+        val amounts = checkNotNull(command.amounts)
+        val fields = listOf("quality_hold_recorded", command.key, transfer.receiver, settings.deviceId,
+            target.position, target.location, target.receipt, amounts.damage, amounts.description, target.revision)
+        val signature = withContext(Dispatchers.IO) {
+            DeviceIdentity.signBytes(settings.deviceId, fields.joinToString("\u0000").toByteArray())
+        }
+        val report = JSONObject().put("positionId", target.position).put("locationId", target.location)
+            .put("sourceId", target.receipt).put("damageRevision", target.revision).put("quantity", amounts.damage)
+            .put("reason", amounts.description).put("deviceSignature", signature)
+        val ack = wifi.request(settings.origin, "/inventory/received-damage", "POST", report, token = token,
+            idempotencyKey = command.key)
+        require(ack.getString("eventId") == command.key && ack.getString("processingStatus") == "applied")
+        return "applied"
+    }
     val body = JSONObject().put("operationId", transfer.operationId)
         .put("dispatchEventId", transfer.eventId).put("locationId", command.location.id)
     command.amounts?.let { amounts ->
@@ -177,7 +199,9 @@ internal fun TransferReceiptScreen(
                 val loaded = read()
                 currentCoroutineContext().ensureActive()
                 queue = loaded
-                keys.keys.removeAll { (id, _) -> loaded.transfers.none { it.id == id && it.receivedLocation == null } }
+                keys.keys.removeAll { (id, revision) ->
+                    loaded.transfers.none { it.id == id && (it.receivedLocation == null || it.target?.revision == revision) }
+                }
                 if (loaded.overdueReceipts == null) return@LaunchedEffect
             } catch (errorResult: CancellationException) {
                 throw errorResult
@@ -196,7 +220,7 @@ internal fun TransferReceiptScreen(
         try {
             val status = send(pending)
             currentCoroutineContext().ensureActive()
-            notice = if (status == "applied") "Приёмка подтверждена." else "Подтверждение ожидает записи отправки."
+            notice = if (pending.damageOnly) "Повреждение зарегистрировано." else if (status == "applied") "Приёмка подтверждена." else "Подтверждение ожидает записи отправки."
         } catch (errorResult: CancellationException) {
             throw errorResult
         } catch (errorResult: Exception) {
@@ -225,7 +249,17 @@ internal fun TransferReceiptScreen(
             Text("${transfer.packageCode} · ${transfer.item}", style = MaterialTheme.typography.titleMedium)
             Text("ПЗ ${transfer.orderNumber} · ${transfer.workshopCode} · партия ${transfer.lotNumber} · ${transfer.amount}")
             transfer.balance?.let { Text(it) }
-            if (transfer.receivedLocation != null) Text("Принята · ${transfer.receivedLocation}")
+            if (transfer.receivedLocation != null) {
+                Text("Принята · ${transfer.receivedLocation}")
+                transfer.target?.let { target ->
+                    Text("Физически ${target.physical} · сейчас изолировано ${target.isolated}")
+                    if (target.physical.toBigDecimal().signum() > 0) {
+                        OutlinedButton(enabled = command == null, onClick = { selected = transfer }) {
+                            Text("Повреждение · ${transfer.packageCode}")
+                        }
+                    }
+                }
+            }
             else {
                 Text("Ожидает приёмки")
                 if (snapshot.locations.none { it.workshopId == transfer.workshopId }) Text("На участке нет настроенного места хранения.")
@@ -233,6 +267,32 @@ internal fun TransferReceiptScreen(
             }
         }
         selected?.let { transfer ->
+            val target = transfer.target
+            if (target != null) {
+                val edit = amounts ?: ReceiptAmounts(target.physical, if (transfer.divisible) "" else target.physical, "")
+                AlertDialog(
+                    onDismissRequest = { if (command == null) selected = null },
+                    title = { Text("Изоляция · ${transfer.packageCode} · ${transfer.receivedLocation}") },
+                    text = {
+                        Column(Modifier.verticalScroll(rememberScrollState())) {
+                            OutlinedTextField(edit.damage, { amounts = edit.copy(damage = it) },
+                                enabled = command == null && transfer.divisible, label = { Text("Повреждено дополнительно") })
+                            OutlinedTextField(edit.description, { amounts = edit.copy(description = it) },
+                                enabled = command == null, label = { Text("Описание повреждения") })
+                        }
+                    },
+                    confirmButton = {
+                        OutlinedButton(enabled = command == null && edit.valid(target.physical) && edit.description.isNotBlank(),
+                            onClick = {
+                                val place = ReceiptLocation(target.location, transfer.workshopId, checkNotNull(transfer.receivedLocation))
+                                val key = keys.getOrPut(Triple(transfer.id, target.revision, edit)) { UUID.randomUUID().toString() }
+                                command = TransferReceiptCommand(transfer, place, key, edit, damageOnly = true)
+                            }) { Text("Изолировать") }
+                    },
+                    dismissButton = { OutlinedButton(enabled = command == null, onClick = { selected = null }) { Text("Отмена") } },
+                )
+                return@let
+            }
             val total = transfer.amount.substringBefore(' ')
             AlertDialog(
                 onDismissRequest = { if (command == null) selected = null },

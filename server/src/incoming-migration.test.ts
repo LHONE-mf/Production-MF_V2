@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { bootstrap, connect, hashSecret, migrate, required, transaction } from './db.js'
 
-test('upgrades through 036 preserve assignments, orders, stock and originals without binding existing locations', async t => {
+test('upgrades through 037 preserve assignments, orders, stock and originals without binding existing locations', async t => {
   const owner = connect(required('C213_TEST_UPGRADE_OWNER_URL'))
   const runtime = connect(required('C213_TEST_UPGRADE_APP_URL'))
   t.after(async () => { await owner.end(); await runtime.end() })
@@ -179,10 +179,24 @@ test('upgrades through 036 preserve assignments, orders, stock and originals wit
   assert.deepEqual((await owner.query(view)).rows, previousView)
   assert.equal((await owner.query('SELECT FROM c11_migrations')).rowCount, 35)
   await owner.query('DROP TRIGGER reject_release ON c11_migrations; DROP FUNCTION fail_release_upgrade()')
+  const release = '036_reserve_released.sql'
+  const releaseSql = await readFile(new URL(release, dir), 'utf8')
+  await transaction(owner, async tx => {
+    await tx.query(releaseSql)
+    await tx.query('INSERT INTO c11_migrations (filename,checksum) VALUES ($1,$2)', [release, hashSecret(releaseSql)])
+  })
+  await owner.query(`CREATE FUNCTION fail_damage_upgrade() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'synthetic damage rollback'; END $$;
+    CREATE TRIGGER reject_damage BEFORE INSERT ON c11_migrations FOR EACH ROW
+      WHEN (NEW.filename='037_damage.sql') EXECUTE FUNCTION fail_damage_upgrade()`)
+  await assert.rejects(migrate(owner, 'test', role), /synthetic damage rollback/)
+  assert.equal((await owner.query('SELECT FROM c11_migrations')).rowCount, 36)
+  await assert.rejects(owner.query('SELECT FROM received_damage'), { code: '42P01' })
+  await owner.query('DROP TRIGGER reject_damage ON c11_migrations; DROP FUNCTION fail_damage_upgrade()')
   await migrate(owner, 'test', role)
   const after = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
   await migrate(owner, 'test', role)
-  assert.equal(after.rows.length, 36)
+  assert.equal(after.rows.length, 37)
   assert.equal(after.rows[24].filename, '025_mixing_submitted.sql')
   assert.equal(after.rows[25].filename, '026_component_preparation.sql')
   assert.equal(after.rows[26].filename, '027_preparation_mode.sql')
@@ -195,6 +209,7 @@ test('upgrades through 036 preserve assignments, orders, stock and originals wit
   assert.equal(after.rows[33].filename, '034_conflict_reviewed.sql')
   assert.equal(after.rows[34].filename, '035_accounting_adjusted.sql')
   assert.equal(after.rows[35].filename, '036_reserve_released.sql')
+  assert.equal(after.rows[36].filename, "037_damage.sql")
   assert.equal((await runtime.query('SELECT * FROM opening_rows')).rowCount, 0)
   assert.deepEqual(after.rows.slice(0, 14), before.rows)
   assert.deepEqual((await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')).rows, after.rows)

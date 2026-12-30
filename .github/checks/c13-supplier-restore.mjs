@@ -32,7 +32,7 @@ try {
       SELECT e.*,ep.status,ep.reason_code
       FROM server_events e JOIN event_processing ep USING(event_id)
       WHERE e.org_id=$1 AND e.kind IN ('opening_staged','opening_inventory','opening_quality_decided',
-        'warehouse_dispatch','warehouse_transfer_receipt') ORDER BY e.kind,e.event_id`),
+        'warehouse_dispatch','warehouse_transfer_receipt','quality_hold_recorded','quality_decided') ORDER BY e.kind,e.event_id`),
     positions: await readRows(`
       SELECT p.*,to_jsonb(u) AS package,to_jsonb(l) AS lot FROM opening_rows r
       JOIN lots l ON (l.org_id,l.id)=(r.org_id,r.lot_id)
@@ -68,6 +68,15 @@ try {
     assert.equal(original.authorId, event.author_id)
     const signed = event.kind === 'warehouse_transfer_receipt' ? canonicalJson(original) : event.original
     assert.deepEqual(event.original_hash, hashSecret(signed))
+    if (event.kind === 'quality_hold_recorded') {
+      const { rows: [device] } = await db.query('SELECT public_key FROM devices WHERE org_id=$1 AND id=$2', [org, event.device_id])
+      const { positionId, locationId, quantity, reason, damageRevision } = original.payload
+      assert.equal(original.deviceId, event.device_id)
+      const fields = [event.kind, event.event_id, event.author_id, event.device_id, positionId, locationId,
+        event.dependency_id, quantity, reason, damageRevision]
+      assert.ok(verify('sha256', Buffer.from(fields.join('\0')), { key: device.public_key, type: 'spki', format: 'der' },
+        Buffer.from(original.deviceSignature, 'base64')))
+    }
     if (event.kind === 'warehouse_transfer_receipt') {
       const { rows: [device] } = await db.query('SELECT public_key FROM devices WHERE org_id=$1 AND id=$2', [org, event.device_id])
       assert.equal(original.deviceId, event.device_id)
@@ -91,8 +100,15 @@ try {
     assert.equal(new Set(attempts.map(e => e.author_id)).size, 2)
     assert.equal(attempts.find(e => e.status === 'applied').event_id, receipt.action_id)
   }
-  assert.deepEqual(opening.events.filter(e => e.status === 'applied').map(e => e.kind), ['opening_inventory', 'opening_quality_decided', 'opening_staged', ...sent])
-  assert.deepEqual(opening.movements.map(m => m.kind), [...Array(4).fill('opening_inventory'), ...sent])
+  assert.deepEqual(opening.events.filter(e => e.status === 'applied').map(e => e.kind), ['opening_inventory', 'opening_quality_decided', 'opening_staged', 'quality_decided', 'quality_hold_recorded', ...sent])
+  assert.deepEqual(opening.movements.map(m => m.kind), [...Array(4).fill('opening_inventory'), ...sent, 'writeoff'])
+  const debit = opening.movements.find(m => m.kind === 'writeoff')
+  const decisionEvent = opening.events.find(e => e.kind === 'quality_decided')
+  const report = opening.events.find(e => e.kind === 'quality_hold_recorded')
+  assert.deepEqual([debit.action_id, debit.quantity, decisionEvent.dependency_id], [decisionEvent.event_id, '-3', report.event_id])
+  assert.equal(opening.positions.find(p => p.id === debit.position_id).physical_quantity, '297')
+  assert.deepEqual(await readRows('SELECT quantity,writeoff_id FROM received_damage WHERE org_id=$1 ORDER BY quantity'),
+    [{ quantity: '3', writeoff_id: decisionEvent.event_id }, { quantity: '5', writeoff_id: null }])
   assert.deepEqual(opening.holds.map(h => [h.row_number, h.reason, h.active]), [
     [1, 'isolation', true], [1, 'isolation', true],
     [1, 'opening_unverified', false], [1, 'opening_unverified', false],
@@ -105,7 +121,7 @@ try {
   const serialized = JSON.stringify(opening)
   if (phase === 'source') await writeFile(snapshot, serialized, { flag: 'wx' })
   else assert.equal(serialized, await readFile(snapshot, 'utf8'))
-  console.log(phase, 'opening: 3 rows, 7 applied + 2 conflicts, 6 positions, 8 movements, 6 holds, 2 transfers and receipts')
+  console.log(phase, 'opening: 3 rows, 9 applied + 2 conflicts, 6 positions, 9 movements, 6 holds, 2 transfers and receipts')
   const { app, warehouseScenarioRequest: request } = await openWarehouseScenarioApp(https =>
     buildApp({ db, https, webOrigin: origin, environment: 'test', signingSecret: randomBytes(32) }))
   try {

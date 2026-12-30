@@ -508,6 +508,16 @@ try {
   } else if (process.argv[4] === 'dispatch') {
     const { checkDispatch } = await import('./c2111-dispatch.mjs')
     writeFileSync(process.argv[5], JSON.stringify(await checkDispatch(browser, fixture)))
+  } else if (process.argv[4] === 'damage') {
+    const { page, button } = await signIn('queue-chief')
+    await button('Входной контроль').click()
+    await button('Обновить повреждения').click()
+    const row = page.locator('article').filter({ hasText: 'Прокол после получения' })
+    await row.getByText('R3-60 · Android mix · 3 г').waitFor()
+    await row.getByLabel('Основание списания').fill('Утрата пригодности')
+    await row.getByRole('button', { name: 'Утвердить списание 3 г' }).click()
+    await row.getByText('Списано · Утрата пригодности', { exact: false }).waitFor()
+    await button('Утвердить списание 5 г').waitFor()
   } else if (process.argv[4] === 'repick') {
     const { checkAfterReceipt } = await import('./c2111-dispatch.mjs')
     await checkAfterReceipt(browser, fixture, JSON.parse(readFileSync(process.argv[5], 'utf8')))

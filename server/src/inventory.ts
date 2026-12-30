@@ -141,9 +141,8 @@ const stockProjection = `
     WHERE (r.org_id,r.position_id)=(p.org_id,p.id) AND r.remaining>0
   ) reserved
   CROSS JOIN LATERAL (
-    SELECT COALESCE(sum((e.original::jsonb#>>'{payload,damagedQuantity}')::numeric),0) AS quantity
-    FROM warehouse_transfer_receipts r JOIN server_events e ON (e.org_id,e.event_id)=(r.org_id,r.action_id)
-    WHERE (r.org_id,r.position_id)=(p.org_id,p.id)
+    SELECT COALESCE(sum(quantity),0) AS quantity FROM received_damage d
+    WHERE (d.org_id,d.position_id)=(p.org_id,p.id) AND writeoff_id IS NULL
   ) isolated
   LEFT JOIN LATERAL (
     SELECT reason FROM active_quality_holds h WHERE (h.org_id,h.position_id)=(p.org_id,p.id)

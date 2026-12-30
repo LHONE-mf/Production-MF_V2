@@ -928,6 +928,42 @@ export async function verifyOpening(owner: Pool, db: Pool,
     WHERE org_id=$1 GROUP BY kind ORDER BY kind`, [org])).rows, [
     { kind: 'opening_inventory', n: 4 }, { kind: 'warehouse_dispatch', n: 2 }, { kind: 'warehouse_transfer_receipt', n: 2 },
   ])
+  const damage = '/inventory/received-damage'
+  const [first] = expect(await send('GET', damage, chief), 200)
+  assert.equal(first.quantity, '5')
+  assert.deepEqual(expect(await send('GET', damage, qa), 200), [])
+  const { positionId, sourceId } = first
+  const report = { positionId, locationId: room, sourceId, quantity: '3', reason: 'Прокол', damageRevision: '1' }
+  const signDamage = (key: string, index: number, amount = '3') => {
+    const actor = [master, operator][index]
+    return actor.sign(Buffer.from(['quality_hold_recorded', key, actor.author, actor.device, positionId, room,
+      sourceId, amount, report.reason, '1'].join('\0')))
+  }
+  const invalidDamage = header(master.access)
+  const signature = signDamage(invalidDamage['idempotency-key'], 0, '296')
+  expect(await send('POST', damage, invalidDamage, { ...report, deviceSignature: signature }), 403)
+  expect(await send('POST', damage, invalidDamage, { ...report, quantity: '296', deviceSignature: signature }), 409)
+  const isolated = await raceAndReplay(damage, [master.access, operator.access], report, 200, 'stock_conflict', signDamage)
+  const verifyDamage = async (physical: string, quantity: string) => {
+    const p = (await stock()).find((p: { positionId: string }) => p.positionId === positionId)
+    assert.deepEqual([p.physicalQuantity, p.isolatedQuantity, p.availableQuantity], [physical, quantity, '292'])
+    assert.equal((await db.query('SELECT sum(quantity)::text AS total FROM stock_movements WHERE position_id=$1',
+      [positionId])).rows[0].total, physical)
+  }
+  await verifyDamage('300', '8')
+  const writeoff = damage + '/writeoff'
+  const approval = { positionId, locationId: room, sourceId: isolated.ack.eventId, quantity: '3', reason: 'Утверждено ОТК' }
+  expect(await send('POST', writeoff, header(qa), approval), 404)
+  expect(await send('POST', writeoff, header(master.access), approval), 403)
+  expect(await send('POST', writeoff, header(chief), { ...approval, quantity: '2' }), 409)
+  await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [org, qaId, workshop])
+  const debit = await raceAndReplay(writeoff, [qa, chief], approval, 200, 'stock_conflict')
+  expect(await send('POST', writeoff, header(chief), approval), 409)
+  expect(await send('POST', writeoff, debit.key, { ...approval, reason: 'Иное' }), 409, 'idempotency_mismatch')
+  await verifyDamage('297', '5')
+  const journal = expect(await send('GET', damage, qa), 200)
+  assert.deepEqual(journal.map((r: { writeoffId: string }) => r.writeoffId), [null, debit.ack.eventId])
+  assert.equal(journal[0].sourceId, sourceId)
   await owner.query('DELETE FROM employee_workshops WHERE employee_id=$1', [qaId])
   expect(await decide({}, attempts[accepted]), 404)
   expect(await send('POST', '/inventory/receipts', header(warehouse), { ...inbound, arrivedAt: undefined }), 200)
