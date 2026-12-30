@@ -141,8 +141,8 @@ const stockProjection = `
     WHERE (r.org_id,r.position_id)=(p.org_id,p.id) AND r.remaining>0
   ) reserved
   CROSS JOIN LATERAL (
-    SELECT COALESCE(sum(quantity),0) AS quantity FROM received_damage d
-    WHERE (d.org_id,d.position_id)=(p.org_id,p.id) AND writeoff_id IS NULL
+    SELECT count(*)::text AS revision, COALESCE(sum(quantity) FILTER (WHERE writeoff_id IS NULL),0) AS quantity FROM received_damage d
+    WHERE (d.org_id,d.position_id)=(p.org_id,p.id)
   ) isolated
   LEFT JOIN LATERAL (
     SELECT reason FROM active_quality_holds h WHERE (h.org_id,h.position_id)=(p.org_id,p.id)
@@ -154,6 +154,11 @@ const stockProjection = `
     WHEN h.reason IN ('opening_unverified','production_pending','incoming_pending','incoming_time_review','incoming_legacy_review') THEN 'unknown'
     WHEN h.reason IS NOT NULL THEN 'restricted' ELSE 'eligible' END AS state,
     CASE WHEN lot.original_expires_at <= statement_timestamp() THEN 'expired' ELSE h.reason END AS reason) q`
+
+// Only expose stock for the matched receipt in the receiving workshop.
+export const receivedStock = `SELECT p.org_id,p.id,p.location_id,l.workshop_id,p.lot_id,p.handling_unit_id,
+  p.physical_quantity, isolated.revision, isolated.quantity AS isolated, reserved.quantity AS reserved,
+  ${availableQuantity} AS available ${stockProjection}`
 
 // A catalog item or even a free inbound lot is not evidence of a closed production run.
 const produced = (excludeOrder = 'NULL') => `EXISTS (
@@ -360,7 +365,11 @@ async function stock(tx: PoolClient, access: AuthorizedActor, filter: { lotId?: 
       q.reason IS NOT NULL AND q.reason LIKE 'incoming_%' AS "inputCheckRequired", q.reason AS "qualityReason",
       statement_timestamp() AS "asOf",
       (COALESCE(l.workshop_id=$6::uuid,false) AND p.physical_quantity>0 AND NOT damage.marked) AS "canMarkWarehouseDamage",
-      damage.marked AS "warehouseDamaged"
+      damage.marked AS "warehouseDamaged",
+      ARRAY(SELECT json_build_object('transferId',r.transfer_id,'receiptId',r.action_id,'receivedQuantity',m.quantity::text)
+        FROM warehouse_transfer_receipts r JOIN stock_movements m
+          ON (m.org_id,m.position_id,m.action_id)=(r.org_id,r.position_id,r.action_id)
+        WHERE (r.org_id,r.position_id)=(p.org_id,p.id) ORDER BY r.transfer_id) AS "roomReceipts"
     ${stockProjection}
     CROSS JOIN LATERAL (SELECT EXISTS (SELECT 1 FROM quality_holds d
       WHERE (d.org_id,d.position_id,d.reason)=(p.org_id,p.id,'${warehouseDamage}')) AS marked) damage

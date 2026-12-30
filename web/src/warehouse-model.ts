@@ -6,6 +6,7 @@ export type Inventory = {
   positions: {
     positionId: string; itemId: string; lotId: string; name: string; sku: string; lotNumber: string; packageCode: string; locationCode: string;
     physicalQuantity: string; isolatedQuantity: string; reservedQuantity: string; availableQuantity: string; unit: string;
+    roomReceipts?: { transferId: string; receiptId: string; receivedQuantity: string }[];
     qualityState: 'unknown' | 'eligible' | 'restricted'; qualityReason: string | null; canMarkWarehouseDamage?: boolean; warehouseDamaged?: boolean;
   }[];
   movements: {

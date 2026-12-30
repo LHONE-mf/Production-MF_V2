@@ -445,6 +445,7 @@ class LiveTransferReceiptTest {
                 }
                 if (damage) assertEquals(checkNotNull(sent.target).copy(revision = "2", isolated = "8"), target)
                 assertEquals(sent.copy(receivedLocation = place.code, target = expected,
+                    availability = if (damage) "Резерв 0 · доступно 50 г" else "Резерв 0 · доступно 53 г",
                     balance = "Принято 58 · расхождение 2 · изолировано при приёмке 5 г"), received)
             }
         }

@@ -36,6 +36,7 @@ internal data class IncomingTransfer(
     val workshopCode: String, val orderNumber: String, val packageCode: String, val lotNumber: String,
     val item: String, val amount: String, val receivedLocation: String?,
     val receiver: String, val divisible: Boolean, val balance: String?, val target: DamageTarget?,
+    val availability: String?,
 )
 internal data class DamageTarget(
     val position: String, val location: String, val receipt: String, val revision: String, val physical: String, val isolated: String,
@@ -124,6 +125,8 @@ internal suspend fun loadTransferReceipts(
             if (row.isNull("positionId")) null else DamageTarget(row.getString("positionId"),
                 row.getString("locationId"), row.getString("receiptId"), row.getString("damageRevision"),
                 row.getString("physicalQuantity"), row.getString("isolatedQuantity")),
+            if (row.isNull("availableQuantity")) null else
+                "Резерв ${row.getString("reservedQuantity")} · доступно ${row.getString("availableQuantity")} ${row.getString("unit")}",
         )
     }
     return TransferReceiptQueue(
@@ -276,6 +279,7 @@ internal fun TransferReceiptScreen(
                 Text("Принята · ${transfer.receivedLocation}")
                 transfer.target?.let { target ->
                     Text("Физически ${target.physical} · сейчас изолировано ${target.isolated}")
+                    transfer.availability?.let { Text(it) }
                     if (target.pending != null) {
                         val saved = JSONArray(target.pending)
                         Text("Нет подтверждения · ${saved.getString(2)} · ${saved.getString(3)} · ${saved.getString(0)}")

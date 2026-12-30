@@ -1,3 +1,4 @@
+import { receivedStock } from '../inventory.js'
 import { randomUUID, verify } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
@@ -112,8 +113,9 @@ export function registerWarehouseTransferReceipts(
         m.quantity::text AS "receivedQuantity", (t.sent_quantity-m.quantity)::text AS "unresolvedQuantity",
         CASE WHEN r.action_id IS NOT NULL THEN COALESCE(e.original::jsonb#>>'{payload,damagedQuantity}','0') END AS "damagedQuantity",
         e.original::jsonb#>>'{payload,damageDescription}' AS "damageDescription", r.action_id AS "receiptId", r.position_id AS "positionId", placed.location_id AS "locationId",
-        placed.physical_quantity::text AS "physicalQuantity", damage.revision AS "damageRevision",
-        damage.isolated::text AS "isolatedQuantity"
+        placed.physical_quantity::text AS "physicalQuantity", COALESCE(placed.revision,'0') AS "damageRevision",
+        COALESCE(placed.isolated,0)::text AS "isolatedQuantity", placed.reserved::text AS "reservedQuantity",
+        placed.available::text AS "availableQuantity"
       FROM transfers t
       JOIN employee_workshops ew ON (ew.org_id,ew.workshop_id)=(t.org_id,t.destination_workshop_id)
       JOIN workshops w ON (w.org_id,w.id)=(t.org_id,t.destination_workshop_id)
@@ -125,11 +127,10 @@ export function registerWarehouseTransferReceipts(
       JOIN lots lot ON (lot.org_id,lot.id)=(p.org_id,p.lot_id)
       JOIN items i ON (i.org_id,i.id)=(lot.org_id,lot.item_id)
       LEFT JOIN warehouse_transfer_receipts r ON (r.org_id,r.transfer_id)=(t.org_id,t.id)
-      CROSS JOIN LATERAL (SELECT count(*)::text AS revision,COALESCE(sum(quantity) FILTER (WHERE writeoff_id IS NULL),0) AS isolated
-        FROM received_damage WHERE (org_id,position_id)=(r.org_id,r.position_id)) damage
       LEFT JOIN stock_movements m ON (m.org_id,m.action_id,m.position_id)=(r.org_id,r.action_id,r.position_id)
       LEFT JOIN server_events e ON (e.org_id,e.event_id)=(r.org_id,r.action_id)
-      LEFT JOIN stock_positions placed ON (placed.org_id,placed.id)=(r.org_id,r.position_id)
+      LEFT JOIN (${receivedStock}) placed ON (placed.org_id,placed.id,placed.workshop_id,placed.lot_id,placed.handling_unit_id)
+        =(r.org_id,r.position_id,t.destination_workshop_id,p.lot_id,p.handling_unit_id)
       LEFT JOIN locations l ON (l.org_id,l.id)=(placed.org_id,placed.location_id)
       WHERE (t.org_id,ew.employee_id)=($1,$2)
       ORDER BY (r.transfer_id IS NOT NULL),t.dispatched_at DESC,t.id`, scope)

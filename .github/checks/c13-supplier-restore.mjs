@@ -21,6 +21,30 @@ if (phase === 'restored') url.pathname = '/c13_restored'
 const db = connect(url.href)
 const origin = 'https://mf-test.example'
 try {
+  const { rows: canister } = await db.query(`
+    SELECT p.id,p.lot_id,p.handling_unit_id,p.physical_quantity,h.reason,m.kind,m.id AS movement,m.quantity,
+      a.action_id,e.event_id,e.author_id,e.device_id,e.original,e.original_hash,
+      c.event_id AS confirmation,c.original AS observation,c.original_hash AS observation_hash
+    FROM handling_units u JOIN stock_positions p ON (p.org_id,p.handling_unit_id)=(u.org_id,u.id)
+    JOIN stock_movements m ON (m.org_id,m.position_id)=(p.org_id,p.id)
+    JOIN physical_actions a ON (a.org_id,a.action_id)=(m.org_id,m.action_id)
+    JOIN server_events e ON (e.org_id,e.event_id)=(a.org_id,a.event_id)
+    LEFT JOIN active_quality_holds h ON (h.org_id,h.position_id)=(p.org_id,p.id)
+    LEFT JOIN server_events c ON c.org_id=e.org_id AND c.kind='remaining_confirmed'
+      AND c.original::jsonb#>>'{payload,consumptionEventId}'=e.event_id::text
+    WHERE u.org_id=$1 AND u.code='IPA-20' ORDER BY m.kind`, [expected.organizationId])
+  assert.deepEqual(canister.map(r => [r.kind,r.quantity,r.physical_quantity,r.reason]), [
+    ['consumption','-12','8','isolation'], ['inventory_inbound','20','0',null],
+    ['warehouse_dispatch','-20','0',null], ['warehouse_transfer_receipt','20','8','isolation'],
+  ])
+  const [draw] = canister
+  assert.deepEqual(draw.observation_hash, hashSecret(draw.observation))
+  const observation = JSON.parse(draw.observation)
+  assert.deepEqual([observation.authorId, observation.deviceId, observation.payload.handlingUnitId, observation.payload.actualRemaining],
+    [draw.author_id, draw.device_id, draw.handling_unit_id, '8'])
+  const trace = root + '/canister.json'
+  if (phase === 'source') await writeFile(trace, JSON.stringify(canister), { flag: 'wx' })
+  else assert.equal(JSON.stringify(canister), await readFile(trace, 'utf8'))
   // Preserve positions with no holds. Joining holds to movements multiplies both histories.
   const { rows: acts } = await db.query('SELECT DISTINCT org_id FROM opening_rows')
   assert.equal(acts.length, 1)

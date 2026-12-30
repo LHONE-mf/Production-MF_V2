@@ -269,6 +269,10 @@ function App() {
               <strong>{row.name} · {row.sku}</strong>
               <p className="muted">{row.lotNumber} · {row.packageCode} · {row.locationCode}</p>
               <p>Физически {row.physicalQuantity} · Зарезервировано {row.reservedQuantity} · Доступно {row.availableQuantity} {row.unit}</p>
+              {row.roomReceipts?.map(receipt => <details key={receipt.receiptId}>
+                <summary>Принято в комнату {receipt.receivedQuantity} {row.unit}</summary>
+                <p>Передача {receipt.transferId}<br />Приёмка {receipt.receiptId}</p>
+              </details>)}
               {Number(row.isolatedQuantity) > 0 && <p>Изолировано из-за повреждений {row.isolatedQuantity} {row.unit}</p>}
               {row.warehouseDamaged
                 ? <span className="badge warning">Упаковка повреждена</span>

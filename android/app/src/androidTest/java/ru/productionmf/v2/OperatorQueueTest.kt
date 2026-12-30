@@ -287,7 +287,8 @@ class OperatorQueueTest {
                         })
                         val expectedTarget = DamageTarget(target.position, room.id, target.receipt, "0",
                             input.getString("quantity"), "0", pending = null)
-                        expectedTransfers[sent.id] = sent.copy(receivedLocation = "Android mix", target = expectedTarget)
+                        expectedTransfers[sent.id] = sent.copy(receivedLocation = "Android mix", target = expectedTarget,
+                            availability = "Резерв 0 · доступно ${sent.amount}")
                         assertEquals(expectedTransfers, current.associateBy { it.id })
                         press("Обновить отправки")
                         await("Принята · Android mix")

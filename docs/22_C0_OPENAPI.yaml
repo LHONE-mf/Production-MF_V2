@@ -7555,6 +7555,16 @@ components:
     Position:
       type: object
       properties:
+        roomReceipts:
+          type: array
+          description: Исходные приёмки этой позиции в комнате. Количество на момент приёмки, до последующих движений.
+          items:
+            type: object
+            required: [transferId, receiptId, receivedQuantity]
+            properties:
+              transferId: {type: string, format: uuid}
+              receiptId: {type: string, format: uuid}
+              receivedQuantity: {type: string}
         canMarkWarehouseDamage:
           type: boolean
           description: В этой веб-сессии кладовщик может отметить повреждение складской упаковки.
@@ -7661,6 +7671,8 @@ components:
         unresolvedQuantity: {type: [string, 'null']}
         positionId: {type: [string, 'null'], format: uuid}
         locationId: {type: [string, 'null'], format: uuid}
+        reservedQuantity: {type: [string, 'null']}
+        availableQuantity: {type: [string, 'null'], description: Доступно в комнате на момент чтения с учётом качества и резервов. До приёмки null.}
         damageRevision: {type: string, description: Число зарегистрированных повреждений позиции включая списанные}
         physicalQuantity: {type: [string, 'null']}
         isolatedQuantity: {type: string}

@@ -518,6 +518,11 @@ try {
     await row.getByRole('button', { name: 'Утвердить списание 3 г' }).click()
     await row.getByText('Списано · Утрата пригодности', { exact: false }).waitFor()
     await button('Утвердить списание 5 г').waitFor()
+    await button('Склад').click()
+    const position = page.locator('li').filter({ hasText: 'R3-60 · Android mix' })
+    await position.getByText('Физически 55 · Зарезервировано 0 · Доступно 50 г').waitFor()
+    await position.getByText('Принято в комнату 58 г').click()
+    await position.getByText(/Передача [a-f0-9-]{36}\s*Приёмка [a-f0-9-]{36}/).waitFor()
   } else if (process.argv[4] === 'repick') {
     const { checkAfterReceipt } = await import('./c2111-dispatch.mjs')
     await checkAfterReceipt(browser, fixture, JSON.parse(readFileSync(process.argv[5], 'utf8')))
