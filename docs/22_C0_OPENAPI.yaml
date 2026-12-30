@@ -8069,7 +8069,30 @@ components:
       - quantity
     ReserveReconciled:
       type: object
+      description: >-
+        Онлайн-срез T14 для расхождения по активному резерву. Обязательны версия конверта 1,
+        versionId, startAuthorizationId, одна зависимость, пустой files и все поля ниже.
+        measured подписывает мастер своего участка с допуском reserve.reconcile и ссылкой
+        на последний material_consumed упаковки. Подписывается канонический JSON конверта
+        без deviceSignature. acknowledged из веб-сессии начальника ссылается на measured
+        и повторяет те же количества и единицу. Подтверждение документа не проводит корректировку.
       properties:
+        stage:
+          type: string
+          enum: [measured, acknowledged]
+        unit:
+          type: string
+          minLength: 1
+          maxLength: 32
+        physicalQuantity:
+          type: string
+          description: Физический остаток позиции по учёту до сверки.
+        reservedRemaining:
+          type: string
+          description: Остаток строки резерва до сверки.
+        actualRemaining:
+          type: string
+          description: Фактически измеренный мастером остаток упаковки.
         reservationId:
           type: string
           format: uuid

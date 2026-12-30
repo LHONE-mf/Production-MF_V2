@@ -6,7 +6,7 @@ import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { request } from 'node:https'
 import { buildApp } from '../server/dist/app.js'
-import { connect, hashSecret, hashPassword, migrate, transaction } from '../server/dist/db.js'
+import { canonicalJson, connect, hashSecret, hashPassword, migrate, transaction } from '../server/dist/db.js'
 
 const state = process.argv[2]
 const t02 = process.argv[3] === '--t02'
@@ -106,6 +106,7 @@ async function firstShift(fixture) {
 
 async function secondShift(fixture) {
   const { organizationId, password, chief } = fixture
+  let signMeasurement
   async function login(account) {
     const deviceId = randomUUID()
     const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
@@ -122,13 +123,16 @@ async function secondShift(fixture) {
       organizationId, deviceId, challengeId, login: account, password,
       deviceSignature: sign('sha256', Buffer.from(nonce, 'base64url'), privateKey).toString('base64'),
     })
+    if (t02 && account === 'test-supervisor') signMeasurement = event => ({
+      ...event, deviceSignature: sign('sha256', Buffer.from(canonicalJson(event)), privateKey).toString('base64')
+    })
     return { authorization: 'Bearer ' + sessionToken }
   }
   const tech = await webLogin(fixture, 'test-technologist')
   const a = await login('test-operator')
   const master = await login('test-supervisor')
   const teammate = t02 || fillMode ? await login('test-teammate') : undefined
-  const session = { ...fixture, tech, a, master, teammate }
+  const session = { ...fixture, tech, a, master, signMeasurement, teammate }
   if (shared) {
     // Six route accounts + nine operators, then fifteen more within the login limit.
     const crew = [a]
@@ -141,7 +145,7 @@ async function secondShift(fixture) {
   return session
 }
 
-async function route({ locationId, dest, itemId, finished, suspension, workshopId, wh, qa, tech, a, master, chief, teammate, crew }) {
+async function route({ locationId, dest, itemId, finished, suspension, workshopId, wh, qa, tech, a, master, chief, teammate, crew, signMeasurement }) {
   const get = async (h, path) => (await rest('GET', path, 200, h)).body
   const send = async (h, path, data, status = 201, method = 'POST', key = randomUUID()) => (await rest(method, path, status, { ...h, 'Idempotency-Key': key }, data)).body
   chief['X-MF-Draft-Plan'] = '3'
@@ -334,7 +338,11 @@ async function route({ locationId, dest, itemId, finished, suspension, workshopI
     }
   ]
   const inspect = async () => assert.deepEqual((await get(a, path)).sources, sources)
-  if (t02) return consume()
+  if (t02) {
+    const debit = await consume()
+    await checkReconciliation(debit, master, signMeasurement, chief, dest, a)
+    return debit
+  }
   if (crew) return sharedReserve({ crew, readers, master, path, source, versionId, operationId, get })
   if (singleBatch) {
     for (const read of readers) await read()
@@ -770,4 +778,79 @@ async function lostConsumptionAck(inputsPath, input, operator, teammate, master,
   } finally {
     proxy.kill()
   }
+}
+
+async function checkReconciliation(debit, master, signMeasurement, chief, location, operator) {
+  const { eventId, reservationId, versionId, startAuthorizationId, positionId, unit } = debit
+  const send = async (headers, body, status = 200) => (await rest('POST', '/sync/events', status, headers, body)).body
+  const employee = async headers => (await rest('GET', '/me', 200, headers)).body.employee.employeeId
+  async function stock(available) {
+    const { body } = await rest('GET', '/inventory?locationId=' + location, 200, chief)
+    const row = body.find(r => r.positionId === positionId)
+    assert.deepEqual([row.physicalQuantity, row.reservedQuantity, row.availableQuantity], ['17', '15', available])
+    await checkDebit(debit, debit, debit.authorId, debit.operationId)
+  }
+  await stock('2')
+  const { body: permit } = await rest('POST', '/auth/offline-permit', 200, headersWithKey(master), { bootMarker: '1' })
+  const fact = { envelopeVersion: 1, type: 'reserve_reconciled', eventId: randomUUID(), dependencies: [eventId],
+    versionId, startAuthorizationId, files: [], authorId: permit.authorId, deviceId: permit.deviceId,
+    occurredAt: permit.issuedAt, offlineProof: { anchorId: permit.permitId, signedPermit: permit.signedPermit,
+      elapsedMillis: 0, bootMarker: '1' },
+    payload: { reservationId, stage: 'measured', physicalQuantity: '17', reservedRemaining: '15', unit,
+      actualRemaining: '16', reason: 'Сверены расход и упаковка, повторное взвешивание' } }
+  const measurement = signMeasurement(fact)
+  await send(operator, measurement, 403)
+  const membership = await owner.query('DELETE FROM employee_workshops WHERE employee_id=$1 RETURNING workshop_id', [fact.authorId])
+  await send(master, measurement, 404)
+  await owner.query('INSERT INTO employee_workshops (org_id,employee_id,workshop_id) VALUES ($1,$2,$3)',
+    [permit.organizationId, fact.authorId, membership.rows[0].workshop_id])
+  await send(master, { ...measurement, payload: { ...fact.payload, actualRemaining: '15' } }, 403)
+  await send(master, signMeasurement({ ...fact, payload: { ...fact.payload, reservedRemaining: '18' } }), 409)
+  await owner.query(`CREATE FUNCTION fail_reconciliation() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'synthetic rollback'; END $$;
+    CREATE TRIGGER fail_reconciliation BEFORE INSERT ON security_audit FOR EACH ROW
+      WHEN (NEW.action='reserve_reconciled') EXECUTE FUNCTION fail_reconciliation()`)
+  await send(master, measurement, 503)
+  await owner.query('DROP TRIGGER fail_reconciliation ON security_audit')
+  assert.equal((await db.query('SELECT FROM server_events WHERE event_id=$1', [fact.eventId])).rowCount, 0)
+  await stock('2')
+  const applied = await send(master, measurement)
+  assert.equal(applied.processingStatus, 'applied')
+  assert.deepEqual(await send(master, measurement), applied)
+  assert.deepEqual((await rest('GET', '/sync/events/' + fact.eventId, 200, master)).body, applied)
+  await stock('0')
+  const changed = signMeasurement({ ...fact, payload: { ...fact.payload, actualRemaining: '15' } })
+  const conflict = await send(master, changed, 409)
+  assert.ok(conflict.conflictId)
+  assert.deepEqual(await send(master, changed, 409), conflict)
+  const second = await send(master, signMeasurement({ ...fact, payload: { ...fact.payload, actualRemaining: '14' } }), 409)
+  assert.ok(second.conflictId && second.conflictId !== conflict.conflictId)
+  const ack = { envelopeVersion: 1, type: fact.type, eventId: randomUUID(), dependencies: [fact.eventId],
+    versionId, startAuthorizationId, files: [], authorId: await employee(chief), occurredAt: new Date().toISOString(),
+    payload: { ...fact.payload, stage: 'acknowledged', reason: 'Подтверждаю документ сверки' } }
+  await send(master, ack, 403)
+  const foreign = await webLogin(await seed(owner))
+  await send(foreign, { ...ack, authorId: await employee(foreign) }, 404)
+  await send(chief, { ...ack, payload: { ...ack.payload, actualRemaining: '15' } }, 409)
+  const late = { versionId, reservationId, positionId, lotId: debit.lotId, handlingUnitId: debit.handlingUnitId,
+    unit, quantity: '1', remainingObserved: '16', lossObserved: '0', expectedReservedRemaining: '15',
+    physicalActionId: randomUUID(), occurredAt: debit.occurredAt }
+  const path = '/operations/' + debit.operationId + '/mixing-inputs/consume'
+  assert.equal((await rest('POST', path, 409, headersWithKey(operator), late)).body.code, 'quality_restricted')
+  await owner.query(`INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'isolation')`,
+    [permit.organizationId, positionId])
+  const accepted = await send(chief, ack)
+  assert.equal(accepted.processingStatus, 'applied')
+  assert.deepEqual(await send(chief, ack), accepted)
+  await send(chief, { ...ack, eventId: randomUUID() }, 409)
+  await stock('0')
+  assert.deepEqual((await db.query('SELECT reason FROM active_quality_holds WHERE position_id=$1 ORDER BY reason',
+    [positionId])).rows, [{ reason: 'isolation' }, { reason: 'reserve_dispute' }])
+  for (const event of [measurement, ack]) {
+    const { rows } = await db.query('SELECT original,original_hash,author_id,device_id FROM server_events WHERE event_id=$1',
+      [event.eventId])
+    assert.deepEqual(rows, [{ original: JSON.stringify(event), original_hash: hashSecret(canonicalJson(event)),
+      author_id: event.authorId, device_id: event.deviceId ?? null }])
+  }
+  console.log('T14 HTTPS: signed measurement, chief ACK, 17/15/0 kg, independent isolation, one debit')
 }

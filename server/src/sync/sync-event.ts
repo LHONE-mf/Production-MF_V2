@@ -92,7 +92,11 @@ export function signedDraftFields(event: DraftEvent): Buffer {
   return Buffer.from(fields.join('\0'), 'utf8')
 }
 
-export function signedEventFields(event: Event): Buffer {
+export function signedEventFields(event: Event | Reconciliation): Buffer {
+  if (event.type === 'reserve_reconciled') {
+    const { deviceSignature, ...envelope } = event
+    return Buffer.from(canonicalJson(envelope))
+  }
   if (event.type === 'draft_saved') return signedDraftFields(event)
   const proof = event.offlineProof!
   return Buffer.from([
@@ -100,4 +104,23 @@ export function signedEventFields(event: Event): Buffer {
     event.occurredAt, proof.signedPermit, proof.anchorId, proof.elapsedMillis, proof.bootMarker,
     event.physicalActionId, ...signedInboundFields(event.payload, event.envelopeVersion),
   ].join('\0'), 'utf8')
+}
+
+const amount = { type: 'string', maxLength: 36, pattern: '^(0|[1-9][0-9]*)([.][0-9]+)?$' }
+export const pushSchema = { oneOf: [...eventSchema.oneOf, object({
+  ...eventFields, envelopeVersion: { const: 1 }, type: { const: 'reserve_reconciled' },
+  versionId: uuid, startAuthorizationId: uuid,
+  dependencies: { type: 'array', items: uuid, minItems: 1, maxItems: 1 },
+  payload: object({
+    reservationId: uuid, reason: string(1000, 1), unit: string(32, 1),
+    physicalQuantity: amount, reservedRemaining: amount, actualRemaining: amount,
+    stage: { enum: ['measured', 'acknowledged'] },
+  }),
+}, ['envelopeVersion', 'eventId', 'type', 'authorId', 'occurredAt', 'dependencies', 'files',
+  'versionId', 'startAuthorizationId', 'payload'])] }
+
+export type Reconciliation = Envelope & {
+  type: 'reserve_reconciled'; versionId: string; startAuthorizationId: string
+  payload: { reservationId: string; reason: string; unit: string; physicalQuantity: string
+    reservedRemaining: string; actualRemaining: string; stage: 'measured' | 'acknowledged' }
 }
