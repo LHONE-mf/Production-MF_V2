@@ -211,6 +211,12 @@ export async function dispatchInputs(browser, fixture, loseReceipt, attempt) {
   assert.deepEqual(await replay.json(), receipt)
   assert.ok(attempts[0][0])
   assert.deepEqual(attempts, [attempts[0], attempts[0]])
+  const refreshed = page.waitForResponse(origin + path + '/package-options')
+  await card.getByText('Подобрать упаковки', { exact: true }).click()
+  assert.deepEqual(await (await refreshed).json(), { packages: [] })
+  await card.getByText('Доступных целых упаковок на складе нет.', { exact: true }).nth(1).waitFor()
+  assert.equal(await card.getByRole('checkbox').count(), 0)
+  assert.equal(await card.getByText('Подтвердить отправку', { exact: true }).count(), 0)
   assert.deepEqual(await inputEvents(fixture, inputs), before)
   return inputs
 }

@@ -241,7 +241,10 @@ class OperatorQueueTest {
                 }
                 android.util.Log.i("MFQueueWindow", "scope restored revision=$expectedRevision earlyLabel=$earlyLabel")
 
-                val incoming = transfers()
+                val incoming = transfers().filter { it.operationId == fixture.getString("criticalOperation") }
+                assertEquals(2, incoming.size)
+                assertTrue(incoming.all { it.orderNumber == "3" && it.receivedLocation == null })
+                val receivedIds = mutableSetOf<String>()
                 press("На главный экран")
                 press("Приёмка упаковок")
                 assertEquals(2, inputs.length())
@@ -266,7 +269,12 @@ class OperatorQueueTest {
                     }) {
                         await("Принята · Android mix")
                         awaitGone(accept)
-                        assertEquals(sent.copy(receivedLocation = "Android mix"), transfers().single { it.id == sent.id })
+                        receivedIds.add(sent.id)
+                        val current = transfers().filter { it.operationId == sent.operationId }
+                        assertEquals(incoming.map {
+                            if (it.id in receivedIds) it.copy(receivedLocation = "Android mix") else it
+                        }.associateBy { it.id }, current.associateBy { it.id })
+                        assertEquals(2, current.size)
                     }
                 }
                 receiptWatch.cancel()

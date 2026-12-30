@@ -10,7 +10,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import type { PoolClient } from 'pg'
 import { buildApp } from './app.js'
-import { openWarehouseScenarioApp, verifyOpening, verifyOpeningClosed, verifyWarehouseMaterialRequests, type Response as ScenarioResponse } from './orders/warehouse-request-scenario.js'
+import { openWarehouseScenarioApp, verifyOpening, verifyOpeningClosed, verifyWarehouseMaterialRequests } from './orders/warehouse-request-scenario.js'
+import { expect } from './orders/production-chain-scenario.js'
 import { verifyRawMaterialDemand } from './orders/raw-material-demand-scenario.js'
 import { verifyCrewAssignment } from './orders/operation-crew-scenario.js'
 import { verifyOperationReassignment } from './operation-reassignment-scenario.js'
@@ -23,12 +24,6 @@ const browserOrigin = 'https://mf-test.example'
 const path = (segment: string) => '/api/v1' + segment
 const keys = () => generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
 const publicKey = (pair: ReturnType<typeof keys>) => pair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64')
-
-function expect(response: ScenarioResponse, status: number, code?: string) {
-  assert.equal(response.statusCode, status, response.body)
-  if (code) assert.equal(response.json().code, code)
-  return response.body ? response.json() : undefined
-}
 
 test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted runtime role', async t => {
   const owner = connect(required('C11_TEST_OWNER_URL'))
@@ -64,7 +59,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   await assert.rejects(db.query('CREATE TABLE unauthorized (id integer)'), { code: '42501' })
   const appOptions = { db, webOrigin: browserOrigin, signingSecret: randomBytes(32) }
   await assert.rejects(buildApp({ ...appOptions, environment: 'production' }), /different environment/)
-  const { app, replayTogether, warehouseScenarioRequest, productionRequest, freshQueue } = await openWarehouseScenarioApp((https, receiptWarningSeconds) =>
+  const { app, replayTogether, raceAndReplay, warehouseScenarioRequest, productionRequest, freshQueue } = await openWarehouseScenarioApp((https, receiptWarningSeconds) =>
     buildApp({ ...appOptions, environment: 'test', https, receiptWarningSeconds }))
   t.after(() => app.close())
   const request = (method: InjectOptions['method'], segment: string, payload?: object, headers?: Record<string, string>,
@@ -923,9 +918,10 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
       { handlingUnitId: randomUUID(), code: 'QC-later-same-lot', kind: 'Пакет', quantity: '2.5' },
     ] })
     await webArrival(anotherPackage)
-    const laterStock = async () => expect(await request('GET', '/inventory?lotId=' + pending.lotId, undefined, warehouse), 200)
-      .find((row: { positionId: string }) => row.positionId === anotherPackage.positionId)
-    assert.equal((await laterStock()).qualityReason, 'incoming_negative')
+    const lotStock = async (positionId: string) =>
+      expect(await warehouseScenarioRequest('GET', '/inventory?lotId=' + pending.lotId, warehouse), 200)
+        .find((row: { positionId: string }) => row.positionId === positionId)
+    assert.equal((await lotStock(anotherPackage.positionId)).qualityReason, 'incoming_negative')
 
     const after = inbound('после-исключения')
     assert.equal(expect(await request('GET', queue + '/' + await webArrival(after), undefined, qa), 200).versionId, removal.versionId)
@@ -951,29 +947,39 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
     assert.equal((await deliver(offline(expired, beforePermit, 86_400_000), 'conflict')).reasonCode, 'invalid_offline_proof')
     assert.equal(await stock(expired), undefined)
 
-    const repeat = { ...report, number: 'SYNTHETIC-REPEAT', expectedAttempt: 1, conclusion: 'positive',
+    const failed = { ...report, number: 'SYNTHETIC-FAILED', expectedAttempt: 1, repeatProgram: 'TEST-REPEAT-PROGRAM' }
+    const { key: failedKey, ack: failedAck } = await raceAndReplay(reportPath, [qa, qa], failed, 201, 'version_stale')
+    const readCase = async () => expect(await warehouseScenarioRequest('GET', queue + '/' + caseId, qa), 200)
+    const negative = await readCase()
+    assert.equal(negative.state, 'negative')
+    assert.deepEqual(negative.reports.map((r: { reportId: string }) => r.reportId), [rejected.reportId, failedAck.reportId])
+    for (const row of [await lotStock(pending.positionId), await lotStock(anotherPackage.positionId)]) {
+      assert.deepEqual([row.physicalQuantity, row.availableQuantity, row.qualityReason], ['2.5', '0', 'incoming_negative'])
+    }
+    const repeat = { ...report, number: 'SYNTHETIC-REPEAT', expectedAttempt: 2, conclusion: 'positive',
       observations: [{ ...report.observations[0], value: 'Соответствие' }], results: [{ field: 'Признак', result: 'conforms' }] }
-    expect(await request('POST', reportPath, repeat, header(qa)), 400)
-    expect(await request('POST', reportPath, { ...repeat, repeatProgram: 'TEST-REPEAT-PROGRAM' }, header(chiefWeb)), 403)
+    expect(await warehouseScenarioRequest('POST', reportPath, header(qa), repeat), 400)
+    expect(await warehouseScenarioRequest('POST', reportPath, header(chiefWeb), { ...repeat, repeatProgram: failed.repeatProgram }), 403)
     await owner.query('INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,$3)', [organizationId, pending.positionId, 'isolation'])
-    const retest = expect(await request('POST', reportPath,
-      { ...repeat, conclusion: 'pending_decision', repeatProgram: 'TEST-REPEAT-PROGRAM' }, header(qa)), 201)
-    assert.equal(expect(await request('GET', queue + '/' + caseId, undefined, qa), 200).state, 'awaiting_decision')
-    assert.equal((await stock(pending)).availableQuantity, '0')
-    expect(await request('POST', reportPath + '/' + retest.reportId + '/decision',
-      { conclusion: 'positive', reason: 'Оформлено по результатам повторного контроля' }, header(chiefWeb)), 201)
-    const isolated = expect(await request('GET', '/inventory?lotId=' + pending.lotId, undefined, warehouse), 200)
-      .find((row: { positionId: string }) => row.positionId === pending.positionId)
-    assert.equal(isolated.qualityReason, 'isolation')
-    assert.equal(isolated.availableQuantity, '0')
-    assert.equal((await laterStock()).availableQuantity, '2.5')
-    const history = expect(await request('GET', queue + '/' + caseId, undefined, qa), 200)
-    assert.deepEqual(history.reports.map((row: { number: string; versionId: string; conclusion: string }) =>
+    const retest = expect(await warehouseScenarioRequest('POST', reportPath, header(qa),
+      { ...repeat, conclusion: 'pending_decision', repeatProgram: failed.repeatProgram }), 201)
+    assert.equal((await readCase()).state, 'awaiting_decision')
+    for (const pack of [pending, anotherPackage]) assert.equal((await lotStock(pack.positionId)).availableQuantity, '0')
+    await replayTogether(reportPath + '/' + retest.reportId + '/decision', header(chiefWeb),
+      { conclusion: 'positive', reason: 'Оформлено по результатам повторного контроля' }, 201)
+    assert.deepEqual(expect(await warehouseScenarioRequest('POST', reportPath, failedKey, failed), 201), failedAck)
+    const isolated = await lotStock(pending.positionId)
+    assert.deepEqual([isolated.qualityReason, isolated.availableQuantity], ['isolation', '0'])
+    assert.equal((await lotStock(anotherPackage.positionId)).availableQuantity, '2.5')
+    const { reports } = await readCase()
+    assert.deepEqual(reports.slice(0, 2), negative.reports)
+    assert.deepEqual(reports.map((row: { number: string; versionId: string; conclusion: string }) =>
       [row.number, row.versionId, row.conclusion]), [
-      ['SYNTHETIC-NEGATIVE', initial.versionId, 'negative'], ['SYNTHETIC-REPEAT', initial.versionId, 'positive'],
+      [report.number, initial.versionId, 'negative'], [failed.number, initial.versionId, 'negative'],
+      [repeat.number, initial.versionId, 'positive'],
     ])
-    assert.deepEqual(history.reports[0].fileIds, [fileId])
-    await recordLink(organizationId, otherOrg, history.reports[0].reportId)
+    assert.deepEqual(reports[0].fileIds, [fileId])
+    await recordLink(organizationId, otherOrg, reports[0].reportId)
     await assert.rejects(db.query('UPDATE incoming_quality_versions SET required=false'), { code: '42501' })
     await assert.rejects(db.query('DELETE FROM quality_decisions'), { code: '42501' })
 
@@ -1967,7 +1973,7 @@ test('C1 and C2.1 using a fresh synthetic PostgreSQL database and the restricted
   await t.test('sealed count, chief confirmation, scoped opening protocol, request, dispatch and receipt', async () => {
     const login = async (id: string, name: string, secret: string) =>
       webSession(await browserLogin(id, name, secret, browserOrigin, '192.0.2.211'))
-    await verifyOpening(owner, db, warehouseScenarioRequest, replayTogether, login, await login(otherOrg, 'chief', otherPassword),
+    await verifyOpening(owner, db, warehouseScenarioRequest, raceAndReplay, login, await login(otherOrg, 'chief', otherPassword),
       await login(organizationId, 'test-qa', 'Synthetic-Role-qa-Changed'), await login(otherOrg, 'warehouse', 'Synthetic-Foreign-Warehouse'))
   })
 })

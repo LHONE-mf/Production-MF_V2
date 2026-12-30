@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, verify } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
+import { signedEventFields } from '../../server/dist/sync/sync-event.js'
 import { buildApp } from '../../server/dist/app.js'
 import { canonicalJson, connect, hashSecret, required } from '../../server/dist/db.js'
 import { openWarehouseScenarioApp } from '../../server/dist/orders/warehouse-request-scenario.js'
@@ -27,7 +28,7 @@ try {
   const opening = {
     rows: await readRows('SELECT * FROM opening_rows WHERE org_id=$1 ORDER BY row_number'),
     events: await readRows(`
-      SELECT e.*,ep.status
+      SELECT e.*,ep.status,ep.reason_code
       FROM server_events e JOIN event_processing ep USING(event_id)
       WHERE e.org_id=$1 AND e.kind IN ('opening_staged','opening_inventory','opening_quality_decided',
         'warehouse_dispatch','warehouse_transfer_receipt') ORDER BY e.kind,e.event_id`),
@@ -55,7 +56,12 @@ try {
   assert.equal(opening.transfers.length, 2)
   assert.equal(opening.receipts.length, 2)
   for (const event of opening.events) {
-    assert.equal(event.status, 'applied')
+    const conflict = event.kind === 'warehouse_transfer_receipt' && !opening.receipts.some(r => r.action_id === event.event_id)
+    assert.equal(event.status, conflict ? 'conflict' : 'applied')
+    if (conflict) {
+      assert.equal(event.reason_code, 'transfer_already_received')
+      assert.ok(!opening.movements.some(m => m.action_id === event.event_id))
+    }
     const original = JSON.parse(event.original)
     assert.equal(original.eventId, event.event_id)
     assert.equal(original.authorId, event.author_id)
@@ -63,7 +69,14 @@ try {
     assert.deepEqual(event.original_hash, hashSecret(signed))
   }
   const sent = ['warehouse_dispatch', 'warehouse_dispatch', 'warehouse_transfer_receipt', 'warehouse_transfer_receipt']
-  assert.deepEqual(opening.events.map(e => e.kind), ['opening_inventory', 'opening_quality_decided', 'opening_staged', ...sent])
+  for (const receipt of opening.receipts) {
+    const attempts = opening.events.filter(e => e.kind === 'warehouse_transfer_receipt' &&
+      JSON.parse(e.original).payload.transferId === receipt.transfer_id)
+    assert.equal(attempts.length, 2)
+    assert.equal(new Set(attempts.map(e => e.author_id)).size, 2)
+    assert.equal(attempts.find(e => e.status === 'applied').event_id, receipt.action_id)
+  }
+  assert.deepEqual(opening.events.filter(e => e.status === 'applied').map(e => e.kind), ['opening_inventory', 'opening_quality_decided', 'opening_staged', ...sent])
   assert.deepEqual(opening.movements.map(m => m.kind), [...Array(4).fill('opening_inventory'), ...sent])
   assert.deepEqual(opening.holds.map(h => [h.row_number, h.reason, h.active]), [
     [1, 'isolation', true], [1, 'isolation', true],
@@ -77,7 +90,7 @@ try {
   const serialized = JSON.stringify(opening)
   if (phase === 'source') await writeFile(snapshot, serialized, { flag: 'wx' })
   else assert.equal(serialized, await readFile(snapshot, 'utf8'))
-  console.log(phase, 'opening: 3 rows, 7 events, 6 positions, 8 movements, 6 holds, 2 transfers and receipts')
+  console.log(phase, 'opening: 3 rows, 7 applied + 2 conflicts, 6 positions, 8 movements, 6 holds, 2 transfers and receipts')
   const { app, warehouseScenarioRequest: request } = await openWarehouseScenarioApp(https =>
     buildApp({ db, https, webOrigin: origin, environment: 'test', signingSecret: randomBytes(32) }))
   try {
@@ -98,6 +111,42 @@ try {
     const { files } = await read(path + '/files')
     assert.deepEqual(files, [expected.verified])
     const { reports } = await read(path)
+    const staff = await db.query("SELECT id,login FROM employees WHERE org_id=$1 AND login IN ('test-qa','chief')", [expected.organizationId])
+    const ids = Object.fromEntries(staff.rows.map(row => [row.login, row.id]))
+    const inspector = ids['test-qa']
+    assert.deepEqual(reports.map(r => [r.attempt, r.program, r.authorId, r.decisionAuthorId, r.conclusion]), [
+      [1, 'TEST-PROGRAM', inspector, inspector, 'negative'],
+      [2, 'TEST-REPEAT-PROGRAM', inspector, inspector, 'negative'],
+      [3, 'TEST-REPEAT-PROGRAM', inspector, ids.chief, 'positive'],
+    ])
+    const { rows: packages } = await db.query(`
+      SELECT u.code,p.id,trim_scale(p.physical_quantity)::text AS quantity,h.reason
+      FROM stock_positions p JOIN handling_units u ON (u.org_id,u.id)=(p.org_id,p.handling_unit_id)
+      LEFT JOIN active_quality_holds h ON (h.org_id,h.position_id)=(p.org_id,p.id)
+      WHERE p.org_id=$1 AND u.code IN ('PICK-DAMAGE','QC-обязательная','QC-later-same-lot') ORDER BY u.code COLLATE "C"`,
+    [expected.organizationId])
+    assert.deepEqual(packages.map(p => [p.code, p.quantity, p.reason]), [
+      ['PICK-DAMAGE', '2', 'warehouse_damage'], ['QC-later-same-lot', '2.5', null], ['QC-обязательная', '2.5', 'isolation'],
+    ])
+    const { rows: signed } = await db.query(`
+      SELECT e.original,e.original_hash,e.author_id,e.device_id,d.public_key,m.id
+      FROM server_events e JOIN devices d ON (d.org_id,d.id)=(e.org_id,e.device_id)
+      JOIN event_processing ep ON ep.event_id=e.event_id AND ep.status='applied'
+      JOIN physical_actions a ON (a.org_id,a.event_id)=(e.org_id,e.event_id)
+      JOIN stock_movements m ON (m.org_id,m.action_id)=(a.org_id,a.action_id)
+      WHERE e.org_id=$1 AND e.kind='inventory_inbound' AND e.original::jsonb #>> '{payload,lotNumber}'='до-исключения'`,
+    [expected.organizationId])
+    assert.equal(signed.length, 1)
+    const [saved] = signed
+    const event = JSON.parse(saved.original)
+    assert.deepEqual([event.authorId, event.deviceId], [saved.author_id, saved.device_id])
+    assert.deepEqual(saved.original_hash, hashSecret(canonicalJson(event)))
+    assert.ok(verify('sha256', signedEventFields(event), { key: saved.public_key, type: 'spki', format: 'der' },
+      Buffer.from(event.deviceSignature, 'base64')))
+    const history = root + '/incoming-reports.json'
+    const evidence = JSON.stringify({ reports, packages, signed })
+    if (phase === 'source') await writeFile(history, evidence, { flag: 'wx' })
+    else assert.equal(evidence, await readFile(history, 'utf8'))
     assert.deepEqual(reports.find(r => r.reportId === expected.reportId).fileIds, [expected.verified.fileId])
     const bytes = await readFile(root + '/' + phase + '/test.txt')
     assert.equal(createHash('sha256').update(bytes).digest('hex'), expected.verified.sha256)

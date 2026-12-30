@@ -6,17 +6,11 @@ import { request as httpsRequest } from 'node:https'
 import { join } from 'node:path'
 import type { Pool } from 'pg'
 import { canonicalJson, hashPassword, hashSecret, transaction } from '../db.js'
-import { seedIssuedMix, type RawReceipt, type Stockkeeper } from './production-chain-scenario.js'
+import { expect, seedIssuedMix, type RawReceipt, type Stockkeeper } from './production-chain-scenario.js'
 import { verifyCriticalStart } from './critical-start-scenario.js'
 
 type Headers = Record<string, string>
 export type Response = Pick<LightMyRequestResponse, 'statusCode' | 'headers' | 'body' | 'json'>
-
-function expect(response: Response, status: number, code?: string) {
-  assert.equal(response.statusCode, status, response.body)
-  if (code) assert.equal(response.json().code, code)
-  return response.body ? response.json() : undefined
-}
 
 export async function openWarehouseScenarioApp(
   build: (https?: { key: Buffer; cert: Buffer }, warningSeconds?: string) => Promise<FastifyInstance>,
@@ -48,9 +42,24 @@ export async function openWarehouseScenarioApp(
       return receipt
     } finally { await fresh.close() }
   }
+  async function raceAndReplay(path: string, actors: [Headers, Headers], body: object, status: number, conflict?: string) {
+    const keys = actors.map(header)
+    const responses = await Promise.all(keys.map(key =>
+      warehouseScenarioRequest('POST', path, key, body, !!https).catch(error => {
+        assert.match(error.message, /Receipt lost after commit/)
+        return undefined
+      })))
+    const winner = responses.findIndex(response => https ? !response : response?.statusCode === status)
+    assert.ok(winner >= 0, responses.map(response => response?.body).join())
+    expect(responses[1 - winner]!, 409, conflict)
+    const key = keys[winner]
+    const ack = await replayTogether(path, key, body, status)
+    if (!https) assert.deepEqual(ack, expect(responses[winner]!, status))
+    return { winner, key, ack }
+  }
   const production = await build(https)
   app.addHook('onClose', async () => production.close())
-  return { app, replayTogether, warehouseScenarioRequest, freshQueue,
+  return { app, replayTogether, raceAndReplay, warehouseScenarioRequest, freshQueue,
     productionRequest: scenarioRequests(production, https?.cert) }
 }
 
@@ -610,7 +619,7 @@ export async function verifyOpeningClosed(send: ReturnType<typeof scenarioReques
 }
 
 export async function verifyOpening(owner: Pool, db: Pool,
-  send: ReturnType<typeof scenarioRequests>, replayTogether: Awaited<ReturnType<typeof openWarehouseScenarioApp>>['replayTogether'],
+  send: ReturnType<typeof scenarioRequests>, raceAndReplay: Awaited<ReturnType<typeof openWarehouseScenarioApp>>['raceAndReplay'],
   login: (org: string, name: string, secret: string) => Promise<Headers>, foreign: Headers, foreignQa: Headers, foreignWarehouse: Headers) {
   const [org, store, keeper, boss, itemId, locationId] = Array.from({ length: 6 }, () => randomUUID())
   const password = 'Synthetic-Inventory-Only'
@@ -835,16 +844,7 @@ export async function verifyOpening(owner: Pool, db: Pool,
     assert.deepEqual(await options(), selected)
     assert.deepEqual(await evidence(), before)
   }
-  const issueKeys = [header(warehouse), header(warehouse)]
-  const tls = !!process.env.C218_TEST_TLS_DIR
-  const race = await Promise.all(issueKeys.map(key => send('POST', dispatch, key, body, tls).catch(error => {
-    assert.match(error.message, /Receipt lost after commit/)
-    return undefined
-  })))
-  const issued = race.findIndex(response => tls ? !response : response?.statusCode === 201)
-  assert.ok(issued >= 0)
-  expect(race[1 - issued]!, 409)
-  const result = await replayTogether(dispatch, issueKeys[issued], body, 201)
+  const { ack: result } = await raceAndReplay(dispatch, [warehouse, warehouse], body, 201)
   assert.deepEqual(result.transfers.map((t: { handlingUnitId: string }) => t.handlingUnitId).sort(),
     [...body.handlingUnitIds].sort())
   assert.deepEqual(await options(), [])
@@ -852,14 +852,36 @@ export async function verifyOpening(owner: Pool, db: Pool,
   const { transfers } = expect(await send('GET', queue, master.access), 200)
   assert.equal(transfers.length, 2)
   await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'isolation')", [org, position])
+  const operator = await deviceLogin(owner, send, org, 'operator', workshop)
+  const balances = async () => (await db.query(`
+    SELECT t.id, trim_scale(p.physical_quantity)::text AS source,
+      trim_scale(dst.physical_quantity)::text AS room, r.action_id, e.author_id
+    FROM transfers t JOIN stock_positions p ON (p.org_id,p.id)=(t.org_id,t.source_position_id)
+    JOIN material_requests mr ON (mr.org_id,mr.operation_id)=(t.org_id,t.operation_id)
+    LEFT JOIN stock_positions dst ON (dst.org_id,dst.handling_unit_id,dst.location_id)=(p.org_id,p.handling_unit_id,$4)
+    LEFT JOIN warehouse_transfer_receipts r ON (r.org_id,r.transfer_id,r.position_id)=(t.org_id,t.id,dst.id)
+    LEFT JOIN server_events e ON (e.org_id,e.event_id)=(r.org_id,r.action_id)
+    WHERE (t.org_id,mr.order_id,mr.order_version_id)=($1,$2,$3) ORDER BY t.id`, [org, order, version, room])).rows
+  const expected = transfers.map(({ transferId }: { transferId: string }) => ({
+    id: transferId, source: '0', room: null, action_id: null, author_id: null,
+  })).sort((a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id))
+  assert.deepEqual(await balances(), expected)
   for (const { transferId, dispatchEventId } of transfers) {
     const url = queue + '/' + transferId + '/receipts'
     const input = { operationId: operation, dispatchEventId, locationId: room }
-    const key = header(master.access)
-    if (tls) await assert.rejects(send('POST', url, key, input, true), /Receipt lost after commit/)
-    else expect(await send('POST', url, key, input), 200)
-    const applied = await replayTogether(url, key, input, 200)
-    assert.equal(applied.processingStatus, 'applied')
+    // A generic C0 receipt must never be silently credited as a whole package.
+    for (const extra of [{ quantity: '2' }, { damagedQuantity: '0.25' }]) {
+      expect(await send('POST', url, header(master.access), { ...input, ...extra }), 400)
+    }
+    assert.deepEqual(await balances(), expected)
+    const { winner, key, ack } = await raceAndReplay(url, [master.access, operator.access], input, 200, 'transfer_already_received')
+    assert.equal(ack.processingStatus, 'applied')
+    assert.equal(ack.eventId, key['idempotency-key'])
+    Object.assign(expected.find((row: { id: string }) => row.id === transferId), {
+      room: '2.25', action_id: ack.eventId, author_id: [master, operator][winner].author,
+    })
+    assert.deepEqual(await balances(), expected)
+    assert.deepEqual(await options(), [])
   }
   assert.deepEqual(await evidence(), before)
   const delivered = await db.query(`SELECT src.id, h.reason FROM stock_positions src
