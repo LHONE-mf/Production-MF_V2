@@ -3,9 +3,9 @@ import { audit, canonicalJson, hashSecret } from '../db.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 import { reservedMixingInputs } from '../inventory.js'
 import { remainingBases } from '../orders/mixing/mixing-consumption.js'
-import type { Adjustment, ConflictReview } from './sync-event.js'
+import type { Adjustment, ConflictReview, DisputeRelease } from './sync-event.js'
 
-// The ACK identifies one open investigation, including competing deliveries and variants.
+// The ACK identifies one investigation, including competing deliveries and variants.
 // Only project production facts. In particular, never return a signed permit or signature.
 export async function investigation(tx: PoolClient, org: string, ackId: string, fail: RouteAccess['fail']) {
   const { rows: [basis] } = await tx.query(`
@@ -21,7 +21,7 @@ export async function investigation(tx: PoolClient, org: string, ackId: string, 
     JOIN reservations r ON (r.org_id,r.id,r.position_id)=(s.org_id,s.reservation_id,s.position_id)
     JOIN start_authorizations a ON (a.org_id,a.id)=(r.org_id,r.authorization_id)
     JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
-    LEFT JOIN transferable_quality_holds h ON (h.org_id,h.id,h.position_id)=(m.org_id,m.event_id,p.id)
+    LEFT JOIN quality_holds h ON (h.org_id,h.id,h.position_id)=(m.org_id,m.event_id,p.id)
       AND h.reason='reserve_dispute'
     WHERE (k.org_id,k.event_id)=($1,$2) AND k.kind='reserve_reconciled' AND m.kind='reserve_reconciled'
       AND d.kind='material_consumed' AND s.kind='consumption'`, [org, ackId])
@@ -38,6 +38,7 @@ export async function investigation(tx: PoolClient, org: string, ackId: string, 
     FROM server_events e JOIN event_processing p USING(event_id)
     WHERE e.org_id=$1 AND (e.event_id=ANY($2::uuid[]) OR
       (e.kind='material_consumed' AND e.dependency_id=$3) OR
+      (e.kind='reserve_released' AND p.status='applied' AND e.original::jsonb#>>'{payload,reconciliationEventId}'=$4::uuid::text) OR
       (e.kind='accounting_adjusted' AND p.status='applied' AND e.dependency_id IN
         (SELECT event_id FROM server_events WHERE org_id=$1 AND kind='conflict_reviewed' AND dependency_id=$4)) OR
       (e.kind='conflict_reviewed' AND e.dependency_id=$4 AND p.status='applied'))
@@ -170,4 +171,52 @@ export async function adjustAccounting(tx: PoolClient, actor: AuthorizedActor, e
   [org, eventId, card.position, physicalActionId, spec.physicalAfter, card.physical, reservationId, late.occurredAt, conflictId])
   await tx.query("UPDATE event_processing SET status='applied', revision=revision+1 WHERE event_id=$1", [eventId])
   await audit(tx, org, event.type, { actor: actor.employee_id, reason, detail: { eventId, physicalActionId, ...confirmation } })
+}
+
+// Release the disputed free quantity only. Active reservations remain committed to the start.
+export async function releaseDispute(tx: PoolClient, actor: AuthorizedActor, event: DisputeRelease, fail: RouteAccess['fail']) {
+  const { org_id: org } = actor
+  const { eventId, dependencies: [adjustment], payload } = event
+  const { reason, reconciliationEventId, conflictId, reservationId } = payload
+  if (!reason.trim()) return fail(400, 'invalid_request', 'Укажите основание снятия блокировки')
+  const { proposal, snapshot, ...card } = await investigation(tx, org, reconciliationEventId, fail)
+  const posted = card.documents.find(d => d.type === 'accounting_adjusted')
+  const sources = card.documents.map(d => d.eventId)
+  const variants = card.documents.flatMap(d => d.variants.map((v: { id: string }) => v.id))
+  const stale = () => fail(409, 'version_stale', 'Проверьте решение, проводку и ограничения позиции')
+  if (!posted || posted.eventId !== adjustment || posted.variants.length || posted.payload.conflictId !== conflictId ||
+      posted.payload.spec.ackId !== reconciliationEventId || card.reservation !== reservationId ||
+      card.version !== event.versionId || card.start !== event.startAuthorizationId || card.holds.length !== 1 ||
+      card.holds[0].reason !== 'reserve_dispute' || snapshot !== payload.snapshot ||
+      canonicalJson(sources) !== canonicalJson(payload.sources) || canonicalJson(variants) !== canonicalJson(payload.variants) ||
+      card.documents.some(d => d.type === event.type)) return stale()
+
+  const originals = await tx.query('SELECT original,original_hash FROM event_variants WHERE id=ANY($1::uuid[])', [variants])
+  if (originals.rows.some(v => !hashSecret(canonicalJson(JSON.parse(v.original))).equals(v.original_hash))) return stale()
+
+  // Remove only the confirmed movement to compare today's evidence with the exact proposal accepted by the chief.
+  const spec = posted.payload.spec
+  const before = { ...card, physical: spec.physicalBefore, reserved: spec.reserveBefore,
+    documents: card.documents.filter(d => d !== posted), draws: card.draws.filter(id => id !== adjustment),
+    movements: card.movements.filter((id: string) => id !== adjustment) }
+  if (hashSecret(canonicalJson(before)).toString('hex') !== spec.snapshot || !(await tx.query(`
+    SELECT FROM stock_movements m JOIN physical_actions f USING(org_id,action_id)
+    JOIN server_events e ON (e.org_id,e.event_id,e.original_hash)=(f.org_id,f.event_id,f.input_hash)
+    JOIN stock_positions p ON (p.org_id,p.id)=(m.org_id,m.position_id)
+    JOIN start_authorizations a ON a.org_id=m.org_id AND a.id=$7
+    JOIN production_orders po ON (po.org_id,po.id,po.current_version_id,po.approved_version_id)=
+      (a.org_id,a.order_id,a.order_version_id,a.order_version_id)
+    WHERE (m.org_id,m.id,m.position_id,m.reservation_id,m.late_event_id)=($1,$2,$3,$4,$5)
+      AND m.kind='accounting_adjusted' AND e.event_id=m.id AND m.quantity=p.physical_quantity-$8::numeric
+      AND $6::timestamptz BETWEEN e.received_at AND clock_timestamp() AND po.status='approved'
+      AND NOT EXISTS (SELECT FROM reservations WHERE org_id=m.org_id AND position_id=p.id AND id<>$4 AND remaining>0)
+      AND NOT EXISTS (SELECT FROM closed_operations WHERE org_id=m.org_id AND operation_id=a.operation_id)
+      AND NOT EXISTS (SELECT FROM server_events WHERE org_id=m.org_id AND kind='mixing_submitted'
+        AND original::jsonb->>'startAuthorizationId'=a.id::text)`,
+  [org, adjustment, card.position, reservationId, conflictId, event.occurredAt, card.start, spec.physicalBefore])).rowCount) return stale()
+
+  await tx.query("UPDATE event_processing SET status='applied', revision=revision+1 WHERE event_id=$1", [eventId])
+  const inputs = await reservedMixingInputs(tx, org, card.operation, card.version)
+  if (!inputs.some(s => s.reservationId === reservationId && s.eligible)) return stale()
+  await audit(tx, org, event.type, { actor: actor.employee_id, reason, detail: { eventId, adjustment, ...payload } })
 }

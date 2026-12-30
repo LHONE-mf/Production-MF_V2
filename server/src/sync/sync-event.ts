@@ -93,7 +93,7 @@ export function signedDraftFields(event: DraftEvent): Buffer {
 }
 
 export function signedEventFields(event: Event | ReserveEvent): Buffer {
-  if (event.type === 'accounting_adjusted' || event.type === 'conflict_reviewed' || event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
+  if (event.type === 'reserve_released' || event.type === 'accounting_adjusted' || event.type === 'conflict_reviewed' || event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
     const { deviceSignature, ...envelope } = event
     return Buffer.from(canonicalJson(envelope))
   }
@@ -113,6 +113,14 @@ const reserveFields = {
   dependencies: { type: 'array', items: uuid, minItems: 1, maxItems: 1 },
 }
 export const pushSchema = { oneOf: [...eventSchema.oneOf, object({
+  ...reserveFields, type: { const: 'reserve_released' },
+  payload: object({
+    reservationId: uuid, reconciliationEventId: uuid, conflictId: uuid, reason: string(1000, 1),
+    snapshot: { type: 'string', pattern: '^[a-f0-9]{64}$' }, accountingOnly: { const: true },
+    sources: { type: 'array', items: uuid }, variants: { type: 'array', items: uuid },
+  }),
+}, ['envelopeVersion', 'eventId', 'type', 'authorId', 'occurredAt', 'dependencies', 'files',
+  'versionId', 'startAuthorizationId', 'payload']), object({
   ...reserveFields, type: { const: 'accounting_adjusted' }, physicalActionId: uuid,
   payload: object({
     reservationId: uuid, conflictId: uuid, reviewEventId: uuid, reason: string(1000, 1),
@@ -176,4 +184,9 @@ export type Adjustment = Envelope & {
   payload: { reservationId: string; conflictId: string; reviewEventId: string; reason: string
     spec: Record<string, string> }
 }
-export type ReserveEvent = Adjustment | Reconciliation | LateConsumption | ConflictReview
+export type DisputeRelease = Envelope & {
+  type: 'reserve_released'; versionId: string; startAuthorizationId: string
+  payload: { reservationId: string; reconciliationEventId: string; conflictId: string; reason: string
+    snapshot: string; accountingOnly: true; sources: string[]; variants: string[] }
+}
+export type ReserveEvent = DisputeRelease | Adjustment | Reconciliation | LateConsumption | ConflictReview

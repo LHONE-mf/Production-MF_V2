@@ -77,6 +77,14 @@ for event in (document, expense):
 ack = {k: v for k, v in document.items() if k not in ("deviceId", "deviceSignature", "offlineProof")}
 assert not event_validator.is_valid(ack)
 assert event_validator.is_valid({**ack, "payload": {**measured, "stage": "acknowledged"}})
+release = {**ack, "type": "reserve_released", "files": [], "payload": {
+    **historical, "reconciliationEventId": basis, "conflictId": basis, "accountingOnly": True,
+    "snapshot": "a" * 64, "sources": [basis], "variants": [],
+}}
+assert event_validator.is_valid(release)
+for change in ({"dependencies": []}, {"physicalActionId": basis}, {"deviceId": basis},
+               {"payload": {**release["payload"], "accountingOnly": False}}):
+    assert not event_validator.is_valid({**release, **change})
 draft = {
     **{k: v for k, v in receipt.items() if k != "physicalActionId"},
     "type": "draft_saved", "payload": {

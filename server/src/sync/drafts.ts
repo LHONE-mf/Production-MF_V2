@@ -203,7 +203,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
         return receipt(tx, org, author, id)
       }
 
-      if (event.type === 'accounting_adjusted' || event.type === 'conflict_reviewed' || event.type === 'reserve_reconciled' || event.type === 'material_consumed') return finish('conflict', 'version_stale')
+      if (event.type === 'reserve_released' || event.type === 'accounting_adjusted' || event.type === 'conflict_reviewed' || event.type === 'reserve_reconciled' || event.type === 'material_consumed') return finish('conflict', 'version_stale')
       if (current.blocked_at) return finish('conflict', 'account_blocked')
       const allowed = event.type === 'warehouse_transfer_receipt' ? mayReceiveTransfer(current.role) && current.status === 'approved' && current.approval_epoch === event.approvalEpoch : mayWriteEvent(current.role, event)
       if (!allowed || current.must_change_password || current.access_revision !== row.scope_revision) {
@@ -357,7 +357,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     })
     events.post<{ Body: Event | ReserveEvent }>('/sync/events', { config: writeLimit, bodyLimit: draftBodyLimit, schema: { body: pushSchema } }, async (request, reply) => {
       const event = request.body
-      if (event.type === 'accounting_adjusted' || event.type === 'conflict_reviewed' || event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
+      if (event.type === 'reserve_released' || event.type === 'accounting_adjusted' || event.type === 'conflict_reviewed' || event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
         const outcome = await withAccess(request, 'write', 'active', async (tx, access) => {
           const late = event.type === 'material_consumed'
           const measured = event.type === 'reserve_reconciled' && event.payload.stage === 'measured'
@@ -540,7 +540,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     return withAccess(request, 'read', 'active', async (tx, access) => {
       if (access.role === 'supervisor' || access.role === 'chief' || access.role === 'operator') {
         const kinds: StoredEvent['type'][] = access.role === 'operator' ? ['material_consumed']
-          : access.role === 'chief' ? ['reserve_reconciled', 'conflict_reviewed', 'accounting_adjusted'] : ['reserve_reconciled']
+          : access.role === 'chief' ? ['reserve_reconciled', 'conflict_reviewed', 'accounting_adjusted', 'reserve_released'] : ['reserve_reconciled']
         const { rows: [record] } = await tx.query(`SELECT original::jsonb#>>'{payload,reservationId}' AS reservation
           FROM server_events WHERE (org_id,author_id,event_id)=($1,$2,$3) AND kind=ANY($5)
           AND device_id IS NOT DISTINCT FROM $4 AND original::jsonb ? 'envelopeVersion'`,

@@ -1,4 +1,4 @@
-import { adjustAccounting, reviewConflict } from './investigation.js'
+import { adjustAccounting, releaseDispute, reviewConflict } from './investigation.js'
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret } from '../db.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
@@ -29,6 +29,7 @@ export async function reconciliationPosition(tx: PoolClient, actor: AuthorizedAc
 export async function reconcile(tx: PoolClient, actor: AuthorizedActor, event: ReserveEvent,
   line: Awaited<ReturnType<typeof reconciliationPosition>>, fail: RouteAccess['fail']) {
   const { org_id: org } = actor
+  if (event.type === 'reserve_released') return releaseDispute(tx, actor, event, fail)
   if (event.type === 'accounting_adjusted') return adjustAccounting(tx, actor, event, fail)
   if (event.type === 'conflict_reviewed') return reviewConflict(tx, actor, event, fail)
   if (event.type === 'material_consumed') return recordLateConsumption(tx, actor, event, line, fail)
@@ -98,28 +99,33 @@ async function recordLateConsumption(tx: PoolClient, actor: AuthorizedActor, eve
   if (!source || source.lotId !== lotId || source.handlingUnitId !== handlingUnitId || source.unit !== unit) return stale()
 
   const { rows: [measurement] } = await tx.query(`
-    SELECT e.event_id,e.original,e.original_hash FROM server_events e
+    SELECT e.event_id,e.original,e.original_hash,closed.release_id FROM server_events e
     JOIN event_processing ep USING(event_id)
     JOIN quality_holds h ON (h.org_id,h.id)=(e.org_id,e.event_id)
     JOIN server_events d ON (d.org_id,d.event_id)=(e.org_id,e.dependency_id)
+    LEFT JOIN LATERAL (
+      SELECT x.event_id AS release_id FROM server_events x JOIN event_processing xp USING(event_id)
+      JOIN server_events k ON (k.org_id,k.event_id::text)=(x.org_id,x.original::jsonb#>>'{payload,reconciliationEventId}')
+      WHERE x.org_id=e.org_id AND x.kind='reserve_released' AND xp.status='applied' AND k.dependency_id=e.event_id
+    ) closed ON true
     WHERE (e.org_id,e.dependency_id,h.position_id)=($1,$2,$3)
       AND h.reason='reserve_dispute' AND e.kind='reserve_reconciled' AND ep.status='applied'
       AND $4::timestamptz BETWEEN d.received_at AND (e.original::jsonb->>'occurredAt')::timestamptz
       AND $5::numeric>0 AND $5::numeric<=$6::numeric
       AND (e.original::jsonb#>>'{payload,reservedRemaining}')::numeric=$6::numeric
       AND (e.original::jsonb#>>'{payload,physicalQuantity}')::numeric=$5::numeric+$8::numeric
-      -- A competing phone ID may arrive after the chief posted this action. Keep it as evidence only.
-      AND (($6::numeric=$7::numeric AND $5::numeric+$8::numeric=$9::numeric) OR EXISTS (
+      -- A new signed expense may contradict the posted reconciliation. Keep it as evidence only.
+      AND (closed.release_id IS NOT NULL OR ($6::numeric=$7::numeric AND $5::numeric+$8::numeric=$9::numeric) OR EXISTS (
         SELECT FROM stock_movements m JOIN physical_actions a USING(org_id,action_id)
         JOIN server_events j ON (j.org_id,j.event_id)=(a.org_id,a.event_id)
         JOIN event_processing p ON p.event_id=j.event_id
-        WHERE (m.org_id,m.position_id,m.reservation_id,m.action_id)=($1,$3,$10,$11)
+        WHERE (m.org_id,m.position_id,m.reservation_id)=($1,$3,$10)
           AND m.kind='accounting_adjusted' AND j.kind=m.kind AND p.status='applied'
           AND j.original::jsonb#>>'{payload,spec,measurementId}'=e.event_id::text
           AND (j.original::jsonb#>>'{payload,spec,reserveAfter}')::numeric=$7::numeric
           AND (j.original::jsonb#>>'{payload,spec,physicalAfter}')::numeric=$9::numeric))`,
   [org, draw, positionId, event.occurredAt, payload.quantity, payload.expectedReservedRemaining,
-    source.reservedRemaining, payload.remainingObserved, source.physicalQuantity, reservationId, physicalActionId])
+    source.reservedRemaining, payload.remainingObserved, source.physicalQuantity, reservationId])
   if (!measurement) return stale()
   const prior = JSON.parse(measurement.original)
   if (!hashSecret(canonicalJson(prior)).equals(measurement.original_hash) || prior.payload.stage !== 'measured' ||
@@ -129,5 +135,5 @@ async function recordLateConsumption(tx: PoolClient, actor: AuthorizedActor, eve
   await tx.query(`UPDATE event_processing SET status='conflict', revision=revision+1,
     reason_code='version_stale', conflict_id=event_id WHERE event_id=$1`, [eventId])
   await audit(tx, org, 'material_consumed_conflict', { actor: actor.employee_id, device: actor.device_id,
-    detail: { eventId, physicalActionId, reservationId, measurementId: measurement.event_id } })
+    detail: { eventId, physicalActionId, reservationId, measurementId: measurement.event_id, priorReleaseId: measurement.release_id } })
 }

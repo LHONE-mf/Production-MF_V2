@@ -4375,7 +4375,7 @@ paths:
     get:
       operationId: readReserveInvestigation
       tags: [sync]
-      description: Личная веб-сессия начальника. Карточка открытой сверки по ID acknowledged, без подписей и допусков устройств.
+      description: Личная веб-сессия начальника. Карточка сверки по ID acknowledged, без подписей и допусков устройств.
       parameters:
       - name: ackId
         in: path
@@ -4383,7 +4383,7 @@ paths:
         schema: {type: string, format: uuid}
       responses:
         '200':
-          description: Связанные документы, варианты, состояние позиции и контрольная сумма для conflict_reviewed.
+          description: Связанные документы, варианты, состояние позиции и контрольная сумма для conflict_reviewed, accounting_adjusted и reserve_released.
           content:
             application/json:
               schema:
@@ -8152,21 +8152,24 @@ components:
       - reservationId
       - reason
     ReserveReleased:
+      description: |
+        T14. Начальник в личной веб-сессии явно подтверждает исключительно учётную ошибку
+        без влияния на качество и прослеживаемость. reconciliationEventId указывает на ACK,
+        единственная зависимость на accounting_adjusted. В порядке карточки передаются ID
+        документов и отдельно ID всех их вариантов. Снимается только блокировка спора.
+        Действующий резерв сохраняется. Доступность читать заново со склада.
       type: object
+      additionalProperties: false
       properties:
-        reservationId:
-          type: string
-          format: uuid
-        reconciliationEventId:
-          type: string
-          format: uuid
-        reason:
-          type: string
-          minLength: 1
-      required:
-      - reservationId
-      - reconciliationEventId
-      - reason
+        reservationId: {type: string, format: uuid}
+        reconciliationEventId: {type: string, format: uuid}
+        conflictId: {type: string, format: uuid}
+        snapshot: {type: string, pattern: '^[a-f0-9]{64}$'}
+        accountingOnly: {const: true}
+        sources: {type: array, items: {type: string, format: uuid}}
+        variants: {type: array, items: {type: string, format: uuid}}
+        reason: {type: string, minLength: 1, maxLength: 1000}
+      required: [reservationId, reconciliationEventId, conflictId, snapshot, accountingOnly, sources, variants, reason]
     TransferDiscrepancyResolved:
       type: object
       properties:
@@ -8672,7 +8675,15 @@ components:
             type:
               const: reserve_released
         then:
+          required: [versionId, startAuthorizationId]
+          not:
+            anyOf:
+            - required: [deviceId]
+            - required: [physicalActionId]
           properties:
+            envelopeVersion: {const: 1}
+            dependencies: {minItems: 1, maxItems: 1}
+            files: {maxItems: 0}
             payload:
               $ref: '#/components/schemas/ReserveReleased'
       - if:
