@@ -894,6 +894,63 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
   const audits = await owner.query(`SELECT detail->>'measurementId' AS basis, count(*)::int AS n FROM security_audit
     WHERE action='material_consumed_conflict' GROUP BY 1`)
   assert.deepEqual(audits.rows, [{ basis: measurement.eventId, n: 2 }])
+  const investigation = '/sync/investigations/' + ack.eventId
+  await rest('GET', investigation, 403, master)
+  await rest('GET', investigation, 404, foreign)
+  const card = async () => (await rest('GET', investigation, 200, chief)).body
+  const initial = await card()
+  assert.equal(JSON.stringify(initial).includes('signedPermit'), false)
+  assert.deepEqual(initial.documents.find(d => d.eventId === signed.eventId).variants.map(v => [v.id, v.quantity]), [[mismatch.conflictId, '2']])
+  assert.deepEqual(initial.documents.map(d => d.eventId).sort(),
+    [eventId, fact.eventId, ack.eventId, signed.eventId, competing.eventId].sort())
+  const evidence = { measurementId: fact.eventId, drawId: eventId, physicalActionId, snapshot: initial.snapshot,
+    checks: 'Сверены журнал, упаковка и подписанные варианты', qualityAndTraceability: 'Изоляция сохраняется до проверки',
+    inclusion: process.env.T14_INCLUSION ?? 'physical_check_required' }
+  const decision = { ...ack, type: 'conflict_reviewed', dependencies: [ack.eventId], eventId: randomUUID(),
+    occurredAt: new Date().toISOString(), payload: { conflictId: signed.eventId, reservationId, evidence,
+      reason: 'Расход поступил после контрольного взвешивания' } }
+  await send(master, { ...decision, authorId: fact.authorId, deviceId: fact.deviceId }, 403)
+  await send(foreign, { ...decision, authorId: await employee(foreign) }, 404)
+  const change = fields => ({ ...decision, payload: { ...decision.payload, evidence: { ...evidence, ...fields } } })
+  await send(chief, change({ checks: '  ' }), 400)
+  for (const key of ['measurementId', 'drawId', 'physicalActionId']) await send(chief, change({ [key]: randomUUID() }), 409)
+  await send(chief, { ...decision, payload: { ...decision.payload, conflictId: mismatch.conflictId } }, 409)
+  const later = await send(operator, signExpense({ ...expense, eventId: competing.eventId,
+    payload: variant.payload }), 409)
+  await send(chief, decision, 409)
+  const current = await card()
+  assert.deepEqual(current.documents.find(d => d.eventId === competing.eventId).variants.map(v => v.id), [later.conflictId])
+  evidence.snapshot = current.snapshot
+  decision.occurredAt = new Date().toISOString()
+  await owner.query('UPDATE reservations SET remaining=14 WHERE id=$1', [reservationId])
+  await send(chief, decision, 409)
+  await owner.query('UPDATE reservations SET remaining=15 WHERE id=$1', [reservationId])
+  await owner.query(`CREATE TRIGGER fail_review BEFORE INSERT ON security_audit FOR EACH ROW
+      WHEN (NEW.action='conflict_reviewed') EXECUTE FUNCTION fail_reconciliation()`)
+  await send(chief, decision, 503)
+  await owner.query('DROP TRIGGER fail_review ON security_audit')
+  assert.equal((await db.query('SELECT FROM server_events WHERE event_id=$1', [decision.eventId])).rowCount, 0)
+  const [review, retry] = await Promise.all([send(chief, decision), send(chief, decision)])
+  assert.equal(review.processingStatus, 'applied')
+  assert.deepEqual(retry, review)
+  assert.deepEqual((await rest('GET', '/sync/events/' + decision.eventId, 200, chief)).body, review)
+  const altered = change({ inclusion: evidence.inclusion === 'included' ? 'not_included' : 'included' })
+  const rejected = await send(chief, altered, 409)
+  assert.equal(rejected.code, 'idempotency_mismatch')
+  assert.deepEqual(await send(chief, altered, 409), rejected)
+  const reviewed = await card()
+  await send(chief, { ...decision, eventId: randomUUID(), occurredAt: new Date().toISOString(),
+    payload: { ...decision.payload, conflictId: rival.eventId, evidence: { ...evidence, snapshot: reviewed.snapshot } } }, 409)
+  assert.deepEqual(await send(chief, decision), review)
+  assert.deepEqual(await send(operator, signed), receipt)
+  assert.deepEqual(await send(operator, competing), rival)
+  assert.deepEqual((await owner.query(`SELECT actor_id,detail->>'inclusion' AS inclusion FROM security_audit
+    WHERE action='conflict_reviewed'`)).rows, [{ actor_id: decision.authorId, inclusion: evidence.inclusion }])
+  assert.equal((await db.query('SELECT FROM physical_actions WHERE action_id=$1', [physicalActionId])).rowCount, 0)
+  await stock('0', 3)
+  assert.deepEqual((await db.query('SELECT reason FROM active_quality_holds WHERE position_id=$1 ORDER BY reason',
+    [positionId])).rows, [{ reason: 'isolation' }, { reason: 'reserve_dispute' }])
+  console.log('T14 HTTPS: chief investigation', evidence.inclusion, 'one review, both conflicts retained')
   assert.deepEqual(await send(master, measurement), applied)
   assert.deepEqual(await send(chief, ack), accepted)
   assert.equal((await db.query('SELECT FROM physical_actions WHERE action_id=$1', [physicalActionId])).rowCount, 0)
@@ -901,7 +958,7 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
   await stock('0', 3)
   assert.deepEqual((await db.query('SELECT reason FROM active_quality_holds WHERE position_id=$1 ORDER BY reason',
     [positionId])).rows, [{ reason: 'isolation' }, { reason: 'reserve_dispute' }])
-  for (const event of [measurement, ack, signed, competing]) {
+  for (const event of [measurement, ack, signed, competing, decision]) {
     const { rows } = await db.query('SELECT original,original_hash,author_id,device_id FROM server_events WHERE event_id=$1',
       [event.eventId])
     assert.deepEqual(rows, [{ original: JSON.stringify(event), original_hash: hashSecret(canonicalJson(event)),

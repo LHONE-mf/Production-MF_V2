@@ -1,3 +1,4 @@
+import { investigation } from './investigation.js'
 import { reconcile, reconciliationPosition } from './reserve-reconciliation.js'
 import { personalAssignments } from '../orders/workshop-queue.js'
 import { randomUUID, timingSafeEqual, verify } from 'node:crypto'
@@ -202,7 +203,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
         return receipt(tx, org, author, id)
       }
 
-      if (event.type === 'reserve_reconciled' || event.type === 'material_consumed') return finish('conflict', 'version_stale')
+      if (event.type === 'conflict_reviewed' || event.type === 'reserve_reconciled' || event.type === 'material_consumed') return finish('conflict', 'version_stale')
       if (current.blocked_at) return finish('conflict', 'account_blocked')
       const allowed = event.type === 'warehouse_transfer_receipt' ? mayReceiveTransfer(current.role) && current.status === 'approved' && current.approval_epoch === event.approvalEpoch : mayWriteEvent(current.role, event)
       if (!allowed || current.must_change_password || current.access_revision !== row.scope_revision) {
@@ -356,10 +357,10 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     })
     events.post<{ Body: Event | ReserveEvent }>('/sync/events', { config: writeLimit, bodyLimit: draftBodyLimit, schema: { body: pushSchema } }, async (request, reply) => {
       const event = request.body
-      if (event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
+      if (event.type === 'conflict_reviewed' || event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
         const outcome = await withAccess(request, 'write', 'active', async (tx, access) => {
           const late = event.type === 'material_consumed'
-          const measured = !late && event.payload.stage === 'measured'
+          const measured = event.type === 'reserve_reconciled' && event.payload.stage === 'measured'
           if (access.role !== (late ? 'operator' : measured ? 'supervisor' : 'chief') || access.employee_id !== event.authorId ||
               access.device_id !== (event.deviceId ?? null)) return denied()
           if (late || measured) {
@@ -497,6 +498,13 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     },
   )
 
+  api.get<{ Params: { ackId: string } }>('/sync/investigations/:ackId', {
+    schema: { params: object({ ackId: uuid }) },
+  }, request => withAccess(request, 'read', 'chief', async (tx, access) => {
+    if (access.device_id) return denied()
+    return investigation(tx, access.org_id, request.params.ackId, fail)
+  }))
+
   api.get('/sync/transfer-receipts', request => withAccess(request, 'read', 'active', async (tx, access) => {
     if (!access.device_id || !mayReceiveTransfer(access.role)) return denied()
     // received is revision 1. Only a wait can precede a third revision for this event kind.
@@ -531,14 +539,15 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     }
     return withAccess(request, 'read', 'active', async (tx, access) => {
       if (access.role === 'supervisor' || access.role === 'chief' || access.role === 'operator') {
-        const kind = access.role === 'operator' ? 'material_consumed' : 'reserve_reconciled'
+        const kinds: StoredEvent['type'][] = access.role === 'operator' ? ['material_consumed']
+          : access.role === 'chief' ? ['reserve_reconciled', 'conflict_reviewed'] : ['reserve_reconciled']
         const { rows: [record] } = await tx.query(`SELECT original::jsonb#>>'{payload,reservationId}' AS reservation
-          FROM server_events WHERE (org_id,author_id,event_id,kind)=($1,$2,$3,$5)
+          FROM server_events WHERE (org_id,author_id,event_id)=($1,$2,$3) AND kind=ANY($5)
           AND device_id IS NOT DISTINCT FROM $4 AND original::jsonb ? 'envelopeVersion'`,
-        [access.org_id, access.employee_id, request.params.eventId, access.device_id, kind])
+        [access.org_id, access.employee_id, request.params.eventId, access.device_id, kinds])
         if (record) {
           await reconciliationPosition(tx, access, record.reservation, fail)
-          return receipt(tx, access.org_id, access.employee_id, request.params.eventId, { kinds: [kind], original })
+          return receipt(tx, access.org_id, access.employee_id, request.params.eventId, { kinds, original })
         }
       }
       const kind = access.role === 'chief' ? 'draft_saved' : access.role === 'warehouse' ? 'inventory_inbound'

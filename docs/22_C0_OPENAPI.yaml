@@ -4371,6 +4371,45 @@ paths:
           $ref: '#/components/responses/E429'
         '503':
           $ref: '#/components/responses/E503'
+  /sync/investigations/{ackId}:
+    get:
+      operationId: readReserveInvestigation
+      tags: [sync]
+      description: Личная веб-сессия начальника. Карточка открытой сверки по ID acknowledged, без подписей и допусков устройств.
+      parameters:
+      - name: ackId
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Связанные документы, варианты, состояние позиции и контрольная сумма для conflict_reviewed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshot, documents, measurement, draw, reservation, start, version, holds]
+                properties:
+                  snapshot: {type: string, pattern: '^[a-f0-9]{64}$'}
+                  documents:
+                    type: array
+                    items: {type: object}
+                  holds:
+                    type: array
+                    items: {type: object}
+                  measurement: {type: string, format: uuid}
+                  draw: {type: string, format: uuid}
+                  reservation: {type: string, format: uuid}
+                  start: {type: string, format: uuid}
+                  version: {type: string, format: uuid}
+        '401':
+          $ref: '#/components/responses/E401'
+        '403':
+          $ref: '#/components/responses/E403'
+        '404':
+          $ref: '#/components/responses/E404'
+        '409':
+          $ref: '#/components/responses/E409'
   /sync/events/{eventId}:
     get:
       operationId: readEventStatus
@@ -8292,20 +8331,26 @@ components:
       - programVersionId
     ConflictReviewed:
       type: object
+      description: >-
+        T14. Начальник в личной веб-сессии. Конверт 1, versionId, startAuthorizationId,
+        пустой files, единственная зависимость acknowledged. conflictId указывает на
+        оригинал позднего расхода. Применяется только документ расследования.
       properties:
-        conflictId:
-          type: string
-          format: uuid
-        reason:
-          type: string
-          minLength: 1
+        reservationId: {type: string, format: uuid}
+        conflictId: {type: string, format: uuid}
+        reason: {type: string, minLength: 1, maxLength: 1000}
         evidence:
           type: object
-          properties: {}
-      required:
-      - conflictId
-      - reason
-      - evidence
+          required: [measurementId, drawId, physicalActionId, snapshot, checks, qualityAndTraceability, inclusion]
+          properties:
+            measurementId: {type: string, format: uuid}
+            drawId: {type: string, format: uuid}
+            physicalActionId: {type: string, format: uuid}
+            snapshot: {type: string, pattern: '^[a-f0-9]{64}$'}
+            checks: {type: string, minLength: 1, maxLength: 2000}
+            qualityAndTraceability: {type: string, minLength: 1, maxLength: 1000}
+            inclusion: {enum: [included, not_included, physical_check_required]}
+      required: [reservationId, conflictId, reason, evidence]
     AccountingAdjusted:
       type: object
       properties:

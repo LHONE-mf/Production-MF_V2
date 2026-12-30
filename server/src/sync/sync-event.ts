@@ -93,7 +93,7 @@ export function signedDraftFields(event: DraftEvent): Buffer {
 }
 
 export function signedEventFields(event: Event | ReserveEvent): Buffer {
-  if (event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
+  if (event.type === 'conflict_reviewed' || event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
     const { deviceSignature, ...envelope } = event
     return Buffer.from(canonicalJson(envelope))
   }
@@ -113,6 +113,18 @@ const reserveFields = {
   dependencies: { type: 'array', items: uuid, minItems: 1, maxItems: 1 },
 }
 export const pushSchema = { oneOf: [...eventSchema.oneOf, object({
+  ...reserveFields, type: { const: 'conflict_reviewed' },
+  payload: object({
+    reservationId: uuid, conflictId: uuid, reason: string(1000, 1),
+    evidence: object({
+      measurementId: uuid, drawId: uuid, physicalActionId: uuid,
+      snapshot: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+      checks: string(2000, 1), qualityAndTraceability: string(1000, 1),
+      inclusion: { enum: ['included', 'not_included', 'physical_check_required'] },
+    }),
+  }),
+}, ['envelopeVersion', 'eventId', 'type', 'authorId', 'occurredAt', 'dependencies', 'files',
+  'versionId', 'startAuthorizationId', 'payload']), object({
   ...reserveFields, type: { const: 'material_consumed' }, physicalActionId: uuid,
   payload: object({
     operationId: uuid, reservationId: uuid, positionId: uuid, lotId: uuid, handlingUnitId: uuid,
@@ -140,4 +152,10 @@ export type LateConsumption = Envelope & {
   payload: { operationId: string; reservationId: string; positionId: string; lotId: string; handlingUnitId: string
     unit: string; expectedReservedRemaining: string; quantity: string; remainingObserved: string; lossObserved: '0' }
 }
-export type ReserveEvent = Reconciliation | LateConsumption
+export type ConflictReview = Envelope & {
+  type: 'conflict_reviewed'; versionId: string; startAuthorizationId: string
+  payload: { reservationId: string; conflictId: string; reason: string
+    evidence: { measurementId: string; drawId: string; physicalActionId: string; snapshot: string
+      checks: string; qualityAndTraceability: string; inclusion: 'included' | 'not_included' | 'physical_check_required' } }
+}
+export type ReserveEvent = Reconciliation | LateConsumption | ConflictReview
