@@ -470,7 +470,9 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     request => withAccess(request, 'read', 'active', async (tx, actor) => {
       const operationId = request.params.operationId.toLowerCase()
       const { versionId } = await assignedBatch(tx, actor, operationId)
-      return remainingBases(tx, actor.org_id, operationId, versionId, fail)
+      const { startAuthorizationId, missingConfirmationHandlingUnitIds, sources } =
+        await remainingBases(tx, actor.org_id, operationId, versionId, fail)
+      return { operationId, versionId, startAuthorizationId, missingConfirmationHandlingUnitIds, sources }
     }))
 
   api.get<{ Params: Operation }>(inputsPath, { schema: { params } },

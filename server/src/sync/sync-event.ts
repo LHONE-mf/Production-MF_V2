@@ -93,7 +93,7 @@ export function signedDraftFields(event: DraftEvent): Buffer {
 }
 
 export function signedEventFields(event: Event | ReserveEvent): Buffer {
-  if (event.type === 'conflict_reviewed' || event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
+  if (event.type === 'accounting_adjusted' || event.type === 'conflict_reviewed' || event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
     const { deviceSignature, ...envelope } = event
     return Buffer.from(canonicalJson(envelope))
   }
@@ -113,6 +113,19 @@ const reserveFields = {
   dependencies: { type: 'array', items: uuid, minItems: 1, maxItems: 1 },
 }
 export const pushSchema = { oneOf: [...eventSchema.oneOf, object({
+  ...reserveFields, type: { const: 'accounting_adjusted' }, physicalActionId: uuid,
+  payload: object({
+    reservationId: uuid, conflictId: uuid, reviewEventId: uuid, reason: string(1000, 1),
+    spec: object({
+      ackId: uuid, measurementId: uuid, drawId: uuid, operationId: uuid, positionId: uuid,
+      snapshot: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+      inclusion: { enum: ['included', 'not_included'] }, unit: string(32, 1),
+      physicalBefore: amount, measured: amount, difference: amount, physicalAfter: amount,
+      reserveBefore: amount, reserveAfter: amount, consumedBefore: amount, quantity: amount, consumedAfter: amount,
+    }),
+  }),
+}, ['envelopeVersion', 'eventId', 'type', 'authorId', 'occurredAt', 'dependencies', 'files',
+  'versionId', 'startAuthorizationId', 'physicalActionId', 'payload']), object({
   ...reserveFields, type: { const: 'conflict_reviewed' },
   payload: object({
     reservationId: uuid, conflictId: uuid, reason: string(1000, 1),
@@ -158,4 +171,9 @@ export type ConflictReview = Envelope & {
     evidence: { measurementId: string; drawId: string; physicalActionId: string; snapshot: string
       checks: string; qualityAndTraceability: string; inclusion: 'included' | 'not_included' | 'physical_check_required' } }
 }
-export type ReserveEvent = Reconciliation | LateConsumption | ConflictReview
+export type Adjustment = Envelope & {
+  type: 'accounting_adjusted'; versionId: string; startAuthorizationId: string; physicalActionId: string
+  payload: { reservationId: string; conflictId: string; reviewEventId: string; reason: string
+    spec: Record<string, string> }
+}
+export type ReserveEvent = Adjustment | Reconciliation | LateConsumption | ConflictReview

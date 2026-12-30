@@ -1,4 +1,4 @@
-import { reviewConflict } from './investigation.js'
+import { adjustAccounting, reviewConflict } from './investigation.js'
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret } from '../db.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
@@ -25,10 +25,11 @@ export async function reconciliationPosition(tx: PoolClient, actor: AuthorizedAc
 }
 
 // Runs under the organization write lock, in the same transaction as receipt.
-// This slice documents a discrepancy. Neither step posts or releases stock.
+// Only a separate chief confirmation can post an adjustment.
 export async function reconcile(tx: PoolClient, actor: AuthorizedActor, event: ReserveEvent,
   line: Awaited<ReturnType<typeof reconciliationPosition>>, fail: RouteAccess['fail']) {
   const { org_id: org } = actor
+  if (event.type === 'accounting_adjusted') return adjustAccounting(tx, actor, event, fail)
   if (event.type === 'conflict_reviewed') return reviewConflict(tx, actor, event, fail)
   if (event.type === 'material_consumed') return recordLateConsumption(tx, actor, event, line, fail)
   const { payload, eventId, dependencies: [basis] } = event

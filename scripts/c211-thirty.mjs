@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { request } from 'node:https'
+import { remainingCoverage } from '../server/dist/orders/mixing/mixing-consumption.js'
 import { buildApp } from '../server/dist/app.js'
 import { canonicalJson, connect, hashSecret, hashPassword, migrate, transaction } from '../server/dist/db.js'
 
@@ -512,6 +513,10 @@ try {
     db, environment: 'test', webOrigin: origin, signingSecret: randomBytes(48),
     https: { key: readFileSync(state + '/key'), cert: ca, minVersion: 'TLSv1.2' }
   })
+  if (t02) app.addHook('onSend', async (request, reply, payload) => {
+    if (request.headers['x-test-drop'] && reply.statusCode === 200) reply.raw.destroy()
+    return payload
+  })
   if (shared) app.addHook('preHandler', async request => rendezvous?.(request.headers))
   await app.listen({ host: '127.0.0.1', port: 38473 })
   if (t02 || singleBatch || shared) await route(await secondShift(await firstShift(await seed(owner))))
@@ -934,10 +939,6 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
   assert.equal(review.processingStatus, 'applied')
   assert.deepEqual(retry, review)
   assert.deepEqual((await rest('GET', '/sync/events/' + decision.eventId, 200, chief)).body, review)
-  const altered = change({ inclusion: evidence.inclusion === 'included' ? 'not_included' : 'included' })
-  const rejected = await send(chief, altered, 409)
-  assert.equal(rejected.code, 'idempotency_mismatch')
-  assert.deepEqual(await send(chief, altered, 409), rejected)
   const reviewed = await card()
   await send(chief, { ...decision, eventId: randomUUID(), occurredAt: new Date().toISOString(),
     payload: { ...decision.payload, conflictId: rival.eventId, evidence: { ...evidence, snapshot: reviewed.snapshot } } }, 409)
@@ -958,11 +959,92 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
   await stock('0', 3)
   assert.deepEqual((await db.query('SELECT reason FROM active_quality_holds WHERE position_id=$1 ORDER BY reason',
     [positionId])).rows, [{ reason: 'isolation' }, { reason: 'reserve_dispute' }])
-  for (const event of [measurement, ack, signed, competing, decision]) {
+  console.log('T14 HTTPS: signed measurement, chief ACK, late signed conflicts, 17/15/0 kg, independent isolation, one debit')
+  const included = evidence.inclusion === 'included'
+  const physicalAfter = included ? '16' : '15'
+  const proposal = { reviewEventId: decision.eventId, conflictId: signed.eventId, reservationId,
+    spec: { snapshot: reviewed.snapshot, ackId: ack.eventId, measurementId: fact.eventId, drawId: eventId,
+      operationId: debit.operationId, positionId, inclusion: included ? 'included' : 'not_included', unit,
+      physicalBefore: '17', measured: '16', difference: included ? '0' : '1', physicalAfter,
+      reserveBefore: '15', reserveAfter: '14', consumedBefore: '3', quantity: '1', consumedAfter: '4' } }
+  const adjustment = { ...decision, type: 'accounting_adjusted', eventId: randomUUID(), dependencies: [decision.eventId],
+    physicalActionId, occurredAt: new Date().toISOString(), payload: { ...proposal, reason: 'Подтверждаю расчёт и привязку' } }
+  const modify = spec => ({ ...adjustment, payload: { ...adjustment.payload, spec: { ...proposal.spec, ...spec } } })
+  if (evidence.inclusion === 'physical_check_required') {
+    assert.equal(reviewed.proposal, null)
+    await send(chief, adjustment, 409)
+    await stock('0', 3)
+  } else {
+    assert.deepEqual(reviewed.proposal, proposal)
+    await send(master, { ...adjustment, authorId: fact.authorId, deviceId: fact.deviceId }, 403)
+    await send(foreign, { ...adjustment, authorId: await employee(foreign) }, 404)
+    await send(chief, { ...adjustment, dependencies: [ack.eventId] }, 409)
+    await send(chief, { ...adjustment, physicalActionId: randomUUID() }, 409)
+    await send(chief, { ...adjustment, payload: { ...adjustment.payload, conflictId: rival.eventId } }, 409)
+    for (const spec of [{ difference: '2' }, { quantity: '3' }, { reserveAfter: '0' }, { physicalAfter: '0' },
+      { operationId: randomUUID() }, { snapshot: initial.snapshot }]) await send(chief, modify(spec), 409)
+    await owner.query('UPDATE reservations SET remaining=14 WHERE id=$1', [reservationId])
+    await send(chief, adjustment, 409)
+    await owner.query('UPDATE reservations SET remaining=15 WHERE id=$1', [reservationId])
+    await owner.query('UPDATE stock_positions SET physical_quantity=14 WHERE id=$1', [positionId])
+    await send(chief, adjustment, 409)
+    await owner.query('UPDATE stock_positions SET physical_quantity=17 WHERE id=$1', [positionId])
+    await owner.query(`CREATE TRIGGER fail_adjust BEFORE INSERT ON security_audit FOR EACH ROW
+      WHEN (NEW.action='accounting_adjusted') EXECUTE FUNCTION fail_reconciliation()`)
+    await send(chief, adjustment, 503)
+    await owner.query('DROP TRIGGER fail_adjust ON security_audit')
+    await stock('0', 3)
+    assert.equal((await db.query('SELECT FROM server_events WHERE event_id=$1', [adjustment.eventId])).rowCount, 0)
+    if (process.env.T14_STALE) {
+      await send(operator, signExpense({ ...expense, eventId: randomUUID() }))
+      assert.equal((await card()).proposal, null)
+      await send(chief, adjustment, 409)
+      await stock('0', 4)
+      console.log('T14 stale decision rejected after new signed evidence')
+      return
+    }
+    const [, parallel] = await Promise.all([
+      assert.rejects(send({ ...chief, 'x-test-drop': '1' }, adjustment), { code: 'ECONNRESET' }), send(chief, adjustment),
+    ])
+    const saved = (await rest('GET', '/sync/events/' + adjustment.eventId, 200, chief)).body
+    assert.equal(saved.processingStatus, 'applied')
+    assert.deepEqual(parallel, saved)
+    assert.deepEqual(await Promise.all([send(chief, adjustment), send(chief, adjustment)]), [saved, saved])
+    await send(chief, { ...adjustment, eventId: randomUUID() }, 409)
+    await send(chief, { ...adjustment, eventId: randomUUID(), payload: { ...adjustment.payload, conflictId: rival.eventId } }, 409)
+    const changed = await send(chief, modify({ difference: '2' }), 409)
+    assert.equal(changed.code, 'idempotency_mismatch')
+    assert.deepEqual(await send(chief, modify({ difference: '2' }), 409), changed)
+    assert.deepEqual(await send(chief, adjustment), saved)
+    assert.equal((await card()).proposal, null)
+    assert.deepEqual(await send(operator, signed), receipt)
+    assert.deepEqual(await send(operator, competing), rival)
+    const row = (await rest('GET', '/inventory?locationId=' + location, 200, chief)).body.find(r => r.positionId === positionId)
+    assert.deepEqual([row.physicalQuantity, row.reservedQuantity, row.availableQuantity], [physicalAfter, '14', '0'])
+    assert.deepEqual((await db.query(`SELECT action_id,late_event_id,quantity::text,reservation_id FROM stock_movements
+      WHERE kind='accounting_adjusted'`)).rows, [{ action_id: physicalActionId, late_event_id: signed.eventId,
+      quantity: included ? '-1' : '-2', reservation_id: reservationId }])
+    const mix = await remainingCoverage(db, permit.organizationId, debit.operationId, versionId)
+    assert.equal(mix.chargedMg, '4000000')
+    assert.deepEqual(mix.drawEvents, [eventId, adjustment.eventId].sort())
+    assert.deepEqual((await owner.query(`SELECT actor_id,detail->'spec' AS spec FROM security_audit
+      WHERE action='accounting_adjusted'`)).rows, [{ actor_id: decision.authorId, spec: proposal.spec }])
+    assert.deepEqual((await db.query('SELECT reason FROM active_quality_holds WHERE position_id=$1 ORDER BY reason',
+      [positionId])).rows, [{ reason: 'isolation' }, { reason: 'reserve_dispute' }])
+    console.log('T14 accounting_adjusted', evidence.inclusion, physicalAfter, 'kg, reserve 14, mix 4, free 0')
+  }
+  for (const event of [measurement, ack, signed, competing, decision, ...(reviewed.proposal ? [adjustment] : [])]) {
     const { rows } = await db.query('SELECT original,original_hash,author_id,device_id FROM server_events WHERE event_id=$1',
       [event.eventId])
     assert.deepEqual(rows, [{ original: JSON.stringify(event), original_hash: hashSecret(canonicalJson(event)),
       author_id: event.authorId, device_id: event.deviceId ?? null }])
   }
-  console.log('T14 HTTPS: signed measurement, chief ACK, late signed conflicts, 17/15/0 kg, independent isolation, one debit')
+  const altered = change({ inclusion: evidence.inclusion === 'included' ? 'not_included' : 'included' })
+  const rejected = await send(chief, altered, 409)
+  assert.equal(rejected.code, 'idempotency_mismatch')
+  assert.deepEqual(await send(chief, altered, 409), rejected)
+  if (!reviewed.proposal) {
+    await send(chief, adjustment, 409)
+    assert.equal((await db.query("SELECT FROM stock_movements WHERE kind='accounting_adjusted'")).rowCount, 0)
+  }
 }

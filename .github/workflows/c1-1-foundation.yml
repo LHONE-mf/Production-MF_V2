@@ -104,6 +104,8 @@ jobs:
           postgres --version
           scripts/c211-thirty.sh --shared-reserve
           scripts/c211-thirty.sh --t02
+          T14_INCLUSION=included scripts/c211-thirty.sh --t02
+          T14_INCLUSION=not_included scripts/c211-thirty.sh --t02
       - name: T11 synthetic Test and Production profiles over HTTPS
         run: PATH="/usr/lib/postgresql/16/bin:$PATH" scripts/c211-t11.sh
       - name: Test using restricted PostgreSQL role

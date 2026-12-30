@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { bootstrap, connect, hashSecret, migrate, required, transaction } from './db.js'
 
-test('upgrades through 034 preserve assignments, orders, stock and originals without binding existing locations', async t => {
+test('upgrades through 035 preserve assignments, orders, stock and originals without binding existing locations', async t => {
   const owner = connect(required('C213_TEST_UPGRADE_OWNER_URL'))
   const runtime = connect(required('C213_TEST_UPGRADE_APP_URL'))
   t.after(async () => { await owner.end(); await runtime.end() })
@@ -145,10 +145,28 @@ test('upgrades through 034 preserve assignments, orders, stock and originals wit
   assert.deepEqual((await owner.query('SELECT * FROM c11_migrations ORDER BY filename')).rows, before.rows)
   assert.deepEqual((await owner.query('SELECT * FROM operation_assignments ORDER BY operation_id')).rows, oldAssignments)
   await owner.query('DROP TRIGGER reject_review ON c11_migrations; DROP FUNCTION fail_review_upgrade()')
+  const previous = (await readdir(dir)).filter(name => /^0(1[5-9]|2[0-9]|3[0-4])_/.test(name)).sort()
+  await transaction(owner, async tx => {
+    for (const filename of previous) {
+      const sql = await readFile(new URL(filename, dir), 'utf8')
+      await tx.query(sql)
+      await tx.query('INSERT INTO c11_migrations (filename,checksum) VALUES ($1,$2)', [filename, hashSecret(sql)])
+    }
+  })
+  const populated = (await owner.query('SELECT * FROM c11_migrations ORDER BY filename')).rows
+  assert.equal(populated.length, 34)
+  await owner.query(`CREATE FUNCTION fail_adjust_upgrade() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'synthetic adjustment rollback'; END $$;
+    CREATE TRIGGER reject_adjust BEFORE INSERT ON c11_migrations FOR EACH ROW
+      WHEN (NEW.filename='035_accounting_adjusted.sql') EXECUTE FUNCTION fail_adjust_upgrade()`)
+  await assert.rejects(migrate(owner, 'test', role), /synthetic adjustment rollback/)
+  assert.deepEqual((await owner.query('SELECT * FROM c11_migrations ORDER BY filename')).rows, populated)
+  await assert.rejects(owner.query('SELECT late_event_id FROM stock_movements'), { code: '42703' })
+  await owner.query('DROP TRIGGER reject_adjust ON c11_migrations; DROP FUNCTION fail_adjust_upgrade()')
   await migrate(owner, 'test', role)
   const after = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
   await migrate(owner, 'test', role)
-  assert.equal(after.rows.length, 34)
+  assert.equal(after.rows.length, 35)
   assert.equal(after.rows[24].filename, '025_mixing_submitted.sql')
   assert.equal(after.rows[25].filename, '026_component_preparation.sql')
   assert.equal(after.rows[26].filename, '027_preparation_mode.sql')
@@ -159,6 +177,7 @@ test('upgrades through 034 preserve assignments, orders, stock and originals wit
   assert.equal(after.rows[31].filename, '032_opening_quality.sql')
   assert.equal(after.rows[32].filename, '033_reserve_reconciled.sql')
   assert.equal(after.rows[33].filename, '034_conflict_reviewed.sql')
+  assert.equal(after.rows[34].filename, '035_accounting_adjusted.sql')
   assert.equal((await runtime.query('SELECT * FROM opening_rows')).rowCount, 0)
   assert.deepEqual(after.rows.slice(0, 14), before.rows)
   assert.deepEqual((await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')).rows, after.rows)

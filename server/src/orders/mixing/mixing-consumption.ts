@@ -190,14 +190,29 @@ const latestDraws = `
 
 export async function remainingCoverage(tx: PoolClient, org: string, operationId: string, versionId: string) {
   const { rows } = await tx.query(`
-    WITH draws AS (${latestDraws}), totals AS (
-      SELECT array_agg(event_id ORDER BY event_id) AS events,
+    WITH draws AS (${latestDraws}), charges AS (
+      SELECT event_id, observation, balanced, false AS adjusted FROM draws
+      UNION ALL
+      -- The ledger delta includes the inventory correction. Only the selected operator quantity enters the mix.
+      SELECT f.event_id, late.original::jsonb->'payload',
+        f.input_hash=e.original_hash AND e.original::jsonb#>>'{payload,conflictId}'=late.event_id::text
+          AND lower(late.original::jsonb->>'physicalActionId')=m.action_id::text, true
+      FROM start_authorizations a JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
+      JOIN stock_movements m ON (m.org_id,m.reservation_id)=(r.org_id,r.id)
+      JOIN physical_actions f ON (f.org_id,f.action_id)=(m.org_id,m.action_id)
+      JOIN server_events e ON (e.org_id,e.event_id)=(f.org_id,f.event_id)
+      JOIN event_processing ep ON ep.event_id=e.event_id
+      JOIN server_events late ON (late.org_id,late.event_id)=(m.org_id,m.late_event_id)
+      WHERE (a.org_id,a.operation_id,a.order_version_id)=($1,$2,$3)
+        AND m.kind='accounting_adjusted' AND e.kind=m.kind AND ep.status='applied' AND late.kind='material_consumed'
+    ), totals AS (
+      SELECT array_agg(event_id ORDER BY event_id) AS events, bool_or(adjusted) AS adjusted,
         CASE WHEN bool_and(balanced AND factor IS NOT NULL)
           THEN trim_scale(sum((observation->>'quantity')::numeric * factor))::text END AS charged
-      FROM draws CROSS JOIN LATERAL
+      FROM charges CROSS JOIN LATERAL
         (SELECT ($4::jsonb->>(observation->>'unit'))::numeric AS factor) units
     )
-    SELECT id, handling_unit_id, event_id, balanced, charged, events, observation->>'remainingObserved' AS remaining, observation->>'unit' AS unit,
+    SELECT id, handling_unit_id, event_id, balanced, charged, events, adjusted, observation->>'remainingObserved' AS remaining, observation->>'unit' AS unit,
       ARRAY(
         SELECT e.event_id FROM server_events e JOIN event_processing p ON p.event_id=e.event_id
         WHERE e.org_id=$1 AND e.kind='remaining_confirmed' AND p.status='applied'
@@ -215,7 +230,7 @@ export async function remainingCoverage(tx: PoolClient, org: string, operationId
   if (!rows.length) return 'no_consumption' as const
   if (new Set(rows.map(row => row.handling_unit_id)).size !== rows.length) return 'ambiguous_consumption' as const
   return { operationId, versionId, startAuthorizationId: rows[0].id, balanced: rows[0].balanced,
-    chargedMg: rows[0].charged as string | null,
+    adjusted: rows[0].adjusted as boolean, chargedMg: rows[0].charged as string | null,
     drawEvents: rows[0].events as string[], confirmations: rows.flatMap(row => row.confirmations as string[]),
     missingConfirmationHandlingUnitIds: rows.filter(row => !row.confirmations.length).map(row => row.handling_unit_id),
     sources: rows.map(row => ({ handlingUnitId: row.handling_unit_id, eventId: row.event_id,
@@ -227,7 +242,7 @@ export async function submissionDraws(tx: PoolClient, actor: AuthorizedActor, op
   coverage: Awaited<ReturnType<typeof remainingCoverage>>) {
   const facts = await componentFacts(tx, actor, operationId, fail)
   if (facts.missingConsumptionItemIds.length) return fail(409, 'invalid_request', 'Нет расхода по всем компонентам')
-  if (typeof coverage === 'string' || !coverage.chargedMg || coverage.missingConfirmationHandlingUnitIds.length) {
+  if (typeof coverage === 'string' || coverage.adjusted || !coverage.chargedMg || coverage.missingConfirmationHandlingUnitIds.length) {
     return fail(409, 'invalid_request', 'Проверьте основания расхода и подтвердите остатки упаковок')
   }
   return coverage.sources.map(source => source.eventId)
@@ -240,8 +255,7 @@ export async function remainingBases(tx: PoolClient, org: string, operationId: s
   if (coverage === 'ambiguous_consumption') {
     return fail(409, 'version_stale', 'Не удалось однозначно определить последний расход упаковки')
   }
-  const { balanced, chargedMg, drawEvents, confirmations, ...bases } = coverage
-  return bases
+  return coverage
 }
 
 export type RemainingConfirmation = {
