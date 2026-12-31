@@ -6,12 +6,28 @@ import android.net.Uri
 import androidx.room.withTransaction
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
-import androidx.work.BackoffPolicy
-import androidx.work.NetworkType
-import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.work.BackoffPolicy
+import androidx.work.NetworkType
+import java.io.File
+import java.io.RandomAccessFile
+import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ThreadContextElement
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -20,9 +36,22 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
-import java.io.File
-import java.io.RandomAccessFile
-import java.util.UUID
+
+// Signal after the cancelled caller leaves its IO dispatch, while Room still owns the
+// transaction thread. Signalling directly from finally would race ProfileStore.close.
+private class CallerExit : ThreadContextElement<Unit>, AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<CallerExit>
+    private val leaving = ThreadLocal<Boolean>()
+    val exited = CompletableDeferred<Unit>()
+    fun mark() = leaving.set(true)
+    override fun updateThreadContext(context: CoroutineContext) = Unit
+    override fun restoreThreadContext(context: CoroutineContext, oldState: Unit) {
+        if (leaving.get() == true) {
+            leaving.remove()
+            exited.complete(Unit)
+        }
+    }
+}
 
 @RunWith(AndroidJUnit4::class)
 class PrivateBackupTest {
@@ -113,14 +142,110 @@ class PrivateBackupTest {
         }
     }
 
-    @Test fun updatePreflightReadsBothQueuesAndRetainedOriginalWithoutWriting() = runBlocking {
-        val colleague = id()
-        val active = ProfileStore(context, vault, settings, colleague)
-        val names = listOf(author, colleague).map { "profile-${sourceChecksum("${settings.scope}:$it")}.db" }
-        val device = object : ContextWrapper(context) {
+    @Test fun cancelOldModelDuringCriticalWrite() = runBlocking {
+        withTimeout(30_000) {
+            val colleague = id()
+            val device = isolatedDevice(colleague)
+            for (employee in listOf(author, colleague)) vault.registerQueue(settings, employee)
+            fun store(employee: String) = ProfileStore(context, Vault(context), settings, employee)
+            store(colleague).use { assertTrue(it.drafts().outstanding().isEmpty()) }
+            val previous = LocalProfile(author, """{"scopeRevision":1}""")
+            val next = LocalProfile(author, """{"scopeRevision":2}""")
+            val event = id()
+            val original = JSONObject().put("eventId", event).put("authorId", author).put("scopeRevision", 1)
+                .put("deviceId", settings.deviceId).put("deviceSignature", "synthetic").toString()
+            val pending = DraftOutbox(event, "queued", "pending")
+            store(author).use { db ->
+                db.withTransaction {
+                    db.profiles().save(previous)
+                    db.drafts().cursor(LocalCursor("critical", "before"))
+                    db.drafts().append(DraftOriginal(event, original))
+                    db.drafts().queue(pending)
+                }
+            }
+
+            val exit = CallerExit()
+            val writing = CompletableDeferred<ProfileDatabase>()
+            val openAtRollback = CompletableDeferred<Boolean>()
+            val transactionEnded = CompletableDeferred<Boolean>()
+            val model = launch(exit) {
+                store(author).use { db ->
+                    try {
+                        db.withTransaction {
+                            db.profiles().save(next)
+                            db.drafts().cursor(LocalCursor("critical", "cancelled"))
+                            db.drafts().status(event, "received", "applied")
+                            // Room's transaction context completes after endTransaction().
+                            currentCoroutineContext().job.invokeOnCompletion { transactionEnded.complete(db.isOpen) }
+                            writing.complete(db)
+                            try {
+                                awaitCancellation()
+                            } finally {
+                                withContext(NonCancellable) {
+                                    withTimeout(10_000) { exit.exited.await() }
+                                    openAtRollback.complete(db.isOpen)
+                                }
+                            }
+                        }
+                    } finally {
+                        exit.mark()
+                    }
+                }
+            }
+            val old = writing.await()
+            val reader = async(start = CoroutineStart.UNDISPATCHED) {
+                store(author).use { db ->
+                    assertFalse(old.isOpen)
+                    assertTrue(transactionEnded.isCompleted)
+                    assertEquals(previous, db.profiles().get(author))
+                    assertEquals("before", db.drafts().cursor("critical"))
+                    assertEquals(pending, db.drafts().outbox(event))
+                    assertTrue(original == db.drafts().pending(2).single().original)
+                }
+            }
+            assertFalse(reader.isCompleted)
+            model.cancel()
+            model.join()
+            assertTrue(model.isCancelled)
+            assertTrue("Room closed before rollback", openAtRollback.await())
+            reader.await()
+            assertTrue("Closed before endTransaction", transactionEnded.await())
+            assertEquals(UpdateDeferral.Queue, updatePreflight(device, settings, colleague, "warehouse", {}) {
+                throw AssertionError("Read of another employee's receipt")
+            })
+            store(colleague).use { db ->
+                assertEquals(null, db.profiles().get(author))
+                assertTrue(db.drafts().outstanding().isEmpty())
+            }
+            store(author).use { db ->
+                db.withTransaction {
+                    db.profiles().save(next)
+                    db.drafts().cursor(LocalCursor("critical", "retry"))
+                }
+            }
+            store(author).use { db ->
+                assertEquals(next, db.profiles().get(author))
+                assertEquals("retry", db.drafts().cursor("critical"))
+                assertTrue(original == db.drafts().awaitingBackup(2).single().original)
+                assertEquals(pending, db.drafts().outbox(event))
+            }
+        }
+    }
+
+    private fun profileName(employee: String) = "profile-${sourceChecksum("${settings.scope}:$employee")}.db"
+
+    private fun isolatedDevice(colleague: String): Context {
+        val names = listOf(author, colleague).map(::profileName)
+        return object : ContextWrapper(context) {
             override fun databaseList() = super.databaseList().filter { it in names }.toTypedArray()
             override fun getNoBackupFilesDir() = super.getNoBackupFilesDir().resolve(testScope).apply { mkdirs() }
         }
+    }
+
+    @Test fun updatePreflightReadsBothQueuesAndRetainedOriginalWithoutWriting() = runBlocking {
+        val colleague = id()
+        val active = ProfileStore(context, vault, settings, colleague)
+        val device = isolatedDevice(colleague)
         val eventId = id()
         val envelope = JSONObject().put("eventId", eventId).put("authorId", author)
             .put("deviceId", settings.deviceId).put("deviceSignature", "synthetic/signature")
@@ -135,7 +260,7 @@ class PrivateBackupTest {
         suspend fun inspect(get: suspend (String) -> JSONObject = { throw AssertionError(it) }) =
             updatePreflight(device, settings, viewer, "warehouse", {}, get)
         assertEquals(UpdateDeferral.Inventory, inspect())
-        assertFalse(context.getDatabasePath(names.last()).exists())
+        assertFalse(context.getDatabasePath(profileName(colleague)).exists())
         active.use { it.drafts().pendingCount() }
         assertEquals(UpdateDeferral.Queue, inspect())
         viewer = author
@@ -162,6 +287,12 @@ class PrivateBackupTest {
         }
         viewer = colleague
         assertEquals(UpdateDeferral.Receipt, inspect())
+        owner.use { db ->
+            val dao = db.drafts()
+            assertEquals("waiting_dependency", dao.outbox(eventId)?.processing)
+            assertEquals(event.original, dao.outstanding().single().original)
+            assertEquals(event.original, dao.awaitingBackup(2).single().original)
+        }
 
         val caseId = id()
         val uploads = OriginalUploads(device, settings, author, "supplier", caseId)

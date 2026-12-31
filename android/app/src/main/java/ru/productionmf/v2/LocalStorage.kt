@@ -16,6 +16,7 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -376,7 +377,8 @@ class ProfileStore(context: Context, private val vault: Vault, settings: ServerS
                 val db = Room.databaseBuilder(context, ProfileDatabase::class.java, "profile-$scope.db")
                     .openHelperFactory(SupportOpenHelperFactory(passphrase)).addMigrations(draftMigration, backupMigration).build()
                 try {
-                    block(db)
+                    // Room can resume a cancelled caller before its transaction coroutine finishes rollback.
+                    coroutineScope { block(db) }
                 } finally {
                     db.close()
                 }

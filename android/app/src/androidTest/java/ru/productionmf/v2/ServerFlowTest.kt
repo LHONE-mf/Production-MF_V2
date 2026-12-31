@@ -19,15 +19,18 @@ import androidx.test.core.app.ActivityScenario
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.onEach
@@ -49,6 +52,8 @@ import java.io.IOException
 import java.net.URI
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLException
 
@@ -534,18 +539,23 @@ class ServerFlowTest {
             withContext(Dispatchers.Main) { store.clear() }
             changeSites(listOf(workshop)) // No connected client can receive this change.
             recordMissedRestriction(qaOffice, reassessment, after.getString("asOf"))
-            WifiApi(application).use { api ->
+            val restoredAccess = WifiApi(application).use { api ->
                 val httpsOnly = deviceToken(api, activeSettings, qaLogin, qaPassword)
                 val response = api.request(origin, "/sync/critical", token = httpsOnly)
                 val change = response.getJSONArray("changes").getJSONObject(0)
-                val inventory = checkNotNull(CriticalAccess.from(change).inventory)
+                val access = CriticalAccess.from(change)
+                val inventory = checkNotNull(access.inventory)
                 val rows = InventorySnapshot.from(inventory).positions
                 assertEquals(2, rows.size)
                 assertTrue(rows.all { it.getString("qualityReason") == "incoming_negative" && it.getString("availableQuantity") == "0" })
                 inventory.put("scopeRevision", inventory.whole("scopeRevision") + 1)
                 assertTrue(runCatching { CriticalAccess.from(change) }.isFailure)
                 api.revoke(activeSettings, httpsOnly)
+                access.scopeRevision
             }
+            val qa = qaEmployee.getString("employeeId")
+            val qaStore = ProfileStore(application, vault, activeSettings, qa)
+            cancelCriticalModel(store, qaStore, restoredAccess)
             model = createModel()
             val recovered = awaitState { it.profile?.workshops == listOf("Test") && it.profile?.role == "qa" }
             assertTrue(recovered.pendingInbound.isEmpty())
@@ -553,6 +563,12 @@ class ServerFlowTest {
                 it.inventory?.positions?.count { row -> row.optString("qualityReason") == "incoming_negative" } == 2
             }
             assertTrue(checkNotNull(restricted.inventory).positions.all { it.getString("availableQuantity") == "0" })
+            qaStore.use { db ->
+                assertEquals(restoredAccess, JSONObject(checkNotNull(db.profiles().get(qa)).confirmedJson).whole("scopeRevision"))
+                assertNull(db.drafts().original(received.eventId))
+            }
+            assertTrue(signedOriginal == warehouseStore.use { it.drafts().original(received.eventId)?.original })
+            trace("A5.8 cancelled model rolled back, new access committed, warehouse original preserved")
             trace("A5.8 missed negative decision recovered with restored workshop")
             trace("A5.8 WSS critical GET confirmed, revoked observer denied, missed workshop recovered")
             office.request("/devices/$deviceId/decision", JSONObject().put("status", "revoked").put("reason", "Android CI"))
@@ -575,6 +591,37 @@ class ServerFlowTest {
             switchWifi(true)
         }
     }
+
+    private suspend fun cancelCriticalModel(models: ViewModelStore, profile: ProfileStore, revision: Long) =
+        withTimeout(30_000) {
+            suspend fun snapshot() = profile.use { db ->
+                checkNotNull(db.profiles().get(profile.employeeId)) to db.drafts().cursor("critical")
+            }
+            val before = snapshot()
+            assertTrue(JSONObject(before.first.confirmedJson).whole("scopeRevision") < revision)
+            val written = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            lateinit var oldScope: CoroutineScope
+            val factory = SignalModel(application) { phase ->
+                if (phase == "critical-profile-written") {
+                    written.complete(Unit)
+                    check(release.await(30, TimeUnit.SECONDS))
+                    oldScope.coroutineContext.ensureActive()
+                }
+            }
+            oldScope = withContext(Dispatchers.Main) { ViewModelProvider(models, factory)[FoundationModel::class.java].viewModelScope }
+            val read = try {
+                written.await()
+                val waiting = async(start = CoroutineStart.UNDISPATCHED) { snapshot() }
+                assertFalse(waiting.isCompleted)
+                withContext(Dispatchers.Main) { models.clear() }
+                waiting
+            } finally {
+                release.countDown()
+            }
+            assertTrue("Cancelled critical package escaped rollback", before == read.await())
+            assertFalse(factory.opening.isCompleted)
+        }
 
     private suspend fun checkRegularRetry(settings: ServerSettings, first: JSONObject, previous: String) {
         val vault = Vault(application)
