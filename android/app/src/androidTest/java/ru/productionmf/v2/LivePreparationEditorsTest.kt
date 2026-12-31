@@ -398,9 +398,14 @@ class LivePreparationOrderTest {
 // Continue the approved order in the same supervisor session after Chromium dispatch.
 class LiveTransferReceiptTest {
     @OptIn(ExperimentalTestApi::class)
-    @get:Rule val compose = createEmptyComposeRule()
+    @get:Rule val compose = createEmptyComposeRule(effectContext = StandardTestDispatcher())
 
     private fun acceptOnScreen(sent: IncomingTransfer, place: ReceiptLocation) {
+        fun trace(step: String) {
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
+                putString("roomReceipt", "damage=${sent.receivedLocation != null} $step")
+            })
+        }
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             fun await(text: String, count: Int = 1) {
                 compose.waitUntil(40_000) { compose.onAllNodesWithText(text).fetchSemanticsNodes().size == count }
@@ -416,6 +421,7 @@ class LiveTransferReceiptTest {
             await("R3-60 · Сырьё 3")
             await("ПЗ ${sent.orderNumber} · А · Выдано · партия R3-v4 · 60 г")
             if (sent.receivedLocation != null) {
+                await("Резерв 0 · доступно 53 г")
                 tap("Повреждение · R3-60")
                 await("Повреждено дополнительно")
                 compose.onNodeWithText("Повреждено дополнительно").performTextReplacement("3")
@@ -423,9 +429,17 @@ class LiveTransferReceiptTest {
                 compose.onNodeWithText("Изолировать").performClick()
                 await("Повторить с тем же ID · R3-60")
                 await("Физически 58 · сейчас изолировано 8")
+                await("Резерв 0 · доступно 50 г")
+                trace("before-replay")
                 tap("Повторить с тем же ID · R3-60")
                 await("Повреждение зарегистрировано.")
+                // The old row already said 58/8. Only a fresh read clears the pending command.
+                await("Повреждение · R3-60")
+                await("Повторить с тем же ID · R3-60", 0)
                 await("Физически 58 · сейчас изолировано 8")
+                await("Резерв 0 · доступно 50 г")
+                compose.waitForIdle()
+                trace("refreshed-before-close")
                 return@use
             }
             // Both mix inputs and training package A are here. Training package B is still waiting.
@@ -444,9 +458,12 @@ class LiveTransferReceiptTest {
             await(accepted, 4)
             await("Принято 58 · расхождение 2 · изолировано при приёмке 5 г")
             await("R3-60 · Сырьё 3")
+            await("Резерв 0 · доступно 53 г")
             await("Принять · Учебная упаковка B")
             assertEquals(0, compose.onAllNodesWithText("Принять · R3-60").fetchSemanticsNodes().size)
+            trace("accepted-before-close")
         }
+        trace("closed")
     }
 
     @Test fun receiveDispatchedPackage() {
