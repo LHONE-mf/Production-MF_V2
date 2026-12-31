@@ -81,7 +81,7 @@ data class UiState(
     val drafts: List<DraftView> = emptyList(), val draftAccess: Boolean = false,
     val syncError: String? = null, val otherPending: Int = 0, val recoveryNotice: String? = null,
     val catalog: CatalogSnapshot? = null,
-    val inventory: InventorySnapshot? = null, val pendingInbound: List<PendingInbound> = emptyList(),
+    val inventoryPending: Boolean = false, val inventory: InventorySnapshot? = null, val pendingInbound: List<PendingInbound> = emptyList(),
     val inboundAccess: Boolean = false,
     val techCards: TechCardsSnapshot? = null,
     val transferStatuses: List<TransferStatus> = emptyList(), val receiptNetwork: Long? = null,
@@ -212,7 +212,7 @@ class FoundationModel internal constructor(
 
     private fun hideLocal() {
         ui.update { it.copy(profile = null, drafts = emptyList(), draftAccess = false, otherPending = 0, recoveryNotice = null,
-            catalog = null, inventory = null, pendingInbound = emptyList(), inboundAccess = false, techCards = null,
+            catalog = null, inventory = null, inventoryPending = false, pendingInbound = emptyList(), inboundAccess = false, techCards = null,
             transferStatuses = emptyList(), receiptNetwork = null) }
     }
 
@@ -523,7 +523,7 @@ class FoundationModel internal constructor(
 
     fun refresh() = startSync()
 
-    private suspend fun showLocal(sync: DraftSync, secret: String) {
+    private suspend fun showLocal(sync: DraftSync, secret: String, confirmedCritical: Boolean = false) {
         val current = permit ?: return
         if (current.time(permitClock(getApplication())) == null) {
             hideLocal()
@@ -548,6 +548,7 @@ class FoundationModel internal constructor(
         val otherPending = withContext(Dispatchers.IO) { vault.otherQueueCount(settings, current.author) }
         if (session.owns(secret, current) && current.time(permitClock(getApplication())) != null) {
             ui.update { it.copy(profile = view, transferStatuses = statuses, drafts = drafts, draftAccess = canWrite, otherPending = otherPending, catalog = catalog,
+                inventoryPending = it.inventoryPending && (!confirmedCritical || syncPending),
                 inventory = inventory, pendingInbound = inbound, inboundAccess = canInbound, techCards = cards) }
         }
     }
@@ -563,14 +564,15 @@ class FoundationModel internal constructor(
         val identity = session.identity
         signalsJob = viewModelScope.launch {
             var connected = false
-            fun requestSync() {
+            fun requestSync(critical: Boolean = false) {
                 if (!isActive || session.identity !== identity) return
+                if (critical) ui.update { it.copy(inventoryPending = true) }
                 syncPending = true
                 if (!ui.value.busy) startSync()
             }
             try {
                 signals(wifi, settings, secret).collect { signal ->
-                    if (signal == SyncSignal.Connected) connected = true else requestSync()
+                    if (signal == SyncSignal.Connected) connected = true else requestSync(signal == SyncSignal.Critical)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -600,7 +602,7 @@ class FoundationModel internal constructor(
                         session.publishPermit(secret, current)
                         watchSignals(settings, secret)
                         if (current == null) ui.update { it.copy(profile = profile) }
-                        else showLocal(sync, secret)
+                        else showLocal(sync, secret, confirmedCritical = true)
                     },
                     localChanged = { showLocal(sync, secret) },
                 )
@@ -856,7 +858,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                 }
                 Page.Inventory -> {
                     ui.inventory?.let { inventory ->
-                        InventoryScreen(inventory, ui.catalog?.items.orEmpty(), ui.pendingInbound, ui.inboundAccess,
+                        InventoryScreen(inventory, ui.inventoryPending, ui.catalog?.items.orEmpty(), ui.pendingInbound, ui.inboundAccess,
                             ui.busy, ui.recoveryNotice, model)
                     } ?: Text("Подтвердите допуск по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }

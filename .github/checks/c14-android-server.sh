@@ -12,7 +12,9 @@ cp "$debug_config" "$state/network_security_config.xml"
 server_pid=
 proxy_pid=
 probe_pid=
+room_pid=
 cleanup() {
+  if [[ -n $room_pid ]]; then kill "$room_pid" 2>/dev/null || true; fi
   if [[ -n $probe_pid ]]; then kill "$probe_pid" 2>/dev/null || true; fi
   if [[ -n $proxy_pid ]]; then kill "$proxy_pid" 2>/dev/null || true; fi
   if [[ -n $server_pid ]]; then kill "$server_pid" 2>/dev/null || true; fi
@@ -1169,16 +1171,58 @@ receive_package replay -e mfReceiptKey "$receipt_key"
   ON (h.org_id,h.id)=(p.org_id,p.handling_unit_id)
   WHERE m.org_id='$queue_org' AND h.code='R3-60' AND m.kind='warehouse_transfer_receipt'") == 1 ]]
 echo "R3-60 Android: master accepted Chromium dispatch via UI, one +58 g credit, 2 unresolved, 5 isolated, stock unchanged on same-key replay"
+# Wait for the scoped QA reader to observe each state before allowing the next writer.
+node .github/checks/c2111-room-signal.mjs "$state/operator-queue.json" "$debug_ca" "$receipt_key" > "$state/room.log" &
+room_pid=$!
+await_room() {
+  for attempt in {1..30}; do
+    if grep -q " $1$" "$state/room.log"; then return; fi
+    kill -0 "$room_pid" || break
+    sleep 1
+  done
+  cat "$state/room.log"
+  return 1
+}
+await_room '58 5 53'
 receive_package damage
+await_room '58 8 50'
 mapfile -t damage_keys < <(awk '$1 == "damage" {print $2}' "$state/receipt-keys")
 [[ ${#damage_keys[@]} == 2 && ${damage_keys[0]} =~ ^[0-9a-f-]{36}$ && ${damage_keys[0]} == "${damage_keys[1]}" ]]
 check_web_journal damage
+wait "$room_pid"
+room_pid=
+cat "$state/room.log"
+grep -q ' 55 5 50$' "$state/room.log"
 [[ $(queue_database "SELECT count(*) FROM warehouse_transfer_receipts r JOIN stock_positions p
   ON (p.org_id,p.id)=(r.org_id,r.position_id)
   WHERE r.action_id='$receipt_key' AND p.physical_quantity=55
     AND (SELECT sum(quantity) FROM stock_movements WHERE position_id=p.id)=55
     AND (SELECT sum(quantity) FROM received_damage WHERE position_id=p.id AND writeoff_id IS NULL)=5
     AND (SELECT count(*) FROM stock_movements WHERE position_id=p.id AND kind='writeoff' AND quantity=-3)=1") == 1 ]]
+room_org=$queue_org
+room_evidence() {
+  queue_database "WITH target AS (
+    SELECT * FROM warehouse_transfer_receipts WHERE org_id='$room_org' AND action_id='$receipt_key'
+  ), facts AS (
+    SELECT e.*,ep.status FROM server_events e JOIN event_processing ep USING(event_id)
+    JOIN target t ON t.org_id=e.org_id WHERE e.event_id=t.action_id OR e.event_id='${damage_keys[0]}'
+      OR (e.kind='quality_decided' AND e.dependency_id='${damage_keys[0]}')
+  )
+  SELECT jsonb_build_array(
+    (SELECT to_jsonb(t) FROM target t),
+    (SELECT jsonb_agg(f ORDER BY event_id) FROM facts f),
+    (SELECT jsonb_agg(c ORDER BY request_id) FROM command_idempotency c JOIN facts f
+      ON (c.org_id,c.operation,c.request_id)=(f.org_id,f.kind,f.event_id)),
+    (SELECT jsonb_agg(s ORDER BY s.id) FROM security_audit s JOIN facts f
+      ON (s.org_id,s.actor_id,s.detail->>'eventId')=(f.org_id,f.author_id,f.event_id::text)
+        AND s.device_id IS NOT DISTINCT FROM f.device_id
+        AND s.action IN (f.kind,'warehouse_transfer_receipt_received','warehouse_transfer_receipt_applied')),
+    (SELECT jsonb_agg(d ORDER BY hold_id) FROM received_damage d JOIN target USING(org_id,position_id)),
+    (SELECT jsonb_agg(m ORDER BY m.id) FROM stock_movements m JOIN target USING(org_id,position_id)),
+    (SELECT to_jsonb(p) FROM stock_positions p JOIN target t ON (p.org_id,p.id)=(t.org_id,t.position_id)))"
+}
+room_before=$(room_evidence)
+jq -e 'map(length) | .[1:6] == [3,2,4,2,2] and .[6]>0' <<< "$room_before" >/dev/null
 # A5.13. Pin synthetic dispatch IDs to deliver the confirmations first.
 IFS='|' read -r delayed dependency late applied conflict missed unit position < <(
   queue_database "SELECT gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),
@@ -1370,6 +1414,8 @@ node server/dist/admin.js migrate
 [[ $(preparation_digest) == "$before_restore" ]]
 [[ $(observation_digest) == "$observation" ]]
 [[ $(order_stock) == "$stock_at_backup" ]]
+[[ $(room_evidence) == "$room_before" ]]
+echo 'R3-60 restore: receipt, three originals, two damage commands and audits, isolation and ledger identical'
 [[ $(request_snapshot) == "$saved_requests" ]]
 echo "Material requests: identical stored receipts including six lines across second restore"
 echo "T09 restore: verified backup, same committed consumption and receipt in fresh database before epoch change"

@@ -2,7 +2,7 @@ import { receivedStock } from '../inventory.js'
 import { randomUUID, verify } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
-import { canonicalJson, hashSecret, uuidPattern } from '../db.js'
+import { audit, canonicalJson, hashSecret, uuidPattern } from '../db.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 
 export type ReceiptAmounts = { quantity: string; damagedQuantity: string; damageDescription?: string }
@@ -250,6 +250,7 @@ function registerDamage(api: FastifyInstance, { withAccess, command, fail }: Rou
             await tx.query('UPDATE stock_positions SET physical_quantity=physical_quantity-$3 WHERE (org_id,id)=($1,$2)',
               [org, positionId, quantity])
           }
+          await audit(tx, org, kind, { actor: authorId, device: deviceId, detail: { eventId, sourceId, positionId } })
           return { status: 200, body: { eventId, processingStatus: 'applied' } }
         })
       })

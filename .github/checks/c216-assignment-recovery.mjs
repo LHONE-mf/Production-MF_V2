@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
-import { generateKeyPairSync, randomUUID, sign } from 'node:crypto'
+import { testDevice } from './c216-test-device.mjs'
 import { readFileSync, writeFileSync } from 'node:fs'
-import { request } from 'node:https'
 
 const [phase, stateDir] = process.argv.slice(2)
 const origin = process.env.WEB_ORIGIN
@@ -11,58 +10,16 @@ const ca = readFileSync(process.env.TLS_CERT_FILE)
 const read = name => JSON.parse(readFileSync(stateDir + '/' + name + '.json', 'utf8'))
 const save = (name, value) => writeFileSync(stateDir + '/' + name + '.json', JSON.stringify(value), { mode: 0o600 })
 const fixture = read('fixture')
-const headersWithKey = headers => ({ ...headers, 'Idempotency-Key': randomUUID() })
+const { rest, chiefLogin, enroll, headersWithKey } = testDevice(origin, { ca })
 const target = '/operations/' + fixture.operation + '/assignment'
 const queue = '/operations?workshopId=' + fixture.source
 const personal = '/operations/my-assignments?workshopId=' + fixture.source
 
-function rest(method, path, status, headers = {}, payload) {
-  return new Promise((resolve, reject) => {
-    const req = request(origin + '/api/v1' + path, {
-      method, ca, headers: { Origin: origin, ...(payload && { 'Content-Type': 'application/json' }), ...headers },
-    }, res => {
-      res.setEncoding('utf8')
-      let raw = ''
-      res.on('data', text => { raw += text })
-      res.on('error', reject)
-      res.on('end', () => {
-        try {
-          assert.equal(res.statusCode, status, method + ' ' + path + ' returned ' + res.statusCode)
-          resolve({ body: raw && JSON.parse(raw), raw, headers: res.headers })
-        } catch (error) {
-          reject(error)
-        }
-      })
-    })
-    req.setTimeout(5000, () => req.destroy(new Error('HTTPS request timed out')))
-    req.on('error', reject)
-    req.end(payload && JSON.stringify(payload))
-  })
-}
-
-async function chiefLogin({ organizationId, password }) {
-  const result = await rest('POST', '/auth/login', 200, {}, { organizationId, login: 'queue-chief', password })
-  return { cookie: result.headers['set-cookie'][0].split(';')[0], 'X-CSRF-Token': result.body.csrfToken }
-}
-
 if (phase === 'initial') {
-  const { organizationId, password, first } = fixture
+  const { first } = fixture
   const chief = await chiefLogin(fixture)
   const foreign = await chiefLogin(read('foreign'))
-  const deviceId = randomUUID()
-  const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
-  await rest('POST', '/devices', 201, headersWithKey({}),
-    { organizationId, deviceId, publicKey: publicKey.export({ type: 'spki', format: 'der' }).toString('base64') })
-  await rest('POST', '/devices/' + deviceId + '/decision', 200, headersWithKey(chief),
-    { status: 'approved', reason: 'Synthetic recovery test' })
-  async function login(account) {
-    const { body: { challengeId, nonce } } = await rest('POST', '/devices/' + deviceId + '/challenge', 200, {}, {})
-    const { body: { sessionToken } } = await rest('POST', '/auth/login', 200, {}, {
-      organizationId, deviceId, challengeId, login: account, password,
-      deviceSignature: sign('sha256', Buffer.from(nonce, 'base64url'), privateKey).toString('base64'),
-    })
-    return { authorization: 'Bearer ' + sessionToken }
-  }
+  const login = await enroll(fixture, chief)
   const a = await login('queue-a')
   const b = await login('queue-b')
   const { body: { employee } } = await rest('GET', '/me', 200, b)

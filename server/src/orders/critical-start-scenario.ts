@@ -153,6 +153,14 @@ export async function verifyCriticalStart({
   expect(await confirm(winner, freshKey, fresh), 409, 'quality_restricted')
   assert.deepEqual(expect(await send(winner, key), 200), { ...historical, replayed: true })
   assert.deepEqual(await totals(), unchanged)
+  // Advance only this synthetic lot past expiry while the independent hold and reserve remain.
+  await verifyQuality(fixture.position, 'isolation', 'expired', async () => {
+    await owner.query('UPDATE lots SET original_expires_at=statement_timestamp() WHERE id=$1', [fixture.lot])
+  })
+  expect(await confirm(winner, freshKey, fresh), 409, 'quality_restricted')
+  assert.deepEqual(await totals(), unchanged)
+  await owner.query('UPDATE lots SET original_expires_at=NULL WHERE id=$1', [fixture.lot])
+  assert.equal(expect(await request('GET', '/inventory?locationId=' + fixture.location, chief), 200)[0].qualityReason, 'isolation')
   await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold])
 
   const confirmationKey = randomUUID()

@@ -18,6 +18,12 @@ assert.equal(url.hostname, 'localhost')
 assert.equal(url.username, 'c11_app')
 assert.equal(url.pathname, '/c11_specs')
 if (phase === 'restored') url.pathname = '/c13_restored'
+// The application can append audit entries but cannot read them.
+const owner = new URL(required('C11_TEST_OWNER_URL'))
+assert.equal(owner.host, url.host)
+assert.equal(owner.pathname, '/c11_specs')
+owner.pathname = url.pathname
+const verifier = connect(owner.href)
 const db = connect(url.href)
 const origin = 'https://mf-test.example'
 try {
@@ -57,6 +63,10 @@ try {
       FROM server_events e JOIN event_processing ep USING(event_id)
       WHERE e.org_id=$1 AND e.kind IN ('opening_staged','opening_inventory','opening_quality_decided',
         'warehouse_dispatch','warehouse_transfer_receipt','quality_hold_recorded','quality_decided') ORDER BY e.kind,e.event_id`),
+    damageCommands: (await verifier.query(`
+      SELECT c.*,to_jsonb(s) AS audit FROM command_idempotency c
+      JOIN security_audit s ON s.org_id=c.org_id AND s.action=c.operation AND s.detail->>'eventId'=c.request_id::text
+      WHERE c.org_id=$1 AND c.operation IN ('quality_hold_recorded','quality_decided') ORDER BY c.operation`, [org])).rows,
     positions: await readRows(`
       SELECT p.*,to_jsonb(u) AS package,to_jsonb(l) AS lot FROM opening_rows r
       JOIN lots l ON (l.org_id,l.id)=(r.org_id,r.lot_id)
@@ -130,6 +140,14 @@ try {
   const decisionEvent = opening.events.find(e => e.kind === 'quality_decided')
   const report = opening.events.find(e => e.kind === 'quality_hold_recorded')
   assert.deepEqual([debit.action_id, debit.quantity, decisionEvent.dependency_id], [decisionEvent.event_id, '-3', report.event_id])
+  assert.equal(opening.damageCommands.length, 2)
+  for (const e of [report, decisionEvent]) {
+    const command = opening.damageCommands.find(c => c.request_id === e.event_id)
+    assert.deepEqual([command.operation, command.actor_scope, command.status_code, command.response],
+      [e.kind, e.author_id, 200, { eventId: e.event_id, processingStatus: 'applied' }])
+    assert.deepEqual([command.audit.actor_id, command.audit.device_id, command.audit.detail],
+      [e.author_id, e.device_id, { eventId: e.event_id, sourceId: e.dependency_id, positionId: debit.position_id }])
+  }
   assert.equal(opening.positions.find(p => p.id === debit.position_id).physical_quantity, '297')
   assert.deepEqual(await readRows('SELECT quantity,writeoff_id FROM received_damage WHERE org_id=$1 ORDER BY quantity'),
     [{ quantity: '3', writeoff_id: decisionEvent.event_id }, { quantity: '5', writeoff_id: null }])
@@ -212,4 +230,4 @@ try {
     assert.equal(hidden.json().base64, undefined)
     console.log(phase, 'supplier file: HTTPS metadata, report, author, digest and bytes matched, other organization 404')
   } finally { await app.close() }
-} finally { await db.end() }
+} finally { await Promise.all([db.end(), verifier.end()]) }

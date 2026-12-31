@@ -445,6 +445,14 @@ class ServerFlowTest {
             assertTrue(signedOriginal == warehouseStore.use { it.drafts().original(received.eventId)?.original })
             val after = office.request("/inventory/snapshot")
             verifySnapshot(after, "availableQuantity")
+            val legacy = JSONObject(after.toString())
+            legacy.getJSONArray("positions").objects().forEach { it.remove("isolatedQuantity") }
+            assertEquals(2, InventorySnapshot.from(legacy).positions.size)
+            val row = legacy.getJSONArray("positions").getJSONObject(0)
+            for (bad in listOf(JSONObject.NULL, 1, "-1", "0.5", "1e2")) {
+                row.put("isolatedQuantity", bad)
+                assertTrue(runCatching { InventorySnapshot.from(legacy) }.isFailure)
+            }
             assertEquals(1, qaOffice.request(qaPath).getJSONArray("reports").length())
 
             phase = "A5.8 · назначение повторного контроля"
@@ -499,6 +507,18 @@ class ServerFlowTest {
             withContext(Dispatchers.Main) { store.clear() }
             changeSites(listOf(workshop)) // No connected client can receive this change.
             recordMissedRestriction(qaOffice, reassessment, after.getString("asOf"))
+            WifiApi(application).use { api ->
+                val httpsOnly = deviceToken(api, activeSettings, qaLogin, qaPassword)
+                val response = api.request(origin, "/sync/critical", token = httpsOnly)
+                val change = response.getJSONArray("changes").getJSONObject(0)
+                val inventory = checkNotNull(CriticalAccess.from(change).inventory)
+                val rows = InventorySnapshot.from(inventory).positions
+                assertEquals(2, rows.size)
+                assertTrue(rows.all { it.getString("qualityReason") == "incoming_negative" && it.getString("availableQuantity") == "0" })
+                inventory.put("scopeRevision", inventory.whole("scopeRevision") + 1)
+                assertTrue(runCatching { CriticalAccess.from(change) }.isFailure)
+                api.revoke(activeSettings, httpsOnly)
+            }
             model = createModel()
             val recovered = awaitState { it.profile?.workshops == listOf("Test") && it.profile?.role == "qa" }
             assertTrue(recovered.pendingInbound.isEmpty())
@@ -1553,10 +1573,15 @@ class ServerFlowTest {
         step("assigned-201-await-frame")
         assertEquals(SyncSignal.Critical, watched.frame.await())
         assertEquals(initial.asOf, model.state.value.inventory?.asOf)
-        watched.releaseCritical.complete(Unit)
+        withInventorySync {
+            watched.releaseCritical.complete(Unit)
+            step("released-await-invalidation")
+            val pending = model.state.first { it.inventoryPending }
+            assertEquals(initial.asOf, pending.inventory?.asOf)
+        }
         step("released-await-inventory")
         val fresh = checkNotNull(model.state.first { state ->
-            state.inventory?.positions?.count { it.optString("qualityReason") == "incoming_pending" } == 2
+            !state.inventoryPending && state.inventory?.positions?.count { it.optString("qualityReason") == "incoming_pending" } == 2
         }.inventory)
         assertTrue(fresh.asOf > initial.asOf)
         assertEquals(positions.map { it.getString("positionId") }, fresh.positions.map { it.getString("positionId") })

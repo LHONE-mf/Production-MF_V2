@@ -29,12 +29,29 @@ import java.util.UUID
 internal val inventoryRoles = setOf("chief", "warehouse", "qa")
 
 data class StorageLocation(val locationId: String, val code: String)
+private val stockAmount = Regex("""(0|[1-9][0-9]*)(\.[0-9]+)?""")
 data class InventorySnapshot(val asOf: Instant, val locations: List<StorageLocation>, val positions: List<JSONObject>, val movements: List<JSONObject>) {
     companion object {
         fun from(json: JSONObject) = InventorySnapshot(
             Instant.parse(json.getString("asOf")),
             json.getJSONArray("locations").objects().map { StorageLocation(it.getString("locationId"), it.getString("code")) },
-            json.getJSONArray("positions").objects(),
+            json.getJSONArray("positions").objects().onEach { row ->
+                fun amount(field: String): BigDecimal {
+                    val value = row.get(field) as String
+                    require(stockAmount.matches(value))
+                    return value.toBigDecimal()
+                }
+                val physical = amount("physicalQuantity")
+                val reserved = amount("reservedQuantity")
+                val isolated = if (row.has("isolatedQuantity")) amount("isolatedQuantity") else BigDecimal.ZERO
+                require(isolated <= physical)
+                val expected = when (row.get("qualityState")) {
+                    "eligible" -> (physical - reserved - isolated).max(BigDecimal.ZERO)
+                    "restricted", "unknown" -> BigDecimal.ZERO
+                    else -> error("Неизвестное состояние качества")
+                }
+                require(amount("availableQuantity").compareTo(expected) == 0)
+            },
             json.getJSONArray("movements").objects(),
         )
     }
@@ -189,7 +206,7 @@ internal fun <T> InventoryChoice(label: String, value: T?, choices: List<T>, bus
 
 @Composable
 internal fun InventoryScreen(
-    snapshot: InventorySnapshot, items: List<CatalogItem>, inbound: List<PendingInbound>, canRecord: Boolean,
+    snapshot: InventorySnapshot, pending: Boolean, items: List<CatalogItem>, inbound: List<PendingInbound>, canRecord: Boolean,
     busy: Boolean, recoveryNotice: String?, model: FoundationModel,
 ) {
     var actionId by remember { mutableStateOf<String?>(null) }
@@ -230,8 +247,9 @@ internal fun InventoryScreen(
     OutlinedButton(enabled = !busy, onClick = model::refresh) { Text("Обновить склад") }
     HorizontalDivider()
     Text("Остатки по упаковкам", style = MaterialTheme.typography.titleMedium)
-    if (snapshot.positions.isEmpty()) Text("Подтверждённых остатков пока нет")
-    snapshot.positions.forEach { row ->
+    if (pending) Text("Проверяем доступность остатков по Wi-Fi.")
+    else if (snapshot.positions.isEmpty()) Text("Подтверждённых остатков пока нет")
+    else snapshot.positions.forEach { row ->
         Text("${row.getString("sku")} · ${row.getString("lotNumber")} · ${row.getString("packageCode")} · ${row.getString("locationCode")}")
         Text("Физически ${row.getString("physicalQuantity")} · Доступно ${row.getString("availableQuantity")} ${row.getString("unit")}")
         val reason = row.optString("qualityReason")
