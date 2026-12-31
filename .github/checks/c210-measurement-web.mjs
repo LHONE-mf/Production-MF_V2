@@ -131,6 +131,7 @@ async function checkDisposition(conclusion) {
   const saved = await api(path, { baseRevision: revision, spec }, 'PUT')
   const orderId = randomUUID()
   const order = await api(root, { draftId, draftRevision: saved.revision, orderId, mixingStage: 'Замес' })
+  assert.deepEqual(order.versions[0].snapshot.plan.route.selections, cached.selections)
   const tech = await office((await openOrders('queue-tech')).page)
   await assert.rejects(tech(root + '/' + orderId + '/decision', { baseVersionId: order.currentVersionId, action: 'approve' }),
     error => error.message.includes('409 ') && error.message.includes(blocked))
