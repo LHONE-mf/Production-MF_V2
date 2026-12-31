@@ -1473,6 +1473,100 @@ paths:
           $ref: '#/components/responses/E409'
           description: Не удалось сверить измерения замеса.
         '503': { $ref: '#/components/responses/E503' }
+  /production-orders/{orderId}/mix-proposals:
+    post:
+      operationId: proposeActiveMixRevision
+      tags: [production-orders]
+      description: >-
+        Начальник или технолог. Только предложение для одного начатого замеса с личным назначением
+        и одной следующей невыданной стадией. baseVersionId — действующая утверждённая версия,
+        headVersionId — последняя запись истории, включая предложения. Каждый вариант строится
+        от baseVersionId. Меняется ровно одно поле. Очередь и утверждение остаются прежними.
+      parameters:
+      - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      - { name: X-CSRF-Token, in: header, description: Обязателен с веб-cookie, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [baseVersionId, headVersionId, operationId, reason]
+              oneOf:
+              - required: [nextInstruction]
+              - required: [viscosityTarget]
+              properties:
+                baseVersionId: { type: string, format: uuid }
+                headVersionId: { type: string, format: uuid }
+                operationId: { type: string, format: uuid }
+                reason: { type: string, maxLength: 500, pattern: '\S' }
+                nextInstruction: { type: string, maxLength: 2500, pattern: '\S' }
+                viscosityTarget: { type: string, maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\.[0-9]+)?$' }
+      responses:
+        '200':
+          description: Отдельная версия-предложение без утверждения и переключения
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [orderId, operationId, baseVersionId, proposalId]
+                properties:
+                  orderId: { type: string, format: uuid }
+                  operationId: { type: string, format: uuid }
+                  baseVersionId: { type: string, format: uuid }
+                  proposalId: { type: string, format: uuid }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
+  /production-orders/{orderId}/mix-proposals/{proposalId}:
+    get:
+      operationId: previewActiveMixRevision
+      tags: [production-orders]
+      security: [{ webSession: [] }]
+      description: >-
+        Начальник своей организации. Сверка последнего предложения с текущим журналом.
+        viscosity содержит ссылку на исходное измерение baseVersionId и последнюю правку
+        только для изменения инструкции следующей стадии. При смене цели или отсутствии
+        подходящего измерения возвращается null. Не разрешает переход, передачу или закрытие.
+      parameters:
+      - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: proposalId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: X-CSRF-Token, in: header, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Предварительная оценка только для вязкости
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [proposalId, operationId, baseVersionId, nextStage, field, before, after, viscosity]
+                properties:
+                  proposalId: { type: string, format: uuid }
+                  operationId: { type: string, format: uuid }
+                  baseVersionId: { type: string, format: uuid }
+                  nextStage: { type: string }
+                  field: { enum: [nextInstruction, viscosityTarget] }
+                  before: { type: string }
+                  after: { type: string }
+                  viscosity:
+                    type: [object, 'null']
+                    required: [measurementId, correctionId]
+                    properties:
+                      measurementId: { type: string, format: uuid }
+                      correctionId: { type: [string, 'null'], format: uuid }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
   /production-orders/{orderId}/versions:
     post:
       operationId: reviseOrder
@@ -8402,6 +8496,11 @@ components:
       - transferId
       - reason
     OperationVersionAcknowledged:
+      description: >-
+        Для нового перехода versionId конверта задаёт действующую исходную версию ПЗ,
+        payload.versionId — отличную утверждённую целевую версию того же ПЗ.
+        operationId неизменен. Равенство UUID не переключает версию.
+        Это семантика будущего обработчика. Исторические конверты не меняются.
       type: object
       properties:
         operationId:

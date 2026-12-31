@@ -18,6 +18,7 @@ import {
   confirmRemaining, consumeMixingInput, missingComponentFacts, remainingBases, type Consumption, type RemainingConfirmation,
 } from './mixing/mixing-consumption.js'
 import { registerMeasurementCorrections } from './measurement-corrections.js'
+import { activeRevision } from './mixing/active-revision.js'
 import { registerMixingMeasurements } from './mixing/mixing-measurements.js'
 import { registerCriticalStart } from './critical-start.js'
 import { registerMixingPreparations } from './mixing/mixing-preparations.js'
@@ -586,6 +587,60 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     })
     return reply.code(outcome.status).send(outcome.body)
   })
+
+  type MixChange = { baseVersionId: string; headVersionId: string; operationId: string; reason: string;
+    nextInstruction?: string; viscosityTarget?: string }
+  const proposals = root + '/:orderId/mix-proposals'
+  api.post<{ Params: { orderId: string }; Body: MixChange }>(proposals, {
+    schema: { params: orderParams, body: object({
+      baseVersionId: uuid, headVersionId: uuid, operationId: uuid, reason: text(500),
+      nextInstruction: text(2500), viscosityTarget: orderPlanSchema.properties.requirements.properties.targets.items.properties.value,
+    }, ['baseVersionId', 'headVersionId', 'operationId', 'reason']) },
+  }, async (request, reply) => {
+    const id = request.params.orderId.toLowerCase()
+    const input = request.body
+    const outcome = await runWrite(request, 'propose_mix', [id, canonicalJson(input)], false, async (tx, actor) => {
+      const org = actor.org_id
+      const base = input.baseVersionId.toLowerCase()
+      const operationId = input.operationId.toLowerCase()
+      const reason = input.reason.trim()
+      if (!reason || (input.nextInstruction === undefined) === (input.viscosityTarget === undefined)) {
+        return invalid('Укажите причину и ровно одно изменение')
+      }
+      await routeRequirements(tx, org, id, base, true)
+      const { snapshot, cardVersionId } = await currentOrder(tx, org, id)
+      const { edit } = await activeRevision(tx, org, id, base, operationId,
+        input.headVersionId.toLowerCase(), snapshot, fail)
+      edit(input)
+      await validatePlan(tx, org, snapshot)
+      const proposalId = await appendVersion(tx, actor, id, snapshot, { base, card: cardVersionId, reason, proposal: true })
+      const detail = { orderId: id, operationId, baseVersionId: base, proposalId }
+      await audit(tx, org, 'production_order_mix_proposed', { actor: actor.employee_id, device: actor.device_id, reason, detail })
+      return { status: 200, body: detail }
+    })
+    return reply.code(outcome.status).send(outcome.body)
+  })
+
+  api.get<{ Params: { orderId: string; proposalId: string } }>(proposals + '/:proposalId', {
+    schema: { params: object({ orderId: uuid, proposalId: uuid }) },
+  }, request => withAccess(request, 'read', 'chief', async (tx, actor) => {
+    const org = actor.org_id
+    const id = request.params.orderId.toLowerCase()
+    const proposalId = request.params.proposalId.toLowerCase()
+    const { rows: [proposal] } = await tx.query<{ base: string; operation: string; snapshot: Snapshot }>(`
+      SELECT v.base_version_id AS base, a.response->>'operationId' AS operation, v.snapshot
+      FROM production_order_versions v JOIN command_idempotency a ON a.org_id=v.org_id AND a.actor_scope=v.author_id::text
+        AND a.response->>'baseVersionId'=v.base_version_id::text AND a.response->>'orderId'=v.order_id::text
+        AND a.operation='production_order_propose_mix' AND a.status_code=200 AND a.response->>'proposalId'=v.id::text
+      WHERE (v.org_id,v.order_id,v.id)=($1,$2,$3) AND v.proposal`, [org, id, proposalId])
+    if (!proposal) return missing()
+    const { base, operation } = proposal
+    await routeRequirements(tx, org, id, base, true)
+    const { snapshot } = await currentOrder(tx, org, id)
+    const { preview } = await activeRevision(tx, org, id, base, operation,
+      proposalId, snapshot, fail)
+    return preview(actor, proposal.snapshot)
+  }, { bindWebSession: true }))
 
   api.post<{ Params: { orderId: string }; Body: Revision }>(root + '/:orderId/versions', {
     bodyLimit: 48 * 1024,

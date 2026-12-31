@@ -602,6 +602,14 @@ try {
     const chief = await webLogin(proof)
     const read = async status => (await rest('GET', proof.archive, status, chief)).body
     assert.deepEqual(await read(200), proof.records)
+    await rest('GET', proof.latest, 409, chief)
+    const audit = await owner.query(`
+      SELECT v.id FROM production_order_versions v JOIN security_audit a ON a.org_id=v.org_id
+        AND a.action='production_order_mix_proposed' AND a.actor_id=v.author_id AND a.reason=v.reason
+        AND a.detail->>'proposalId'=v.id::text AND a.detail->>'baseVersionId'=v.base_version_id::text
+        AND a.detail->>'operationId'=$1 AND a.detail->>'orderId'=v.order_id::text
+      WHERE v.proposal AND v.base_version_id=$2`, [proof.records[0].operationId, proof.records[0].versionId])
+    assert.equal(audit.rowCount, 2)
     console.log('T12 fresh HTTPS session on restored database matches original journal')
     // Fault injection only in the disposable restored copy, after comparison.
     const fault = await owner.query("UPDATE measurement_corrections SET new_value='99' WHERE id=$1", [proof.correctionId])

@@ -6,7 +6,7 @@ const text = (maxLength: number) => ({
 })
 const object = <T extends object>(properties: T, required = Object.keys(properties)) =>
   ({ type: 'object', properties, required, additionalProperties: false })
-const list = (items: object, maxItems: number) => ({ type: 'array', items, maxItems })
+const list = <T extends object>(items: T, maxItems: number) => ({ type: 'array', items, maxItems })
 const quantity = { type: 'string', maxLength: 36, pattern: '^([1-9][0-9]*(\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)$' }
 const decimal = { type: 'string', maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$' }
 const resultKind = { enum: ['intermediate', 'finished'] }

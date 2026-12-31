@@ -74,6 +74,49 @@ export async function publishNext({ db, get, send, chief, tech, master, operator
   return { current, change }
 }
 
+async function checkProposals({ db, order, submission, get, send, chief, tech, operator, master }, journal) {
+  const { operationId, versionId } = submission
+  const path = order + '/mix-proposals'
+  const edit = { operationId, baseVersionId: versionId, headVersionId: versionId,
+    reason: 'Порядок контроля', nextInstruction: 'Записать результат контроля' }
+  const before = await facts(db)
+  for (const actor of [master, operator]) await send(actor, path, edit, 403)
+  await send(tech, path, { ...edit, operationId: randomUUID() }, 409)
+  await send(tech, path, { ...edit, baseVersionId: randomUUID() }, 409)
+  await send(tech, path, { ...edit, viscosityTarget: '2' }, 400)
+  await send(tech, path, { ...edit, mass: '22' }, 400)
+  const key = randomUUID()
+  const propose = actor => send(actor, path, edit, 200, 'POST', key)
+  await assert.rejects(propose({ ...tech, 'x-test-drop': '1' }), { code: 'ECONNRESET' })
+  const first = await propose(tech)
+  assert.deepEqual(await propose(tech), first)
+  await send(tech, path, { ...edit, reason: 'Иная причина' }, 409, 'POST', key)
+  const preview = path + '/' + first.proposalId
+  for (const actor of [master, operator, tech]) await get(actor, preview, 403)
+  await get({ cookie: chief.cookie }, preview, 403)
+  const reading = journal.measurements.find(m => m.mixingIndicator === 'viscosity')
+  assert.deepEqual(await get(chief, preview), { operationId, baseVersionId: versionId, proposalId: first.proposalId,
+    nextStage: 'Контроль результата', field: 'nextInstruction', before: 'Учебное', after: edit.nextInstruction,
+    viscosity: { measurementId: reading.measurementId, correctionId: reading.corrections[0].correctionId } })
+  await send(tech, order + '/decision', { action: 'approve', baseVersionId: first.proposalId, reason }, 409)
+  await send(tech, path, edit, 409)
+  const update = { ...edit, headVersionId: first.proposalId, nextInstruction: undefined, viscosityTarget: '2' }
+  const race = await Promise.all([chief, tech].map(actor => send(actor, path, update, [200, 409])))
+  const second = race.find(r => r.proposalId)
+  assert.equal(race.filter(r => r.code === 'version_stale').length, 1)
+  await get(chief, preview, 409)
+  const latest = path + '/' + second.proposalId
+  const result = await get(chief, latest)
+  assert.deepEqual([result.field, result.before, result.after, result.viscosity], ['viscosityTarget', '1', '2', null])
+  const active = await get(chief, order)
+  assert.deepEqual([active.currentVersionId, active.approvedVersionId], [versionId, versionId])
+  assert.deepEqual(active.versions.map(v => [v.versionId, v.proposal]),
+    [[second.proposalId, true], [first.proposalId, true], [versionId, false]])
+  assert.deepEqual(await facts(db), before)
+  console.log('T12 proposals', first.proposalId, second.proposalId, 'source', reading.measurementId)
+  return { latest, active }
+}
+
 export async function checkVersions(fixture) {
   const { db, get, send, chief, tech, master, operator, order, submission, workshopId, dest } = fixture
   const { operationId, versionId, eventId } = submission
@@ -121,11 +164,16 @@ export async function checkVersions(fixture) {
   const wrong = { versionId: next.currentVersionId, requestedQuantity: '18', unit: 'kg' }
   assert.equal((await send(operator, op + '/critical-start', wrong, 409)).code, 'version_stale')
   assert.deepEqual(await facts(db), before)
-  await browserOrders(fixture, current, approved)
+  const { latest, active } = await checkProposals(fixture, original)
+  assert.deepEqual(await journal(), original)
+  assert.deepEqual((await get(operator, '/operations?workshopId=' + workshopId)).map(r => [r.operationId, r.versionId]),
+    [[operationId, versionId]])
+  await browserOrders(fixture, active, approved)
   const close = { versionId, submissionEventId: eventId, decision: 'close', locationId: dest,
     lotNumber: 'T12', packageCode: 'T12', packageKind: 'Бак' }
   const output = await send(master, op + '/close', close)
   assert.equal(output.versionId, versionId)
+  await get(chief, latest, 409)
   const closed = await facts(db)
   const history = await journal()
   assert.equal(history.operationStatus, 'Операция закрыта')
@@ -152,7 +200,7 @@ export async function checkVersions(fixture) {
   assert.deepEqual(await journal(), history)
   const archived = await get(chief, order)
   assert.equal(archived.routeConfirmation.mixingOperation.closed, true)
-  assert.deepEqual(archived.versions, current.versions)
+  assert.deepEqual(archived.versions, active.versions)
   assert.deepEqual(await get(chief, nextOrder), approved)
   // The live journal stays current-only even when the archive is available.
   const revision2 = await send(chief, order + '/versions', change, 200)
@@ -164,7 +212,7 @@ export async function checkVersions(fixture) {
   const reapproved = await send(tech, order + '/decision', approve2, 200)
   assert.equal(reapproved.approvedVersionId, revision2.currentVersionId)
   assert.equal(reapproved.routeConfirmation, undefined)
-  assert.deepEqual(reapproved.versions[1], current.versions[0])
+  assert.deepEqual(reapproved.versions.slice(1), active.versions)
   assert.equal(reapproved.versions[0].cardVersionId, change.replacementCard.versionId)
   const staleKey = randomUUID()
   const propose = () => send(tech, order + '/versions', change, 409, 'POST', staleKey)
@@ -185,13 +233,15 @@ export async function checkVersions(fixture) {
   assert.deepEqual(await get(chief, archive), records)
   await browserOrders(fixture, final, approved, mix)
   const foreign = await fixture.otherChief()
+  await get(foreign, latest, 404)
   await get(foreign, archive, 404)
   await get({ ...chief, 'X-CSRF-Token': foreign['X-CSRF-Token'] }, archive, 403)
   await send(chief, '/auth/logout', undefined, 204)
+  await get(chief, latest, 401)
   await get(chief, archive, 401)
   assert.deepEqual(await facts(db), closed)
   console.log('T12 Chromium, lost approval, new order', next.currentVersionId, 'closed v1', output.eventId)
-  return { archive, records, correctionId: correction.correctionId }
+  return { archive, records, latest, correctionId: correction.correctionId }
 }
 
 async function browserOrders({ origin, organizationId, password }, current, approved, mix) {
@@ -214,8 +264,12 @@ async function browserOrders({ origin, organizationId, password }, current, appr
       assert.deepEqual(await (await response).json(), order)
       await page.locator('article').getByText('Учебный замес · ' + plan.requirements.operations[0].requirements + ' · Критическая стадия').first().waitFor()
     }
-    if (mix) {
-      await page.getByText('Версии и решения', { exact: true }).click()
+    await page.getByText('Версии и решения', { exact: true }).click()
+    if (!mix) {
+      const proposal = current.versions[1]
+      await page.getByText('Версия ' + proposal.version + ' · Предложение · ' + proposal.reason, { exact: true }).click()
+      await page.getByText(/Контроль результата · Записать результат контроля/).first().waitFor()
+    } else {
       const version = current.versions.find(v => v.versionId === mix.versionId)
       await page.getByText('Версия ' + version.version + ' · ' + version.reason, { exact: true }).click()
       const response = page.waitForResponse(r => r.url().endsWith('/versions/' + mix.versionId + '/closed-mixes'))
