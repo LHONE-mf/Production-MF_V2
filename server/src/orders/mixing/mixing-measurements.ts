@@ -30,9 +30,8 @@ function indicatorUnits(requirements: Requirements | null) {
   return units
 }
 
-export async function readBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
-  const org = actor.org_id
-  const batch = await currentBatch(tx, actor, operationId, fail)
+async function observations(tx: PoolClient, org: string, operationId: string,
+  batch: { id: string; version: string; closed: boolean; requirements: Requirements | null }) {
   const { rows: measurements } = await tx.query(`
     SELECT m.id AS "measurementId", m.parameter,
       (e.original_hash=sha256(convert_to(e.original,'UTF8')) AND coalesce(history.valid,true)
@@ -91,6 +90,14 @@ export async function readBatch(tx: PoolClient, actor: AuthorizedActor, operatio
   const readings = journal.measurements.filter(row => ids.has(row.measurementId)).map(row => ({
     measurementId: row.measurementId, correctionId: row.corrections.at(-1)?.correctionId ?? null,
   }))
+  return { journal, readings, units, verified }
+}
+
+export async function readBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
+  const org = actor.org_id
+  const batch = await currentBatch(tx, actor, operationId, fail)
+  const { journal, readings, units, verified } = await observations(tx, org, operationId, batch)
+  const { measurements } = journal
   const coverage = await remainingCoverage(tx, org, operationId, batch.version)
   const drawIds = typeof coverage !== 'string' && coverage.balanced
     ? coverage.sources.map(source => source.eventId) : undefined
@@ -131,6 +138,55 @@ export async function readBatch(tx: PoolClient, actor: AuthorizedActor, operatio
 }
 
 export function registerMixingMeasurements(api: FastifyInstance, { withAccess, fail, command }: RouteAccess) {
+  api.get<{ Params: { orderId: string; versionId: string } }>('/production-orders/:orderId/versions/:versionId/closed-mixes', {
+    schema: { params: { type: 'object', required: ['orderId', 'versionId'], properties: { orderId: uuid, versionId: uuid } } },
+  }, request => withAccess(request, 'read', 'chief', async (tx, actor) => {
+    const { orderId, versionId } = request.params
+    // Follow the immutable start and close, independent of today's order, route and stock.
+    const { rows } = await tx.query(`
+      SELECT a.operation_id AS "operationId", a.order_version_id AS "versionId", a.id AS "startAuthorizationId",
+        v.snapshot#>'{plan,requirements}' AS requirements, s.original::jsonb->'readings' AS submitted,
+        a.used_at AS "startedAt", s.event_id AS "submissionEventId", s.author_id AS "submittedBy",
+        c.event_id AS "closeEventId", c.author_id AS "closedBy", c.received_at AS "closedAt",
+        r.event_id AS "resultEventId", r.original::jsonb#>>'{payload,outputLotId}' AS "outputLotId",
+        r.original::jsonb#>>'{payload,quantity}' AS quantity, r.original::jsonb#>>'{payload,unit}' AS unit,
+        r.original::jsonb#>'{payload,consumptionActionIds}' AS "consumptionActionIds"
+      FROM start_authorizations a
+      JOIN closed_operations x USING (org_id,operation_id)
+      JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(a.org_id,a.order_id,a.order_version_id)
+      JOIN server_events c ON (c.org_id,c.event_id)=(x.org_id,x.event_id)
+      JOIN server_events r ON r.org_id=a.org_id AND r.event_id=(c.original::jsonb->>'resultEventId')::uuid
+      JOIN server_events s ON s.org_id=a.org_id AND s.event_id=(c.original::jsonb->>'submissionEventId')::uuid
+      JOIN event_processing cp ON cp.event_id=c.event_id AND cp.status='applied'
+      JOIN event_processing rp ON rp.event_id=r.event_id AND rp.status='applied'
+      JOIN event_processing sp ON sp.event_id=s.event_id AND sp.status='applied'
+      WHERE (a.org_id,a.order_id,a.order_version_id)=($1,$2,$3) AND a.used_at IS NOT NULL
+        AND r.author_id=c.author_id AND r.kind='operation_result' AND s.kind='mixing_submitted'
+        AND c.original_hash=sha256(convert_to(c.original,'UTF8'))
+        AND r.original_hash=sha256(convert_to(r.original,'UTF8'))
+        AND s.original_hash=sha256(convert_to(s.original,'UTF8'))
+        AND c.original::jsonb @> jsonb_build_object('type',c.kind,'eventId',c.event_id,'authorId',c.author_id,
+          'versionId',a.order_version_id,'startAuthorizationId',a.id,'decision','close')
+        AND r.original::jsonb @> jsonb_build_object('type',r.kind,'eventId',r.event_id,'authorId',c.author_id,
+          'versionId',a.order_version_id,'startAuthorizationId',a.id,'submissionEventId',s.event_id,
+          'payload',jsonb_build_object('operationId',a.operation_id))
+        AND s.original::jsonb @> jsonb_build_object('type',s.kind,'eventId',s.event_id,'authorId',s.author_id,
+          'versionId',a.order_version_id,'startAuthorizationId',a.id,'operationId',a.operation_id)
+      ORDER BY c.received_at,c.event_id`, [actor.org_id, orderId, versionId])
+    if (!rows.length) return fail(404, 'not_found', 'Нет закрытых замесов этой версии ПЗ')
+    const history = []
+    for (const { requirements, submitted, ...mix } of rows) {
+      const { journal, readings, verified } = await observations(tx, actor.org_id, mix.operationId, {
+        id: mix.startAuthorizationId, version: mix.versionId, requirements, closed: true,
+      })
+      if (!verified || !readings.length || canonicalJson(readings) !== canonicalJson(submitted)) {
+        return fail(409, 'version_stale', 'Не удалось сверить измерения замеса')
+      }
+      history.push({ ...mix, measurements: journal.measurements })
+    }
+    return history
+  }, { bindWebSession: true }))
+
   const path = '/operations/:operationId/measurements'
   const params = { type: 'object', properties: { operationId: uuid }, required: ['operationId'] }
 

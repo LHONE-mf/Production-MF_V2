@@ -46,4 +46,5 @@ if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve || ${1:-} == --t12 || 
   done
   cmp "$state/postgres.rows" "$state/restored.rows"
   echo 'Restored ledger, original evidence, audit and holds match'
+  if [[ ${1:-} == --t12 ]]; then node scripts/c211-thirty.mjs "$state" --t12-restored; fi
 fi

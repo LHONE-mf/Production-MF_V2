@@ -1,3 +1,4 @@
+import { ClosedMixes } from './mixing/ClosedMixes'
 import { PlanRows, comparisonLabels, targetFields, qualityFields, type Field, type Fields } from './planning/PlanRows'
 import { MixOutputs, type MixOutput } from './planning/MixOutputs'
 import { useEffect, useRef, useState } from 'react'
@@ -187,7 +188,7 @@ export function OrderPlanFields({ plan, update, references, proposed = [], edita
   </>
 }
 
-function OrderHistory({ order, items }: { order: Order; items: CatalogItem[] }) {
+function OrderHistory({ order, items, csrf }: { order: Order; items: CatalogItem[]; csrf?: string }) {
   return <details>
     <summary>Версии и решения</summary>
     {order.decisions.map(entry => <p key={entry.versionId + entry.action}>
@@ -200,6 +201,9 @@ function OrderHistory({ order, items }: { order: Order; items: CatalogItem[] }) 
       {version.cardVersionId && <p>Версия техкарты {version.cardVersionId}{version.cardWithdrawn ? ' · Отозвана' : ''}</p>}
       {version.cardDraftVersionId && <p>Черновая версия техкарты {version.cardDraftVersionId}</p>}
       <PlanSummary snapshot={version.snapshot} items={items} />
+      {csrf && version.snapshot.plan.route?.mixing && order.decisions.some(entry =>
+        entry.versionId === version.versionId && ['approve', 'force_approve'].includes(entry.action)) &&
+        <ClosedMixes csrf={csrf} orderId={order.orderId} versionId={version.versionId} />}
     </details>)}
   </details>
 }
@@ -369,7 +373,7 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
         order.routeConfirmation.versionId === current.versionId && order.approvedVersionId === current.versionId &&
         <OperationIssue key={queueSession + ':' + order.orderId + ':' + current.versionId} csrf={queueSession}
           orderId={order.orderId} route={order.routeConfirmation} disabled={busy} onIssued={workshopId => setIssued({ csrf: queueSession, workshopId })} />}
-      <OrderHistory order={order} items={references.items} />
+      <OrderHistory csrf={queueSession} order={order} items={references.items} />
     </article>}
     {queueSession && <WorkshopQueue key={queueSession} csrf={queueSession} orders={references?.orders} issued={issued?.csrf === queueSession ? issued : undefined} />}
   </section>

@@ -5,7 +5,7 @@ import { request, RequestError } from '../api'
 import { requireChiefSession } from '../OperationAssignment'
 
 type Indicator = keyof typeof indicatorNames
-type Reading = {
+export type Reading = {
   measurementPurpose?: 'suspension_mass'
   mixingIndicator?: Indicator
   corrections?: { correctionId: string; oldValue: string; newValue: string; reason: string; authorId: string; occurredAt: string }[]
@@ -36,7 +36,8 @@ function failure(error: unknown) {
   return error instanceof TypeError ? disconnected : 'Не удалось получить измерения. Повторите запрос.'
 }
 
-function validJournal({ missingMixingIndicators: missing, latestMeasurementIds: latest, measurements }: Result) {
+export function validJournal({ missingMixingIndicators: missing, latestMeasurementIds: latest, measurements }:
+  Pick<Result, 'missingMixingIndicators' | 'latestMeasurementIds' | 'measurements'>) {
   const indicator = (code: unknown) => typeof code === 'string' && Object.hasOwn(indicatorNames, code)
   if (missing !== undefined && (!Array.isArray(missing) || !missing.every(indicator))) return false
   if (latest !== undefined && (!latest || typeof latest !== 'object' || Array.isArray(latest) ||
@@ -255,19 +256,23 @@ export function MixingMeasurements({ csrf, operationId, versionId, onClosed }: {
             }} />
         {!result.measurements.length ? <p>Подтверждённых измерений пока нет.</p> : <>
           <h4>История подтверждённых измерений</h4>
-          <ul className="records" style={{ overflowWrap: 'anywhere' }}>{result.measurements.map(row => <li key={row.measurementId}>
-            <strong>{row.parameter} — {row.value} {row.unit}</strong>
-            <p><time dateTime={row.occurredAt}>{new Date(row.occurredAt).toLocaleString('ru-RU')}</time> · Автор {row.authorId}</p>
-            <p>{row.measurementPurpose === 'suspension_mass' ? 'Масса суспензии' :
-              row.mixingIndicator ? indicatorNames[row.mixingIndicator] : 'Без привязки к показателю'}</p>
-            {row.corrections?.map(change => <p key={change.correctionId}>
-              Исправление {change.oldValue} → {change.newValue} {row.unit} · {change.reason} · Автор {change.authorId}
-              {' · '}<time dateTime={change.occurredAt}>{new Date(change.occurredAt).toLocaleString('ru-RU')}</time>
-            </p>)}
-            {row.lotId && <p>Исходная партия {row.lotId}</p>}
-            {Object.entries(row.sampleContext).map(([name, value]) => <p key={name}>{name} — {value}</p>)}
-          </li>)}</ul>
+          <MeasurementList measurements={result.measurements} />
         </>}
       </>)}
   </section>
+}
+
+export function MeasurementList({ measurements }: { measurements: Reading[] }) {
+  return <ul className="records" style={{ overflowWrap: 'anywhere' }}>{measurements.map(row => <li key={row.measurementId}>
+    <strong>{row.parameter} — {row.value} {row.unit}</strong>
+    <p><time dateTime={row.occurredAt}>{new Date(row.occurredAt).toLocaleString('ru-RU')}</time> · Автор {row.authorId}</p>
+    <p>{row.measurementPurpose === 'suspension_mass' ? 'Масса суспензии' :
+      row.mixingIndicator ? indicatorNames[row.mixingIndicator] : 'Без привязки к показателю'}</p>
+    {row.corrections?.map(change => <p key={change.correctionId}>
+      Исправление {change.oldValue} → {change.newValue} {row.unit} · {change.reason} · Автор {change.authorId}
+      {' · '}<time dateTime={change.occurredAt}>{new Date(change.occurredAt).toLocaleString('ru-RU')}</time>
+    </p>)}
+    {row.lotId && <p>Исходная партия {row.lotId}</p>}
+    {Object.entries(row.sampleContext).map(([name, value]) => <p key={name}>{name} — {value}</p>)}
+  </li>)}</ul>
 }

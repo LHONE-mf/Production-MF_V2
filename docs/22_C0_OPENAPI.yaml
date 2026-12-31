@@ -1414,6 +1414,65 @@ paths:
         schema:
           type: string
           format: uuid
+  /production-orders/{orderId}/versions/{versionId}/closed-mixes:
+    get:
+      operationId: listClosedMixesForOrderVersion
+      tags: [production-orders]
+      security: [{ webSession: [] }]
+      description: >-
+        Только начальник своей организации в текущей веб-сессии. Журнал закрытых замесов
+        указанной версии ПЗ по времени закрытия и UUID события. Включает применённые
+        измерения с исправлениями по времени наблюдения и UUID измерения. Не даёт
+        допуска к записи и не удостоверяет текущее наличие или решение ОТК.
+      parameters:
+      - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: versionId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: X-CSRF-Token, in: header, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: Журналы только этой версии, включая заменённую
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema:
+                type: array
+                minItems: 1
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [operationId, versionId, startAuthorizationId, startedAt, submissionEventId, submittedBy,
+                    closeEventId, closedBy, closedAt, resultEventId, outputLotId, quantity, unit, consumptionActionIds, measurements]
+                  properties:
+                    operationId: { type: string, format: uuid }
+                    versionId: { type: string, format: uuid }
+                    startAuthorizationId: { type: string, format: uuid }
+                    startedAt: { type: string, format: date-time }
+                    submissionEventId: { type: string, format: uuid }
+                    submittedBy: { type: string, format: uuid }
+                    closeEventId: { type: string, format: uuid }
+                    closedBy: { type: string, format: uuid }
+                    closedAt: { type: string, format: date-time }
+                    resultEventId: { type: string, format: uuid }
+                    outputLotId: { type: string, format: uuid }
+                    quantity: { type: string }
+                    unit: { type: string }
+                    consumptionActionIds: { type: array, items: { type: string, format: uuid } }
+                    measurements:
+                      type: array
+                      minItems: 1
+                      items: { $ref: '#/components/schemas/MixingJournalReading' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404':
+          $ref: '#/components/responses/E404'
+          description: Нет доступного закрытого замеса для такой пары ПЗ и версии.
+        '409':
+          $ref: '#/components/responses/E409'
+          description: Не удалось сверить измерения замеса.
+        '503': { $ref: '#/components/responses/E503' }
   /production-orders/{orderId}/versions:
     post:
       operationId: reviseOrder
@@ -2945,42 +3004,7 @@ paths:
                   measurements:
                     type: array
                     items:
-                      type: object
-                      additionalProperties: false
-                      required: [measurementId, parameter, value, unit, sampleContext, lotId, authorId, occurredAt, isLatestForParameter, corrections]
-                      properties:
-                        measurementId: { type: string, format: uuid }
-                        measurementPurpose: { const: suspension_mass }
-                        mixingIndicator: { $ref: '#/components/schemas/MixingIndicator' }
-                        parameter: { type: string }
-                        isLatestForParameter:
-                          type: boolean
-                          description: >-
-                            Последняя применённая запись оператора с тем же точным названием parameter
-                            в порядке этого списка. Вычисляется при чтении, без отбора по времени доставки.
-                            Не удостоверяет соответствие техкарте или готовность к закрытию.
-                        value: { type: string, description: Действующая десятичная строка без округления с учётом исправлений }
-                        corrections:
-                          type: array
-                          description: Цепочка от первой правки до текущей. Первое oldValue хранит исходное значение. Без правок список пуст.
-                          items:
-                            type: object
-                            additionalProperties: false
-                            required: [correctionId, previousCorrectionId, oldValue, newValue, reason, authorId, occurredAt, receivedAt]
-                            properties:
-                              correctionId: { type: string, format: uuid }
-                              previousCorrectionId: { type: [string, 'null'], format: uuid }
-                              oldValue: { type: string }
-                              newValue: { type: string }
-                              reason: { type: string }
-                              authorId: { type: string, format: uuid }
-                              occurredAt: { type: string, format: date-time }
-                              receivedAt: { type: string, format: date-time }
-                        unit: { type: string }
-                        sampleContext: { type: object, additionalProperties: { type: string } }
-                        lotId: { type: [string, 'null'], format: uuid }
-                        authorId: { type: string, format: uuid }
-                        occurredAt: { type: string, format: date-time }
+                      $ref: '#/components/schemas/MixingJournalReading'
         '400': { $ref: '#/components/responses/E400' }
         '401': { $ref: '#/components/responses/E401' }
         '403': { $ref: '#/components/responses/E403' }
@@ -7967,6 +7991,43 @@ components:
       - quantity
       - unit
       - parameters
+    MixingJournalReading:
+      type: object
+      additionalProperties: false
+      required: [measurementId, parameter, value, unit, sampleContext, lotId, authorId, occurredAt, isLatestForParameter, corrections]
+      properties:
+        measurementId: { type: string, format: uuid }
+        measurementPurpose: { const: suspension_mass }
+        mixingIndicator: { $ref: '#/components/schemas/MixingIndicator' }
+        parameter: { type: string }
+        isLatestForParameter:
+          type: boolean
+          description: >-
+            Последняя применённая запись оператора с тем же точным названием parameter
+            в порядке этого списка. Вычисляется при чтении, без отбора по времени доставки.
+            Не удостоверяет соответствие техкарте или готовность к закрытию.
+        value: { type: string, description: Действующая десятичная строка без округления с учётом исправлений }
+        corrections:
+          type: array
+          description: Цепочка от первой правки до текущей. Первое oldValue хранит исходное значение. Без правок список пуст.
+          items:
+            type: object
+            additionalProperties: false
+            required: [correctionId, previousCorrectionId, oldValue, newValue, reason, authorId, occurredAt, receivedAt]
+            properties:
+              correctionId: { type: string, format: uuid }
+              previousCorrectionId: { type: [string, 'null'], format: uuid }
+              oldValue: { type: string }
+              newValue: { type: string }
+              reason: { type: string }
+              authorId: { type: string, format: uuid }
+              occurredAt: { type: string, format: date-time }
+              receivedAt: { type: string, format: date-time }
+        unit: { type: string }
+        sampleContext: { type: object, additionalProperties: { type: string } }
+        lotId: { type: [string, 'null'], format: uuid }
+        authorId: { type: string, format: uuid }
+        occurredAt: { type: string, format: date-time }
     Measurement:
       type: object
       properties:

@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { request } from 'node:https'
 import { remainingCoverage } from '../server/dist/orders/mixing/mixing-consumption.js'
 import { buildApp } from '../server/dist/app.js'
@@ -17,7 +17,8 @@ const extraOperators = shared ? Array.from({ length: 24 }, () => 'operator-' + r
 const withLoss = process.argv[3] === '--single-batch-loss'
 const fillMode = process.argv[3] === '--single-batch-mode'
 const preparationRequired = fillMode || withLoss || process.argv[3] === '--single-batch-preparation'
-const t12 = process.argv[3] === '--t12'
+const restored = process.argv[3] === '--t12-restored'
+const t12 = restored || process.argv[3] === '--t12'
 const singleBatch = t12 || preparationRequired || process.argv[3] === '--single-batch'
 assert.equal(process.argv.length, t02 || shared || singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--t12|--t02|--shared-reserve|--single-batch|--single-batch-preparation|--single-batch-loss|--single-batch-mode]')
 assert.match(state, /^\/tmp\/mf-thirty\.[a-zA-Z0-9]{8}$/)
@@ -395,8 +396,9 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
       (path, body, status) => send(a, op + path, body, status), (operator = false) => get(operator ? a : master, op + '/measurements'))
     if (t12) {
       const { checkVersions } = await import('./c211-thirty.versions.mjs')
-      await checkVersions({ db, get, send, chief, tech, master, operator: a, order, cardId, requirements, submission,
-        dest, workshopId, origin, organizationId, password })
+      const proof = await checkVersions({ db, get, send, chief, tech, master, operator: a, order, cardId, requirements, submission,
+        dest, workshopId, origin, organizationId, password, otherChief: async () => webLogin(await seed(owner)) })
+      writeFileSync(state + '/t12.json', JSON.stringify({ organizationId, password, ...proof }), { mode: 0o600 })
     }
     return
   }
@@ -430,7 +432,11 @@ async function handoff(draw, targets, transferId, post, readJournal) {
     unit: 'kg', value: withLoss ? '16.000' : '18.000', measurementId: randomUUID() }
   const facts = [...readings, mass]
   for (const fact of facts) {
-    await post('/measurements', { ...context, ...fact, occurredAt: new Date().toISOString(), sampleContext: {} })
+    const correct = t12 && fact.mixingIndicator === 'viscosity'
+    await post('/measurements', { ...context, ...fact, value: correct ? '1.20' : fact.value,
+      occurredAt: new Date().toISOString(), sampleContext: {} })
+    if (correct) await post('/measurements/corrections', { measurementId: fact.measurementId, oldValue: '1.20',
+      newValue: fact.value, reason: 'Сверка с прибором', occurredAt: new Date().toISOString() })
   }
   const confirmation = await post('/mixing-inputs/confirm-remaining', {
     consumptionEventId: draw.eventId, versionId, handlingUnitId: pack, unit: 'kg',
@@ -552,13 +558,16 @@ async function verify(db) {
   assert.deepEqual(result.rows[0], { employees: '30', starts: '5', reservations: '5', movements: '15', consumption: '0', valid: '5' })
 }
 
-const pool = user => connect('postgres://' + user + '@localhost/postgres?host=' + state)
+const database = restored ? 'restored' : 'postgres'
+const pool = user => connect('postgres://' + user + '@localhost/' + database + '?host=' + state)
 const owner = pool('fixture')
 const db = pool('mf_thirty')
 let app, rendezvous, lost, targetPosition
 try {
-  await owner.query('CREATE ROLE mf_thirty LOGIN')
-  await migrate(owner, 'test', 'mf_thirty')
+  if (!restored) {
+    await owner.query('CREATE ROLE mf_thirty LOGIN')
+    await migrate(owner, 'test', 'mf_thirty')
+  }
   if (shared || t12 || clients) {
     const role = await db.query(`SELECT current_user FROM pg_roles WHERE rolname=current_user AND NOT rolsuper
       AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolbypassrls AND NOT has_table_privilege('security_audit','SELECT')`)
@@ -588,7 +597,17 @@ try {
     })
   }
   await app.listen({ host: '127.0.0.1', port: 38473 })
-  if (t02 || singleBatch || shared) await route(await secondShift(await firstShift(await seed(owner))))
+  if (restored) {
+    const proof = JSON.parse(readFileSync(state + '/t12.json', 'utf8'))
+    const chief = await webLogin(proof)
+    const read = async status => (await rest('GET', proof.archive, status, chief)).body
+    assert.deepEqual(await read(200), proof.records)
+    console.log('T12 fresh HTTPS session on restored database matches original journal')
+    // Fault injection only in the disposable restored copy, after comparison.
+    const fault = await owner.query("UPDATE measurement_corrections SET new_value='99' WHERE id=$1", [proof.correctionId])
+    assert.equal(fault.rowCount, 1)
+    assert.equal((await read(409)).code, 'version_stale')
+  } else if (t02 || singleBatch || shared) await route(await secondShift(await firstShift(await seed(owner))))
   else await runThirty()
 } finally {
   if (shared) reportOperations()

@@ -79,6 +79,8 @@ export async function checkVersions(fixture) {
   const { operationId, versionId, eventId } = submission
   const op = '/operations/' + operationId
   const journal = () => get(master, op + '/measurements')
+  const archive = order + '/versions/' + versionId + '/closed-mixes'
+  await get(chief, archive, 404)
   const original = await journal()
   const { current, change } = await publishNext(fixture)
   assert.deepEqual(await journal(), original)
@@ -128,6 +130,21 @@ export async function checkVersions(fixture) {
   const history = await journal()
   assert.equal(history.operationStatus, 'Операция закрыта')
   assert.deepEqual(history.measurements, original.measurements)
+  const records = await get(chief, archive)
+  const [mix] = records
+  assert.equal(records.length, 1)
+  assert.deepEqual(mix.measurements, history.measurements)
+  const [correction] = mix.measurements.find(r => r.mixingIndicator === 'viscosity').corrections
+  assert.deepEqual([correction.oldValue, correction.newValue, correction.authorId], ['1.20', '1.25', submission.authorId])
+  assert.deepEqual([mix.operationId, mix.versionId, mix.startAuthorizationId, mix.submissionEventId, mix.submittedBy],
+    [operationId, versionId, submission.startAuthorizationId, eventId, submission.authorId])
+  assert.deepEqual([mix.closeEventId, mix.closedBy, mix.resultEventId, mix.outputLotId, mix.quantity, mix.unit],
+    [output.eventId, output.authorId, output.resultEventId, output.outputLotId, output.quantity, output.unit])
+  assert.deepEqual(mix.consumptionActionIds, closed.ledger.filter(m => m.kind === 'consumption').map(m => m.action_id))
+  assert.equal(mix.startedAt, new Date(closed.starts[0].used_at).toISOString())
+  assert.equal(mix.closedAt, new Date(closed.originals.find(e => e.event_id === output.eventId).received_at).toISOString())
+  for (const actor of [tech, master, operator, { cookie: chief.cookie }]) await get(actor, archive, 403)
+  await get(chief, nextOrder + '/versions/' + versionId + '/closed-mixes', 404)
   const another = await send(tech, cards + '/' + fixture.cardId + '/versions', {
     baseVersionId: change.replacementCard.versionId, requirements: fixture.requirements, reason
   }, 200)
@@ -137,10 +154,12 @@ export async function checkVersions(fixture) {
   assert.equal(archived.routeConfirmation.mixingOperation.closed, true)
   assert.deepEqual(archived.versions, current.versions)
   assert.deepEqual(await get(chief, nextOrder), approved)
-  // The journal endpoint is current-version only. Verify historical facts independently after reapproval.
+  // The live journal stays current-only even when the archive is available.
   const revision2 = await send(chief, order + '/versions', change, 200)
   assert.deepEqual([revision2.status, revision2.approvedVersionId], ['submitted', versionId])
   assert.notEqual(revision2.currentVersionId, versionId)
+  assert.deepEqual(await get(chief, archive), records)
+  await get(chief, op + '/measurements', 404)
   const approve2 = { ...approve, baseVersionId: revision2.currentVersionId }
   const reapproved = await send(tech, order + '/decision', approve2, 200)
   assert.equal(reapproved.approvedVersionId, revision2.currentVersionId)
@@ -159,10 +178,23 @@ export async function checkVersions(fixture) {
     [true, stale.proposalId, versionId, reapproved.decisions.at(-1).authorId])
   assert.equal(final.currentVersionId, revision2.currentVersionId)
   assert.deepEqual(await facts(db), closed)
+  await get(chief, op + '/measurements', 404)
+  await get(chief, order + '/versions/' + final.currentVersionId + '/closed-mixes', 404)
+  await get(chief, order + '/versions/' + proposal.versionId + '/closed-mixes', 404)
+  await assert.rejects(get({ ...chief, 'x-test-drop': '1' }, archive), { code: 'ECONNRESET' })
+  assert.deepEqual(await get(chief, archive), records)
+  await browserOrders(fixture, final, approved, mix)
+  const foreign = await fixture.otherChief()
+  await get(foreign, archive, 404)
+  await get({ ...chief, 'X-CSRF-Token': foreign['X-CSRF-Token'] }, archive, 403)
+  await send(chief, '/auth/logout', undefined, 204)
+  await get(chief, archive, 401)
+  assert.deepEqual(await facts(db), closed)
   console.log('T12 Chromium, lost approval, new order', next.currentVersionId, 'closed v1', output.eventId)
+  return { archive, records, correctionId: correction.correctionId }
 }
 
-async function browserOrders({ origin, organizationId, password }, current, approved) {
+async function browserOrders({ origin, organizationId, password }, current, approved, mix) {
   const browser = await chromium.launch({ env: { ...process.env, HOME: process.env.T14_HOME },
     executablePath: process.env.CHROME_BIN || '/usr/bin/chromium', args: ['--no-proxy-server'] })
   try {
@@ -175,12 +207,26 @@ async function browserOrders({ origin, organizationId, password }, current, appr
     await click('Войти')
     await click('ПЗ')
     await click('Обновить ПЗ')
-    for (const order of [approved, current]) {
-      const { title, plan } = order.versions[0].snapshot
+    for (const order of mix ? [current] : [approved, current]) {
+      const { title, plan } = order.versions.find(v => v.versionId === order.currentVersionId).snapshot
       const response = page.waitForResponse(r => r.url().endsWith('/production-orders/' + order.orderId))
       await click(order.number + ' · ' + title)
       assert.deepEqual(await (await response).json(), order)
       await page.locator('article').getByText('Учебный замес · ' + plan.requirements.operations[0].requirements + ' · Критическая стадия').first().waitFor()
+    }
+    if (mix) {
+      await page.getByText('Версии и решения', { exact: true }).click()
+      const version = current.versions.find(v => v.versionId === mix.versionId)
+      await page.getByText('Версия ' + version.version + ' · ' + version.reason, { exact: true }).click()
+      const response = page.waitForResponse(r => r.url().endsWith('/versions/' + mix.versionId + '/closed-mixes'))
+      await click('Показать закрытые замесы')
+      const result = await response
+      assert.equal(result.headers()['cache-control'], 'no-store')
+      assert.deepEqual(await result.json(), [mix])
+      await page.getByText('Партия ' + mix.outputLotId + ' · Версия ПЗ ' + mix.versionId).waitFor()
+      await page.getByText(/Исправление 1.20 → 1.25/).waitFor()
+      await page.evaluate(() => new BroadcastChannel('mf-session-changed').postMessage('logout'))
+      await page.getByText(/Исправление 1.20 → 1.25/).waitFor({ state: 'detached' })
     }
   } finally {
     await browser.close()
