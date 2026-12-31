@@ -139,7 +139,7 @@ export async function office(page) {
   return api
 }
 
-export async function checkSuspensionChoice(page, receipt) {
+export async function createReuseDraft(page, receipt) {
   const api = await office(page)
   const root = '/production-orders'
   const cardId = randomUUID()
@@ -159,9 +159,15 @@ export async function checkSuspensionChoice(page, receipt) {
     source: { type: 'card', cardId, versionId }, result: { quantity: '1', unit: 'kg' },
     route: { mixing: true, batches: [{ mixType: 'Б', count: 1, mass: '1', unit: 'kg' }] },
   } } }, 'PUT')
+  return draftId
+}
+
+export async function checkSuspensionChoice(page, receipt, draftId) {
+  const api = await office(page)
+  const path = '/production-orders/drafts/' + draftId
   const click = name => page.getByRole('button', { name, exact: true }).click()
   await click('Личные черновики ПЗ')
-  await click(reason)
+  await click('Повторное использование')
   await click('Проверить полноту')
   await page.getByText('Стадии по требованиям · Замес').waitFor()
   await page.getByRole('button', { name: /Выбрать 1 kg .*web-1.*web-pack.*Android mix.*свободно 1 kg/ }).click()
@@ -177,7 +183,7 @@ export async function checkSuspensionChoice(page, receipt) {
   await click('Снять выбор суспензии')
   await click('Сохранить черновик')
   await page.getByText('Подтверждённая ревизия 3').waitFor()
-  return { draftId, positionId: receipt.positionId }
+  return { draftId, positionId: receipt.positionId, selections: draft.spec.orderPlan.route.selections }
 }
 
 async function publishSourceCard(page, api, openOrders, requirements) {

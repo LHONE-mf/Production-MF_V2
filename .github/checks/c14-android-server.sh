@@ -401,7 +401,7 @@ queue_stock_digest() {
   WHERE placed.org_id='$queue_org' AND placed.handling_unit_id=sent.handling_unit_id") == 0 ]]
 stock_before=$(queue_stock_digest)
 check_web_journal() {
-  HOME="$state/browser" node .github/checks/c210-measurement-web.mjs "$state/operator-queue.json" "$(command -v google-chrome)" "$@"
+  HOME="$state/browser" timeout -k 5s 120s node .github/checks/c210-measurement-web.mjs "$state/operator-queue.json" "$(command -v google-chrome)" "$@"
 }
 source_cluster=$(queue_database "SELECT system_identifier FROM pg_control_system()")
 check_web_journal initial
@@ -951,18 +951,10 @@ queue_database "SELECT e.original FROM server_events e
       'authorId',a.employee_id,'startAuthorizationId',a.id,'versionId',a.order_version_id)
     AND start_event.original::jsonb @> jsonb_build_object('eventId',a.event_id,'deviceId',a.device_id,
       'authorId',a.employee_id,'startAuthorizationId',a.id,'versionId',a.order_version_id,'operationId',a.operation_id)" > "$state/handoff.json"
-(
-  trap 'if [[ -n $server_pid ]]; then kill "$server_pid"; wait "$server_pid"; fi' EXIT
-  start_server
-  inputs_before_close=$(close_inputs)
-  check_web_journal close "$state/reuse.json" "$state/handoff.json"
-  timeout -k 5s 45s adb shell am instrument -w -r -e class "$package.OrderRecipeEditorTest#selectProducedSuspension" \
-    -e mfReuse "$(jq -sc 'add' "$state/operator-queue.json" "$state/reuse.json" | base64 -w 0)" \
-    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/reuse.txt"
-  grep -Fxq 'OK (1 test)' "$state/reuse.txt"
+check_chief_output() {
   [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='mixing_submitted'") == 1 ]]
   check_close queue-chief web-pack
-  check_qc positive 1.2500
+  check_qc "$1" 1.2500
   [[ $(queue_database "SELECT count(*) FROM server_events q
     JOIN server_events r ON r.org_id=q.org_id AND r.event_id::text=q.original::jsonb->>'resultEventId'
     JOIN server_events c ON c.org_id=q.org_id AND c.event_id::text=q.original::jsonb->>'closeEventId'
@@ -982,8 +974,70 @@ queue_database "SELECT e.original FROM server_events e
   check_device_approval
   [[ "$(card_state)" == "$original_card" ]]
   [[ $(input_sources) == "$original_inputs" ]]
+}
+negative_digest() {
+  submission_digest
+  queue_database "SELECT jsonb_agg(jsonb_build_array(e,ep) ORDER BY e.event_id)
+      FROM server_events e JOIN event_processing ep USING(event_id)
+      WHERE e.org_id='$queue_org' AND e.kind IN ('operation_closed','operation_result','production_quality_decided');
+    SELECT jsonb_agg(c ORDER BY request_id) FROM command_idempotency c WHERE org_id='$queue_org'
+      AND operation IN ('operation_closed','production_quality_decided');
+    SELECT jsonb_agg(s ORDER BY id) FROM security_audit s WHERE org_id='$queue_org'
+      AND action IN ('operation_closed','production_quality_decided');
+    SELECT jsonb_agg(a ORDER BY id) FROM start_authorizations a WHERE org_id='$queue_org';
+    SELECT jsonb_build_array(l,u,h) FROM stock_movements m JOIN stock_positions p ON p.id=m.position_id
+      JOIN lots l ON l.id=p.lot_id JOIN handling_units u ON u.id=p.handling_unit_id
+      JOIN quality_holds h ON h.position_id=p.id WHERE m.org_id='$queue_org' AND m.kind='output'"
+}
+(
+  trap 'if [[ -n $server_pid ]]; then kill "$server_pid"; wait "$server_pid"; fi' EXIT
+  start_server
+  inputs_before_close=$(close_inputs)
+  check_web_journal close "$state/pending.json" "$state/handoff.json"
+  # Freeze the exact pending output and personal draft. Neither disposition replaces the other.
+  kill "$server_pid"
+  wait "$server_pid"
+  server_pid=
+  docker exec "$database" createdb -U postgres -T "$queue_db" mf_negative
+  start_server
+  check_web_journal positive "$state/pending.json" "$state/reuse.json"
+  timeout -k 5s 45s adb shell am instrument -w -r -e class "$package.OrderRecipeEditorTest#selectProducedSuspension" \
+    -e mfReuse "$(jq -sc 'add' "$state/operator-queue.json" "$state/reuse.json" | base64 -w 0)" \
+    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/reuse.txt"
+  grep -Fxq 'OK (1 test)' "$state/reuse.txt"
+  check_chief_output positive
   echo "T15 after QC: unchanged card=$source_card version=$source_version author and decision"
   echo 'T15 HTTPS API 35 → Chromium: source cluster, Android handoff → chief close → QC, one unreserved output'
+
+  kill "$server_pid"
+  wait "$server_pid"
+  server_pid=
+  queue_db=mf_negative
+  export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
+  export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
+  start_server
+  check_web_journal negative "$state/pending.json" "$state/reuse.json" "$fixture"
+  kill "$server_pid"
+  wait "$server_pid"
+  server_pid=
+  check_chief_output negative
+  [[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 1 ]]
+  [[ $(queue_database "SELECT count(*) FROM security_audit s JOIN server_events q
+      ON q.org_id=s.org_id AND q.author_id=s.actor_id AND q.event_id::text=s.detail->>'eventId'
+      JOIN event_processing ep ON ep.event_id=q.event_id AND ep.status='applied'
+      JOIN active_quality_holds h ON h.org_id=q.org_id AND h.position_id::text=q.original::jsonb->>'positionId'
+      WHERE s.org_id='$queue_org' AND s.action=q.kind AND q.kind='production_quality_decided'
+        AND h.reason='production_negative'") == 1 ]]
+  rejected=$(negative_digest)
+  create_backup
+  queue_db=mf_negative_restored
+  export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
+  docker exec "$database" createdb -U postgres "$queue_db"
+  docker exec "$database" pg_restore --exit-on-error --single-transaction -U postgres -d "$queue_db" "$snapshot/database.dump"
+  [[ $(negative_digest) == "$rejected" ]]
+  check_chief_output negative
+  [[ $(queue_database "SELECT count(*) FROM active_quality_holds WHERE org_id='$queue_org' AND reason='production_negative'") == 1 ]]
+  echo 'T15 negative restore: same originals, lot, hold, receipts, audit, starts, inputs and one output'
 )
 docker stop "$database" >/dev/null
 database="$database-submission"
