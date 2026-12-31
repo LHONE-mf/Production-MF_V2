@@ -657,6 +657,14 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       snapshot.plan.priority ??= 'normal'
       await validatePlan(tx, actor.org_id, snapshot)
       const proposal = base !== order.currentVersionId
+      // Moving the current pointer would remove a running operation from the issued queue.
+      if (!proposal && order.status === 'approved' && (await tx.query(`
+        SELECT 1 FROM start_authorizations a
+        WHERE (a.org_id,a.order_id,a.order_version_id)=($1,$2,$3) AND a.used_at IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM closed_operations c WHERE (c.org_id,c.operation_id)=(a.org_id,a.operation_id))`,
+      [actor.org_id, id, base])).rowCount) {
+        return fail(409, 'invalid_request', 'Операция начата. Смена версии требует подтверждения оператора и недоступна через изменение ПЗ')
+      }
       let cardDraft: string | undefined
       if (!proposal && input.cardDraft) {
         const result = snapshot.plan.result!

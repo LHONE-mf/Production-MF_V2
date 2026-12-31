@@ -10,6 +10,7 @@ pg_ctl -D "$state/pg" -l "$state/postgres.log" -o "-c listen_addresses='' -k $st
 trap 'pg_ctl -D "$state/pg" -m fast -w stop && rm -rf -- "$state"' EXIT
 openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=TEST' -addext 'subjectAltName=IP:127.0.0.1,IP:10.0.2.2' \
   -keyout "$state/key" -out "$state/cert" 2>/dev/null
+if [[ ${1:-} == --t12 ]]; then export T14_CLIENTS=web; fi
 if [[ -n ${T14_CLIENTS:-} ]]; then
   if [[ $T14_CLIENTS == android ]]; then
     cp "$T14_CA" "$state/ca.pem"
@@ -29,7 +30,7 @@ if [[ -n ${T14_CLIENTS:-} ]]; then
   done
 fi
 node scripts/c211-thirty.mjs "$state" "$@"
-if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve ]]; then
+if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve || ${1:-} == --t12 || ${T14_CLIENTS:-} == android ]]; then
   export PGHOST="$state" PGUSER=fixture
   pg_dump -Fc postgres -f "$state/route.dump"
   createdb restored
@@ -37,7 +38,8 @@ if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve ]]; then
   for database in postgres restored; do
     for relation in server_events event_variants event_processing security_audit stock_movements stock_positions \
         command_idempotency physical_actions start_authorizations reservations transfers warehouse_transfer_receipts \
-        operation_assignments handling_units incoming_quality_cases quality_reports quality_decisions quality_holds \
+        server_changes measurements measurement_corrections production_orders production_order_versions production_order_drafts order_decisions tech_cards tech_card_versions \
+        tech_card_version_decisions route_confirmations operation_dependencies operations operation_issues operation_assignments handling_units incoming_quality_cases quality_reports quality_decisions quality_holds \
         active_quality_holds transferable_quality_holds c11_migrations; do
       psql -XAt -v ON_ERROR_STOP=1 -d "$database" -c "SELECT to_jsonb(t) FROM $relation t ORDER BY 1" >> "$state/$database.rows"
     done

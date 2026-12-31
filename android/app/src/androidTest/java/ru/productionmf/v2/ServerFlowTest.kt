@@ -1325,6 +1325,13 @@ class ServerFlowTest {
             val login = if (operator) "test-operator" else "test-supervisor"
             loginDevice(api, vault, settings, login, fixture.getString("password"))
             if (phase == "lost" || phase == "retry") {
+                val operation = fixture.getString("operationId")
+                val batch = api.request(origin, "/operations/$operation/measurements", token = vault.session())
+                assertEquals(fixture.getString("versionId"), batch.getString("versionId"))
+                assertEquals(fixture.getString("startId"), batch.getString("startAuthorizationId"))
+                val event = JSONObject(original().original)
+                assertEquals(batch.getString("versionId"), event.getString("versionId"))
+                assertEquals(batch.getString("startAuthorizationId"), event.getString("startAuthorizationId"))
                 val sync = DraftSync(application, api, vault, settings, checkNotNull(vault.session()))
                 val id = original().eventId
                 try {

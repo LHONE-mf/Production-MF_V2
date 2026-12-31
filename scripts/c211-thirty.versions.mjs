@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { chromium } from 'playwright-core'
+
+const root = '/production-orders'
+const cards = root + '/tech-cards'
+const reason = 'Требования следующего замеса'
+const requirement = 'Только для новой версии'
+
+async function facts(db) {
+  return (await db.query(`SELECT
+    (SELECT jsonb_agg(e ORDER BY event_id) FROM server_events e WHERE kind <> 'draft_saved') AS originals,
+    (SELECT jsonb_agg(m ORDER BY id) FROM measurements m) AS readings,
+    (SELECT jsonb_agg(s ORDER BY id) FROM start_authorizations s) AS starts,
+    (SELECT jsonb_agg(r ORDER BY id) FROM reservations r) AS reserves,
+    (SELECT jsonb_agg(m ORDER BY id) FROM stock_movements m) AS ledger,
+    (SELECT jsonb_agg(p ORDER BY id) FROM stock_positions p) AS positions`)).rows[0]
+}
+
+export async function publishNext({ db, get, send, chief, tech, master, operator, order, cardId, requirements, submission }) {
+  const { operationId, versionId } = submission
+  const before = await facts(db)
+  assert.equal(before.starts.length, 1)
+  assert.equal(before.starts[0].order_version_id, versionId)
+  assert.ok(before.starts[0].used_at)
+  const current = await get(chief, order)
+  const [basis] = current.versions
+  const scope = async () => (await get(operator, '/sync/critical')).changes[0].data
+  const access = await scope()
+  assert.deepEqual(access.assignmentIds, [operationId])
+  const versions = cards + '/' + cardId + '/versions'
+  const edit = { baseVersionId: basis.cardVersionId, reason, requirements: structuredClone(requirements) }
+  edit.requirements.operations[0].requirements = requirement
+  const initial = await get(tech, cards)
+  const draft = await send(tech, versions, edit, 200)
+  assert.equal(draft.status, 'draft')
+  const shared = await get(chief, cards)
+  assert.equal(shared.cards[0].defaultPublishedVersionId, basis.cardVersionId)
+  assert.equal(shared.cards[0].headVersionId, draft.versionId)
+  const decision = versions + '/' + draft.versionId + '/decision'
+  for (const actor of [master, operator]) {
+    await get(actor, cards, 403)
+    await send(actor, decision, { action: 'publish', reason }, 403)
+  }
+  const { title, description, plan } = basis.snapshot
+  const change = { title, description, plan, reason, baseVersionId: versionId, replacementCard: { cardId, versionId: draft.versionId } }
+  assert.equal((await send(chief, order + '/versions', change, 409)).code, 'version_stale')
+  const key = randomUUID()
+  const stale = () => send(chief, versions, edit, 409, 'POST', key)
+  const conflict = await stale()
+  assert.equal(conflict.code, 'version_stale')
+  assert.deepEqual(await stale(), conflict)
+  await send(chief, decision, { action: 'publish', reason }, 204)
+  const latest = await get(tech, cards)
+  assert.equal(latest.scopeRevision, initial.scopeRevision)
+  const [card] = latest.cards
+  assert.equal(card.defaultPublishedVersionId, draft.versionId)
+  assert.deepEqual(card.versions.map(v => [v.versionId, v.status]), [
+    [conflict.versionId, 'proposal'], [draft.versionId, 'published'], [basis.cardVersionId, 'published']])
+  assert.deepEqual(card.versions[2], initial.cards[0].versions[0])
+  assert.equal(card.versions[1].baseVersionId, basis.cardVersionId)
+  assert.equal(card.versions[1].authorId, current.decisions.find(d => d.action === 'approve').authorId)
+  assert.equal(card.versions[1].decisions[0].authorId, current.createdBy)
+  for (const actor of [chief, tech]) {
+    const blocked = await send(actor, order + '/versions', actor === chief ? { ...change, cardDraft: true } : change, 409)
+    assert.equal(blocked.code, 'invalid_request')
+    assert.match(blocked.message, /подтверждения оператора/)
+  }
+  assert.deepEqual((await get(chief, cards)).cards, latest.cards)
+  assert.deepEqual(await get(tech, order), current)
+  assert.deepEqual(await scope(), access)
+  assert.deepEqual(await facts(db), before)
+  console.log('T12 active', versionId, 'TK', basis.cardVersionId, '→', draft.versionId, 'scope', access.scopeRevision)
+  return { current, change }
+}
+
+export async function checkVersions(fixture) {
+  const { db, get, send, chief, tech, master, operator, order, submission, workshopId, dest } = fixture
+  const { operationId, versionId, eventId } = submission
+  const op = '/operations/' + operationId
+  const journal = () => get(master, op + '/measurements')
+  const original = await journal()
+  const { current, change } = await publishNext(fixture)
+  assert.deepEqual(await journal(), original)
+  for (const actor of [operator, master]) {
+    const queue = await get(actor, '/operations?workshopId=' + workshopId)
+    assert.deepEqual(queue.map(row => [row.operationId, row.versionId]), [[operationId, versionId]])
+    await send(actor, order + '/versions', change, 403)
+  }
+  const before = await facts(db)
+  const draftId = randomUUID()
+  const path = root + '/drafts/' + draftId
+  const { revision } = await send(chief, path, { baseRevision: 0, spec: {
+    title: 'Следующий замес', description: '', orderPlan: {
+      source: { type: 'card', ...change.replacementCard }, result: { quantity: '1', unit: 'шт' },
+      route: { mixing: true, batches: [{ mixType: 'А', count: 1, mass: '18', unit: 'kg' }] }
+    }
+  } }, 200, 'PUT')
+  for (const actor of [tech, operator, master]) await get(actor, path, 403)
+  const orderId = randomUUID()
+  const create = { draftId, draftRevision: revision, mixingStage: 'Учебный замес', orderId }
+  assert.equal((await send(chief, root, { ...create, draftRevision: revision + 1 }, 409)).code, 'version_stale')
+  const next = await send(chief, root, create)
+  const nextOrder = root + '/' + orderId
+  const approve = { baseVersionId: next.currentVersionId, action: 'approve', reason }
+  await send(chief, nextOrder + '/decision', approve, 403)
+  const key = randomUUID()
+  const decide = actor => send(actor, nextOrder + '/decision', approve, 200, 'POST', key)
+  await assert.rejects(decide({ ...tech, 'x-test-drop': '1' }), { code: 'ECONNRESET' })
+  const committed = await get(chief, nextOrder)
+  assert.equal(committed.status, 'approved')
+  const approved = await decide(tech)
+  assert.deepEqual(approved, committed)
+  assert.deepEqual(await decide(tech), approved)
+  assert.equal(approved.decisions.filter(d => d.action === 'approve').length, 1)
+  assert.equal(approved.approvedVersionId, next.currentVersionId)
+  assert.equal(approved.versions[0].cardVersionId, change.replacementCard.versionId)
+  assert.equal(approved.versions[0].snapshot.plan.requirements.operations[0].requirements, requirement)
+  const wrong = { versionId: next.currentVersionId, requestedQuantity: '18', unit: 'kg' }
+  assert.equal((await send(operator, op + '/critical-start', wrong, 409)).code, 'version_stale')
+  assert.deepEqual(await facts(db), before)
+  await browserOrders(fixture, current, approved)
+  const close = { versionId, submissionEventId: eventId, decision: 'close', locationId: dest,
+    lotNumber: 'T12', packageCode: 'T12', packageKind: 'Бак' }
+  const output = await send(master, op + '/close', close)
+  assert.equal(output.versionId, versionId)
+  const closed = await facts(db)
+  const history = await journal()
+  assert.equal(history.operationStatus, 'Операция закрыта')
+  assert.deepEqual(history.measurements, original.measurements)
+  const another = await send(tech, cards + '/' + fixture.cardId + '/versions', {
+    baseVersionId: change.replacementCard.versionId, requirements: fixture.requirements, reason
+  }, 200)
+  await send(tech, cards + '/' + fixture.cardId + '/versions/' + another.versionId + '/decision', { action: 'publish', reason }, 204)
+  assert.deepEqual(await journal(), history)
+  const archived = await get(chief, order)
+  assert.equal(archived.routeConfirmation.mixingOperation.closed, true)
+  assert.deepEqual(archived.versions, current.versions)
+  assert.deepEqual(await get(chief, nextOrder), approved)
+  // The journal endpoint is current-version only. Verify historical facts independently after reapproval.
+  const revision2 = await send(chief, order + '/versions', change, 200)
+  assert.deepEqual([revision2.status, revision2.approvedVersionId], ['submitted', versionId])
+  assert.notEqual(revision2.currentVersionId, versionId)
+  const approve2 = { ...approve, baseVersionId: revision2.currentVersionId }
+  const reapproved = await send(tech, order + '/decision', approve2, 200)
+  assert.equal(reapproved.approvedVersionId, revision2.currentVersionId)
+  assert.equal(reapproved.routeConfirmation, undefined)
+  assert.deepEqual(reapproved.versions[1], current.versions[0])
+  assert.equal(reapproved.versions[0].cardVersionId, change.replacementCard.versionId)
+  const staleKey = randomUUID()
+  const propose = () => send(tech, order + '/versions', change, 409, 'POST', staleKey)
+  const stale = await propose()
+  assert.equal(stale.code, 'version_stale')
+  assert.deepEqual(await propose(), stale)
+  const final = await get(chief, order)
+  const [proposal, ...versions] = final.versions
+  assert.deepEqual(versions, reapproved.versions)
+  assert.deepEqual([proposal.proposal, proposal.versionId, proposal.baseVersionId, proposal.authorId],
+    [true, stale.proposalId, versionId, reapproved.decisions.at(-1).authorId])
+  assert.equal(final.currentVersionId, revision2.currentVersionId)
+  assert.deepEqual(await facts(db), closed)
+  console.log('T12 Chromium, lost approval, new order', next.currentVersionId, 'closed v1', output.eventId)
+}
+
+async function browserOrders({ origin, organizationId, password }, current, approved) {
+  const browser = await chromium.launch({ env: { ...process.env, HOME: process.env.T14_HOME },
+    executablePath: process.env.CHROME_BIN || '/usr/bin/chromium', args: ['--no-proxy-server'] })
+  try {
+    const page = await browser.newPage()
+    const click = name => page.getByRole('button', { name, exact: true }).click()
+    await page.goto(origin)
+    for (const [field, value] of Object.entries({ organizationId, login: 'test-chief', password })) {
+      await page.locator('input[name=' + field + ']').fill(value)
+    }
+    await click('Войти')
+    await click('ПЗ')
+    await click('Обновить ПЗ')
+    for (const order of [approved, current]) {
+      const { title, plan } = order.versions[0].snapshot
+      const response = page.waitForResponse(r => r.url().endsWith('/production-orders/' + order.orderId))
+      await click(order.number + ' · ' + title)
+      assert.deepEqual(await (await response).json(), order)
+      await page.locator('article').getByText('Учебный замес · ' + plan.requirements.operations[0].requirements + ' · Критическая стадия').first().waitFor()
+    }
+  } finally {
+    await browser.close()
+  }
+}

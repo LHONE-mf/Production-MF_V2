@@ -17,8 +17,9 @@ const extraOperators = shared ? Array.from({ length: 24 }, () => 'operator-' + r
 const withLoss = process.argv[3] === '--single-batch-loss'
 const fillMode = process.argv[3] === '--single-batch-mode'
 const preparationRequired = fillMode || withLoss || process.argv[3] === '--single-batch-preparation'
-const singleBatch = preparationRequired || process.argv[3] === '--single-batch'
-assert.equal(process.argv.length, t02 || shared || singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--t02|--shared-reserve|--single-batch|--single-batch-preparation|--single-batch-loss|--single-batch-mode]')
+const t12 = process.argv[3] === '--t12'
+const singleBatch = t12 || preparationRequired || process.argv[3] === '--single-batch'
+assert.equal(process.argv.length, t02 || shared || singleBatch ? 4 : 3, 'Usage: scripts/c211-thirty.sh [--t12|--t02|--shared-reserve|--single-batch|--single-batch-preparation|--single-batch-loss|--single-batch-mode]')
 assert.match(state, /^\/tmp\/mf-thirty\.[a-zA-Z0-9]{8}$/)
 const ca = readFileSync(state + (clients ? '/ca.pem' : '/cert'))
 const origin = 'https://127.0.0.1:38473'
@@ -91,7 +92,8 @@ async function rest(method, path, status, headers = {}, payload, endpoint = orig
     ok = true
     return { status: code, headers: response.headers, body }
   } catch (error) {
-    if (shared && error.code === 'ECONNRESET' && headers['Idempotency-Key'] === lost?.key) {
+    if (shared && lost && !lost.disconnected && error.code === 'ECONNRESET' && headers['Idempotency-Key'] === lost.key) {
+      lost.disconnected = true
       code = 'lost201'
       ok = true
     }
@@ -176,7 +178,7 @@ async function secondShift(fixture) {
 }
 
 async function route({ organizationId, password, locationId, dest, itemId, finished, suspension, workshopId, wh, qa, tech, a, master, chief, teammate, crew, signers }) {
-  const get = async (h, path) => (await rest('GET', path, 200, h)).body
+  const get = async (h, path, status = 200) => (await rest('GET', path, status, h)).body
   const send = async (h, path, data, status = 201, method = 'POST', key = randomUUID()) => (await rest(method, path, status, { ...h, 'Idempotency-Key': key }, data)).body
   chief['X-MF-Draft-Plan'] = '3'
   const reason = 'Синтетическая проверка', rawLot = randomUUID(), pack = randomUUID(), arrival = randomUUID()
@@ -225,7 +227,8 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
     criteria: [{ field: 'Учебный показатель', unit: 'шт', comparison: 'equal', value: '1', method: 'Учебный метод' }]
   }
   if (singleBatch) {
-    requirements.mixOutputs[0].toleranceText = '± 0,10 кг по ТК'
+    if (t12) requirements.criteria = [{ field: 'Плотность', mixingIndicator: 'density', unit: 'г/см³', value: '1', comparison: 'min', method: 'Тест' }]
+    else requirements.mixOutputs[0].toleranceText = '± 0,10 кг по ТК'
     requirements.materials[0].preparationRequired = preparationRequired
     requirements.targets = [
       { mixingIndicator: 'viscosity', field: 'Вязкость', unit: 'Па·с', value: '1' },
@@ -372,7 +375,10 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
   const inspect = async () => assert.deepEqual((await get(a, path)).sources, sources)
   if (t02) {
     const debit = await consume()
-    if (clients) await clientRoute(debit, master, signers, chief, a, organizationId, password, dest)
+    if (clients) await clientRoute(debit, master, signers, chief, a, organizationId, password, dest, async () => {
+      const { publishNext } = await import('./c211-thirty.versions.mjs')
+      await publishNext({ db, get, send, chief, tech, master, operator: a, order, cardId, requirements, submission: debit })
+    })
     else await checkReconciliation(debit, master, signers, chief, dest, a)
     return debit
   }
@@ -385,8 +391,13 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
   })
   if (singleBatch) {
     for (const read of readers) await read()
-    await handoff(await consume(), requirements.targets, t.transferId,
+    const submission = await handoff(await consume(), requirements.targets, t.transferId,
       (path, body, status) => send(a, op + path, body, status), (operator = false) => get(operator ? a : master, op + '/measurements'))
+    if (t12) {
+      const { checkVersions } = await import('./c211-thirty.versions.mjs')
+      await checkVersions({ db, get, send, chief, tech, master, operator: a, order, cardId, requirements, submission,
+        dest, workshopId, origin, organizationId, password })
+    }
     return
   }
   return { readers, inspect, consume }
@@ -437,7 +448,7 @@ async function handoff(draw, targets, transferId, post, readJournal) {
   assert.deepEqual(journal.latestMeasurementIds, Object.fromEntries(readings.map(r => [r.mixingIndicator, r.measurementId])))
   assert.equal(journal.suspensionMassMeasurementId, mass.measurementId)
   assert.equal(journal.measurements.length, 5)
-  assert.deepEqual(journal.tolerances, [{ mixType: 'А', toleranceText: '± 0,10 кг по ТК' }])
+  assert.deepEqual(journal.tolerances, t12 ? [{ mixType: 'А' }] : [{ mixType: 'А', toleranceText: '± 0,10 кг по ТК' }])
   assert.deepEqual(journal.balance, { chargedMg: withLoss ? '16000000' : '18000000', differenceMg: '0' })
   assert.deepEqual(new Set(journal.measurements.map(r => [r.measurementId, r.authorId, r.value, r.unit])),
     new Set(facts.map(r => [r.measurementId, authorId, r.value, r.unit])))
@@ -474,6 +485,7 @@ async function handoff(draw, targets, transferId, post, readJournal) {
   assert.deepEqual(journal.submissionReview, {
     eventId: receipt.eventId, currentReadings: event.original.readings, matchesSubmittedReadings: true, matchesSubmittedDraws: true
   })
+  if (t12) return receipt
   // Fault injection is owner-only. Every journal read still uses the restricted HTTPS server.
   const legacy = structuredClone(event.original)
   delete legacy.snapshot
@@ -547,7 +559,7 @@ let app, rendezvous, lost, targetPosition
 try {
   await owner.query('CREATE ROLE mf_thirty LOGIN')
   await migrate(owner, 'test', 'mf_thirty')
-  if (shared) {
+  if (shared || t12 || clients) {
     const role = await db.query(`SELECT current_user FROM pg_roles WHERE rolname=current_user AND NOT rolsuper
       AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolbypassrls AND NOT has_table_privilege('security_audit','SELECT')`)
     assert.deepEqual(role.rows, [{ current_user: 'mf_thirty' }])
@@ -557,7 +569,7 @@ try {
     https: { key: readFileSync(state + '/key'), cert: readFileSync(state + '/cert'), minVersion: 'TLSv1.2' }
   })
   let loseExpense = clients === "android"
-  if (t02) app.addHook('onSend', async (request, reply, payload) => {
+  if (t02 || t12) app.addHook('onSend', async (request, reply, payload) => {
     if (loseExpense && request.url === "/api/v1/sync/events" && request.body.type === "material_consumed" && reply.statusCode === 200) {
       loseExpense = false
       reply.raw.destroy()
@@ -645,6 +657,7 @@ async function sharedReserve({ crew, readers, master, path, source, versionId, o
       return result
     } catch (error) {
       assert.equal(error.code, 'ECONNRESET')
+      assert.ok(lost?.disconnected)
       assert.equal(lost.key, command.keyed['Idempotency-Key'])
       return { status: 201, body: lost.receipt }
     }
@@ -1310,7 +1323,7 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
   }
 }
 
-async function clientRoute(debit, master, signers, chief, operator, org, password, location) {
+async function clientRoute(debit, master, signers, chief, operator, org, password, location, publishNext) {
   const inbox = async headers => (await rest('GET', '/sync/reconciliations', 200, headers)).body
   for (const access of [operator, master]) {
     const { records } = await inbox(access)
@@ -1319,8 +1332,9 @@ async function clientRoute(debit, master, signers, chief, operator, org, passwor
     assert.equal(records[0].reservationId, debit.reservationId)
   }
   const variant = clients === 'android'
-    ? await androidRoute(org, password, chief, debit.authorId, (await inbox(operator)).records[0])
+    ? await androidRoute(org, password, chief, debit, (await inbox(operator)).records[0], publishNext)
     : await checkReconciliation(debit, master, signers, chief, location, operator)
+  if (clients !== 'android') await publishNext()
   await rest('GET', '/sync/reconciliations', 403, { cookie: chief.cookie })
   const list = await inbox(chief)
   assert.equal(list.records.length, 1)
@@ -1348,11 +1362,12 @@ async function clientRoute(debit, master, signers, chief, operator, org, passwor
   console.log('T14', clients, '→ Chromium', inclusion, expected)
 }
 
-async function androidRoute(org, password, chief, author, source) {
+async function androidRoute(org, password, chief, debit, source, publishNext) {
   const { promisify } = await import('node:util')
   const { execFile } = await import('node:child_process')
   const device = randomUUID()
-  const fixture = { origin: 'https://10.0.2.2:38473', org, password, device, author,
+  const fixture = { origin: 'https://10.0.2.2:38473', org, password, device, author: debit.authorId,
+    operationId: debit.operationId, versionId: debit.versionId, startId: debit.startAuthorizationId,
     option: source.stage + ' · ' + source.packageCode + ' · партия ' + source.lotNumber }
   for (const phase of ['register', 'capture', 'master', 'lost', 'retry']) {
     const { stdout } = await promisify(execFile)('adb', ['shell', 'am', 'instrument', '-w', '-e', 'class',
@@ -1361,6 +1376,7 @@ async function androidRoute(org, password, chief, author, source) {
       'ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner'])
     assert.match(stdout, /OK \(1 test\)/)
     console.log('T14 instrumentation', phase)
+    if (phase === 'lost') await publishNext()
     if (phase === 'retry') {
       const { stdout: checksum } = await promisify(execFile)('adb', ['shell', 'run-as', 'ru.productionmf.v2', 'cat', 'files/reserve.sha256'])
       const result = await db.query("SELECT original FROM server_events WHERE org_id=$1 AND device_id=$2 AND kind='material_consumed'", [org, device])
