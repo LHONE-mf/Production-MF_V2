@@ -161,7 +161,7 @@ export const receivedStock = `SELECT p.org_id,p.id,p.location_id,l.workshop_id,p
   ${availableQuantity} AS available ${stockProjection}`
 
 // A catalog item or even a free inbound lot is not evidence of a closed production run.
-const produced = (excludeOrder = 'NULL') => `EXISTS (
+const produced = (excludeOrder = 'NULL', whole = false) => `EXISTS (
   SELECT FROM server_events r
   JOIN event_processing rp ON rp.event_id=r.event_id AND rp.status='applied'
   JOIN physical_actions a ON (a.org_id,a.event_id,a.input_hash)=(r.org_id,r.event_id,r.original_hash)
@@ -178,6 +178,10 @@ const produced = (excludeOrder = 'NULL') => `EXISTS (
     AND r.original::jsonb @> jsonb_build_object('versionId',o.order_version_id,'physicalActionId',a.action_id,
       'payload',jsonb_build_object('outputLotId',lot.id,'unit',i.unit,'quantity',m.quantity::text,
         'parameters',jsonb_build_object('positionId',p.id,'handlingUnitId',hu.id,'movementId',m.id)))
+    ${whole ? `AND m.quantity=p.physical_quantity
+      AND r.original::jsonb#>'{payload,parameters,qcRequired}'='true'::jsonb
+      AND lower(r.original::jsonb#>>'{payload,parameters,receipt,locationId}')=l.id::text
+      AND NOT EXISTS (SELECT FROM stock_movements other WHERE (other.org_id,other.position_id)=(p.org_id,p.id) AND other.id<>m.id)` : ''}
     AND (r.original::jsonb#>'{payload,parameters,qcRequired}'='false'::jsonb OR
       (r.original::jsonb#>'{payload,parameters,qcRequired}'='true'::jsonb AND EXISTS (
         SELECT FROM server_events d JOIN event_processing dp ON dp.event_id=d.event_id AND dp.status='applied'
@@ -188,6 +192,21 @@ const produced = (excludeOrder = 'NULL') => `EXISTS (
           AND (d.original::jsonb->>'closeEventId')::uuid=e.event_id
           AND d.original::jsonb @> jsonb_build_object('positionId',p.id,'holdId',hold.id,'conclusion','positive'))))
 )`
+
+// Scan an exact package in the employee's workshop. Recheck the same facts under the organization lock.
+export async function damageTarget(tx: PoolClient, actor: AuthorizedActor, code: string) {
+  const { rows } = await tx.query(`
+    SELECT p.id AS "positionId",l.id AS "locationId",l.code AS location,lot.created_event_id AS "sourceId",
+      lot.id AS "lotId",lot.number AS "lotNumber",hu.id AS "handlingUnitId",hu.code AS "packageCode",
+      p.physical_quantity::text AS quantity,i.unit,w.code AS workshop
+    ${stockProjection}
+    JOIN workshops w ON (w.org_id,w.id)=(l.org_id,l.workshop_id)
+    JOIN employee_workshops ew ON (ew.org_id,ew.workshop_id)=(w.org_id,w.id)
+    WHERE p.org_id=$1 AND ew.employee_id=$2 AND hu.code=$3
+      AND p.physical_quantity>0 AND (${availableQuantity})=p.physical_quantity AND ${produced('NULL', true)}`,
+  [actor.org_id, actor.employee_id, code])
+  return rows.length === 1 ? rows[0] : undefined
+}
 
 export async function suspensionChoices(tx: PoolClient, org: string, item: string, quantity: string, orderId?: string) {
   const { rows } = await tx.query<{
@@ -370,7 +389,7 @@ async function locations(tx: PoolClient, access: AuthorizedActor) {
 async function stock(tx: PoolClient, access: AuthorizedActor, filter: { lotId?: string; locationId?: string; warehouseId?: string | null } = {}) {
   const { rows } = await tx.query(`
     SELECT p.id AS "positionId", p.lot_id AS "lotId", p.handling_unit_id AS "handlingUnitId", p.location_id AS "locationId",
-      p.physical_quantity::text AS "physicalQuantity", reserved.quantity::text AS "reservedQuantity", isolated.quantity::text AS "isolatedQuantity",
+      p.physical_quantity::text AS "physicalQuantity", reserved.quantity::text AS "reservedQuantity", (CASE WHEN h.reason='output_damage' THEN p.physical_quantity ELSE isolated.quantity END)::text AS "isolatedQuantity",
       (${availableQuantity})::text AS "availableQuantity",
       q.state AS "qualityState", i.unit, i.sku, i.name, i.id AS "itemId", l.code AS "locationCode",
       hu.code AS "packageCode", lot.number AS "lotNumber", lot.manufacturer,

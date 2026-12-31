@@ -7,7 +7,7 @@ import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 import { assignedOperator } from './operation-assignments.js'
 import { matchesPlannedMixingQuantity } from './raw-material-demand.js'
 
-type Material = { itemId: string; quantity: string; unit: string }
+type Material = { positionId?: string; itemId: string; quantity: string; unit: string }
 type StartContext = {
   workshopId: string; versionId: string; materials: Material[];
   batch: { mass: string; unit: string }; orderId: string;
@@ -166,8 +166,18 @@ export function registerCriticalStart(api: FastifyInstance, { withAccess, comman
               !matchesActor(prior, actor, versionId, assigned.revision)) return stale()
         }
         const lines = await criticalMaterialReservation(tx, org, context.workshopId, context.materials, prior?.id)
-        if (!lines) return fail(409, prior ? 'quality_restricted' : 'insufficient_quantity',
-          prior ? 'Не удалось подтвердить действующий резерв и качество' : 'Недостаточно доступного сырья для полного резерва')
+        if (!lines) {
+          const selected = context.materials.flatMap(line => line.positionId ? [line.positionId] : [])
+          if (selected.length && (await tx.query(`SELECT FROM active_quality_holds h
+            JOIN stock_positions p ON (p.org_id,p.id)=(h.org_id,h.position_id)
+            JOIN locations l ON (l.org_id,l.id)=(p.org_id,p.location_id)
+            WHERE h.org_id=$1 AND l.workshop_id=$2 AND p.id=ANY($3::uuid[]) AND h.reason='output_damage'`,
+          [org, context.workshopId, selected])).rowCount) {
+            return fail(409, 'quality_restricted', 'Выбранный выпуск изолирован из-за повреждения')
+          }
+          return fail(409, prior ? 'quality_restricted' : 'insufficient_quantity',
+            prior ? 'Не удалось подтвердить действующий резерв и качество' : 'Недостаточно доступного сырья для полного резерва')
+        }
 
         const startAuthorizationId = prior?.id ?? randomUUID()
         const reservationIds = []

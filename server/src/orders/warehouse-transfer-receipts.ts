@@ -1,4 +1,4 @@
-import { receivedStock } from '../inventory.js'
+import { damageTarget, receivedStock } from '../inventory.js'
 import { randomUUID, verify } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
@@ -159,7 +159,7 @@ export function registerWarehouseTransferReceipts(
 }
 
 type Damage = { positionId: string; locationId: string; sourceId: string; quantity: string; reason: string }
-type Observation = Damage & { damageRevision: string; deviceSignature: string }
+type Observation = Damage & { lotId: string; handlingUnitId: string; unit: string; packageCode: string; damageRevision: string; deviceSignature: string }
 
 function registerDamage(api: FastifyInstance, { withAccess, command, fail }: RouteAccess) {
   const uuid = { type: 'string', pattern: uuidPattern }
@@ -188,11 +188,24 @@ function registerDamage(api: FastifyInstance, { withAccess, command, fail }: Rou
     [actor.org_id, actor.role === 'chief', actor.employee_id])).rows
   }))
 
-  for (const writeoff of [false, true]) {
+  api.get<{ Querystring: { packageCode: string } }>('/inventory/output-damage', {
+    schema: { querystring: { type: 'object', additionalProperties: false, required: ['packageCode'],
+      properties: { packageCode: { type: 'string', minLength: 1, maxLength: 120 } } } },
+  }, request => withAccess(request, 'read', 'inventory', async (tx, actor) => {
+    if (!actor.device_id || !actor.approval_epoch || !mayReceiveTransfer(actor.role)) return denied()
+    return await damageTarget(tx, actor, request.query.packageCode) ?? fail(404, 'not_found', 'Нет свободного выпуска на участке')
+  }))
+
+  for (const path of ['received-damage', 'received-damage/writeoff', 'output-damage']) {
+    const writeoff = path === 'received-damage/writeoff'
+    const output = path === 'output-damage'
     const kind = writeoff ? 'quality_decided' : 'quality_hold_recorded'
-    const properties = writeoff ? fields : { ...fields, damageRevision: { type: 'string', pattern: '^[0-9]{1,18}$' },
+    const label = { type: 'string', minLength: 1, maxLength: 120, pattern: '^[^\\u0000]+$' }
+    const properties = writeoff ? fields : { ...fields,
+      ...(output ? { lotId: uuid, handlingUnitId: uuid, packageCode: label, unit: label }
+        : { damageRevision: { type: 'string', pattern: '^[0-9]{1,18}$' } }),
       deviceSignature: { type: 'string', maxLength: 256 } }
-    api.post<{ Body: Observation }>('/inventory/received-damage' + (writeoff ? '/writeoff' : ''), {
+    api.post<{ Body: Observation }>('/inventory/' + path, {
       schema: { body: { type: 'object', additionalProperties: false, properties, required: Object.keys(properties) } },
     }, async (request, reply) => {
       const result = await withAccess(request, 'write', 'inventory', async (tx, actor) => {
@@ -201,9 +214,11 @@ function registerDamage(api: FastifyInstance, { withAccess, command, fail }: Rou
         const { positionId, locationId, sourceId, quantity, reason, damageRevision, deviceSignature } = request.body
         const eventId = String(request.headers['idempotency-key']).toLowerCase()
         if (!new RegExp(uuidPattern).test(eventId)) return fail(400, 'invalid_request', 'Требуется Idempotency-Key (UUID)')
+        const { lotId, handlingUnitId, packageCode, unit } = request.body
         const input = [positionId, locationId, sourceId, quantity, reason]
         if (!writeoff) {
-          input.push(damageRevision)
+          if (output) input.push(lotId, handlingUnitId, packageCode, unit)
+          else input.push(damageRevision)
           const { rows: [device] } = await tx.query('SELECT public_key FROM devices WHERE org_id=$1 AND id=$2', [org, deviceId])
           const signed = Buffer.from([kind, eventId, authorId, deviceId, ...input].join('\0'))
           const proof = Buffer.from(deviceSignature, 'base64')
@@ -224,18 +239,26 @@ function registerDamage(api: FastifyInstance, { withAccess, command, fail }: Rou
         [org, actor.role === 'chief', authorId, positionId, locationId, quantity, writeoff])
         if (!stock) return fail(404, 'not_found', 'Позиция не найдена')
         return command(tx, request, org, authorId, kind, [deviceId, ...input], async () => {
-          const source = writeoff
-            ? await tx.query(`SELECT FROM received_damage WHERE (org_id,position_id,hold_id,quantity)=($1,$2,$3,$4)
-                AND writeoff_id IS NULL`, [org, positionId, sourceId, quantity])
-            : await tx.query('SELECT FROM warehouse_transfer_receipts WHERE (org_id,position_id,action_id)=($1,$2,$3)',
-              [org, positionId, sourceId])
-          if (!source.rowCount || !stock.enough || (!stock.divisible && !stock.whole) ||
-            (!writeoff && stock.revision !== damageRevision)) return fail(409, 'stock_conflict', 'Сверьте остаток и изоляцию')
+          if (output) {
+            const target = await damageTarget(tx, actor, packageCode)
+            if (!target || target.positionId !== positionId || target.locationId !== locationId || target.sourceId !== sourceId ||
+                target.lotId !== lotId || target.handlingUnitId !== handlingUnitId || target.quantity !== quantity || target.unit !== unit) {
+              return fail(409, 'stock_conflict', 'Сверьте выпуск, место и свободное количество')
+            }
+          } else {
+            const source = writeoff
+              ? await tx.query(`SELECT FROM received_damage WHERE (org_id,position_id,hold_id,quantity)=($1,$2,$3,$4)
+                  AND writeoff_id IS NULL`, [org, positionId, sourceId, quantity])
+              : await tx.query('SELECT FROM warehouse_transfer_receipts WHERE (org_id,position_id,action_id)=($1,$2,$3)',
+                [org, positionId, sourceId])
+            if (!source.rowCount || !stock.enough || (!stock.divisible && !stock.whole) ||
+              (!writeoff && stock.revision !== damageRevision)) return fail(409, 'stock_conflict', 'Сверьте остаток и изоляцию')
+          }
           const original = canonicalJson({ type: kind, eventId, authorId, occurredAt: new Date().toISOString(),
             dependencies: [sourceId], ...(writeoff ? { physicalActionId: eventId }
               : { deviceId, deviceSignature, approvalEpoch: actor.approval_epoch }),
             payload: { positionId, locationId, quantity, reason, lotId: stock.lot_id,
-              ...(writeoff ? { kind: 'writeoff', holdId: sourceId } : { damageRevision }) } })
+              ...(writeoff ? { kind: 'writeoff', holdId: sourceId } : output ? { handlingUnitId, packageCode, unit } : { damageRevision }) } })
           const hash = hashSecret(original)
           const inserted = await tx.query(`INSERT INTO server_events
             (org_id,event_id,author_id,device_id,dependency_id,original,original_hash,scope_revision,kind)
@@ -243,6 +266,10 @@ function registerDamage(api: FastifyInstance, { withAccess, command, fail }: Rou
           [org, eventId, authorId, deviceId, sourceId, original, hash, actor.access_revision, kind])
           if (!inserted.rowCount) return fail(409, 'idempotency_mismatch', 'Ключ уже использован')
           await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [eventId])
+          if (output) {
+            await tx.query(`INSERT INTO quality_holds (org_id,id,position_id,reason) VALUES ($1,$2,$3,'output_damage')`,
+              [org, eventId, positionId])
+          }
           if (writeoff) {
             await tx.query('INSERT INTO physical_actions (org_id,action_id,event_id,input_hash) VALUES ($1,$2,$2,$3)', [org, eventId, hash])
             await tx.query(`INSERT INTO stock_movements (org_id,id,position_id,action_id,kind,quantity)

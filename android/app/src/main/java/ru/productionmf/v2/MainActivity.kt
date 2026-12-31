@@ -344,6 +344,14 @@ class FoundationModel internal constructor(
         }
     }
 
+    internal suspend fun reportOutputDamage(code: String, report: JSONObject?): JSONObject {
+        val role = checkNotNull(ui.value.profile).role
+        check(canReadWorkshopQueue(role))
+        return workshopCommand(role) { settings, secret, author ->
+            outputDamage(wifi, vault, settings, secret, author, code, report)
+        }
+    }
+
     internal val queueSessionIdentity get() = session.identity
 
     internal suspend fun readWorkshopQueue(workshop: String?): OperatorQueueSnapshot {
@@ -896,6 +904,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                 Page.WorkshopQueue -> {
                     val viewer = ui.profile?.takeIf { canReadWorkshopQueue(it.role) }
                     key(model.queueSessionIdentity) {
+                        if (viewer != null) key(viewer.role) { OutputDamageButton(model::reportOutputDamage) }
                         WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::reorderWorkshopQueue,
                             model::requestWorkshopMaterials, model::workshopCriticalStart, model::workshopMeasurement,
                             model::workshopConsumption, model::workshopRemaining, model::workshopSubmission,

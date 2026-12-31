@@ -3649,6 +3649,81 @@ paths:
         '409': { $ref: '#/components/responses/E409' }
         '429': { $ref: '#/components/responses/E429' }
         '503': { $ref: '#/components/responses/E503' }
+  /inventory/output-damage:
+    get:
+      operationId: findWholeOutputForDamage
+      tags: [inventory]
+      security: [{bearerSession: []}]
+      description: Оператор или мастер ищет по точному коду свободный целый выпуск с положительным ОТК на изготовившем участке.
+      parameters:
+      - {name: packageCode, in: query, required: true, schema: {type: string, minLength: 1, maxLength: 120}}
+      responses:
+        '200':
+          description: Проверить партию, упаковку, участок, место и всё количество перед подтверждением.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [positionId, locationId, sourceId, lotId, handlingUnitId, packageCode, quantity, unit, workshop, location, lotNumber]
+                properties:
+                  positionId: {type: string, format: uuid}
+                  locationId: {type: string, format: uuid}
+                  sourceId: {type: string, format: uuid, description: Событие operation_result}
+                  lotId: {type: string, format: uuid}
+                  handlingUnitId: {type: string, format: uuid}
+                  packageCode: {type: string}
+                  quantity: {type: string}
+                  unit: {type: string}
+                  workshop: {type: string}
+                  location: {type: string}
+                  lotNumber: {type: string}
+        '403': {description: Нет полномочий}
+        '404': {description: Нет подходящего выпуска}
+    post:
+      operationId: recordWholeOutputDamage
+      tags: [inventory]
+      security: [{bearerSession: []}]
+      description: >
+        §24.1. Личное подтверждение физического повреждения целого выпуска онлайн. Время присваивает сервер.
+        SHA256withECDSA (DER, Base64) над UTF-8 полями через NUL без конечного разделителя —
+        quality_hold_recorded, Idempotency-Key в нижнем регистре, authorId, deviceId, positionId, locationId,
+        sourceId, quantity, reason, lotId, handlingUnitId, packageCode, unit. Все поля выпуска из GET.
+      parameters:
+      - {name: Idempotency-Key, in: header, required: true, schema: {type: string, format: uuid}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [positionId, locationId, sourceId, lotId, handlingUnitId, packageCode, quantity, unit, reason, deviceSignature]
+              properties:
+                positionId: {type: string, format: uuid}
+                locationId: {type: string, format: uuid}
+                sourceId: {type: string, format: uuid}
+                lotId: {type: string, format: uuid}
+                handlingUnitId: {type: string, format: uuid}
+                packageCode: {type: string, minLength: 1, maxLength: 120}
+                quantity: {type: string, maxLength: 36, pattern: '^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)$'}
+                unit: {type: string, minLength: 1, maxLength: 120}
+                reason: {type: string, minLength: 1, maxLength: 400}
+                deviceSignature: {type: string, maxLength: 256}
+      responses:
+        '200':
+          description: Исходная квитанция изоляции
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [eventId, processingStatus]
+                properties:
+                  eventId: {type: string, format: uuid}
+                  processingStatus: {const: applied}
+        '400': {description: Ошибка формата}
+        '403': {description: Нет полномочий или неверная подпись}
+        '404': {description: Нет позиции в доступном месте}
+        '409': {description: Изменились данные или ключ уже занят}
   /inventory/received-damage:
     get:
       operationId: receivedDamageJournal

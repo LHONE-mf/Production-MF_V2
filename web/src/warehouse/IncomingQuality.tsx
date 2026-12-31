@@ -15,6 +15,7 @@ export const qualityReasons: Record<string, string> = {
   incoming_time_review: 'ОТК уточняет время поступления',
   incoming_legacy_review: 'ОТК уточняет ранее установленную блокировку',
   expired: 'Срок годности истёк',
+  output_damage: 'Выпуск изолирован из-за повреждения',
   isolation: 'Партия изолирована',
 }
 

@@ -994,7 +994,7 @@ output_digest() {
     SELECT jsonb_agg(a ORDER BY id) FROM start_authorizations a WHERE org_id='$queue_org';
     SELECT jsonb_build_array(l,u,h) FROM stock_movements m JOIN stock_positions p ON p.id=m.position_id
       JOIN lots l ON l.id=p.lot_id JOIN handling_units u ON u.id=p.handling_unit_id
-      JOIN quality_holds h ON h.position_id=p.id WHERE m.org_id='$queue_org' AND m.kind='output'"
+      JOIN quality_holds h ON h.position_id=p.id WHERE m.org_id='$queue_org' AND m.kind='output' ORDER BY h.id"
 }
 (
   trap 'if [[ -n $server_pid ]]; then kill "$server_pid"; wait "$server_pid"; fi' EXIT
@@ -1019,6 +1019,12 @@ output_digest() {
   check_web_journal approve-reuse "$state/reuse.json" "$fixture" "$state/follow.json"
   competing=$(jq -er .competing.operationId "$state/follow.json")
   output=$(jq -er .positionId "$state/reuse.json")
+  # Fork the exact approved selection before either writer. No second close, QC or browser setup.
+  kill "$server_pid"
+  wait "$server_pid"
+  server_pid=
+  docker exec "$database" createdb -U postgres -T "$queue_db" mf_damaged
+  start_server
   # Only the competing authorization and its reservation may be added.
   unchanged() {
     queue_database "SELECT to_jsonb(o),to_jsonb(v),to_jsonb(d) FROM production_orders o
@@ -1035,10 +1041,13 @@ output_digest() {
   }
   before=$(unchanged)
   [[ -n "$before" ]]
-  timeout -k 5s 60s adb shell am instrument -w -r -e class "$package.OrderRecipeEditorTest#approvedSuspensionStart" \
-    -e mfFollowOn "$(jq -sc 'add' "$state/operator-queue.json" "$state/follow.json" | base64 -w 0)" \
-    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/follow.txt"
-  grep -Fxq 'OK (1 test)' "$state/follow.txt"
+  follow_start() {
+    timeout -k 5s 60s adb shell am instrument -w -r -e class "$package.OrderRecipeEditorTest#approvedSuspensionStart" \
+      -e mfFollowOn "$(jq -sc --argjson damage "$1" --arg positionId "$output" 'add + {$damage,$positionId}' "$state/operator-queue.json" "$state/follow.json" | base64 -w 0)" \
+      ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/follow.txt"
+    grep -Fxq 'OK (1 test)' "$state/follow.txt"
+  }
+  follow_start false
   [[ $(unchanged) == "$before" ]]
   [[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 2 ]]
   [[ $(queue_database "SELECT count(*) FROM reservations WHERE position_id='$output'") == 1 ]]
@@ -1063,6 +1072,61 @@ output_digest() {
   restore_copy mf_reserved_restored
   [[ $(follow_digest) == "$reserved" ]]
   echo 'T15 Android: approved target 409 insufficient_quantity, one competing reserve, unchanged orders and stock, exact restore'
+  queue_db=mf_damaged
+  export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
+  start_server
+  node .github/checks/c2111-room-signal.mjs "$state/operator-queue.json" "$debug_ca" "$output" output > "$state/output.log" &
+  room_pid=$!
+  for attempt in {1..30}; do
+    if grep -Fxq "web-pack $output 1 0 1" "$state/output.log"; then break; fi
+    kill -0 "$room_pid"
+    sleep 1
+  done
+  grep -Fxq "web-pack $output 1 0 1" "$state/output.log"
+  damage_stock() {
+    queue_database "SELECT to_jsonb(p) FROM stock_positions p WHERE org_id='$queue_org' ORDER BY id;
+      SELECT to_jsonb(m) FROM stock_movements m WHERE org_id='$queue_org' ORDER BY id;
+      SELECT to_jsonb(r) FROM reservations r WHERE org_id='$queue_org' ORDER BY id;
+      SELECT to_jsonb(a) FROM start_authorizations a WHERE org_id='$queue_org' ORDER BY id;
+      SELECT to_jsonb(e) FROM server_events e WHERE org_id='$queue_org' AND kind<>'quality_hold_recorded' ORDER BY event_id;
+      SELECT to_jsonb(h) FROM quality_holds h WHERE org_id='$queue_org' AND reason<>'output_damage' ORDER BY id"
+  }
+  intact=$(damage_stock)
+  [[ -n "$intact" ]]
+  follow_start true
+  wait "$room_pid"
+  room_pid=
+  grep -Fxq "web-pack $output 1 1 0" "$state/output.log"
+  kill "$server_pid"
+  wait "$server_pid"
+  server_pid=
+  [[ $(damage_stock) == "$intact" ]]
+  check_chief_output positive
+  [[ $(queue_database "SELECT count(*) FROM active_quality_holds WHERE org_id='$queue_org' AND position_id='$output' AND reason='output_damage'") == 1 ]]
+  [[ $(queue_database "SELECT count(*) FROM server_events e JOIN event_processing ep USING(event_id)
+      JOIN quality_holds h ON (h.org_id,h.id)=(e.org_id,e.event_id)
+      JOIN stock_positions p ON (p.org_id,p.id)=(h.org_id,h.position_id)
+      JOIN lots l ON (l.org_id,l.id,l.created_event_id)=(p.org_id,p.lot_id,e.dependency_id)
+      JOIN command_idempotency c ON (c.org_id,c.operation,c.request_id)=(e.org_id,e.kind,e.event_id)
+      JOIN security_audit s ON s.org_id=e.org_id AND s.action=e.kind AND s.detail->>'eventId'=e.event_id::text
+      WHERE e.org_id='$queue_org' AND e.kind='quality_hold_recorded' AND ep.status='applied' AND p.id='$output'
+        AND e.author_id='$queue_operator' AND e.device_id='$participant' AND h.reason='output_damage'
+        AND c.response=jsonb_build_object('eventId',e.event_id,'processingStatus','applied')
+        AND e.original_hash=sha256(convert_to(e.original,'UTF8')) AND e.original::jsonb->>'occurredAt' IS NOT NULL
+        AND e.original::jsonb->'payload' @> jsonb_build_object('positionId',p.id,'lotId',l.id,'locationId',p.location_id,
+          'handlingUnitId',p.handling_unit_id,'unit','kg','quantity','1','reason','Трещина корпуса')") == 1 ]]
+  damage_digest() {
+    follow_digest
+    damage_stock
+    queue_database "SELECT to_jsonb(e),to_jsonb(ep),to_jsonb(c) FROM server_events e JOIN event_processing ep USING(event_id)
+      JOIN command_idempotency c ON (c.org_id,c.operation,c.request_id)=(e.org_id,e.kind,e.event_id)
+      WHERE e.org_id='$queue_org' AND e.kind='quality_hold_recorded' ORDER BY e.event_id"
+  }
+  damaged=$(damage_digest)
+  restore_copy mf_damaged_restored
+  [[ $(damage_digest) == "$damaged" ]]
+  echo 'T15 Android damage: A5.8 critical, 1 kg isolated, 409 quality_restricted, unchanged positive QC and stock, exact restore'
+
   queue_db=mf_negative
   export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
   export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"

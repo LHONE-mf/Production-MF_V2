@@ -93,9 +93,20 @@ class OrderRecipeEditorTest {
                 val key = UUID.randomUUID().toString()
                 suspend fun reserve() = api.request(settings.origin, "/operations/${assigned(competing)}/critical-start",
                     "POST", JSONObject(body.toString()).put("versionId", competing.getString("versionId")), token, key)
-                val receipt = reserve()
-                check(!receipt.getBoolean("replayed") && receipt.has("confirmationToken"))
-                assertEquals(1, receipt.getJSONArray("reservationIds").length())
+                val damage = fixture.optBoolean("damage")
+                val receipt = if (damage) {
+                    val code = "web-pack"
+                    val report = outputDamage(api, vault, settings, token, author, code, null)
+                    assertEquals(fixture.getString("positionId"), report.getString("positionId"))
+                    assertEquals("1", report.getString("quantity"))
+                    assertEquals("kg", report.getString("unit"))
+                    report.put("key", key).put("reason", "Трещина корпуса")
+                    repeat(2) { outputDamage(api, vault, settings, token, author, code, report) }
+                    null
+                } else reserve().also {
+                    check(!it.getBoolean("replayed") && it.has("confirmationToken"))
+                    assertEquals(1, it.getJSONArray("reservationIds").length())
+                }
                 val retry = UUID.randomUUID().toString()
                 repeat(3) { attempt ->
                     val refusal = runCatching {
@@ -103,9 +114,10 @@ class OrderRecipeEditorTest {
                         else api.request(settings.origin, path, "POST", body, token, retry)
                     }.exceptionOrNull() as ApiRejected
                     assertEquals(409, refusal.status)
-                    assertEquals("insufficient_quantity", refusal.code)
+                    assertEquals(if (damage) "quality_restricted" else "insufficient_quantity", refusal.code)
                 }
                 assertEquals(cached, criticalStart(api, vault, settings, token, author, operation, StartAction.Open, null))
+                if (receipt == null) return@use
                 val replay = reserve()
                 check(replay.getBoolean("replayed") && !replay.has("confirmationToken"))
                 for (field in listOf("startAuthorizationId", "reservationIds", "operationId", "versionId", "authorizedAt")) {

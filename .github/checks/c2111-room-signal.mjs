@@ -6,6 +6,7 @@ import { WebSocket } from 'ws'
 import { testDevice } from './c216-test-device.mjs'
 
 const [, , file, certificate, receiptId] = process.argv
+const output = process.argv[5] === 'output'
 const fixture = JSON.parse(readFileSync(file, 'utf8'))
 assert.equal(fixture.origin, 'https://10.0.2.2:3443')
 assert.equal(process.env.WEB_ORIGIN, fixture.origin)
@@ -24,20 +25,24 @@ async function snapshot(physical, isolated, available) {
   assert.equal(inventory.scopeRevision, scopeRevision)
   assert.ok(Date.parse(inventory.asOf) > previous)
   previous = Date.parse(inventory.asOf)
-  const rows = inventory.positions.filter(p => p.roomReceipts.some(r => r.receiptId === receiptId))
+  const rows = inventory.positions.filter(p => output ? p.positionId === receiptId : p.roomReceipts.some(r => r.receiptId === receiptId))
   assert.equal(rows.length, 1)
   const [p] = rows
   const ids = [p.positionId, p.handlingUnitId, p.lotId, p.locationId, scopeRevision]
   identity ??= ids
   assert.deepEqual(ids, identity)
+  const code = output ? 'web-pack' : 'R3-60'
+  const held = output && isolated === '1'
   assert.deepEqual([p.packageCode, p.physicalQuantity, p.isolatedQuantity, p.availableQuantity,
-    p.reservedQuantity, p.qualityState], ['R3-60', physical, isolated, available, '0', 'eligible'])
-  console.log('R3-60', p.positionId, physical, isolated, available)
+    p.reservedQuantity, p.qualityState], [code, physical, isolated, available, '0', held ? 'restricted' : 'eligible'])
+  if (output) assert.deepEqual([p.unit, p.qualityReason], ['kg', held ? 'output_damage' : null])
+  console.log(code, p.positionId, physical, isolated, available)
 }
 try {
   await once(ws, 'open')
-  await snapshot('58', '5', '53')
-  for (const balance of [['58', '8', '50'], ['55', '5', '50']]) {
+  const balances = output ? [['1', '0', '1'], ['1', '1', '0']] : [['58', '5', '53'], ['58', '8', '50'], ['55', '5', '50']]
+  await snapshot(...balances.shift())
+  for (const balance of balances) {
     const [frame, binary] = await once(ws, 'message', { signal: AbortSignal.timeout(105000) })
     assert.equal(binary, false)
     assert.equal(String(frame), 'critical')

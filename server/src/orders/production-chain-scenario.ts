@@ -160,3 +160,31 @@ export async function seedIssuedMix(tx: PoolClient, org: string, author: string,
     [org, order, version, operation, author])
   return { operation, version, order }
 }
+
+export function outputDamageCommands(request: Request, operator: Headers, receiver: string, operatorDevice: string,
+  signDamage: (input: Buffer) => string) {
+  const endpoint = '/inventory/output-damage'
+  const scan = (code: string, who = operator) => request('GET', endpoint + '?packageCode=' + code, who)
+  function damage(row: Record<string, string>, id = randomUUID(), change = {}, lost = false) {
+    const { positionId, locationId, sourceId, quantity, lotId, handlingUnitId, packageCode, unit } = row
+    const input = { positionId, locationId, sourceId, quantity, reason: 'Трещина корпуса', lotId, handlingUnitId, packageCode, unit, ...change }
+    const signature = signDamage(Buffer.from(['quality_hold_recorded', id, receiver, operatorDevice, ...Object.values(input)].join('\0')))
+    return request('POST', endpoint, { ...operator, 'idempotency-key': id }, { ...input, deviceSignature: signature }, lost)
+  }
+  async function rejectInvalid(target: Record<string, string>) {
+    for (const field of ['lotId', 'handlingUnitId', 'sourceId', 'packageCode', 'unit']) {
+      expect(await damage(target, randomUUID(), { [field]: randomUUID() }), 409)
+    }
+    expect(await damage(target, randomUUID(), { locationId: randomUUID() }), 404)
+    expect(await damage(target, randomUUID(), { quantity: '999' }), 409)
+    expect(await damage(target, randomUUID(), { reason: ' ' }), 400)
+    expect(await scan('T03-10'), 404)
+    const id = randomUUID()
+    expect(await request('POST', endpoint, { ...operator, 'idempotency-key': id }, {
+      positionId: target.positionId, locationId: target.locationId, sourceId: target.sourceId, lotId: target.lotId,
+      handlingUnitId: target.handlingUnitId, packageCode: target.packageCode, quantity: target.quantity, unit: target.unit,
+      reason: 'Повреждение', deviceSignature: 'AA==',
+    }), 403)
+  }
+  return { scan, damage, rejectInvalid }
+}

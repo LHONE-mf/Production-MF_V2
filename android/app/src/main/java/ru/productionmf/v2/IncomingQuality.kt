@@ -41,6 +41,7 @@ internal fun qualityReasonLabel(reason: String) = when (reason) {
     "incoming_pending" -> "Ожидает акта входного ОТК"
     "incoming_time_review" -> "ОТК уточняет время поступления"
     "incoming_legacy_review" -> "ОТК уточняет ранее установленную блокировку"
+    "output_damage" -> "Выпуск изолирован из-за повреждения"
     "isolation" -> "Партия изолирована"
     else -> "Выдача заблокирована"
 }

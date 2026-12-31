@@ -565,7 +565,7 @@ export async function verifyWarehouseMaterialRequests({
   const foreignQa = await loginRecipient(otherOrg, 'qa', undefined, undefined, productionRequest)
   const stockkeeper = await loginRecipient(organizationId, 'warehouse', secondSite, undefined, productionRequest)
   const outsideQa = await loginRecipient(organizationId, 'qa', firstSite, undefined, productionRequest)
-  await verifyCriticalStart({ localQa, operatorDevice: operator.device,
+  await verifyCriticalStart({ localQa, signDamage: operator.sign, operatorDevice: operator.device,
     verifyAssignments: (operation, change) => verifyAssignments(operator.access, replacement.access,
       [otherWorkshop.access, foreign.access, supervisor.access], operation, change),
     verifyQuality: (position, before, after, change) =>
