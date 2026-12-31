@@ -11,7 +11,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
@@ -506,8 +508,11 @@ class LiveTransferDamageTest {
                 trace("quantity")
                 type("Описание повреждения", "Прокол после получения")
                 trace("description")
-                trace("submit-damage")
+                awaitUnique("3")
+                awaitUnique("Прокол после получения")
+                trace("values-confirmed")
                 awaitUnique("Изолировать")
+                trace("submit-damage")
                 press("Изолировать")
                 trace("await-replay")
                 awaitUnique("Повторить с тем же ID · R3-60")
@@ -637,12 +642,26 @@ class ReceiptRefreshTest {
             mark("click")
             await(field)
             mark("dialog")
-            compose.onNodeWithText(field).performTextReplacement("3")
+            if (refresh) {
+                // Both accessibility actions can arrive before Compose draws another frame.
+                fun setter(label: String) = checkNotNull(compose.onNodeWithText(label).assertIsEnabled()
+                    .fetchSemanticsNode().config[SemanticsActions.SetText].action)
+                val quantity = setter(field)
+                val reason = setter("Описание повреждения")
+                compose.runOnIdle {
+                    assertTrue(quantity(AnnotatedString("3")))
+                    assertTrue(reason(AnnotatedString(description)))
+                }
+                mark("same-frame")
+            } else {
+                compose.onNodeWithText(field).performTextReplacement("3")
+                await("3")
+                mark("quantity")
+                compose.onNodeWithText("Описание повреждения").performTextReplacement(description)
+            }
             await("3")
-            mark("quantity")
-            compose.onNodeWithText("Описание повреждения").performTextReplacement(description)
             await(description)
-            mark("description")
+            mark("both-values")
             if (refresh) {
                 compose.runOnIdle { statuses.value = listOf(TransferStatus("event", "applied", null)) }
                 await("Загрузка отправок…")

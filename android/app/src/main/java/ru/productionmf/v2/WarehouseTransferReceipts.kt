@@ -317,15 +317,16 @@ internal fun TransferReceiptScreen(
                     title = { Text("Изоляция · ${transfer.packageCode} · ${transfer.receivedLocation}") },
                     text = {
                         Column(Modifier.verticalScroll(rememberScrollState())) {
-                            OutlinedTextField(edit.damage, { amounts = edit.copy(damage = it) },
+                            OutlinedTextField(edit.damage, { amounts = (amounts ?: edit).copy(damage = it) },
                                 enabled = command == null && transfer.divisible, label = { Text("Повреждено дополнительно") })
-                            OutlinedTextField(edit.description, { amounts = edit.copy(description = it) },
+                            OutlinedTextField(edit.description, { amounts = (amounts ?: edit).copy(description = it) },
                                 enabled = command == null, label = { Text("Описание повреждения") })
                         }
                     },
                     confirmButton = {
                         OutlinedButton(enabled = snapshot != null && command == null && edit.valid(target.physical) && edit.description.isNotBlank(),
                             onClick = {
+                                if (amounts != edit || command != null || queue == null) return@OutlinedButton
                                 val place = ReceiptLocation(target.location, transfer.workshopId, checkNotNull(transfer.receivedLocation))
                                 command = TransferReceiptCommand(transfer, place, UUID.randomUUID().toString(), edit, damageOnly = true)
                             }) { Text("Изолировать") }
