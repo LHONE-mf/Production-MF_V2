@@ -36,7 +36,7 @@ async function seed(db, operators = extraOperators) {
     await tx.query("insert into locations(org_id,id,workshop_id,code) values($1,$2,$3,'Склад'),($1,$4,$5,'Замес')", [org, locationId, empty, dest, source])
     const accounts = ['chief', 'operator', 'technologist', 'warehouse', 'qa', 'supervisor']
     accounts.push(...operators)
-    if (t02 || fillMode) accounts.push('teammate')
+    if (t02 || fillMode || t12) accounts.push('teammate')
     for (const account of accounts) {
       const role = account === 'teammate' || extraOperators.includes(account) ? 'operator' : account
       const id = randomUUID()
@@ -396,7 +396,7 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
       (path, body, status) => send(a, op + path, body, status), (operator = false) => get(operator ? a : master, op + '/measurements'))
     if (t12) {
       const { checkVersions } = await import('./c211-thirty.versions.mjs')
-      const proof = await checkVersions({ db, get, send, chief, tech, master, operator: a, order, cardId, requirements, submission,
+      const proof = await checkVersions({ db, owner, get, send, chief, tech, master, operator: a, order, cardId, requirements, submission,
         dest, workshopId, origin, organizationId, password, otherChief: async () => webLogin(await seed(owner)) })
       writeFileSync(state + '/t12.json', JSON.stringify({ organizationId, password, ...proof }), { mode: 0o600 })
     }
@@ -610,6 +610,12 @@ try {
         AND a.detail->>'operationId'=$1 AND a.detail->>'orderId'=v.order_id::text
       WHERE v.proposal AND v.base_version_id=$2`, [proof.records[0].operationId, proof.records[0].versionId])
     assert.equal(audit.rowCount, 2)
+    const decisions = await owner.query(`
+      SELECT d.action FROM order_decisions d JOIN security_audit a ON a.org_id=d.org_id
+        AND a.action='production_order_' || d.action AND a.actor_id=d.author_id AND a.reason=d.reason
+        AND a.detail->>'versionId'=d.version_id::text AND a.detail->>'orderId'=d.order_id::text
+      WHERE d.version_id=ANY($1::uuid[]) ORDER BY d.action`, [audit.rows.map(row => row.id)])
+    assert.deepEqual(decisions.rows, [{ action: 'approve' }, { action: 'force_approve' }])
     console.log('T12 fresh HTTPS session on restored database matches original journal')
     // Fault injection only in the disposable restored copy, after comparison.
     const fault = await owner.query("UPDATE measurement_corrections SET new_value='99' WHERE id=$1", [proof.correctionId])

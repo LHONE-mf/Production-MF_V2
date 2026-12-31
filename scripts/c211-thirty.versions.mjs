@@ -74,7 +74,8 @@ export async function publishNext({ db, get, send, chief, tech, master, operator
   return { current, change }
 }
 
-async function checkProposals({ db, order, submission, get, send, chief, tech, operator, master }, journal) {
+async function checkProposals(fixture, journal, nextOrder) {
+  const { db, owner, order, submission, get, send, chief, tech, operator, master, workshopId, organizationId } = fixture
   const { operationId, versionId } = submission
   const path = order + '/mix-proposals'
   const edit = { operationId, baseVersionId: versionId, headVersionId: versionId,
@@ -100,6 +101,56 @@ async function checkProposals({ db, order, submission, get, send, chief, tech, o
     viscosity: { measurementId: reading.measurementId, correctionId: reading.corrections[0].correctionId } })
   await send(tech, order + '/decision', { action: 'approve', baseVersionId: first.proposalId, reason }, 409)
   await send(tech, path, edit, 409)
+  const decision = preview + '/decision'
+  const input = { baseVersionId: versionId, operationId, action: 'approve', reason: 'Порядок проверен' }
+  const force = { ...input, action: 'force_approve', reason: 'Срочная проверка цели' }
+  for (const actor of [chief, master, operator]) await send(actor, decision, input, 403)
+  await send(tech, decision, force, 403)
+  await send({ cookie: chief.cookie }, decision, force, 403)
+  await send(chief, decision, { ...force, reason: '  ' }, 400)
+  await send(tech, decision, { ...input, operationId: randomUUID() }, 409)
+  await send(tech, decision, { ...input, baseVersionId: randomUUID() }, 409)
+  await send(tech, decision, { ...input, action: 'return' }, 400)
+  await send(tech, decision, { ...input, authorId: randomUUID() }, 400)
+  const employee = submission.authorId
+  await owner.query("UPDATE employees SET role='supervisor' WHERE id=$1", [employee])
+  await send(tech, decision, input, 409)
+  await owner.query("UPDATE employees SET role='operator', blocked_at=now() WHERE id=$1", [employee])
+  await send(tech, decision, input, 409)
+  await owner.query('UPDATE employees SET blocked_at=NULL WHERE id=$1', [employee])
+  await owner.query('DELETE FROM employee_workshops WHERE employee_id=$1', [employee])
+  await send(tech, decision, input, 409)
+  await owner.query('INSERT INTO employee_workshops VALUES ($1,$2,$3)', [organizationId, employee, workshopId])
+  const replacement = await owner.query(`UPDATE operation_assignments SET employee_id=
+    (SELECT id FROM employees WHERE org_id=$1 AND login='test-teammate')
+    WHERE operation_id=$2 AND employee_id=$3`, [organizationId, operationId, employee])
+  assert.equal(replacement.rowCount, 1)
+  await send(tech, decision, input, 409)
+  await owner.query('UPDATE operation_assignments SET employee_id=$1 WHERE operation_id=$2', [employee, operationId])
+  await owner.query(`INSERT INTO operation_assignments(org_id,order_id,order_version_id,operation_id,employee_id,author_id,revision)
+    SELECT org_id,order_id,order_version_id,operation_id,employee_id,author_id,revision+1
+    FROM current_operation_assignments WHERE operation_id=$1`, [operationId])
+  await send(tech, decision, input, 409)
+  await owner.query('DELETE FROM operation_assignments WHERE operation_id=$1 AND revision>1', [operationId])
+  const keys = [randomUUID(), randomUUID()]
+  const attempts = await Promise.allSettled(keys.map(key =>
+    send({ ...tech, 'x-test-drop': '1' }, decision, input, [200, 409], 'POST', key)))
+  const winner = attempts.findIndex(r => r.status === 'rejected' && r.reason.code === 'ECONNRESET')
+  assert.notEqual(winner, -1)
+  assert.equal(attempts[1 - winner].value.code, 'version_stale')
+  const approvalKey = keys[winner]
+  const approve = actor => send(actor, decision, input, 200, 'POST', approvalKey)
+  const approved = await approve(tech)
+  assert.deepEqual(approved, await get(chief, order))
+  const entry = approved.decisions.at(-1)
+  assert.deepEqual([entry.versionId, entry.action, entry.authorId, entry.reason],
+    [first.proposalId, input.action, approved.versions[0].authorId, input.reason])
+  assert.ok(Number.isFinite(Date.parse(entry.at)))
+  await owner.query("UPDATE employees SET role='supervisor' WHERE id=$1", [entry.authorId])
+  await send(tech, decision, input, 403, 'POST', approvalKey)
+  await owner.query("UPDATE employees SET role='technologist' WHERE id=$1", [entry.authorId])
+  await send(tech, decision, { ...input, reason }, 409, 'POST', approvalKey)
+  await send(chief, decision, force, 409)
   const update = { ...edit, headVersionId: first.proposalId, nextInstruction: undefined, viscosityTarget: '2' }
   const race = await Promise.all([chief, tech].map(actor => send(actor, path, update, [200, 409])))
   const second = race.find(r => r.proposalId)
@@ -108,7 +159,16 @@ async function checkProposals({ db, order, submission, get, send, chief, tech, o
   const latest = path + '/' + second.proposalId
   const result = await get(chief, latest)
   assert.deepEqual([result.field, result.before, result.after, result.viscosity], ['viscosityTarget', '1', '2', null])
-  const active = await get(chief, order)
+  await send(tech, decision, input, 409)
+  assert.deepEqual(await approve(tech), approved)
+  const active = await browserOrders(fixture, await get(chief, order), nextOrder, undefined, { latest, force })
+  assert.deepEqual(await get(chief, order), active)
+  assert.deepEqual(active.decisions.slice(0, -1), approved.decisions)
+  const forced = active.decisions.at(-1)
+  assert.deepEqual([forced.versionId, forced.action, forced.authorId, forced.reason],
+    [second.proposalId, force.action, active.createdBy, force.reason])
+  assert.equal(active.decisions.filter(d => d.versionId === first.proposalId).length, 1)
+  assert.deepEqual(await get(chief, latest), result)
   assert.deepEqual([active.currentVersionId, active.approvedVersionId], [versionId, versionId])
   assert.deepEqual(active.versions.map(v => [v.versionId, v.proposal]),
     [[second.proposalId, true], [first.proposalId, true], [versionId, false]])
@@ -164,11 +224,10 @@ export async function checkVersions(fixture) {
   const wrong = { versionId: next.currentVersionId, requestedQuantity: '18', unit: 'kg' }
   assert.equal((await send(operator, op + '/critical-start', wrong, 409)).code, 'version_stale')
   assert.deepEqual(await facts(db), before)
-  const { latest, active } = await checkProposals(fixture, original)
+  const { latest, active } = await checkProposals(fixture, original, approved)
   assert.deepEqual(await journal(), original)
   assert.deepEqual((await get(operator, '/operations?workshopId=' + workshopId)).map(r => [r.operationId, r.versionId]),
     [[operationId, versionId]])
-  await browserOrders(fixture, active, approved)
   const close = { versionId, submissionEventId: eventId, decision: 'close', locationId: dest,
     lotNumber: 'T12', packageCode: 'T12', packageKind: 'Бак' }
   const output = await send(master, op + '/close', close)
@@ -234,6 +293,7 @@ export async function checkVersions(fixture) {
   await browserOrders(fixture, final, approved, mix)
   const foreign = await fixture.otherChief()
   await get(foreign, latest, 404)
+  await send(foreign, latest + '/decision', { action: 'force_approve', reason, baseVersionId: versionId, operationId }, 404)
   await get(foreign, archive, 404)
   await get({ ...chief, 'X-CSRF-Token': foreign['X-CSRF-Token'] }, archive, 403)
   await send(chief, '/auth/logout', undefined, 204)
@@ -244,7 +304,7 @@ export async function checkVersions(fixture) {
   return { archive, records, latest, correctionId: correction.correctionId }
 }
 
-async function browserOrders({ origin, organizationId, password }, current, approved, mix) {
+async function browserOrders({ origin, organizationId, password }, current, approved, mix, approval) {
   const browser = await chromium.launch({ env: { ...process.env, HOME: process.env.T14_HOME },
     executablePath: process.env.CHROME_BIN || '/usr/bin/chromium', args: ['--no-proxy-server'] })
   try {
@@ -266,9 +326,20 @@ async function browserOrders({ origin, organizationId, password }, current, appr
     }
     await page.getByText('Версии и решения', { exact: true }).click()
     if (!mix) {
+      const head = current.versions[0]
+      await page.getByText('Версия ' + head.version + ' · Предложение · ' + head.reason, { exact: true }).click()
+      await page.getByLabel('Причина утверждения предложения').fill(approval.force.reason)
+      const response = page.waitForResponse(r => r.url().endsWith(approval.latest + '/decision'))
+      await click('Форсировать утверждение предложения')
+      const result = await response
+      assert.equal(result.status(), 200)
+      assert.deepEqual(result.request().postDataJSON(), approval.force)
+      await page.getByText(/Предложение без применения/).nth(1).waitFor()
+      assert.equal(await page.getByLabel('Причина утверждения предложения').count(), 0)
       const proposal = current.versions[1]
       await page.getByText('Версия ' + proposal.version + ' · Предложение · ' + proposal.reason, { exact: true }).click()
       await page.getByText(/Контроль результата · Записать результат контроля/).first().waitFor()
+      return result.json()
     } else {
       const version = current.versions.find(v => v.versionId === mix.versionId)
       await page.getByText('Версия ' + version.version + ' · ' + version.reason, { exact: true }).click()

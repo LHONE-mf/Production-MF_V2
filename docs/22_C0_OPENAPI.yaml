@@ -1524,6 +1524,54 @@ paths:
         '409': { $ref: '#/components/responses/E409' }
         '429': { $ref: '#/components/responses/E429' }
         '503': { $ref: '#/components/responses/E503' }
+  /production-orders/{orderId}/mix-proposals/{proposalId}/decision:
+    post:
+      operationId: approveActiveMixProposal
+      tags: [production-orders]
+      description: >-
+        Только последнее отдельное предложение к действующей версии начатого замеса.
+        Технолог утверждает в обычном порядке. Начальник форсирует с обязательной причиной.
+        Решение в decisions относится к proposalId. Версия остаётся предложением без применения.
+        currentVersionId, approvedVersionId, допуск и факты сохраняются. Повтор ключа возвращает
+        исходную квитанцию. Для актуального состояния повторно прочитайте ПЗ.
+      parameters:
+      - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: proposalId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      - { name: X-CSRF-Token, in: header, description: Обязателен с веб-cookie, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [baseVersionId, operationId, action]
+              properties:
+                baseVersionId: { type: string, format: uuid }
+                operationId: { type: string, format: uuid }
+                action: { enum: [approve, force_approve] }
+                reason: { type: string, maxLength: 500 }
+              if:
+                properties:
+                  action: { const: force_approve }
+              then:
+                required: [reason]
+                properties:
+                  reason: { pattern: '\S' }
+      responses:
+        '200':
+          description: ПЗ с решением по предложению без переключения
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Order' }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '429': { $ref: '#/components/responses/E429' }
+        '503': { $ref: '#/components/responses/E503' }
   /production-orders/{orderId}/mix-proposals/{proposalId}:
     get:
       operationId: previewActiveMixRevision

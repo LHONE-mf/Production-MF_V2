@@ -339,11 +339,14 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       [actor.org_id, order.id])
   }
 
-  function runWrite(request: FastifyRequest, name: string, payload: unknown[], chiefOnly: boolean,
+  function runWrite(request: FastifyRequest, name: string, payload: unknown[], required: 'engineering' | 'chief' | 'technologist',
     run: (tx: PoolClient, actor: AuthorizedActor) => Promise<{ status: number; body: unknown }>,
   ) {
     return withAccess(request, 'write', 'engineering', async (tx, actor) => {
-      requireRole(actor.role, chiefOnly)
+      requireRole(actor.role, required === 'chief')
+      if (required === 'technologist' && actor.role !== required) {
+        return fail(403, 'permission_denied', 'Обычное решение принимает технолог')
+      }
       return command(tx, request, actor.org_id, actor.employee_id, 'production_order_' + name, payload, () => run(tx, actor))
     })
   }
@@ -565,7 +568,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     ...draftInputs, orderId: uuid, action: { enum: ['submit', 'force_approve'] }, reason: text(500),
   }, ['draftId', 'draftRevision', 'orderId']) } }, async (request, reply) => {
     const input = request.body
-    const outcome = await runWrite(request, 'create', [canonicalJson(input)], true, async (tx, actor) => {
+    const outcome = await runWrite(request, 'create', [canonicalJson(input)], 'chief', async (tx, actor) => {
       const forced = input.action === 'force_approve'
       const reason = input.reason?.trim()
       if (forced && !reason) return invalid('Укажите причину форсированного утверждения', ['Причина'])
@@ -599,7 +602,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   }, async (request, reply) => {
     const id = request.params.orderId.toLowerCase()
     const input = request.body
-    const outcome = await runWrite(request, 'propose_mix', [id, canonicalJson(input)], false, async (tx, actor) => {
+    const outcome = await runWrite(request, 'propose_mix', [id, canonicalJson(input)], 'engineering', async (tx, actor) => {
       const org = actor.org_id
       const base = input.baseVersionId.toLowerCase()
       const operationId = input.operationId.toLowerCase()
@@ -621,26 +624,59 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     return reply.code(outcome.status).send(outcome.body)
   })
 
-  api.get<{ Params: { orderId: string; proposalId: string } }>(proposals + '/:proposalId', {
-    schema: { params: object({ orderId: uuid, proposalId: uuid }) },
-  }, request => withAccess(request, 'read', 'chief', async (tx, actor) => {
-    const org = actor.org_id
-    const id = request.params.orderId.toLowerCase()
-    const proposalId = request.params.proposalId.toLowerCase()
+  type ProposalParams = { orderId: string; proposalId: string }
+  const proposalParams = object({ orderId: uuid, proposalId: uuid })
+  const proposalPath = proposals + '/:proposalId'
+  async function reviewProposal(tx: PoolClient, org: string, id: string, proposalId: string) {
     const { rows: [proposal] } = await tx.query<{ base: string; operation: string; snapshot: Snapshot }>(`
       SELECT v.base_version_id AS base, a.response->>'operationId' AS operation, v.snapshot
       FROM production_order_versions v JOIN command_idempotency a ON a.org_id=v.org_id AND a.actor_scope=v.author_id::text
         AND a.response->>'baseVersionId'=v.base_version_id::text AND a.response->>'orderId'=v.order_id::text
         AND a.operation='production_order_propose_mix' AND a.status_code=200 AND a.response->>'proposalId'=v.id::text
-      WHERE (v.org_id,v.order_id,v.id)=($1,$2,$3) AND v.proposal`, [org, id, proposalId])
+      WHERE (v.org_id,v.order_id,v.id)=($1,$2,$3) AND v.proposal
+        AND v.card_draft_version_id IS NULL AND v.tech_card_version_id IS NOT DISTINCT FROM
+          (SELECT tech_card_version_id FROM production_order_versions WHERE id=v.base_version_id)`, [org, id, proposalId])
     if (!proposal) return missing()
     const { base, operation } = proposal
     await routeRequirements(tx, org, id, base, true)
     const { snapshot } = await currentOrder(tx, org, id)
-    const { preview } = await activeRevision(tx, org, id, base, operation,
-      proposalId, snapshot, fail)
-    return preview(actor, proposal.snapshot)
-  }, { bindWebSession: true }))
+    const { compare, preview } = await activeRevision(tx, org, id, base, operation, proposalId, snapshot, fail)
+    const diff = compare(proposal.snapshot)
+    return { diff, snapshot: proposal.snapshot, preview: (actor: AuthorizedActor) => preview(actor, diff) }
+  }
+
+  api.get<{ Params: ProposalParams }>(proposalPath, { schema: { params: proposalParams } },
+    request => withAccess(request, 'read', 'chief', async (tx, actor) => {
+      const review = await reviewProposal(tx, actor.org_id, request.params.orderId.toLowerCase(), request.params.proposalId.toLowerCase())
+      return review.preview(actor)
+    }, { bindWebSession: true }))
+
+  type MixDecision = { baseVersionId: string; operationId: string; action: 'approve' | 'force_approve'; reason?: string }
+  api.post<{ Params: ProposalParams; Body: MixDecision }>(proposalPath + '/decision', {
+    schema: { params: proposalParams, body: object({
+      baseVersionId: uuid, operationId: uuid, action: { enum: ['approve', 'force_approve'] }, reason: text(500),
+    }, ['baseVersionId', 'operationId', 'action']) },
+  }, async (request, reply) => {
+    const id = request.params.orderId.toLowerCase()
+    const version = request.params.proposalId.toLowerCase()
+    const { action, operationId, baseVersionId } = request.body
+    const forced = action === 'force_approve'
+    const outcome = await runWrite(request, 'decide_mix', [id, version, canonicalJson(request.body)], forced ? 'chief' : 'technologist', async (tx, actor) => {
+      const reason = request.body.reason?.trim()
+      if (forced && !reason) return invalid('Укажите причину форсированного утверждения')
+      const org = actor.org_id
+      const { diff, snapshot } = await reviewProposal(tx, org, id, version)
+      if (diff.operationId !== operationId.toLowerCase() || diff.baseVersionId !== baseVersionId.toLowerCase() ||
+          (await tx.query('SELECT 1 FROM order_decisions WHERE (org_id,order_id,version_id)=($1,$2,$3)', [org, id, version])).rowCount) {
+        return fail(409, 'version_stale', 'Обновите предложение и решения по ПЗ')
+      }
+      const { blockers } = await validatePlan(tx, org, snapshot, id)
+      if (blockers.length) return fail(409, 'invalid_request', blockers.join('. '), { routeBlockers: blockers })
+      await recordDecision(tx, actor, id, version, action, reason || 'Проверено технологом')
+      return { status: 200, body: await detail(tx, org, id) }
+    })
+    return reply.code(outcome.status).send(outcome.body)
+  })
 
   api.post<{ Params: { orderId: string }; Body: Revision }>(root + '/:orderId/versions', {
     bodyLimit: 48 * 1024,
@@ -654,7 +690,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   }, async (request, reply) => {
     const input = request.body
     const id = request.params.orderId.toLowerCase()
-    const outcome = await runWrite(request, 'revise', [id, canonicalJson(input)], false, async (tx, actor) => {
+    const outcome = await runWrite(request, 'revise', [id, canonicalJson(input)], 'engineering', async (tx, actor) => {
       const order = await currentOrder(tx, actor.org_id, id)
       if (order.status === 'returned' && actor.role !== 'chief') return fail(403, 'permission_denied', 'ПЗ находится на доработке у начальника')
       if (!input.reason.trim()) return invalid('Укажите причину изменения')
@@ -755,7 +791,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     const id = request.params.orderId.toLowerCase()
     const input = request.body
     const version = input.baseVersionId.toLowerCase()
-    const outcome = await runWrite(request, 'confirm_route', [id, canonicalJson(input)], true, async (tx, actor) => {
+    const outcome = await runWrite(request, 'confirm_route', [id, canonicalJson(input)], 'chief', async (tx, actor) => {
       const { stages, stageDependencies } = await routeRequirements(tx, actor.org_id, id, version)
       await confirmRoute(tx, actor, { id, versionId: version, stages, stageDependencies },
         input.operations, fail)
@@ -771,7 +807,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       const id = request.params.orderId.toLowerCase()
       const operationId = request.params.operationId.toLowerCase()
       const version = request.body.baseVersionId.toLowerCase()
-      const outcome = await runWrite(request, 'issue_operation', [id, version, operationId], true, async (tx, actor) => {
+      const outcome = await runWrite(request, 'issue_operation', [id, version, operationId], 'chief', async (tx, actor) => {
         await routeRequirements(tx, actor.org_id, id, version)
         const receipt = await issueRouteOperation(tx, actor, id, version, operationId, fail)
         return { status: 200, body: receipt }
@@ -837,11 +873,9 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   }, async (request, reply) => {
     const id = request.params.orderId.toLowerCase()
     const { baseVersionId, action } = request.body
-    const chiefOnly = action === 'force_approve' || action === 'resubmit'
-    const outcome = await runWrite(request, 'decide', [id, canonicalJson(request.body)], chiefOnly, async (tx, actor) => {
-      if ((action === 'approve' || action === 'return') && actor.role !== 'technologist') {
-        return fail(403, 'permission_denied', 'Обычное решение принимает технолог')
-      }
+    const role = action === 'force_approve' || action === 'resubmit' ? 'chief'
+      : action === 'approve' || action === 'return' ? 'technologist' : 'engineering'
+    const outcome = await runWrite(request, 'decide', [id, canonicalJson(request.body)], role, async (tx, actor) => {
       const order = await currentOrder(tx, actor.org_id, id)
       const version = baseVersionId.toLowerCase()
       const stale = () => fail(409, 'version_stale', 'Обновите состояние ПЗ перед принятием решения', { currentVersionId: order.currentVersionId })

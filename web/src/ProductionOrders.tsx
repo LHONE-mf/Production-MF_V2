@@ -34,7 +34,7 @@ type OrderSummary = { orderId: string; number: string; title: string; status: st
 type Card = { cardId: string; code: string; defaultPublishedVersionId: string | null;
   versions: { versionId: string; version: number; status: string; requirements: { mixOutputs?: MixOutput[] } }[] }
 type Snapshot = { title: string; description: string; plan: Planning; proposedItems: CatalogItem[] }
-type Version = { versionId: string; version: number; reason: string; authorId: string; at: string; proposal: boolean;
+type Version = { versionId: string; baseVersionId: string | null; version: number; reason: string; authorId: string; at: string; proposal: boolean;
   cardWithdrawn: boolean; cardVersionId: string | null; cardDraftVersionId: string | null; snapshot: Snapshot }
 type Order = { orderId: string; number: string; status: string; currentVersionId: string; approvedVersionId: string | null;
   routeConfirmation?: ConfirmedRoute; versions: Version[]; decisions: { action: string; reason: string; versionId: string; authorId: string; at: string }[] }
@@ -188,11 +188,16 @@ export function OrderPlanFields({ plan, update, references, proposed = [], edita
   </>
 }
 
-function OrderHistory({ order, items, csrf }: { order: Order; items: CatalogItem[]; csrf?: string }) {
+function OrderHistory({ order, items, csrf, decide, busy, chief }: {
+  order: Order; items: CatalogItem[]; csrf?: string; busy: boolean; chief: boolean
+  decide: (segment: string, body: object) => void
+}) {
+  const mix = order.routeConfirmation?.mixingOperation
   return <details>
     <summary>Версии и решения</summary>
     {order.decisions.map(entry => <p key={entry.versionId + entry.action}>
-      {actionNames[entry.action]} · {new Date(entry.at).toLocaleString()} · {entry.reason}<br /><small>Автор {entry.authorId}</small>
+      {order.versions.some(v => v.versionId === entry.versionId && v.proposal) && 'Предложение без применения · '}
+      {actionNames[entry.action]} · версия {order.versions.find(v => v.versionId === entry.versionId)?.version} · {new Date(entry.at).toLocaleString()} · {entry.reason}<br /><small>Автор {entry.authorId}</small>
     </p>)}
     {order.versions.map(version => <details key={version.versionId}>
       <summary>Версия {version.version}{version.proposal ? ' · Предложение' : ''} · {version.reason}</summary>
@@ -201,7 +206,20 @@ function OrderHistory({ order, items, csrf }: { order: Order; items: CatalogItem
       {version.cardVersionId && <p>Версия техкарты {version.cardVersionId}{version.cardWithdrawn ? ' · Отозвана' : ''}</p>}
       {version.cardDraftVersionId && <p>Черновая версия техкарты {version.cardDraftVersionId}</p>}
       <PlanSummary snapshot={version.snapshot} items={items} />
-      {csrf && version.snapshot.plan.route?.mixing && order.decisions.some(entry =>
+      {version.proposal && version === order.versions[0] && mix && !mix.closed && !version.cardWithdrawn &&
+        version.baseVersionId === order.currentVersionId && !order.decisions.some(d => d.versionId === version.versionId) &&
+        <form className="inline-form" onSubmit={(event: FormEvent<HTMLFormElement>) => {
+          event.preventDefault()
+          decide('/mix-proposals/' + version.versionId + '/decision', {
+            baseVersionId: version.baseVersionId, operationId: mix.operationId,
+            action: chief ? 'force_approve' : 'approve', reason: new FormData(event.currentTarget).get('reason'),
+          })
+        }}>
+          <p>Замес продолжится по действующей версии. Это решение не переключает требования.</p>
+          <label>Причина утверждения предложения<textarea name="reason" maxLength={500} required={chief} /></label>
+          <button disabled={busy}>{chief ? 'Форсировать утверждение предложения' : 'Утвердить предложение'}</button>
+        </form>}
+      {csrf && !version.proposal && version.snapshot.plan.route?.mixing && order.decisions.some(entry =>
         entry.versionId === version.versionId && ['approve', 'force_approve'].includes(entry.action)) &&
         <ClosedMixes csrf={csrf} orderId={order.orderId} versionId={version.versionId} />}
     </details>)}
@@ -271,7 +289,8 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
     if (pending.current?.body !== fingerprint) pending.current = { body: fingerprint, key: crypto.randomUUID() }
     const key = pending.current.key
     void run(async () => {
-      setOrder(await write<Order>(path, body, key))
+      const result = await write<Order>(path, body, key)
+      setOrder(segment.startsWith('/mix-proposals/') ? await read<Order>(ordersPath + '/' + order.orderId) : result)
       pending.current = undefined
       setEdit(undefined)
       setAction(undefined)
@@ -373,7 +392,7 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
         order.routeConfirmation.versionId === current.versionId && order.approvedVersionId === current.versionId &&
         <OperationIssue key={queueSession + ':' + order.orderId + ':' + current.versionId} csrf={queueSession}
           orderId={order.orderId} route={order.routeConfirmation} disabled={busy} onIssued={workshopId => setIssued({ csrf: queueSession, workshopId })} />}
-      <OrderHistory csrf={queueSession} order={order} items={references.items} />
+      <OrderHistory chief={chief} busy={busy} decide={mutate} csrf={queueSession} order={order} items={references.items} />
     </article>}
     {queueSession && <WorkshopQueue key={queueSession} csrf={queueSession} orders={references?.orders} issued={issued?.csrf === queueSession ? issued : undefined} />}
   </section>

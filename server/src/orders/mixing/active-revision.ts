@@ -50,24 +50,28 @@ export async function activeRevision(tx: PoolClient, org: string, order: string,
     }
   }
 
-  async function preview(actor: AuthorizedActor, proposal: { plan: OrderPlan }) {
-    const { journal, verified } = await readBatch(tx, actor, operation, fail)
+  function compare(proposal: { plan: OrderPlan }) {
     const proposed = proposal.plan.requirements
     const instruction = proposed?.operations?.find(o => o.stage === successor.stage)?.requirements
     const target = proposed?.targets?.find(t => t.mixingIndicator === 'viscosity')?.value
     const changed = target !== viscosity.value
-    if (!verified || !instruction || !target || changed === (instruction !== successor.requirements)) {
-      return fail(409, 'version_stale', 'Проверьте предложение и исходные измерения')
+    if (!instruction?.trim() || !target || changed === (instruction !== successor.requirements)) {
+      return fail(409, 'version_stale', 'Проверьте изменение требований')
     }
     const before = changed ? viscosity.value : successor.requirements
     successor.requirements = instruction
     viscosity.value = target
     if (canonicalJson(snapshot) !== canonicalJson(proposal)) return fail(409, 'version_stale', 'Изменены другие требования')
-    const measurementId = changed ? undefined : journal.latestMeasurementIds.viscosity
-    const reading = journal.measurements.find(m => m.measurementId === measurementId)
     return { proposalId: head, operationId: operation, baseVersionId: version, nextStage: successor.stage,
-      field: changed ? 'viscosityTarget' : 'nextInstruction', before, after: changed ? target : instruction,
-      viscosity: reading ? { measurementId, correctionId: reading.corrections.at(-1)?.correctionId ?? null } : null }
+      field: changed ? 'viscosityTarget' : 'nextInstruction', before, after: changed ? target : instruction }
   }
-  return { edit, preview }
+
+  async function preview(actor: AuthorizedActor, diff: ReturnType<typeof compare>) {
+    const { journal, verified } = await readBatch(tx, actor, operation, fail)
+    if (!verified) return fail(409, 'version_stale', 'Проверьте исходные измерения')
+    const measurementId = diff.field === 'viscosityTarget' ? undefined : journal.latestMeasurementIds.viscosity
+    const reading = journal.measurements.find(m => m.measurementId === measurementId)
+    return { ...diff, viscosity: reading ? { measurementId, correctionId: reading.corrections.at(-1)?.correctionId ?? null } : null }
+  }
+  return { edit, compare, preview }
 }
