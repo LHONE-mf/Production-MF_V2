@@ -591,6 +591,9 @@ class ReceiptRefreshTest {
     private fun setter(label: String) = checkNotNull(compose.onNodeWithText(label).assertIsEnabled()
         .fetchSemanticsNode().config[SemanticsActions.SetText].action)
 
+    private fun count(text: String) = compose.onAllNodesWithText(text).fetchSemanticsNodes().size
+    private fun await(text: String) = compose.waitUntil(40_000) { count(text) == 1 }
+
     @Test fun receiptEditsBeforeNextFrame() {
         val place = ReceiptLocation("location", "site", "А")
         val transfer = IncomingTransfer("transfer", "event", "operation", "site", "А", "1", "R3-60", "R3-v4",
@@ -606,9 +609,14 @@ class ReceiptRefreshTest {
                     }
                 }
             }
-            compose.onNodeWithText("Принять · R3-60").performScrollTo().performClick()
+            val accept = "Принять · R3-60"
+            await(accept)
+            compose.onNodeWithText(accept).performScrollTo().assertIsEnabled().performClick()
+            await("Место фактической приёмки")
             compose.onNodeWithText(place.code).performClick()
+            await("Выбрано · ${place.code}")
             compose.onNodeWithText("Недостача или повреждение").performScrollTo().performClick()
+            await("Фактически принято")
             val quantity = setter("Фактически принято")
             val damage = setter("Из них повреждено")
             compose.runOnIdle {
@@ -619,6 +627,7 @@ class ReceiptRefreshTest {
             compose.onNodeWithText(confirm).assertIsNotEnabled()
             compose.onNodeWithText("Описание повреждения").performScrollTo().performTextReplacement("Разрыв")
             compose.onNodeWithText(confirm).assertIsEnabled().performClick()
+            await("Приёмка подтверждена.")
             compose.waitForIdle()
             assertEquals(ReceiptAmounts("58", "5", "Разрыв"), sent.single().amounts)
         }
@@ -643,8 +652,6 @@ class ReceiptRefreshTest {
         val release = CompletableDeferred<Unit>()
         var reads = 0
         val sent = mutableListOf<TransferReceiptCommand>()
-        fun count(text: String) = compose.onAllNodesWithText(text).fetchSemanticsNodes().size
-        fun await(text: String) = compose.waitUntil(40_000) { count(text) == 1 }
         val description = "Прокол после получения"
         ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
