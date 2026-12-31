@@ -3,7 +3,9 @@ package ru.productionmf.v2
 import android.util.Base64
 import androidx.compose.ui.test.performClick
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assume.assumeNotNull
 import androidx.compose.foundation.layout.Column
@@ -75,6 +77,8 @@ class OrderRecipeEditorTest {
         val competing = fixture.getJSONObject("competing")
         runBlocking {
             WifiApi(app).use { api ->
+                // Wait for Wi-Fi and default route callbacks before the queue snapshots the revision.
+                withTimeout(10_000) { api.networkChanges.first { it >= 2L } }
                 val queue = readWorkshopQueue(api, settings, token, fixture.getString("source"), "operator")
                 fun assigned(order: JSONObject) = queue.operations.single {
                     it.assignedToMe && it.orderId == order.getString("orderId") && it.operationId == order.getString("operationId")
