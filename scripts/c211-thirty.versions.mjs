@@ -213,6 +213,16 @@ async function checkProposals(fixture, journal, nextOrder) {
   assert.equal(receipt.originalHash, createHash('sha256').update(JSON.stringify(originalAck)).digest('hex'))
   assert.deepEqual(await submit(originalAck, 200), receipt)
   await submit({ ...originalAck, payload: { ...originalAck.payload, completed: 'Другое' } }, 409)
+  const hold = randomUUID()
+  await owner.query("INSERT INTO quality_holds (org_id,id,position_id,reason) VALUES ($1,$2,$3,'isolation')",
+    [organizationId, hold, draw.positionId])
+  try {
+    assert.equal((await get(operator, ackPath, 409)).code, 'quality_restricted')
+    assert.equal((await submit(staleProposal, 409)).code, 'quality_restricted')
+    assert.deepEqual(await submit(originalAck, 200), receipt)
+  } finally {
+    await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold])
+  }
   const update = { ...edit, headVersionId: first.proposalId, nextInstruction: undefined, viscosityTarget: '2' }
   const race = await Promise.all([chief, tech].map(actor => send(actor, path, update, [200, 409])))
   const second = race.find(r => r.proposalId)
@@ -245,6 +255,27 @@ async function checkProposals(fixture, journal, nextOrder) {
   const target = await get(operator, ackPath)
   assert.deepEqual(target.diff, result)
   const pending = await sign(target)
+  const unchanged = await facts(db)
+  for (const change of ["max_quantity=max_quantity+1", "used_at=used_at+interval '1 microsecond'"]) {
+    const { rows: [start] } = await owner.query(
+      'SELECT max_quantity::text,used_at::text FROM start_authorizations WHERE id=$1', [draw.startAuthorizationId])
+    await owner.query('UPDATE start_authorizations SET ' + change + ' WHERE id=$1', [draw.startAuthorizationId])
+    try {
+      await get(operator, ackPath, 409)
+      await submit(pending, 409)
+      assert.deepEqual(await submit(originalAck, 200), receipt)
+    } finally {
+      await owner.query('UPDATE start_authorizations SET max_quantity=$2,used_at=$3 WHERE id=$1',
+        [draw.startAuthorizationId, start.max_quantity, start.used_at])
+    }
+  }
+  await owner.query('UPDATE reservations SET remaining=1 WHERE id=$1 AND remaining=0', [draw.reservationId])
+  try {
+    assert.equal((await submit(pending, 409)).code, 'quality_restricted')
+  } finally {
+    await owner.query('UPDATE reservations SET remaining=0 WHERE id=$1', [draw.reservationId])
+  }
+  assert.deepEqual(await facts(db), unchanged)
   await setStatus('received')
   await submit(pending, 409)
   await setStatus('applied')
@@ -269,6 +300,16 @@ async function checkProposals(fixture, journal, nextOrder) {
       }
       assert.fail('Expected organization lock waiters')
     }
+    // Revoke while a fresh signature and a committed receipt are waiting for the same lock.
+    await gate.query("UPDATE devices SET status='revoked' WHERE id=$1", [pending.deviceId])
+    const revoked = Promise.all([submit(pending, 403), submit(originalAck, 403)])
+    await waiting(2)
+    await gate.query('COMMIT')
+    assert.deepEqual((await revoked).map(r => r.code), ['device_not_approved', 'device_not_approved'])
+    await gate.query("UPDATE devices SET status='approved' WHERE id=$1", [pending.deviceId])
+    assert.deepEqual(await submit(originalAck, 200), receipt)
+    await gate.query('BEGIN')
+    await gate.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [organizationId])
     measurement = send(operator, op + '/measurements', { ...extra, versionId,
       startAuthorizationId: draw.startAuthorizationId, occurredAt: new Date().toISOString(), sampleContext: {} })
     await waiting(1)
@@ -503,7 +544,7 @@ async function androidAck({ db, send, chief, organizationId, password, draw }, e
   const { execFile } = await import('node:child_process')
   const device = randomUUID()
   const fixture = { origin: 'https://10.0.2.2:38473', org: organizationId, password, device,
-    author: draw.authorId, operationId: draw.operationId, versionId: draw.versionId }
+    author: draw.authorId, operationId: draw.operationId, versionId: draw.versionId, startId: draw.startAuthorizationId }
   const phase = async name => {
     const register = name === 'register'
     const { stdout } = await promisify(execFile)('adb', ['shell', 'am', 'instrument', '-w', '-e', 'class',

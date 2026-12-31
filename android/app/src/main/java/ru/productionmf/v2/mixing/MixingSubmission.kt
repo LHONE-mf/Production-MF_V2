@@ -18,6 +18,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -45,7 +47,19 @@ private fun JSONObject.rejectedSubmissions(version: String, start: String): List
 
 private class SnapshotChanged : Exception()
 
+// A second Activity must not sign a new ACK while a handoff is being saved or retried.
+internal val submissionLock = Mutex()
+
+internal fun submissionAddress(operation: String, version: String, start: String) = "submission:$operation:$version:$start"
+
 internal suspend fun mixingSubmission(
+    wifi: WifiApi, vault: Vault, settings: ServerSettings, session: String, author: String,
+    operation: String, confirmed: SubmissionView?,
+): SubmissionView = submissionLock.withLock {
+    submitOrRead(wifi, vault, settings, session, author, operation, confirmed)
+}
+
+private suspend fun submitOrRead(
     wifi: WifiApi, vault: Vault, settings: ServerSettings, session: String, author: String,
     operation: String, confirmed: SubmissionView?,
 ): SubmissionView {
@@ -61,7 +75,7 @@ internal suspend fun mixingSubmission(
     check(batch.getString("operationId") == operation && batch.getString("operationStatus") == "Операция не закрыта")
     val version = batch.getString("versionId")
     val start = batch.getString("startAuthorizationId")
-    val address = "submission:$operation:$version:$start"
+    val address = submissionAddress(operation, version, start)
     val saved = vault.criticalStart(settings, author, address) ?: JSONObject()
     val command = saved.optJSONObject("pending")
     val view = SubmissionView(version, start, command?.getString("key"),
@@ -107,7 +121,7 @@ internal suspend fun mixingSubmission(
         }
         saved.put("original", original).put("receipt", receipt)
         store()
-        if (command != null) mixingSubmission(wifi, vault, settings, session, author, operation, null)
+        if (command != null) submitOrRead(wifi, vault, settings, session, author, operation, null)
         else view.copy(pending = null, event = event, stale = false)
     }
 }

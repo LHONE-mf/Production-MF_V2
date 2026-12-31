@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../db.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
+import { eligibleMixInputs } from '../inventory.js'
 import { ackSchema, type VersionAck } from './sync-event.js'
 import type { registerProductionOrders } from '../orders/production-orders.js'
 
@@ -32,6 +33,30 @@ export function registerVersionAck(api: FastifyInstance, { withAccess, command, 
 
   async function evidence(tx: PoolClient, actor: AuthorizedActor, operation: string, start: Start) {
     const org = actor.org_id
+    // Only new evidence depends on live admission and quality. Replay returns the stored receipt.
+    const admission = await tx.query(`
+      SELECT FROM start_authorizations a
+      JOIN server_events e ON (e.org_id,e.event_id,e.author_id,e.device_id,e.scope_revision)=
+        (a.org_id,a.event_id,a.employee_id,a.device_id,a.access_revision)
+      JOIN command_idempotency c ON c.org_id=a.org_id AND c.actor_scope=a.employee_id::text || ':' || a.device_id::text
+        AND c.operation='critical_start_confirm' AND c.status_code=200
+      WHERE (a.org_id,a.id)=($1,$2) AND a.used_at>=a.authorized_at AND a.used_at<=clock_timestamp()
+        AND e.original::jsonb->>'unit'=a.unit
+        AND (e.original::jsonb->>'requestedQuantity')::numeric=a.max_quantity
+        AND (e.original::jsonb->>'authorizedAt')::timestamptz=a.authorized_at
+        AND c.response @> jsonb_build_object('operationId',a.operation_id,'versionId',a.order_version_id,'startAuthorizationId',a.id)
+        AND (c.response->>'startedAt')::timestamptz=a.used_at
+        AND EXISTS (
+          SELECT FROM command_idempotency permit
+          WHERE (permit.org_id,permit.actor_scope,permit.operation,permit.status_code)=(a.org_id,c.actor_scope,'critical_start',200)
+            AND permit.response->>'startAuthorizationId'=a.id::text
+            AND permit.response->>'authorizedAt'=e.original::jsonb->>'authorizedAt'
+            AND ARRAY(SELECT jsonb_array_elements_text(permit.response->'reservationIds') ORDER BY 1)=
+              ARRAY(SELECT id::text FROM reservations WHERE org_id=a.org_id AND authorization_id=a.id ORDER BY 1))`, [org, start.id])
+    if (admission.rowCount !== 1) return stale()
+    if (!await eligibleMixInputs(tx, org, start.id)) {
+      return fail(409, 'quality_restricted', 'Проверьте качество сырья и обеспечение резервов замеса')
+    }
     const { rows: [decision] } = await tx.query(`
       SELECT v.id, v.reason, v.author_id AS "authorId", to_jsonb(v.at) AS "proposedAt",
         d.action, d.reason AS "decisionReason", d.author_id AS "approvedBy", to_jsonb(d.at) AS "approvedAt"
@@ -64,6 +89,7 @@ export function registerVersionAck(api: FastifyInstance, { withAccess, command, 
 
   api.get<{ Params: Params }>(path, { schema: { params } }, request => withAccess(request, 'read', 'active', async (tx, actor) => {
     const operation = request.params.operationId.toLowerCase()
+    if (request.protocol !== 'https') return denied()
     return evidence(tx, actor, operation, await assignment(tx, actor, operation))
   }))
 

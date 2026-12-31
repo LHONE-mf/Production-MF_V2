@@ -242,6 +242,19 @@ export async function criticalMaterialReservation(
 }
 
 // A used authorization pins each input to a particular position, even for two packages of one lot.
+// A fully consumed input still belongs to the started mix. Include exhausted reservations here.
+export async function eligibleMixInputs(tx: PoolClient, org: string, start: string) {
+  const { rows: [result] } = await tx.query<{ eligible: boolean | null }>(`
+    SELECT bool_and(q.state='eligible' AND p.physical_quantity-isolated.quantity>=reserved.quantity
+      AND r.remaining=r.quantity+coalesce((SELECT sum(m.quantity) FROM stock_movements m
+        WHERE (m.org_id,m.reservation_id,m.position_id)=(r.org_id,r.id,r.position_id) AND m.kind='consumption'),0))
+      AS eligible
+    ${stockProjection}
+    JOIN reservations r ON (r.org_id,r.position_id)=(p.org_id,p.id)
+    WHERE r.org_id=$1 AND r.authorization_id=$2`, [org, start])
+  return result.eligible === true
+}
+
 export async function reservedMixingInputs(tx: PoolClient, org: string, operation: string, version: string) {
   const { rows } = await tx.query<{
     reservationId: string; positionId: string; itemId: string; lotId: string; lotNumber: string;

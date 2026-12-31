@@ -2946,7 +2946,10 @@ paths:
       operationId: readMixAckEvidence
       tags: [production-orders]
       security: [{ bearerSession: [] }]
-      description: Назначенный оператор запуска. Показать различия и границу фактов до личной подписи.
+      description: >-
+        Только HTTPS для назначенного оператора. До новой подписи сервер сверяет оригинал допуска,
+        квитанции резерва и старта, расход и качество всех зарезервированных позиций, включая израсходованные.
+        При расхождении или ограничении возвращает 409. Предварительная оценка не разрешает переход.
       parameters:
       - { name: operationId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
@@ -2966,6 +2969,8 @@ paths:
         Только онлайн на одобренном устройстве. Подпись SHA-256 по canonicalJson всего конверта
         без deviceSignature. Idempotency-Key равен eventId. Повторить исходные байты.
         evidence точно повторяет GET. Исходная версия в versionId, цель в payload.versionId.
+        Под блокировкой организации сервер повторяет проверки GET для новой записи.
+        Точный повтор принятого оригинала после проверки прав и назначения возвращает прежнюю квитанцию.
         Получение не переключает версию и не разрешает работу по новой редакции.
       parameters:
       - { name: operationId, in: path, required: true, schema: { type: string, format: uuid } }

@@ -2,7 +2,6 @@ package ru.productionmf.v2
 
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
@@ -99,13 +98,10 @@ private fun JSONObject.ackHistory() = (optJSONArray("records") ?: JSONArray()).o
     "$result\nВерсия ${event.getJSONObject("payload").getString("versionId")} · событие ${event.getString("eventId")}"
 }
 
-// Serialize Vault read/modify/write even across overlapping Activity models.
-private val ackLock = Mutex()
-
 internal suspend fun versionAck(
     wifi: WifiApi, vault: Vault, settings: ServerSettings, token: String, author: String,
     operation: QueueOperation?, confirmation: AckConfirmation?, clock: () -> PermitClock,
-): AckView = ackLock.withLock {
+): AckView = submissionLock.withLock {
     val network = wifi.networkChanges.value
     fun active() {
         check(network == wifi.networkChanges.value && vault.settings() == settings && vault.session() == token)
@@ -161,6 +157,11 @@ internal suspend fun versionAck(
             diff.getString("operationId") == id && target == evidence.getJSONObject("decision").getString("id") &&
             target != base && projection.getString("startVersionId") == base && projection.getString("requirementsVersionId") == base)
         if (records.objects().any { it.optJSONObject("receipt")?.getString("proposalId") == target }) return@withLock view()
+        val handoff = submissionAddress(id, base, projection.getString("startAuthorizationId"))
+        val local = vault.criticalStart(settings, author, handoff)
+        if (local != null && (local.has("pending") || local.has("receipt"))) {
+            throw ApiRejected(409, "version_stale", "Передача замеса уже сохранена. Проверьте её результат до новой подписи.")
+        }
         ackDetails(evidence) // Reject incomplete or unknown evidence before enabling confirmation.
         val current = view(canonicalOrderPlan(evidence))
         if (confirmation == null) return@withLock current
