@@ -281,7 +281,7 @@ export async function verifyCriticalStart({
     }
   }
   const noIndicators = { latestMeasurementIds: {}, missingMixingIndicators: ['viscosity', 'density', 'grind_fineness', 'dry_solids_fraction'] }
-  const open = { ...noIndicators, operationId: winner.operation, versionId: winner.version, operationStatus: 'Операция не закрыта' }
+  const open = { ...noIndicators, requirementsVersionId: winner.version, operationId: winner.operation, versionId: winner.version, operationStatus: 'Операция не закрыта' }
   const operatorFields = { resubmissionRequired: false, startAuthorizationId: authorization, indicatorUnits: { viscosity: 'Па·с', density: 'г/см³' } }
   const initialJournal = expect(await read(operator), 200)
   assert.match(initialJournal.snapshot, /^[a-f0-9]{64}$/)
@@ -667,7 +667,7 @@ export async function verifyCriticalStart({
   assert.deepEqual(expect(await read(operator, multiMaterial.operation), 200).indicatorUnits, {})
   assert.deepEqual(expect(await read(chief, multiMaterial.operation), 200), { ...open, ...emptyReview,
     consumptionReview: { missingConsumptionItemIds: [fixture.item, fixture.itemB].sort() },
-    operationId: multiMaterial.operation, versionId: multiMaterial.version, measurements: [] })
+    operationId: multiMaterial.operation, versionId: multiMaterial.version, requirementsVersionId: multiMaterial.version, measurements: [] })
   assert.deepEqual(await legacySnapshot(), prior)
   assert.deepEqual(await effects(), beforeReplacement)
 

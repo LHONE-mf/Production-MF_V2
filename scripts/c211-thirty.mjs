@@ -378,7 +378,7 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
     const debit = await consume()
     if (clients) await clientRoute(debit, master, signers, chief, a, organizationId, password, dest, async () => {
       const { publishNext } = await import('./c211-thirty.versions.mjs')
-      await publishNext({ db, get, send, chief, tech, master, operator: a, order, cardId, requirements, submission: debit })
+      await publishNext({ db, get, send, chief, tech, master, operator: a, order, cardId, requirements, draw: debit })
     })
     else await checkReconciliation(debit, master, signers, chief, dest, a)
     return debit
@@ -392,20 +392,22 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
   })
   if (singleBatch) {
     for (const read of readers) await read()
-    const submission = await handoff(await consume(), requirements.targets, t.transferId,
-      (path, body, status) => send(a, op + path, body, status), (operator = false) => get(operator ? a : master, op + '/measurements'))
+    const draw = await consume()
+    const run = beforeSubmit => handoff(draw, requirements.targets, t.transferId,
+      (path, body, status) => send(a, op + path, body, status), (operator = false) => get(operator ? a : master, op + '/measurements'),
+      beforeSubmit)
     if (t12) {
       const { checkVersions } = await import('./c211-thirty.versions.mjs')
-      const proof = await checkVersions({ db, owner, get, send, chief, tech, master, operator: a, order, cardId, requirements, submission,
-        dest, workshopId, origin, organizationId, password, otherChief: async () => webLogin(await seed(owner)) })
+      const proof = await checkVersions({ db, owner, get, send, chief, tech, master, operator: a, order, cardId, requirements, draw,
+        dest, workshopId, origin, organizationId, password, otherChief: async () => webLogin(await seed(owner)) }, run)
       writeFileSync(state + '/t12.json', JSON.stringify({ organizationId, password, ...proof }), { mode: 0o600 })
-    }
+    } else await run()
     return
   }
   return { readers, inspect, consume }
 }
 
-async function handoff(draw, targets, transferId, post, readJournal) {
+async function handoff(draw, targets, transferId, post, readJournal, beforeSubmit) {
   const { operationId, versionId, startAuthorizationId, authorId, handlingUnitId: pack } = draw
   const context = { versionId, startAuthorizationId }
   const stock = async () => (await db.query(`
@@ -447,6 +449,10 @@ async function handoff(draw, targets, transferId, post, readJournal) {
   assert.deepEqual([confirmation.handlingUnitId, confirmation.actualRemaining, confirmation.remainingObserved,
     confirmation.lossObserved, confirmation.remeasured], [pack, '2', '2', draw.lossObserved, false])
   context.snapshot = (await readJournal(true)).snapshot
+  if (beforeSubmit) {
+    await beforeSubmit()
+    assert.equal((await readJournal(true)).snapshot, context.snapshot)
+  }
   const receipt = await post('/mixing-submissions', context, preparationRequired ? 409 : 201)
   const journal = await readJournal()
   assert.deepEqual([journal.operationId, journal.versionId, journal.operationStatus],

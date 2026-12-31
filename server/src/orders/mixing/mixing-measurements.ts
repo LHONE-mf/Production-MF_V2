@@ -30,8 +30,12 @@ function indicatorUnits(requirements: Requirements | null) {
   return units
 }
 
+export function missingIndicators(ids: Partial<Record<MixingIndicator, string>>) {
+  return mixingIndicator.enum.filter(code => !ids[code])
+}
+
 async function observations(tx: PoolClient, org: string, operationId: string,
-  batch: { id: string; version: string; closed: boolean; requirements: Requirements | null }) {
+  batch: { id: string; startVersion: string; closed: boolean; effective: { version: string; requirements: Requirements | null } }) {
   const { rows: measurements } = await tx.query(`
     SELECT m.id AS "measurementId", m.parameter,
       (e.original_hash=sha256(convert_to(e.original,'UTF8')) AND coalesce(history.valid,true)
@@ -65,9 +69,9 @@ async function observations(tx: PoolClient, org: string, operationId: string,
       WHERE (c.org_id,c.measurement_id)=(m.org_id,m.id) AND cp.status='applied'
     ) history
     WHERE (m.org_id,m.authorization_id)=($1,$2) AND e.kind='measurement_recorded' AND p.status='applied'
-    ORDER BY m.occurred_at,m.id`, [org, batch.id, batch.version, operationId])
+    ORDER BY m.occurred_at,m.id`, [org, batch.id, batch.startVersion, operationId])
   // The journal is already ordered by observation time and ID. Corrections never reorder it.
-  const units = indicatorUnits(batch.requirements)
+  const units = indicatorUnits(batch.effective.requirements)
   const latestMeasurementIds: Partial<Record<MixingIndicator, string>> = {}
   let suspensionMassMeasurementId: string | undefined
   const verified = measurements.every(row => row.verified === true)
@@ -83,9 +87,10 @@ async function observations(tx: PoolClient, org: string, operationId: string,
     if (valid && code && units[code] === row.unit) latestMeasurementIds[code] = row.measurementId
     if (row.mixingIndicator === null) delete row.mixingIndicator
   }
-  const missingMixingIndicators = mixingIndicator.enum.filter(code => !latestMeasurementIds[code])
+  const missingMixingIndicators = missingIndicators(latestMeasurementIds)
   const journal = { suspensionMassMeasurementId, latestMeasurementIds, missingMixingIndicators,
-    operationId, versionId: batch.version, operationStatus: batch.closed ? 'Операция закрыта' : 'Операция не закрыта', measurements }
+    operationId, versionId: batch.startVersion, requirementsVersionId: batch.effective.version,
+    operationStatus: batch.closed ? 'Операция закрыта' : 'Операция не закрыта', measurements }
   const ids = new Set([...Object.values(journal.latestMeasurementIds), journal.suspensionMassMeasurementId])
   const readings = journal.measurements.filter(row => ids.has(row.measurementId)).map(row => ({
     measurementId: row.measurementId, correctionId: row.corrections.at(-1)?.correctionId ?? null,
@@ -98,10 +103,10 @@ export async function readBatch(tx: PoolClient, actor: AuthorizedActor, operatio
   const batch = await currentBatch(tx, actor, operationId, fail)
   const { journal, readings, units, verified } = await observations(tx, org, operationId, batch)
   const { measurements } = journal
-  const coverage = await remainingCoverage(tx, org, operationId, batch.version)
+  const coverage = await remainingCoverage(tx, org, operationId, batch.startVersion)
   const drawIds = typeof coverage !== 'string' && coverage.balanced
     ? coverage.sources.map(source => source.eventId) : undefined
-  const snapshot = hashSecret(canonicalJson({ operationId, start: batch.id, version: batch.version,
+  const snapshot = hashSecret(canonicalJson({ operationId, start: batch.id, version: batch.startVersion,
     observations: measurements.map(row => [row.measurementId, row.corrections.at(-1)?.correctionId ?? null]),
     consumption: typeof coverage === 'string' ? coverage : [coverage.drawEvents, coverage.confirmations] })).toString('hex')
   const { rows: [submission] } = await tx.query(`
@@ -130,7 +135,7 @@ export async function readBatch(tx: PoolClient, actor: AuthorizedActor, operatio
       AND e.org_id=$1 AND e.kind='mixing_submitted' AND p.status='applied'
       AND (e.original::jsonb->>'startAuthorizationId')::uuid=$2
       AND e.original::jsonb->>'operationId'=$3 AND e.original::jsonb->>'versionId'=$4`,
-  [org, batch.id, operationId, batch.version, JSON.stringify(readings), JSON.stringify(drawIds)])
+  [org, batch.id, operationId, batch.startVersion, JSON.stringify(readings), JSON.stringify(drawIds)])
   const current = verified && submission?.snapshot === snapshot && submission.matchesSubmittedDraws === true &&
     submission.matchesSubmittedReadings === true && typeof coverage !== 'string' && !!coverage.chargedMg &&
     !coverage.missingConfirmationHandlingUnitIds.length
@@ -177,7 +182,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
     const history = []
     for (const { requirements, submitted, ...mix } of rows) {
       const { journal, readings, verified } = await observations(tx, actor.org_id, mix.operationId, {
-        id: mix.startAuthorizationId, version: mix.versionId, requirements, closed: true,
+        id: mix.startAuthorizationId, startVersion: mix.versionId, effective: { version: mix.versionId, requirements }, closed: true,
       })
       if (!verified || !readings.length || canonicalJson(readings) !== canonicalJson(submitted)) {
         return fail(409, 'version_stale', 'Не удалось сверить измерения замеса')
@@ -205,7 +210,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       if (!suspensionMassMeasurementId) reviewGaps.push('suspension_mass')
       if (typeof coverage === 'string') reviewGaps.push(coverage)
       else if (coverage.missingConfirmationHandlingUnitIds.length) reviewGaps.push('remaining_confirmations')
-      if (!batch.requirements?.materials?.length) return { ...journal, reviewGaps }
+      if (!batch.effective.requirements?.materials?.length) return { ...journal, reviewGaps }
       const { missingConsumptionItemIds } = await missingComponentFacts(tx, actor, operationId, fail)
       const unconfirmed = new Set(typeof coverage === 'string' ? [] : coverage.missingConfirmationHandlingUnitIds)
       const latestDraws = typeof coverage === 'string' ? undefined : coverage.sources.map(source => ({
@@ -217,7 +222,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         SELECT $1::text AS "chargedMg", trim_scale($2::numeric * $3::numeric - $1::numeric)::text AS "differenceMg"`,
       [chargedMg, mass.value, massInMilligrams[mass.unit as keyof typeof massInMilligrams]])).rows[0] : undefined
       const types = new Set(batch.route?.batches?.map(row => row.mixType))
-      const tolerances = batch.requirements.mixOutputs?.filter(row => types.has(row.mixType))
+      const tolerances = batch.effective.requirements.mixOutputs?.filter(row => types.has(row.mixType))
         .map(({ mixType, toleranceText }) => ({ mixType, toleranceText }))
       const latestSubmission = submission && { eventId: submission.eventId, authorId: submission.authorId,
         receivedAt: submission.receivedAt, revision: submission.revision, stale: !current }
@@ -244,7 +249,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         return command(tx, request, org, authorId + ':' + deviceId, kind, [operationId, canonicalJson(request.body)], async () => {
           await requireOpenMix(tx, org, operationId, fail)
           const { batch, journal, readings, coverage, snapshot, submission, current, verified } = await readBatch(tx, actor, operationId, fail)
-          if (batch.id !== request.body.startAuthorizationId.toLowerCase() || batch.version !== request.body.versionId.toLowerCase()) {
+          if (batch.id !== request.body.startAuthorizationId.toLowerCase() || batch.startVersion !== request.body.versionId.toLowerCase()) {
             return fail(409, 'version_stale', 'Проверьте запуск и утверждённую версию ПЗ')
           }
           const alreadySubmitted = () => fail(409, 'version_stale', 'Этот замес уже передан на проверку')
@@ -252,7 +257,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
           if (!verified || (request.body.snapshot && request.body.snapshot !== snapshot)) {
             return fail(409, 'version_stale', 'Данные замеса изменились. Обновите журнал и проверьте весь замес')
           }
-          const materials = batch.requirements?.materials
+          const materials = batch.effective.requirements?.materials
           if (!materials?.length || materials.some(row => row.preparationRequired !== false)) {
             return fail(409, 'invalid_request', 'Передача пока доступна только для рецептуры явно без подготовки сырья')
           }
@@ -262,7 +267,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
           const latestDrawIds = await submissionDraws(tx, actor, operationId, fail, coverage)
           if (!request.body.snapshot) return fail(409, 'version_stale', 'Обновите журнал перед передачей')
           const eventId = randomUUID()
-          const context = { operationId, versionId: batch.version, startAuthorizationId: batch.id, eventId, authorId }
+          const context = { operationId, versionId: batch.startVersion, startAuthorizationId: batch.id, eventId, authorId }
           const original = canonicalJson({ ...context, type: kind, deviceId, requestId: request.headers['idempotency-key'],
             payload: request.body, readings, latestDrawIds, snapshot, revision: (submission?.revision ?? 0) + 1 })
           const { rows: [event] } = await tx.query(`

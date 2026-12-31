@@ -1,7 +1,7 @@
 import type { PoolClient } from 'pg'
 import type { OrderPlan } from '../../documents/order-planning.js'
 import { canonicalJson } from '../../db.js'
-import { readBatch } from './mixing-measurements.js'
+import { missingIndicators, readBatch } from './mixing-measurements.js'
 import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
 import { confirmedRoute } from '../route-confirmation.js'
 
@@ -67,11 +67,20 @@ export async function activeRevision(tx: PoolClient, org: string, order: string,
   }
 
   async function preview(actor: AuthorizedActor, diff: ReturnType<typeof compare>) {
-    const { journal, verified } = await readBatch(tx, actor, operation, fail)
-    if (!verified) return fail(409, 'version_stale', 'Проверьте исходные измерения')
-    const measurementId = diff.field === 'viscosityTarget' ? undefined : journal.latestMeasurementIds.viscosity
+    const { journal, verified, batch } = await readBatch(tx, actor, operation, fail)
+    if (!verified || batch.effective.version !== version) return fail(409, 'version_stale', 'Проверьте исходные измерения')
+    const applicable = { ...journal.latestMeasurementIds }
+    if (diff.field === 'viscosityTarget') delete applicable.viscosity
+    const measurementId = applicable.viscosity
+    const handedOff = await tx.query(`
+      SELECT FROM server_events WHERE org_id=$1 AND kind='mixing_submitted'
+        AND (original::jsonb->>'startAuthorizationId')::uuid=$2 LIMIT 1`, [org, batch.id])
+    const projection = handedOff.rowCount ? undefined : {
+      startAuthorizationId: batch.id, startVersionId: batch.startVersion,
+      requirementsVersionId: batch.effective.version, missingIfApplied: missingIndicators(applicable),
+    }
     const reading = journal.measurements.find(m => m.measurementId === measurementId)
-    return { ...diff, viscosity: reading ? { measurementId, correctionId: reading.corrections.at(-1)?.correctionId ?? null } : null }
+    return { ...diff, projection, viscosity: reading ? { measurementId, correctionId: reading.corrections.at(-1)?.correctionId ?? null } : null }
   }
   return { edit, compare, preview }
 }

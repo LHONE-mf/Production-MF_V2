@@ -17,7 +17,7 @@ const properties = { versionId: uuid, submissionEventId: uuid, decision: { const
   locationId: uuid, lotNumber: label, packageCode: label, packageKind: label }
 
 export function singleOutput(batch: Awaited<ReturnType<typeof readBatch>>['batch'], fail: RouteAccess['fail']) {
-  const { requirements, route } = batch
+  const { effective: { requirements }, route } = batch
   const output = requirements?.mixOutputs?.[0]
   if (!requirements?.materials?.length || requirements.materials.some(row => typeof row.preparationRequired !== 'boolean')) {
     return fail(409, 'invalid_request', 'В ПЗ не определена необходимость подготовки сырья')
@@ -41,7 +41,7 @@ async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationI
   const { batch, journal, current, submission, coverage, snapshot } = await readBatch(tx, actor, operationId, fail)
   if (batch.closed && !input) return { closed: true as const }
   if (batch.closed || (input && (!current || submission.eventId !== input.submissionEventId.toLowerCase() ||
-      batch.version !== input.versionId.toLowerCase()))) {
+      batch.startVersion !== input.versionId.toLowerCase()))) {
     return fail(409, 'version_stale', 'Обновите журнал и проверьте последнюю передачу открытого замеса')
   }
   const { requirements, output } = singleOutput(batch, fail)
@@ -87,10 +87,10 @@ async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationI
       AND lower(e.original::jsonb#>>'{payload,reservationId}')=m.reservation_id::text
       AND lower(e.original::jsonb#>>'{payload,positionId}')=p.id::text
     ORDER BY a.event_id`,
-  [org, coverage.drawEvents, batch.version, operationId])
+  [org, coverage.drawEvents, batch.startVersion, operationId])
   if (inputs.length !== coverage.drawEvents.length || inputs.some((row, i) => row.eventId !== coverage.drawEvents[i])) return fail(409, 'invalid_request', 'Проверьте партии расхода')
   const { unit, manufacturer, workshopId, orderId, name, sku } = destination
-  if (!input) return { closed: false as const, versionId: batch.version, submissionEventId: submission.eventId,
+  if (!input) return { closed: false as const, versionId: batch.startVersion, submissionEventId: submission.eventId,
     itemId: output.itemId, mixType: output.mixType, qcRequired: output.qcRequired, name, sku, unit,
     quantity: weight.quantity, locations: destinations.map(({ id, code }) => ({ id, code })) }
   return { unit, manufacturer, workshopId, orderId, ...output, quantity: weight.quantity, inputs, snapshot, startAuthorizationId: batch.id,

@@ -1588,7 +1588,7 @@ paths:
       - { name: X-CSRF-Token, in: header, required: true, schema: { type: string } }
       responses:
         '200':
-          description: Предварительная оценка только для вязкости
+          description: Применимость вязкости и предварительная полнота четырёх показателей
           content:
             application/json:
               schema:
@@ -1602,6 +1602,22 @@ paths:
                   field: { enum: [nextInstruction, viscosityTarget] }
                   before: { type: string }
                   after: { type: string }
+                  projection:
+                    type: object
+                    additionalProperties: false
+                    description: >-
+                      Только до первой передачи мастеру. Версии старта и действующих требований
+                      остаются прежними. missingIfApplied перечисляет отсутствующие показатели
+                      для proposalId по применённым фактам. Это не проверка массы, расхода,
+                      готовности к передаче или закрытию. Отсутствие поля не разрешает переход.
+                    required: [startAuthorizationId, startVersionId, requirementsVersionId, missingIfApplied]
+                    properties:
+                      startAuthorizationId: { type: string, format: uuid }
+                      startVersionId: { type: string, format: uuid }
+                      requirementsVersionId: { type: string, format: uuid }
+                      missingIfApplied:
+                        type: array
+                        items: { $ref: '#/components/schemas/MixingIndicator' }
                   viscosity:
                     type: [object, 'null']
                     required: [measurementId, correctionId]
@@ -2987,6 +3003,10 @@ paths:
                 properties:
                   operationId: { type: string, format: uuid }
                   versionId: { type: string, format: uuid }
+                  requirementsVersionId:
+                    type: string
+                    format: uuid
+                    description: Действующие требования замеса. versionId сохраняет версию старта. На старом сервере поле может отсутствовать.
                   operationStatus: { type: string, enum: [Операция не закрыта, Операция закрыта] }
                   hasMissingConsumptionFact:
                     type: boolean

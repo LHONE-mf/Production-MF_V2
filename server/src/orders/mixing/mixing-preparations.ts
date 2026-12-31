@@ -67,7 +67,7 @@ export function registerMixingPreparations(api: FastifyInstance, { withAccess, f
           AND (e.original::jsonb->>'startAuthorizationId')::uuid=$3
         ORDER BY e.received_at,e.event_id`, [actor.org_id, recorded, batch.id, added])
       for (const row of rows) if (!row.modeAdditions) delete row.modeAdditions
-      return { operationId, versionId: batch.version, startAuthorizationId: batch.id, observations: rows }
+      return { operationId, versionId: batch.startVersion, startAuthorizationId: batch.id, observations: rows }
     }))
 
   api.post<{ Params: { operationId: string }; Body: Observation | ModeAddition }>(path, { schema: { params, body: { oneOf: [body, addition] } } },
@@ -82,11 +82,11 @@ export function registerMixingPreparations(api: FastifyInstance, { withAccess, f
         const batch = await currentBatch(tx, actor, operationId, fail)
         return command(tx, request, org, authorId + ':' + deviceId, recorded, [operationId, canonicalJson(input)], async () => {
           await requireOpenMix(tx, org, operationId, fail)
-          if (batch.id !== input.startAuthorizationId.toLowerCase() || batch.version !== input.versionId.toLowerCase()) {
+          if (batch.id !== input.startAuthorizationId.toLowerCase() || batch.startVersion !== input.versionId.toLowerCase()) {
             return fail(409, 'version_stale', 'Проверьте запуск и утверждённую версию ПЗ')
           }
           const itemId = input.itemId.toLowerCase()
-          const rows = batch.requirements?.materials?.filter(row => row.itemId.toLowerCase() === itemId)
+          const rows = batch.effective.requirements?.materials?.filter(row => row.itemId.toLowerCase() === itemId)
           if (rows?.length !== 1 || rows[0].preparationRequired !== true) {
             return fail(409, 'invalid_request', 'В рецептуре запуска не указана подготовка этого компонента')
           }
@@ -103,7 +103,7 @@ export function registerMixingPreparations(api: FastifyInstance, { withAccess, f
               WHERE (e.org_id,e.event_id,e.author_id,e.kind)=($1,$2,$3,$4) AND p.status='applied'
                 AND e.original::jsonb->>'operationId'=$5 AND e.original::jsonb->>'versionId'=$6
                 AND e.original::jsonb->>'startAuthorizationId'=$7 AND e.original::jsonb->>'itemId'=$8`,
-            [org, observationEventId, authorId, recorded, operationId, batch.version, batch.id, itemId])
+            [org, observationEventId, authorId, recorded, operationId, batch.startVersion, batch.id, itemId])
             if (!source) return fail(404, 'not_found', 'Собственная запись подготовки не найдена')
             const step = source.steps[input.stepNumber - 1]
             if (!step || step.mode !== undefined) return fail(409, 'version_stale', 'Нет такого шага с пропущенным режимом')
@@ -111,7 +111,7 @@ export function registerMixingPreparations(api: FastifyInstance, { withAccess, f
           }
           const kind = link ? added : recorded
           const eventId = randomUUID()
-          const context = { operationId, startAuthorizationId: batch.id, versionId: batch.version, itemId, eventId, authorId, ...link }
+          const context = { operationId, startAuthorizationId: batch.id, versionId: batch.startVersion, itemId, eventId, authorId, ...link }
           const original = canonicalJson({ ...context, type: kind, deviceId, requestId: request.headers['idempotency-key'], payload: input })
           const { rows: [event] } = await tx.query(`
             INSERT INTO server_events (org_id,event_id,author_id,device_id,kind,original,original_hash,scope_revision)

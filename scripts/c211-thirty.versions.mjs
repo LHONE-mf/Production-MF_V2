@@ -17,8 +17,8 @@ async function facts(db) {
     (SELECT jsonb_agg(p ORDER BY id) FROM stock_positions p) AS positions`)).rows[0]
 }
 
-export async function publishNext({ db, get, send, chief, tech, master, operator, order, cardId, requirements, submission }) {
-  const { operationId, versionId } = submission
+export async function publishNext({ db, get, send, chief, tech, master, operator, order, cardId, requirements, draw }) {
+  const { operationId, versionId } = draw
   const before = await facts(db)
   assert.equal(before.starts.length, 1)
   assert.equal(before.starts[0].order_version_id, versionId)
@@ -75,8 +75,8 @@ export async function publishNext({ db, get, send, chief, tech, master, operator
 }
 
 async function checkProposals(fixture, journal, nextOrder) {
-  const { db, owner, order, submission, get, send, chief, tech, operator, master, workshopId, organizationId } = fixture
-  const { operationId, versionId } = submission
+  const { db, owner, order, draw, get, send, chief, tech, operator, master, workshopId, organizationId } = fixture
+  const { operationId, versionId } = draw
   const path = order + '/mix-proposals'
   const edit = { operationId, baseVersionId: versionId, headVersionId: versionId,
     reason: 'Порядок контроля', nextInstruction: 'Записать результат контроля' }
@@ -95,10 +95,22 @@ async function checkProposals(fixture, journal, nextOrder) {
   const preview = path + '/' + first.proposalId
   for (const actor of [master, operator, tech]) await get(actor, preview, 403)
   await get({ cookie: chief.cookie }, preview, 403)
+  const projection = { startVersionId: versionId, startAuthorizationId: draw.startAuthorizationId,
+    requirementsVersionId: versionId, missingIfApplied: [] }
   const reading = journal.measurements.find(m => m.mixingIndicator === 'viscosity')
-  assert.deepEqual(await get(chief, preview), { operationId, baseVersionId: versionId, proposalId: first.proposalId,
+  assert.deepEqual(await get(chief, preview), { projection, operationId, baseVersionId: versionId, proposalId: first.proposalId,
     nextStage: 'Контроль результата', field: 'nextInstruction', before: 'Учебное', after: edit.nextInstruction,
     viscosity: { measurementId: reading.measurementId, correctionId: reading.corrections[0].correctionId } })
+  const setStatus = status => owner.query(`UPDATE event_processing SET status=$2
+    WHERE event_id=(SELECT event_id FROM measurements WHERE id=$1)`, [reading.measurementId, status])
+  await setStatus('received')
+  try {
+    const incomplete = await get(chief, preview)
+    assert.equal(incomplete.viscosity, null)
+    assert.deepEqual(incomplete.projection.missingIfApplied, ['viscosity'])
+  } finally {
+    await setStatus('applied')
+  }
   await send(tech, order + '/decision', { action: 'approve', baseVersionId: first.proposalId, reason }, 409)
   await send(tech, path, edit, 409)
   const decision = preview + '/decision'
@@ -112,7 +124,7 @@ async function checkProposals(fixture, journal, nextOrder) {
   await send(tech, decision, { ...input, baseVersionId: randomUUID() }, 409)
   await send(tech, decision, { ...input, action: 'return' }, 400)
   await send(tech, decision, { ...input, authorId: randomUUID() }, 400)
-  const employee = submission.authorId
+  const employee = draw.authorId
   await owner.query("UPDATE employees SET role='supervisor' WHERE id=$1", [employee])
   await send(tech, decision, input, 409)
   await owner.query("UPDATE employees SET role='operator', blocked_at=now() WHERE id=$1", [employee])
@@ -125,6 +137,7 @@ async function checkProposals(fixture, journal, nextOrder) {
     (SELECT id FROM employees WHERE org_id=$1 AND login='test-teammate')
     WHERE operation_id=$2 AND employee_id=$3`, [organizationId, operationId, employee])
   assert.equal(replacement.rowCount, 1)
+  await get(chief, preview, 409)
   await send(tech, decision, input, 409)
   await owner.query('UPDATE operation_assignments SET employee_id=$1 WHERE operation_id=$2', [employee, operationId])
   await owner.query(`INSERT INTO operation_assignments(org_id,order_id,order_version_id,operation_id,employee_id,author_id,revision)
@@ -158,6 +171,7 @@ async function checkProposals(fixture, journal, nextOrder) {
   await get(chief, preview, 409)
   const latest = path + '/' + second.proposalId
   const result = await get(chief, latest)
+  assert.deepEqual(result.projection, { ...projection, missingIfApplied: ['viscosity'] })
   assert.deepEqual([result.field, result.before, result.after, result.viscosity], ['viscosityTarget', '1', '2', null])
   await send(tech, decision, input, 409)
   assert.deepEqual(await approve(tech), approved)
@@ -177,9 +191,9 @@ async function checkProposals(fixture, journal, nextOrder) {
   return { latest, active }
 }
 
-export async function checkVersions(fixture) {
-  const { db, get, send, chief, tech, master, operator, order, submission, workshopId, dest } = fixture
-  const { operationId, versionId, eventId } = submission
+export async function checkVersions(fixture, run) {
+  const { db, get, send, chief, tech, master, operator, order, draw, workshopId, dest } = fixture
+  const { operationId, versionId } = draw
   const op = '/operations/' + operationId
   const journal = () => get(master, op + '/measurements')
   const archive = order + '/versions/' + versionId + '/closed-mixes'
@@ -224,8 +238,19 @@ export async function checkVersions(fixture) {
   const wrong = { versionId: next.currentVersionId, requestedQuantity: '18', unit: 'kg' }
   assert.equal((await send(operator, op + '/critical-start', wrong, 409)).code, 'version_stale')
   assert.deepEqual(await facts(db), before)
-  const { latest, active } = await checkProposals(fixture, original, approved)
-  assert.deepEqual(await journal(), original)
+  let review
+  const submission = await run(async () => {
+    const measured = await journal()
+    assert.equal(measured.requirementsVersionId, versionId)
+    assert.equal(measured.submissionReview, undefined)
+    review = await checkProposals(fixture, measured, approved)
+    assert.deepEqual(await journal(), measured)
+  })
+  const { eventId } = submission
+  const { latest, active } = review
+  assert.equal((await get(chief, latest)).projection, undefined)
+  const submitted = await journal()
+  assert.equal(submitted.submissionReview.eventId, eventId)
   assert.deepEqual((await get(operator, '/operations?workshopId=' + workshopId)).map(r => [r.operationId, r.versionId]),
     [[operationId, versionId]])
   const close = { versionId, submissionEventId: eventId, decision: 'close', locationId: dest,
@@ -236,7 +261,7 @@ export async function checkVersions(fixture) {
   const closed = await facts(db)
   const history = await journal()
   assert.equal(history.operationStatus, 'Операция закрыта')
-  assert.deepEqual(history.measurements, original.measurements)
+  assert.deepEqual(history.measurements, submitted.measurements)
   const records = await get(chief, archive)
   const [mix] = records
   assert.equal(records.length, 1)
@@ -339,7 +364,7 @@ async function browserOrders({ origin, organizationId, password }, current, appr
       const proposal = current.versions[1]
       await page.getByText('Версия ' + proposal.version + ' · Предложение · ' + proposal.reason, { exact: true }).click()
       await page.getByText(/Контроль результата · Записать результат контроля/).first().waitFor()
-      return result.json()
+      return await result.json()
     } else {
       const version = current.versions.find(v => v.versionId === mix.versionId)
       await page.getByText('Версия ' + version.version + ' · ' + version.reason, { exact: true }).click()

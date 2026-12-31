@@ -20,7 +20,7 @@ async function inspectOutput(tx: PoolClient, actor: AuthorizedActor, operationId
   fail: RouteAccess['fail']) {
   const { batch, journal, current, submission, snapshot } = await readBatch(tx, actor, operationId, fail)
   const { requirements: { criteria }, output } = singleOutput(batch, fail)
-  if (!current || !batch.closed || batch.version !== input.versionId.toLowerCase() ||
+  if (!current || !batch.closed || batch.startVersion !== input.versionId.toLowerCase() ||
       output.qcRequired !== true ||
       !criteria?.length || journal.missingMixingIndicators.length) {
     return fail(409, 'version_stale', 'Проверьте версию, закрытие замеса и требования ОТК')
@@ -56,7 +56,7 @@ async function inspectOutput(tx: PoolClient, actor: AuthorizedActor, operationId
       AND NOT EXISTS (SELECT FROM server_events d WHERE d.org_id=r.org_id AND d.kind='production_quality_decided'
         AND (d.original::jsonb->>'resultEventId')::uuid=r.event_id)
     ${input.conclusion ? 'FOR UPDATE OF p' : ''}`, [actor.org_id, operationId, input.resultEventId, input.closeEventId, input.outputLotId,
-    input.handlingUnitId, output.itemId, batch.version, submission.eventId, batch.id, snapshot])
+    input.handlingUnitId, output.itemId, batch.startVersion, submission.eventId, batch.id, snapshot])
   if (!stock) return fail(409, 'version_stale', 'Нет ожидающего решения полного выхода замеса')
 
   const checks = []
