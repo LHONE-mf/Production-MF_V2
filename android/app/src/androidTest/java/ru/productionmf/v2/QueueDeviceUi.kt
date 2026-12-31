@@ -57,6 +57,10 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
         waitFor(text) { it.matches(text) && ready() }
     }
 
+    fun awaitUnique(text: String) {
+        waitFor(text, unique = true) { it.matches(text) }
+    }
+
     fun awaitContaining(text: String) {
         waitFor(text) { it.matches(text, substring = true) }
     }
@@ -109,7 +113,7 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
         }
     }
 
-    private fun waitFor(text: String, condition: (AccessibilityNodeInfo) -> Boolean) {
+    private fun waitFor(text: String, unique: Boolean = false, condition: (AccessibilityNodeInfo) -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + 40_000
         val observed = mutableSetOf<String>()
         val last = mutableListOf<String>()
@@ -139,7 +143,8 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
                     samples++
                 }
             }
-            if (nodes.any(condition)) return
+            val found = if (unique) nodes.count(condition) == 1 else nodes.any(condition)
+            if (found) return
             last.clear()
             markers.filterTo(last) { label -> nodes.any { it.matches(label) } }
             observed.addAll(last)

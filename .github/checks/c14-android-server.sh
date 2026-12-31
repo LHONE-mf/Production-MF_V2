@@ -1127,8 +1127,9 @@ receipt_keys() {
   awk -v id="$dispatch_id" '$1 == id {print $2}' "$state/receipt-keys"
 }
 receive_package() {
-  local status=0
-  timeout -k 5s 90s adb shell am instrument -w -r -e class ru.productionmf.v2.LiveTransferReceiptTest \
+  local status=0 suite=LiveTransferReceiptTest
+  if [[ $1 == damage ]]; then suite=LiveTransferDamageTest; fi
+  timeout -k 5s 90s adb shell am instrument -w -r -e class "ru.productionmf.v2.$suite" \
     -e mfDispatch "$dispatch_id" "${@:2}" -e mfPhase "$1" \
     ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/receive-$1.txt" || status=$?
   if ((status == 0)); then grep -Fxq 'OK (1 test)' "$state/receive-$1.txt" || status=$?; fi

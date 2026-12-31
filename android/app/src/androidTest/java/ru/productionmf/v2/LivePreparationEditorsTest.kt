@@ -421,17 +421,19 @@ private fun traceReceiptThreads(trace: (String) -> Unit, exercise: () -> Unit) {
     }
 }
 
+private fun receiptStep(damage: Boolean, step: String) {
+    val message = "damage=$damage $step"
+    android.util.Log.i("MFQueueWindow", "R3-60 $message")
+    InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString("roomReceipt", message) })
+}
+
 // Continue the approved order in the same supervisor session after Chromium dispatch.
 class LiveTransferReceiptTest {
     @OptIn(ExperimentalTestApi::class)
     @get:Rule val compose = createEmptyComposeRule(effectContext = StandardTestDispatcher())
 
     private fun acceptOnScreen(sent: IncomingTransfer, place: ReceiptLocation) {
-        fun trace(step: String) {
-            val message = "damage=${sent.receivedLocation != null} $step"
-            android.util.Log.i("MFQueueWindow", "R3-60 $message")
-            InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString("roomReceipt", message) })
-        }
+        fun trace(step: String) = receiptStep(false, step)
         trace("launch")
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             fun await(text: String, count: Int = 1) {
@@ -448,38 +450,6 @@ class LiveTransferReceiptTest {
             tap("Приёмка упаковок")
             await("R3-60 · Сырьё 3")
             await("ПЗ ${sent.orderNumber} · А · Выдано · партия R3-v4 · 60 г")
-            if (sent.receivedLocation != null) {
-                await("Резерв 0 · доступно 53 г")
-                trace("open-damage")
-                compose.onNodeWithText("Повреждение · R3-60").performScrollTo()
-                trace("scrolled")
-                compose.onNodeWithText("Повреждение · R3-60").assertIsEnabled().performClick()
-                trace("clicked")
-                await("Повреждено дополнительно")
-                trace("dialog")
-                compose.onNodeWithText("Повреждено дополнительно").performTextReplacement("3")
-                trace("quantity")
-                compose.onNodeWithText("Описание повреждения").performTextReplacement("Прокол после получения")
-                trace("description")
-                trace("submit-damage")
-                compose.onNodeWithText("Изолировать").assertIsEnabled().performClick()
-                trace("await-replay")
-                await("Повторить с тем же ID · R3-60")
-                await("Физически 58 · сейчас изолировано 8")
-                await("Резерв 0 · доступно 50 г")
-                trace("before-replay")
-                tap("Повторить с тем же ID · R3-60")
-                trace("await-confirmation")
-                await("Повреждение зарегистрировано.")
-                // The old row already said 58/8. Only a fresh read clears the pending command.
-                await("Повреждение · R3-60")
-                await("Повторить с тем же ID · R3-60", 0)
-                await("Физически 58 · сейчас изолировано 8")
-                await("Резерв 0 · доступно 50 г")
-                compose.waitForIdle()
-                trace("refreshed-before-close")
-                return@use
-            }
             // Both mix inputs and training package A are here. Training package B is still waiting.
             val accepted = "Принята · ${place.code}"
             await(accepted, 3)
@@ -504,47 +474,103 @@ class LiveTransferReceiptTest {
         trace("closed")
     }
 
-    @Test fun receiveDispatchedPackage() {
-        val args = InstrumentationRegistry.getArguments()
-        val id = args.getString("mfDispatch")
-        assumeNotNull(id)
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val vault = Vault(context)
-        val settings = checkNotNull(vault.settings())
-        val token = checkNotNull(vault.session())
-        val replay = args.getString("mfPhase") == "replay"
-        val damage = args.getString("mfPhase") == "damage"
-        runBlocking {
-            WifiApi(context).use { wifi ->
-                val queue = loadTransferReceipts(wifi, settings, token)
-                val sent = queue.transfers.single { it.id == id }
-                assertEquals("R3-60", sent.packageCode)
-                assertEquals("R3-v4", sent.lotNumber)
-                assertEquals("Сырьё 3", sent.item)
-                assertEquals("60 г", sent.amount)
-                val place = queue.locations.single { it.workshopId == sent.workshopId && it.code == "Android mix" }
-                assertEquals(if (replay || damage) place.code else null, sent.receivedLocation)
-                if (replay) {
-                    val command = TransferReceiptCommand(sent, place, checkNotNull(args.getString("mfReceiptKey")),
-                        ReceiptAmounts("58", "5", "Разрыв"))
-                    assertEquals("applied", sendTransferReceipt(wifi, settings, token, command))
-                } else {
-                    traceReceiptThreads({ android.util.Log.i("MFQueueWindow", "R3-60 $it") }) { acceptOnScreen(sent, place) }
+    @Test fun receiveDispatchedPackage() = verifyTransferReceipt(false, ::acceptOnScreen)
+}
+
+// The live damage route uses the Android scheduler, as in the other server-backed queue tests.
+class LiveTransferDamageTest {
+    @Test fun damageReceivedPackage() = verifyTransferReceipt(true) { sent, _ ->
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val ui = QueueDeviceUi(instrumentation.uiAutomation, instrumentation.targetContext.packageName)
+        fun trace(step: String) = receiptStep(true, step)
+        trace("launch")
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            with(ui) {
+                awaitUnique("Приёмка упаковок")
+                scenario.onActivity {
+                    assertEquals("supervisor", ViewModelProvider(it)[FoundationModel::class.java].state.value.profile?.role)
                 }
-                val received = loadTransferReceipts(wifi, settings, token, vault).transfers.single { it.id == id }
-                val target = checkNotNull(received.target)
-                assertTrue(validUuid(target.position) && validUuid(target.receipt))
-                val expected = DamageTarget(target.position, place.id, target.receipt, if (damage) "2" else "1",
-                    "58", if (damage) "8" else "5", pending = null)
-                if (replay) {
-                    assertEquals(args.getString("mfReceiptKey"), target.receipt)
-                    assertEquals(sent, received)
-                }
-                if (damage) assertEquals(checkNotNull(sent.target).copy(revision = "2", isolated = "8"), target)
-                assertEquals(sent.copy(receivedLocation = place.code, target = expected,
-                    availability = if (damage) "Резерв 0 · доступно 50 г" else "Резерв 0 · доступно 53 г",
-                    balance = "Принято 58 · расхождение 2 · изолировано при приёмке 5 г"), received)
+                trace("open-transfers")
+                press("Приёмка упаковок")
+                awaitUnique("R3-60 · Сырьё 3")
+                awaitUnique("ПЗ ${sent.orderNumber} · А · Выдано · партия R3-v4 · 60 г")
+                awaitUnique("Резерв 0 · доступно 53 г")
+                trace("open-damage")
+                awaitUnique("Повреждение · R3-60")
+                trace("scrolled")
+                press("Повреждение · R3-60")
+                trace("clicked")
+                awaitUnique("Повреждено дополнительно")
+                trace("dialog")
+                type("Повреждено дополнительно", "3")
+                trace("quantity")
+                type("Описание повреждения", "Прокол после получения")
+                trace("description")
+                trace("submit-damage")
+                awaitUnique("Изолировать")
+                press("Изолировать")
+                trace("await-replay")
+                awaitUnique("Повторить с тем же ID · R3-60")
+                awaitUnique("Физически 58 · сейчас изолировано 8")
+                awaitUnique("Резерв 0 · доступно 50 г")
+                trace("before-replay")
+                press("Повторить с тем же ID · R3-60")
+                trace("await-confirmation")
+                awaitUnique("Повреждение зарегистрировано.")
+                // The old row already said 58/8. Only a fresh read clears the pending command.
+                awaitUnique("Повреждение · R3-60")
+                assertMissing("Повторить с тем же ID · R3-60")
+                awaitUnique("Физически 58 · сейчас изолировано 8")
+                awaitUnique("Резерв 0 · доступно 50 г")
+                instrumentation.waitForIdleSync()
+                trace("refreshed-before-close")
             }
+        }
+        trace("closed")
+    }
+}
+
+private fun verifyTransferReceipt(expectDamage: Boolean, onScreen: (IncomingTransfer, ReceiptLocation) -> Unit) {
+    val args = InstrumentationRegistry.getArguments()
+    val id = args.getString("mfDispatch")
+    assumeNotNull(id)
+    val context = InstrumentationRegistry.getInstrumentation().targetContext
+    val vault = Vault(context)
+    val settings = checkNotNull(vault.settings())
+    val token = checkNotNull(vault.session())
+    val replay = args.getString("mfPhase") == "replay"
+    val damage = args.getString("mfPhase") == "damage"
+    check(damage == expectDamage)
+    runBlocking {
+        WifiApi(context).use { wifi ->
+            val queue = loadTransferReceipts(wifi, settings, token)
+            val sent = queue.transfers.single { it.id == id }
+            assertEquals("R3-60", sent.packageCode)
+            assertEquals("R3-v4", sent.lotNumber)
+            assertEquals("Сырьё 3", sent.item)
+            assertEquals("60 г", sent.amount)
+            val place = queue.locations.single { it.workshopId == sent.workshopId && it.code == "Android mix" }
+            assertEquals(if (replay || damage) place.code else null, sent.receivedLocation)
+            if (replay) {
+                val command = TransferReceiptCommand(sent, place, checkNotNull(args.getString("mfReceiptKey")),
+                    ReceiptAmounts("58", "5", "Разрыв"))
+                assertEquals("applied", sendTransferReceipt(wifi, settings, token, command))
+            } else {
+                traceReceiptThreads({ android.util.Log.i("MFQueueWindow", "R3-60 $it") }) { onScreen(sent, place) }
+            }
+            val received = loadTransferReceipts(wifi, settings, token, vault).transfers.single { it.id == id }
+            val target = checkNotNull(received.target)
+            assertTrue(validUuid(target.position) && validUuid(target.receipt))
+            val expected = DamageTarget(target.position, place.id, target.receipt, if (damage) "2" else "1",
+                "58", if (damage) "8" else "5", pending = null)
+            if (replay) {
+                assertEquals(args.getString("mfReceiptKey"), target.receipt)
+                assertEquals(sent, received)
+            }
+            if (damage) assertEquals(checkNotNull(sent.target).copy(revision = "2", isolated = "8"), target)
+            assertEquals(sent.copy(receivedLocation = place.code, target = expected,
+                availability = if (damage) "Резерв 0 · доступно 50 г" else "Резерв 0 · доступно 53 г",
+                balance = "Принято 58 · расхождение 2 · изолировано при приёмке 5 г"), received)
         }
     }
 }
