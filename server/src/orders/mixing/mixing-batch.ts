@@ -1,3 +1,4 @@
+import { canonicalJson } from '../../db.js'
 import type { PoolClient } from 'pg'
 import type { OrderPlan, Requirements } from '../../documents/order-planning.js'
 import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
@@ -8,21 +9,49 @@ export type BatchFacts = {
   id: string; startVersion: string; closed: boolean
   effective: { version: string; requirements: Requirements | null }
   transition?: {
-    eventId: string; operationId: string; startAuthorizationId: string; baseVersionId: string; proposalId: string
+    effectiveAt: string; nextStage: string; eventId: string; operationId: string; startAuthorizationId: string; baseVersionId: string; proposalId: string
     field: 'nextInstruction' | 'viscosityTarget'
     viscosity: { measurementId: string; correctionId: string | null } | null
   }
 }
 
-export function matchesRequirements(batch: BatchFacts, operationId: string) {
+export async function matchesRequirements(tx: PoolClient, org: string, batch: BatchFacts, operationId: string) {
   const { transition, startVersion, effective } = batch
   if (startVersion === effective.version) return !transition
-  return !!transition?.eventId && transition.operationId === operationId && transition.startAuthorizationId === batch.id &&
-    transition.baseVersionId === startVersion && transition.proposalId === effective.version &&
-    (transition.field === 'nextInstruction' || (transition.field === 'viscosityTarget' && !transition.viscosity))
+  if (!transition?.eventId || !transition.effectiveAt || transition.operationId !== operationId ||
+      transition.startAuthorizationId !== batch.id || transition.baseVersionId !== startVersion ||
+      transition.proposalId !== effective.version) return false
+  const { rows: [pair] } = await tx.query(`
+    SELECT b.snapshot AS base, v.snapshot AS target FROM start_authorizations a
+    JOIN production_order_versions b ON (b.org_id,b.order_id,b.id)=(a.org_id,a.order_id,a.order_version_id)
+    JOIN production_order_versions v ON (v.org_id,v.order_id,v.base_version_id)=(b.org_id,b.order_id,b.id)
+      AND v.tech_card_version_id IS NOT DISTINCT FROM b.tech_card_version_id AND v.card_draft_version_id IS NULL
+    JOIN order_decisions d ON (d.org_id,d.order_id,d.version_id)=(v.org_id,v.order_id,v.id)
+      AND d.action IN ('approve','force_approve')
+    JOIN operations o ON (o.org_id,o.id,o.order_version_id)=(a.org_id,a.operation_id,b.id)
+    JOIN operation_dependencies dep ON dep.org_id=o.org_id AND dep.predecessor_id=o.id
+    JOIN operations n ON (n.org_id,n.id)=(dep.org_id,dep.successor_id)
+    WHERE (a.org_id,a.id,a.operation_id,b.id,v.id,n.stage)=($1,$2,$3,$4,$5,$6)
+      AND a.used_at <= $7::timestamptz AND d.at <= $7 AND $7 <= clock_timestamp()`,
+  [org, batch.id, operationId, startVersion, effective.version, transition.nextStage, transition.effectiveAt])
+  if (!pair || canonicalJson(pair.target.plan.requirements) !== canonicalJson(effective.requirements)) return false
+  const base: Requirements = pair.base.plan.requirements
+  if (transition.field === 'nextInstruction') {
+    const row = base.operations?.find(o => o.stage === transition.nextStage)
+    const value = effective.requirements?.operations?.find(o => o.stage === transition.nextStage)?.requirements
+    if (!row || !value?.trim() || row.requirements === value) return false
+    row.requirements = value
+  } else if (transition.field === 'viscosityTarget' && !transition.viscosity) {
+    const row = base.targets?.find(t => t.mixingIndicator === 'viscosity')
+    const value = effective.requirements?.targets?.find(t => t.mixingIndicator === 'viscosity')?.value
+    if (!row || !value || row.value === value) return false
+    row.value = value
+  } else return false
+  return canonicalJson(pair.base) === canonicalJson(pair.target)
 }
 
-export async function currentBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
+export async function currentBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string,
+  fail: RouteAccess['fail']): Promise<BatchFacts & { stage: string; route: OrderPlan['route'] }> {
   const org = actor.org_id
   const { rows: [batch] } = await tx.query<{ id: string; startVersion: string; effectiveVersion: string; closed: boolean; stage: string; route: OrderPlan["route"]; requirements: Requirements | null }>(`
     SELECT a.id, o.stage, c.event_id IS NOT NULL AS closed, a.order_version_id AS "startVersion",

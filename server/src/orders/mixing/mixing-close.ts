@@ -36,9 +36,9 @@ export function singleOutput(batch: Awaited<ReturnType<typeof readBatch>>['batch
   return { requirements, output }
 }
 
-async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Decision | null,
+async function verifiedOutput(load: typeof readBatch, tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Decision | null,
   fail: RouteAccess['fail']) {
-  const { batch, journal, current, submission, coverage, snapshot } = await readBatch(tx, actor, operationId, fail)
+  const { batch, journal, current, submission, coverage, snapshot } = await load(tx, actor, operationId, fail)
   if (batch.closed && !input) return { closed: true as const }
   if (batch.closed || (input && (!current || submission.eventId !== input.submissionEventId.toLowerCase() ||
       batch.effective.version !== input.versionId.toLowerCase()))) {
@@ -52,7 +52,7 @@ async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationI
       [...requirements.targets ?? [], ...requirements.criteria ?? []].some(row => !row.mixingIndicator)) {
     return fail(409, 'invalid_request', 'Не подтверждены обязательные записи ПЗ')
   }
-  await submissionDraws(tx, actor, operationId, fail, coverage)
+  await submissionDraws(tx, actor, operationId, fail, coverage, batch)
   const org = actor.org_id
   const { rows: destinations } = await tx.query<{ id: string; code: string; sku: string; name: string; unit: keyof typeof massInMilligrams; manufacturer: string; workshopId: string; orderId: string }>(`
     SELECT l.id, l.code, i.sku, i.name, i.unit, g.name AS manufacturer, o.workshop_id AS "workshopId", o.order_id AS "orderId"
@@ -95,10 +95,11 @@ async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationI
     itemId: output.itemId, mixType: output.mixType, qcRequired: output.qcRequired, name, sku, unit,
     quantity: weight.quantity, locations: destinations.map(({ id, code }) => ({ id, code })) }
   return { unit, manufacturer, workshopId, orderId, ...output, quantity: weight.quantity, inputs, snapshot, startAuthorizationId: batch.id,
+    ...(batch.transition && { transition: batch.transition }),
     measurementId: mass.measurementId, chargedMg: coverage.chargedMg, confirmations: coverage.confirmations }
 }
 
-export function registerMixingClose(api: FastifyInstance, { withAccess, fail, command }: RouteAccess) {
+export function registerMixingClose(api: FastifyInstance, { withAccess, fail, command }: RouteAccess, load = readBatch) {
   api.get<{ Params: { operationId: string } }>('/operations/:operationId/close-review', {
     schema: { params: { type: 'object', required: ['operationId'], properties: { operationId: uuid } } },
   }, request => withAccess(request, 'read', 'active', async (tx, actor) => {
@@ -106,7 +107,7 @@ export function registerMixingClose(api: FastifyInstance, { withAccess, fail, co
       return fail(403, 'permission_denied', 'Замес закрывает мастер участка или начальник')
     }
     const operationId = request.params.operationId.toLowerCase()
-    const review = await verifiedOutput(tx, actor, operationId, null, fail)
+    const review = await verifiedOutput(load, tx, actor, operationId, null, fail)
     return { operationId, authorId: actor.employee_id, ...review }
   }))
 
@@ -127,7 +128,7 @@ export function registerMixingClose(api: FastifyInstance, { withAccess, fail, co
       [org, operationId, actor.role === 'chief', authorId])).rowCount) return fail(404, 'not_found', 'Операция не найдена')
       return command(tx, request, org, authorId + ':' + deviceId, 'operation_closed',
         [operationId, canonicalJson(input)], async () => {
-          const output = await verifiedOutput(tx, actor, operationId, input, fail)
+          const output = await verifiedOutput(load, tx, actor, operationId, input, fail)
           if (output.closed !== undefined) throw new Error('Expected verified output')
           const { quantity, unit, manufacturer, itemId, qcRequired, inputs, startAuthorizationId } = output
           const [eventId, resultEventId, outputLotId, handlingUnitId, positionId, physicalActionId, movementId] =

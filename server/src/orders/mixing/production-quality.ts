@@ -16,11 +16,11 @@ const properties = { versionId: uuid, resultEventId: uuid, closeEventId: uuid, o
   conclusion: { enum: ['positive', 'negative'] },
   reason: { type: 'string', maxLength: 800, pattern: '^(?=[\\s\\S]*\\S)[^\\u0000]+$' } }
 
-async function inspectOutput(tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Omit<Decision, 'reason' | 'conclusion'> & Partial<Pick<Decision, 'conclusion'>>,
+async function inspectOutput(load: typeof readBatch, tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Omit<Decision, 'reason' | 'conclusion'> & Partial<Pick<Decision, 'conclusion'>>,
   fail: RouteAccess['fail']) {
-  const { batch, journal, current, submission, snapshot } = await readBatch(tx, actor, operationId, fail)
+  const { batch, journal, current, submission, snapshot } = await load(tx, actor, operationId, fail)
   const { requirements: { criteria }, output } = singleOutput(batch, fail)
-  if (!current || !batch.closed || batch.startVersion !== input.versionId.toLowerCase() ||
+  if (!current || !batch.closed || batch.effective.version !== input.versionId.toLowerCase() ||
       output.qcRequired !== true ||
       !criteria?.length || journal.missingMixingIndicators.length) {
     return fail(409, 'version_stale', 'Проверьте версию, закрытие замеса и требования ОТК')
@@ -56,7 +56,7 @@ async function inspectOutput(tx: PoolClient, actor: AuthorizedActor, operationId
       AND NOT EXISTS (SELECT FROM server_events d WHERE d.org_id=r.org_id AND d.kind='production_quality_decided'
         AND (d.original::jsonb->>'resultEventId')::uuid=r.event_id)
     ${input.conclusion ? 'FOR UPDATE OF p' : ''}`, [actor.org_id, operationId, input.resultEventId, input.closeEventId, input.outputLotId,
-    input.handlingUnitId, output.itemId, batch.startVersion, submission.eventId, batch.id, snapshot])
+    input.handlingUnitId, output.itemId, batch.effective.version, submission.eventId, batch.id, snapshot])
   if (!stock) return fail(409, 'version_stale', 'Нет ожидающего решения полного выхода замеса')
 
   const checks = []
@@ -72,13 +72,13 @@ async function inspectOutput(tx: PoolClient, actor: AuthorizedActor, operationId
       WHEN 'min' THEN $2::numeric >= $3::numeric WHEN 'max' THEN $2::numeric <= $3::numeric
       WHEN 'equal' THEN $2::numeric = $3::numeric END AS passed`, [criterion.comparison, reading.value, criterion.value])
     if (input.conclusion === 'positive' && passed !== true) return fail(409, 'invalid_request', 'Критерий ОТК не выполнен')
-    checks.push({ criterion, measurementId: reading.measurementId, correctionId: reading.corrections.at(-1)?.correctionId ?? null,
+    checks.push({ criterion, ...(batch.transition && { versionId: reading.versionId }), measurementId: reading.measurementId, correctionId: reading.corrections.at(-1)?.correctionId ?? null,
       authorId: reading.authorId, value: reading.value, passed })
   }
   return { ...stock, checks, snapshot, submissionEventId: submission.eventId, startAuthorizationId: batch.id }
 }
 
-export function registerProductionQuality(api: FastifyInstance, { withAccess, fail, command }: RouteAccess) {
+export function registerProductionQuality(api: FastifyInstance, { withAccess, fail, command }: RouteAccess, load = readBatch) {
   api.get('/production-quality', (request, reply) => withAccess(request, 'read', 'inventory', async (tx, actor) => {
     if (actor.role !== 'qa') return fail(403, 'permission_denied', 'Требуется сотрудник ОТК')
     reply.header('Cache-Control', 'no-store')
@@ -98,7 +98,7 @@ export function registerProductionQuality(api: FastifyInstance, { withAccess, fa
     for (const { operationId, ...source } of rows) {
       try {
         const { sku, name, lotNumber, packageCode, packageKind, holds, quantity, unit, positionId, checks } =
-          await inspectOutput(tx, actor, operationId, source, () => { throw unavailable })
+          await inspectOutput(load, tx, actor, operationId, source, () => { throw unavailable })
         outputs.push({ operationId, source, sku, name, lotNumber, packageCode, packageKind, holds,
           quantity, unit, positionId, checks })
       } catch (error) {
@@ -123,7 +123,7 @@ export function registerProductionQuality(api: FastifyInstance, { withAccess, fa
       }
       const type = 'production_quality_decided'
       return command(tx, request, org, authorId + ':' + deviceId, type, [operationId, canonicalJson(input)], async () => {
-        const evidence = await inspectOutput(tx, actor, operationId, input, fail)
+        const evidence = await inspectOutput(load, tx, actor, operationId, input, fail)
         const eventId = randomUUID()
         const receipt = { requestId: request.headers['idempotency-key'], eventId, operationId, ...input, authorId, deviceId, positionId: evidence.positionId,
           quantity: evidence.quantity, unit: evidence.unit }

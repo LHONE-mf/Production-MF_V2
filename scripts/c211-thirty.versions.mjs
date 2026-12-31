@@ -1,3 +1,4 @@
+import { stagedMix } from './c211-thirty.staged.mjs'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { batchFacts } from '../server/dist/orders/mixing/batch-facts.js'
@@ -77,7 +78,9 @@ export async function publishNext({ db, get, send, chief, tech, master, operator
 }
 
 // Exercise the same writer and journal in an uncommitted transaction. No application event exists.
-async function versionedFacts({ db, organizationId: org, draw }, order, diff, reading) {
+async function versionedFacts(fixture, order, diff, reading, handedOff = false) {
+  const { db, organizationId: org, draw } = fixture
+  const before = await facts(db)
   const { operationId, versionId: startVersion, startAuthorizationId: id } = draw
   const { proposalId: version, field } = diff
   const { requirements } = order.versions.find(v => v.versionId === version).snapshot.plan
@@ -92,7 +95,9 @@ async function versionedFacts({ db, organizationId: org, draw }, order, diff, re
     const start = { id, startVersion, closed: false }
     const base = { version: startVersion, requirements: order.versions.at(-1).snapshot.plan.requirements }
     const original = await batchFacts(tx, org, operationId, { ...start, effective: base })
-    const transition = { ...diff, startAuthorizationId: diff.projection.startAuthorizationId, eventId: randomUUID() }
+    const { rows: [{ at: effectiveAt }] } = await tx.query('SELECT to_jsonb(clock_timestamp()) AS at')
+    const transition = { field, nextStage: diff.nextStage, viscosity: diff.viscosity, operationId, baseVersionId: startVersion,
+      proposalId: version, startAuthorizationId: diff.projection.startAuthorizationId, eventId: randomUUID(), effectiveAt }
     const batch = { ...start, effective: { version, requirements }, transition }
     const read = (changes = {}) => batchFacts(tx, org, operationId, { ...batch, ...changes })
     assert.equal((await read({ transition: undefined })).verified, false)
@@ -101,10 +106,13 @@ async function versionedFacts({ db, organizationId: org, draw }, order, diff, re
       const stale = { ...batch.transition, viscosity: { ...diff.viscosity, correctionId: null } }
       assert.equal((await read({ transition: stale })).verified, false)
     }
+    const altered = structuredClone(requirements)
+    altered.mixOutputs[0].qcRequired = false
+    assert.equal((await read({ effective: { version, requirements: altered } })).verified, false)
+    assert.equal((await read({ transition: { ...transition, effectiveAt: undefined } })).verified, false)
     const prior = await read()
     assert.equal(prior.verified, true)
-    // The target-change fixture runs after a genuine v1 handoff.
-    assert.equal(original.current, field === 'viscosityTarget')
+    assert.equal(original.current, handedOff)
     assert.equal(prior.current, false)
     assert.notEqual(prior.snapshot, original.snapshot)
     assert.notEqual(prior.snapshot, (await read({ transition: { ...transition, eventId: randomUUID() } })).snapshot)
@@ -112,13 +120,20 @@ async function versionedFacts({ db, organizationId: org, draw }, order, diff, re
     assert.equal(prior.journal.missingMixingIndicators.includes('viscosity'), field === 'viscosityTarget')
     assert.ok(prior.journal.measurements.every(m => m.versionId === startVersion))
     const input = { startAuthorizationId: id, versionId: version, measurementId: randomUUID(),
-      occurredAt: (await tx.query('SELECT clock_timestamp()::text AS at')).rows[0].at,
+      occurredAt: effectiveAt,
       mixingIndicator: 'viscosity', parameter: reading.parameter, unit: reading.unit, value: '2', sampleContext: {} }
     const record = changes => recordReading(tx, actor, operationId, batch, { ...input, ...changes }, fail)
+    const { rows: [{ earlier }] } = await tx.query("SELECT to_jsonb($1::timestamptz-interval '1 microsecond') AS earlier", [effectiveAt])
+    await assert.rejects(record({ occurredAt: earlier }), /invalid_request/)
+    await tx.query('SAVEPOINT late')
+    await recordReading(tx, actor, operationId, { ...start, effective: base },
+      { ...input, occurredAt: earlier, versionId: startVersion }, fail)
+    assert.equal((await read()).verified, false)
+    await tx.query('ROLLBACK TO late')
     await assert.rejects(record({ versionId: startVersion }), /version_stale/)
     await assert.rejects(record({ unit: 'kg' }), /invalid_request/)
     for (const { field: parameter, unit, mixingIndicator } of requirements.targets) {
-      if (mixingIndicator !== 'viscosity') await record({ measurementId: randomUUID(), parameter, unit, mixingIndicator })
+      if (mixingIndicator !== 'viscosity') await record({ measurementId: randomUUID(), parameter, unit, mixingIndicator, sampleContext: { method: 'Тест' } })
     }
     const mass = randomUUID()
     await record({ measurementId: mass, parameter: 'Масса суспензии', unit: 'kg', value: '18',
@@ -127,6 +142,7 @@ async function versionedFacts({ db, organizationId: org, draw }, order, diff, re
     assert.deepEqual(prepared.journal.missingMixingIndicators, diff.viscosity ? [] : ['viscosity'])
     assert.equal(prepared.journal.suspensionMassMeasurementId, mass)
     assert.deepEqual(prepared.readings.filter(r => r.versionId === startVersion), prior.readings)
+    if (diff.viscosity) await stagedMix(tx, fixture, batch, original, prepared)
     const { body } = await record({})
     const mixed = await read()
     assert.equal(mixed.verified, true)
@@ -136,6 +152,7 @@ async function versionedFacts({ db, organizationId: org, draw }, order, diff, re
     assert.ok(mixed.readings.every(r => r.versionId === version))
     assert.equal(mixed.journal.latestMeasurementIds.viscosity, input.measurementId)
     assert.deepEqual(mixed.coverage, original.coverage)
+    if (!diff.viscosity) await stagedMix(tx, fixture, batch, original, mixed)
     const latest = randomUUID()
     await record({ measurementId: latest, occurredAt: (await tx.query('SELECT clock_timestamp()::text AS at')).rows[0].at })
     assert.equal((await read()).journal.latestMeasurementIds.viscosity, latest)
@@ -149,6 +166,7 @@ async function versionedFacts({ db, organizationId: org, draw }, order, diff, re
     await tx.query('ROLLBACK')
     tx.release()
   }
+  assert.deepEqual(await facts(db), before)
 }
 
 async function checkProposals(fixture, journal, nextOrder) {
@@ -332,6 +350,7 @@ async function checkProposals(fixture, journal, nextOrder) {
   assert.deepEqual(after, before)
   const target = await get(operator, ackPath)
   assert.deepEqual(target.diff, result)
+  await versionedFacts(fixture, active, result, reading)
   const pending = await sign(target)
   const unchanged = await facts(db)
   for (const change of ["max_quantity=max_quantity+1", "used_at=used_at+interval '1 microsecond'"]) {
@@ -482,7 +501,7 @@ export async function checkVersions(fixture, run) {
   assert.equal((await get(chief, latest)).projection, undefined)
   const submitted = await journal()
   const source = submitted.measurements.find(m => m.mixingIndicator === 'viscosity')
-  await versionedFacts(fixture, active, review.result, source)
+  await versionedFacts(fixture, active, review.result, source, true)
   assert.equal(submitted.submissionReview.eventId, eventId)
   assert.deepEqual((await get(operator, '/operations?workshopId=' + workshopId)).map(r => [r.operationId, r.versionId]),
     [[operationId, versionId]])

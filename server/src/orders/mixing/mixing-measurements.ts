@@ -26,7 +26,7 @@ export async function readBatch(tx: PoolClient, actor: AuthorizedActor, operatio
   return { batch, ...await batchFacts(tx, org, operationId, batch) }
 }
 
-export function registerMixingMeasurements(api: FastifyInstance, { withAccess, fail, command }: RouteAccess) {
+export function registerMixingMeasurements(api: FastifyInstance, { withAccess, fail, command }: RouteAccess, load = readBatch) {
   api.get<{ Params: { orderId: string; versionId: string } }>('/production-orders/:orderId/versions/:versionId/closed-mixes', {
     schema: { params: { type: 'object', required: ['orderId', 'versionId'], properties: { orderId: uuid, versionId: uuid } } },
   }, request => withAccess(request, 'read', 'chief', async (tx, actor) => {
@@ -34,6 +34,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
     // Follow the immutable start and close, independent of today's order, route and stock.
     const { rows } = await tx.query(`
       SELECT a.operation_id AS "operationId", a.order_version_id AS "versionId", c.original::jsonb->>'versionId' AS "requirementsVersion", a.id AS "startAuthorizationId",
+        r.original::jsonb#>'{payload,parameters,transition}' AS transition,
         v.snapshot#>'{plan,requirements}' AS requirements, s.original::jsonb->'readings' AS submitted,
         a.used_at AS "startedAt", s.event_id AS "submissionEventId", s.author_id AS "submittedBy",
         c.event_id AS "closeEventId", c.author_id AS "closedBy", c.received_at AS "closedAt",
@@ -42,37 +43,49 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         r.original::jsonb#>'{payload,consumptionActionIds}' AS "consumptionActionIds"
       FROM start_authorizations a
       JOIN closed_operations x USING (org_id,operation_id)
-      JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(a.org_id,a.order_id,a.order_version_id)
       JOIN server_events c ON (c.org_id,c.event_id)=(x.org_id,x.event_id)
+      JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(a.org_id,a.order_id,(c.original::jsonb->>'versionId')::uuid)
       JOIN server_events r ON r.org_id=a.org_id AND r.event_id=(c.original::jsonb->>'resultEventId')::uuid
       JOIN server_events s ON s.org_id=a.org_id AND s.event_id=(c.original::jsonb->>'submissionEventId')::uuid
       JOIN event_processing cp ON cp.event_id=c.event_id AND cp.status='applied'
       JOIN event_processing rp ON rp.event_id=r.event_id AND rp.status='applied'
       JOIN event_processing sp ON sp.event_id=s.event_id AND sp.status='applied'
       WHERE (a.org_id,a.order_id,a.order_version_id)=($1,$2,$3) AND a.used_at IS NOT NULL
+        AND (v.id=a.order_version_id OR EXISTS (
+          SELECT FROM lots l JOIN stock_positions p ON (p.org_id,p.lot_id)=(l.org_id,l.id)
+          JOIN stock_movements m ON (m.org_id,m.position_id)=(p.org_id,p.id) AND m.kind='output'
+          JOIN physical_actions f ON (f.org_id,f.action_id)=(m.org_id,m.action_id)
+          WHERE (l.org_id,l.created_event_id,f.event_id,f.input_hash)=(a.org_id,r.event_id,r.event_id,r.original_hash)
+            AND r.original::jsonb->'payload' @> jsonb_build_object('outputLotId',l.id,'quantity',m.quantity::text,
+              'parameters',jsonb_build_object('itemId',l.item_id,'positionId',p.id,'movementId',m.id,'handlingUnitId',p.handling_unit_id))))
         AND r.author_id=c.author_id AND r.kind='operation_result' AND s.kind='mixing_submitted'
         AND (r.original::jsonb#>>'{payload,parameters,snapshot}') IS NOT DISTINCT FROM (s.original::jsonb->>'snapshot')
         AND c.original_hash=sha256(convert_to(c.original,'UTF8'))
         AND r.original_hash=sha256(convert_to(r.original,'UTF8'))
         AND s.original_hash=sha256(convert_to(s.original,'UTF8'))
         AND c.original::jsonb @> jsonb_build_object('type',c.kind,'eventId',c.event_id,'authorId',c.author_id,
-          'versionId',a.order_version_id,'startAuthorizationId',a.id,'decision','close')
+          'versionId',v.id,'startAuthorizationId',a.id,'decision','close')
         AND r.original::jsonb @> jsonb_build_object('type',r.kind,'eventId',r.event_id,'authorId',c.author_id,
-          'versionId',a.order_version_id,'startAuthorizationId',a.id,'submissionEventId',s.event_id,
+          'versionId',v.id,'startAuthorizationId',a.id,'submissionEventId',s.event_id,
           'payload',jsonb_build_object('operationId',a.operation_id))
         AND s.original::jsonb @> jsonb_build_object('type',s.kind,'eventId',s.event_id,'authorId',s.author_id,
-          'versionId',a.order_version_id,'startAuthorizationId',a.id,'operationId',a.operation_id)
+          'versionId',v.id,'startAuthorizationId',a.id,'operationId',a.operation_id)
       ORDER BY c.received_at,c.event_id`, [actor.org_id, orderId, versionId])
     if (!rows.length) return fail(404, 'not_found', 'Нет закрытых замесов этой версии ПЗ')
     const history = []
-    for (const { requirements, requirementsVersion, submitted, ...mix } of rows) {
-      const { journal, readings, verified } = await observations(tx, actor.org_id, mix.operationId, {
+    for (const { requirements, requirementsVersion, transition, submitted, ...mix } of rows) {
+      const batch = {
+        transition: transition ?? undefined,
         id: mix.startAuthorizationId, startVersion: mix.versionId, effective: { version: requirementsVersion, requirements }, closed: true,
-      })
-      if (!verified || !readings.length || canonicalJson(readings) !== canonicalJson(submitted)) {
+      }
+      const closed = transition ? await batchFacts(tx, actor.org_id, mix.operationId, batch) : undefined
+      const facts = closed ?? await observations(tx, actor.org_id, mix.operationId, batch)
+      const { journal, readings, verified } = facts
+      if ((closed && (!closed.current || closed.submission.eventId !== mix.submissionEventId)) ||
+          !verified || !readings.length || canonicalJson(readings) !== canonicalJson(submitted)) {
         return fail(409, 'version_stale', 'Не удалось сверить измерения замеса')
       }
-      history.push({ ...mix, measurements: journal.measurements })
+      history.push({ ...mix, ...(transition && { requirementsVersionId: requirementsVersion, transition }), measurements: journal.measurements })
     }
     return history
   }, { bindWebSession: true }))
@@ -84,7 +97,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
     request => withAccess(request, 'read', 'active', async (tx, actor) => {
       const operationId = request.params.operationId.toLowerCase()
       await checkJournalAccess(tx, actor, operationId, fail)
-      const { journal, batch, readings, units, coverage, snapshot, submission, current } = await readBatch(tx, actor, operationId, fail)
+      const { journal, batch, readings, units, coverage, snapshot, submission, current } = await load(tx, actor, operationId, fail)
       const { missingMixingIndicators, suspensionMassMeasurementId } = journal
       if (actor.role === 'operator') return { ...journal, startAuthorizationId: batch.id, indicatorUnits: units,
         snapshot, submittedEventId: current ? submission.eventId : undefined, resubmissionRequired: !!submission && !current }
@@ -133,12 +146,17 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         // The organization write lock covers assignment, observations, consumption and this event.
         return command(tx, request, org, authorId + ':' + deviceId, kind, [operationId, canonicalJson(request.body)], async () => {
           await requireOpenMix(tx, org, operationId, fail)
-          const { batch, journal, readings, coverage, snapshot, submission, current, verified } = await readBatch(tx, actor, operationId, fail)
+          const { batch, journal, readings, coverage, snapshot, submission, current, verified } = await load(tx, actor, operationId, fail)
           if (batch.id !== request.body.startAuthorizationId.toLowerCase() || batch.effective.version !== request.body.versionId.toLowerCase()) {
             return fail(409, 'version_stale', 'Проверьте запуск и утверждённую версию ПЗ')
           }
           const alreadySubmitted = () => fail(409, 'version_stale', 'Этот замес уже передан на проверку')
-          if (current) return alreadySubmitted()
+          if (current || (batch.transition && (await tx.query(`
+            SELECT FROM server_events WHERE org_id=$1 AND kind='mixing_submitted'
+              AND (original::jsonb->>'startAuthorizationId')::uuid=$2
+              AND original::jsonb->>'versionId' IS DISTINCT FROM $3`, [org, batch.id, batch.effective.version])).rowCount)) {
+            return alreadySubmitted()
+          }
           if (!verified || (request.body.snapshot && request.body.snapshot !== snapshot)) {
             return fail(409, 'version_stale', 'Данные замеса изменились. Обновите журнал и проверьте весь замес')
           }
@@ -149,7 +167,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
           if (journal.missingMixingIndicators.length || !journal.suspensionMassMeasurementId) {
             return fail(409, 'invalid_request', 'Запишите обязательные показатели и массу суспензии')
           }
-          const latestDrawIds = await submissionDraws(tx, actor, operationId, fail, coverage)
+          const latestDrawIds = await submissionDraws(tx, actor, operationId, fail, coverage, batch)
           if (!request.body.snapshot) return fail(409, 'version_stale', 'Обновите журнал перед передачей')
           const eventId = randomUUID()
           const context = { operationId, versionId: batch.effective.version, startAuthorizationId: batch.id, eventId, authorId }
@@ -209,7 +227,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
 export async function recordReading(tx: PoolClient, actor: AuthorizedActor, operationId: string,
   batch: BatchFacts, input: Reading, fail: RouteAccess['fail']) {
   const { org_id: org, employee_id: authorId, device_id: deviceId } = actor
-  if (!deviceId || batch.closed || !matchesRequirements(batch, operationId)) {
+  if (!deviceId || batch.closed || !await matchesRequirements(tx, org, batch, operationId)) {
     return fail(409, 'version_stale', 'Проверьте запуск и применимые требования')
   }
   const { startAuthorizationId, versionId, measurementId, occurredAt, parameter, unit, value, sampleContext } = input
@@ -220,9 +238,9 @@ export async function recordReading(tx: PoolClient, actor: AuthorizedActor, oper
     return fail(409, 'version_stale', 'Проверьте запуск и применимые требования')
   }
   const { rows: [start] } = await tx.query<{ in_range: boolean }>(`
-    SELECT $5::timestamptz BETWEEN used_at AND clock_timestamp() AS in_range
+    SELECT $5::timestamptz BETWEEN coalesce($6::timestamptz,used_at) AND clock_timestamp() AS in_range
     FROM start_authorizations a
-    WHERE (a.org_id,a.operation_id,a.id,a.order_version_id)=($1,$2,$3,$4) AND a.used_at IS NOT NULL`, [org, operationId, batch.id, batch.startVersion, occurredAt])
+    WHERE (a.org_id,a.operation_id,a.id,a.order_version_id)=($1,$2,$3,$4) AND a.used_at IS NOT NULL`, [org, operationId, batch.id, batch.startVersion, occurredAt, batch.transition?.effectiveAt])
   if (!start) return fail(409, 'version_stale', 'Нет подтверждённого старта этого замеса по указанной версии')
   if (!start.in_range) {
     return fail(400, 'invalid_request', 'Проверьте время измерения относительно старта и времени сервера')

@@ -2,7 +2,7 @@ import type { PoolClient } from 'pg'
 import { canonicalJson, hashSecret } from '../../db.js'
 import { massInMilligrams, mixingIndicator, type MixingIndicator, type Requirements } from '../../documents/order-planning.js'
 import { matchesRequirements, type BatchFacts } from './mixing-batch.js'
-import { remainingCoverage } from './mixing-consumption.js'
+import { materialEvidence, remainingCoverage } from './mixing-consumption.js'
 
 export function indicatorUnits(requirements: Requirements | null) {
   const { targets = [], criteria = [] } = requirements ?? {}
@@ -25,6 +25,13 @@ export async function observations(tx: PoolClient, org: string, operationId: str
     SELECT m.id AS "measurementId", m.parameter,
       lower(e.original::jsonb#>>'{payload,versionId}') AS "versionId",
       (e.original_hash=sha256(convert_to(e.original,'UTF8')) AND coalesce(history.valid,true)
+       AND ($5::timestamptz IS NULL OR (
+         (e.original::jsonb->>'occurredAt')::timestamptz=m.occurred_at
+         AND e.original::jsonb#>>'{payload,parameter}'=m.parameter
+         AND lower(e.original::jsonb#>>'{payload,lotId}') IS NOT DISTINCT FROM m.lot_id::text
+         AND m.occurred_at BETWEEN a.used_at AND e.received_at
+         AND CASE WHEN lower(e.original::jsonb#>>'{payload,versionId}')=a.order_version_id::text
+           THEN e.received_at < $5 ELSE m.occurred_at >= $5 END))
        AND e.original::jsonb @> jsonb_build_object('authorId',e.author_id,'eventId',e.event_id,
          'payload',jsonb_build_object('value',m.original_value,'unit',m.unit,'operationId',$4::uuid))
        AND e.original::jsonb#>'{payload,sampleContext}'=m.sample_context
@@ -38,7 +45,7 @@ export async function observations(tx: PoolClient, org: string, operationId: str
       m.sample_context AS "sampleContext", m.lot_id AS "lotId", e.author_id AS "authorId",
       to_jsonb(m.occurred_at) AS "occurredAt",
       lead(m.id) OVER (PARTITION BY m.parameter ORDER BY m.occurred_at,m.id) IS NULL AS "isLatestForParameter"
-    FROM measurements m
+    FROM measurements m JOIN start_authorizations a ON (a.org_id,a.id)=(m.org_id,m.authorization_id)
     JOIN server_events e ON (e.org_id,e.event_id)=(m.org_id,m.event_id)
     JOIN event_processing p ON p.event_id=e.event_id
     CROSS JOIN LATERAL (
@@ -46,6 +53,14 @@ export async function observations(tx: PoolClient, org: string, operationId: str
         AND ce.original::jsonb->>'versionId'=lower(e.original::jsonb#>>'{payload,versionId}')
         AND ce.original::jsonb->>'startAuthorizationId'=m.authorization_id::text
         AND ce.original::jsonb->>'operationId'=$4::uuid::text
+        AND ($5::timestamptz IS NULL OR (
+          (ce.original::jsonb->>'occurredAt')::timestamptz=c.occurred_at
+          AND ce.original::jsonb @> jsonb_build_object('type','measurement_corrected','eventId',ce.event_id,
+            'authorId',ce.author_id,'payload',jsonb_build_object('oldValue',c.old_value,'reason',c.reason))
+          AND lower(ce.original::jsonb#>>'{payload,measurementId}')=m.id::text
+          AND lower(ce.original::jsonb#>>'{payload,previousCorrectionId}') IS NOT DISTINCT FROM c.previous_id::text
+          AND c.occurred_at BETWEEN m.occurred_at AND ce.received_at
+          AND (lower(e.original::jsonb#>>'{payload,versionId}')<>a.order_version_id::text OR ce.received_at < $5)))
         AND ce.author_id=e.author_id AND ce.original::jsonb @> jsonb_build_object(
           'correctionId',c.id,'measurementEventId',m.event_id,'payload',jsonb_build_object('newValue',c.new_value))) IS TRUE) AS valid,
         jsonb_agg(jsonb_build_object(
@@ -58,7 +73,7 @@ export async function observations(tx: PoolClient, org: string, operationId: str
       WHERE (c.org_id,c.measurement_id)=(m.org_id,m.id) AND cp.status='applied'
     ) history
     WHERE (m.org_id,m.authorization_id)=($1,$2) AND e.kind='measurement_recorded' AND p.status='applied'
-    ORDER BY m.occurred_at,m.id`, [org, batch.id, [batch.startVersion, batch.effective.version], operationId])
+    ORDER BY m.occurred_at,m.id`, [org, batch.id, [batch.startVersion, batch.effective.version], operationId, batch.transition?.effectiveAt])
   // The journal is already ordered by observation time and ID. Corrections never reorder it.
   const units = indicatorUnits(batch.effective.requirements)
   const latestMeasurementIds: Partial<Record<MixingIndicator, string>> = {}
@@ -67,7 +82,7 @@ export async function observations(tx: PoolClient, org: string, operationId: str
   const previous = batch.transition?.viscosity
   const source = previous && measurements.findLast(row => row.versionId === batch.startVersion &&
     row.mixingIndicator === 'viscosity' && row.unit === units.viscosity)
-  const verified = matchesRequirements(batch, operationId) && measurements.every(row => row.verified === true) &&
+  const verified = await matchesRequirements(tx, org, batch, operationId) && measurements.every(row => row.verified === true) &&
     (!previous || (source?.measurementId === previous.measurementId &&
       (source.corrections.at(-1)?.correctionId ?? null) === previous.correctionId))
   for (const row of measurements) {
@@ -106,17 +121,11 @@ export async function batchFacts(tx: PoolClient, org: string, operationId: strin
   const coverage = await remainingCoverage(tx, org, operationId, batch.startVersion, batch.effective.version)
   const drawIds = typeof coverage !== 'string' && coverage.balanced
     ? coverage.sources.map(source => source.eventId) : undefined
-  const events = typeof coverage === 'string' ? [] : [...coverage.drawEvents, ...coverage.confirmations]
-  const materials = batch.transition ? (await tx.query(`
-    SELECT event_id, lower(coalesce(original::jsonb->>'versionId',original::jsonb#>>'{payload,versionId}')) AS version,
-      encode(original_hash,'hex') AS digest
-    FROM server_events WHERE org_id=$1 AND event_id=ANY($2::uuid[])
-      AND original_hash=sha256(convert_to(original,'UTF8')) ORDER BY event_id`, [org, events])).rows : []
-  const materialVersionsValid = !batch.transition || materials.length === events.length &&
-    materials.every(m => m.version === batch.startVersion || m.version === batch.effective.version)
+  const materials = await materialEvidence(tx, org, coverage, batch.startVersion, batch.transition)
+  const materialVersionsValid = materials !== null
   const snapshot = hashSecret(canonicalJson({ operationId, start: batch.id, version: batch.startVersion,
     ...(batch.transition && {
-      transition: batch.transition.eventId, requirements: batch.effective.version, readings,
+      transition: batch.transition.eventId, effectiveAt: batch.transition.effectiveAt, requirements: batch.effective.version, readings,
       sources: measurements.map(row => [row.measurementId, row.versionId]),
       materials,
     }),

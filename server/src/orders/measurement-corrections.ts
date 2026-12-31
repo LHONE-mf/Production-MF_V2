@@ -37,25 +37,22 @@ export function registerMeasurementCorrections(api: FastifyInstance, { withAcces
         return fail(403, 'permission_denied', 'Исправлять свои измерения может назначенный оператор')
       }
       // withAccess holds the organization write lock. Check ownership even on replay.
+      const batch = await currentBatch(tx, actor, operationId, fail)
       const { rows: [source] } = await tx.query(`
-        SELECT e.original::jsonb#>>'{payload,measurementPurpose}' AS purpose, m.original_value, m.authorization_id, lower(e.original::jsonb#>>'{payload,versionId}') AS version, m.event_id,
+        SELECT e.original::jsonb#>>'{payload,measurementPurpose}' AS purpose, m.original_value, lower(e.original::jsonb#>>'{payload,versionId}') AS version, m.event_id,
           $5::timestamptz BETWEEN m.occurred_at AND clock_timestamp() AS in_range
         FROM measurements m
         JOIN server_events e USING (org_id,event_id)
         JOIN event_processing p USING (event_id)
-        JOIN start_authorizations a ON (a.org_id,a.id)=(m.org_id,m.authorization_id)
-        JOIN production_orders o ON (o.org_id,o.id,o.current_version_id,o.approved_version_id)=
-          (a.org_id,a.order_id,a.order_version_id,a.order_version_id)
-        WHERE (m.org_id,m.id,a.operation_id,e.author_id)=($1,$2,$3,$4)
-          AND a.used_at IS NOT NULL AND o.status='approved' AND p.status='applied' AND e.kind='measurement_recorded'`,
-      [org, measurementId, operationId, authorId, occurredAt])
+        WHERE (m.org_id,m.id,m.authorization_id,e.author_id)=($1,$2,$3,$4)
+          AND p.status='applied' AND e.kind='measurement_recorded'`,
+      [org, measurementId, batch.id, authorId, occurredAt])
       if (!source) return fail(404, 'not_found', 'Собственное измерение открытого замеса не найдено')
 
       return command(tx, request, org, authorId + ':' + deviceId, 'measurement_corrected',
         [operationId, canonicalJson(input)], async () => {
           await requireOpenMix(tx, org, operationId, fail)
-          const batch = await currentBatch(tx, actor, operationId, fail)
-          if (batch.id !== source.authorization_id || batch.effective.version !== source.version) {
+          if (batch.effective.version !== source.version) {
             return fail(409, 'version_stale', 'Нужен замер применимой версии ПЗ')
           }
           const { rows: [last] } = await tx.query(`
@@ -71,7 +68,7 @@ export function registerMeasurementCorrections(api: FastifyInstance, { withAcces
           const eventId = randomUUID()
           const correctionId = randomUUID()
           const original = canonicalJson({ type: 'measurement_corrected', eventId, authorId, deviceId, occurredAt,
-            operationId, versionId: source.version, startAuthorizationId: source.authorization_id,
+            operationId, versionId: source.version, startAuthorizationId: batch.id,
             measurementEventId: source.event_id, correctionId, payload: input })
           const { rows: [event] } = await tx.query(`
             INSERT INTO server_events (org_id,event_id,author_id,device_id,kind,original,original_hash,scope_revision)

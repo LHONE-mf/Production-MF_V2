@@ -1,4 +1,4 @@
-import { currentBatch, requireOpenMix } from './mixing-batch.js'
+import { type BatchFacts, currentBatch, requireOpenMix } from './mixing-batch.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
@@ -13,13 +13,14 @@ export type Consumption = {
   handlingUnitId: string; occurredAt: string; quantity: string; remainingObserved: string; lossObserved: string; unit: string;
 }
 
-type Batch = { operationId: string; orderId: string; versionId: string }
+type Batch = { operationId: string; orderId: string; batch: BatchFacts }
 
 // withAccess(write) holds the same organization lock as reservation, assignment and quality changes.
-export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor, batch: Batch,
+export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor, context: Batch,
   request: FastifyRequest<{ Body: Consumption }>, command: RouteAccess['command'], fail: RouteAccess['fail']) {
   const { org_id: org, employee_id: authorId, device_id: deviceId } = actor
-  const { operationId, versionId: startVersion } = batch
+  const { operationId, orderId, batch: { startVersion, effective: { version: versionId }, transition } } = context
+  const batch = { operationId, orderId, versionId }
   const input = request.body
   const { physicalActionId, reservationId, positionId, occurredAt, quantity, remainingObserved, lossObserved } = input
   const scope = authorId + ':' + deviceId
@@ -54,7 +55,6 @@ export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor,
 
     await requireOpenMix(tx, org, operationId, fail)
     const sources = await reservedMixingInputs(tx, org, operationId, startVersion)
-    const { effective: { version: versionId } } = await currentBatch(tx, actor, operationId, fail)
     const source = sources.find(row => row.reservationId === reservationId.toLowerCase())
     if (!source || input.versionId.toLowerCase() !== versionId || source.positionId !== positionId.toLowerCase() ||
         source.lotId !== input.lotId.toLowerCase() || source.handlingUnitId !== input.handlingUnitId.toLowerCase() ||
@@ -65,7 +65,8 @@ export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor,
     const { rows: [start] } = await tx.query<{ id: string }>(`
       SELECT a.id FROM reservations r JOIN start_authorizations a ON (a.org_id,a.id)=(r.org_id,r.authorization_id)
       WHERE (r.org_id,r.id,a.operation_id,a.order_version_id)=($1,$2,$3,$4)
-        AND $5::timestamptz BETWEEN a.used_at AND clock_timestamp()`, [org, reservationId, operationId, startVersion, occurredAt])
+        AND $5::timestamptz BETWEEN coalesce($6::timestamptz,a.used_at) AND clock_timestamp()`,
+    [org, reservationId, operationId, startVersion, occurredAt, transition?.effectiveAt])
     if (!start) return fail(400, 'invalid_request', 'Проверьте время расхода относительно старта и времени сервера')
 
     // Legacy callers confirm the whole line. A partial draw must name the balance it was based on.
@@ -133,12 +134,12 @@ export async function missingComponentFacts(tx: PoolClient, actor: AuthorizedAct
   if (actor.role !== 'chief' && actor.role !== 'supervisor') {
     return fail(403, 'permission_denied', 'Расход проверяет мастер участка или начальник производства')
   }
-  return componentFacts(tx, actor, operationId, fail)
+  return componentFacts(tx, actor, operationId, fail, await currentBatch(tx, actor, operationId, fail))
 }
 
-async function componentFacts(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
+async function componentFacts(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail'], batch: BatchFacts) {
   const { rows } = await tx.query<{ version: string; item: string; recorded: boolean }>(`
-    SELECT DISTINCT a.order_version_id AS version, c."itemId" AS item, EXISTS (
+    SELECT DISTINCT v.id AS version, c."itemId" AS item, EXISTS (
       SELECT 1 FROM reservations r
       JOIN stock_movements m ON (m.org_id,m.reservation_id,m.position_id)=(r.org_id,r.id,r.position_id)
       JOIN stock_positions s ON (s.org_id,s.id)=(m.org_id,m.position_id)
@@ -151,14 +152,13 @@ async function componentFacts(tx: PoolClient, actor: AuthorizedActor, operationI
     ) AS recorded
     FROM start_authorizations a
     JOIN operations o ON (o.org_id,o.id)=(a.org_id,a.operation_id)
-    JOIN production_orders po ON (po.org_id,po.id,po.current_version_id,po.approved_version_id)=
-      (a.org_id,a.order_id,a.order_version_id,a.order_version_id)
-    JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(a.org_id,a.order_id,a.order_version_id)
+    JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(a.org_id,a.order_id,$7)
+    JOIN order_decisions d ON d.version_id=v.id AND d.action IN ('approve','force_approve')
     CROSS JOIN LATERAL jsonb_to_recordset(v.snapshot #> '{plan,requirements,materials}') AS c("itemId" uuid)
-    WHERE (a.org_id,a.operation_id)=($1,$2) AND a.used_at IS NOT NULL AND po.status='approved'
+    WHERE (a.org_id,a.operation_id)=($1,$2) AND a.used_at IS NOT NULL AND (a.id,a.order_version_id)=($5,$6)
       AND ($3 OR EXISTS (SELECT 1 FROM employee_workshops ew
         WHERE (ew.org_id,ew.workshop_id,ew.employee_id)=(o.org_id,o.workshop_id,$4)))
-    ORDER BY item`, [actor.org_id, operationId, actor.role === 'chief', actor.employee_id])
+    ORDER BY item`, [actor.org_id, operationId, actor.role === 'chief', actor.employee_id, batch.id, batch.startVersion, batch.effective.version])
   if (!rows.length) return fail(404, 'not_found', 'Начатый замес с рецептурой не найден')
   return { operationId, versionId: rows[0].version, missingConsumptionItemIds: rows.filter(r => !r.recorded).map(r => r.item) }
 }
@@ -181,7 +181,7 @@ const latestDraws = `
   FROM start_authorizations a
   JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
   JOIN stock_movements m ON (m.org_id,m.reservation_id)=(r.org_id,r.id)
-  JOIN stock_positions s ON (s.org_id,s.id)=(m.org_id,m.position_id)
+  JOIN stock_positions s ON (s.org_id,s.id)=(m.org_id,m.position_id) AND s.id=r.position_id
   JOIN physical_actions f ON (f.org_id,f.action_id)=(m.org_id,m.action_id)
   JOIN server_events e ON (e.org_id,e.event_id)=(f.org_id,f.event_id)
   JOIN event_processing p ON p.event_id=e.event_id
@@ -240,8 +240,8 @@ export async function remainingCoverage(tx: PoolClient, org: string, operationId
 
 // Called only after checking the current assignment. No supervisor data goes to the operator.
 export async function submissionDraws(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail'],
-  coverage: Awaited<ReturnType<typeof remainingCoverage>>) {
-  const facts = await componentFacts(tx, actor, operationId, fail)
+  coverage: Awaited<ReturnType<typeof remainingCoverage>>, batch: BatchFacts) {
+  const facts = await componentFacts(tx, actor, operationId, fail, batch)
   if (facts.missingConsumptionItemIds.length) return fail(409, 'invalid_request', 'Нет расхода по всем компонентам')
   if (typeof coverage === 'string' || coverage.adjusted || !coverage.chargedMg || coverage.missingConfirmationHandlingUnitIds.length) {
     return fail(409, 'invalid_request', 'Проверьте основания расхода и подтвердите остатки упаковок')
@@ -249,11 +249,29 @@ export async function submissionDraws(tx: PoolClient, actor: AuthorizedActor, op
   return coverage.sources.map(source => source.eventId)
 }
 
-export async function remainingBases(tx: PoolClient, org: string, operationId: string, versionId: string,
-  fail: RouteAccess['fail']) {
-  const coverage = await remainingCoverage(tx, org, operationId, versionId)
+export async function materialEvidence(tx: PoolClient, org: string, coverage: Awaited<ReturnType<typeof remainingCoverage>>,
+  startVersion: string, transition?: BatchFacts['transition']) {
+  if (!transition) return []
+  const events = typeof coverage === 'string' ? [] : [...coverage.drawEvents, ...coverage.confirmations]
+  const materials = (await tx.query(`
+    SELECT event_id, lower(coalesce(original::jsonb->>'versionId',original::jsonb#>>'{payload,versionId}')) AS version,
+      encode(original_hash,'hex') AS digest
+    FROM server_events WHERE org_id=$1 AND event_id=ANY($2::uuid[])
+      AND original_hash=sha256(convert_to(original,'UTF8'))
+      AND (original::jsonb->>'occurredAt')::timestamptz <= received_at
+      AND lower(original::jsonb#>>'{payload,versionId}')=lower(coalesce(original::jsonb->>'versionId',original::jsonb#>>'{payload,versionId}'))
+      AND CASE WHEN lower(original::jsonb#>>'{payload,versionId}')=$3
+        THEN received_at < $4::timestamptz ELSE (original::jsonb->>'occurredAt')::timestamptz >= $4 END
+      ORDER BY event_id`, [org, events, startVersion, transition.effectiveAt])).rows
+  return materials.length === events.length &&
+    materials.every(m => m.version === startVersion || m.version === transition.proposalId) ? materials : null
+}
+
+export async function remainingBases(tx: PoolClient, org: string, operationId: string, startVersion: string,
+  fail: RouteAccess['fail'], transition?: BatchFacts['transition']) {
+  const coverage = await remainingCoverage(tx, org, operationId, startVersion, transition?.proposalId)
   if (coverage === 'no_consumption') return fail(404, 'not_found', 'Нет проведённого расхода этого замеса')
-  if (coverage === 'ambiguous_consumption') {
+  if (coverage === 'ambiguous_consumption' || !await materialEvidence(tx, org, coverage, startVersion, transition)) {
     return fail(409, 'version_stale', 'Не удалось однозначно определить последний расход упаковки')
   }
   return coverage
@@ -264,7 +282,7 @@ export type RemainingConfirmation = {
   actualRemaining: string; remeasured: boolean; occurredAt: string
 }
 
-export function confirmRemaining(tx: PoolClient, actor: AuthorizedActor, operationId: string, versionId: string,
+export function confirmRemaining(tx: PoolClient, actor: AuthorizedActor, operationId: string, batch: BatchFacts,
   request: FastifyRequest<{ Body: RemainingConfirmation }>, command: RouteAccess['command'], fail: RouteAccess['fail']) {
   const { org_id: org, employee_id: authorId, device_id: deviceId } = actor
   const input = request.body
@@ -276,15 +294,15 @@ export function confirmRemaining(tx: PoolClient, actor: AuthorizedActor, operati
   return command(tx, request, org, authorId + ':' + deviceId, kind, [operationId, canonicalJson(input)], async () => {
     await requireOpenMix(tx, org, operationId, fail)
     // The organization write lock serializes draws and confirmations. Never read the current balance.
+    const { startVersion, effective, transition } = batch
     const { rows } = await tx.query(`
       SELECT id, event_id, observation,
         (observation->>'remainingObserved')::numeric = $5::numeric AS matches,
-        $6::timestamptz BETWEEN consumed_at AND clock_timestamp() AS in_range
+        $6::timestamptz BETWEEN greatest(consumed_at,$7::timestamptz) AND clock_timestamp() AS in_range
       FROM (${latestDraws}) draws WHERE handling_unit_id=$4 AND recency=1`,
-    [org, operationId, versionId, handlingUnitId, actualRemaining, occurredAt])
+    [org, operationId, startVersion, handlingUnitId, actualRemaining, occurredAt, transition?.effectiveAt])
     const [source] = rows
-    const { effective } = await currentBatch(tx, actor, operationId, fail)
-    if (rows.length !== 1 || source.event_id !== consumptionEventId.toLowerCase() ||
+    if (rows.length !== 1 || source.id !== batch.id || source.event_id !== consumptionEventId.toLowerCase() ||
         input.versionId.toLowerCase() !== effective.version || source.observation.unit !== input.unit) {
       return fail(409, 'version_stale', 'Проверьте версию ПЗ и последнюю запись расхода упаковки в этом замесе')
     }

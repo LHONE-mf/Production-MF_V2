@@ -91,8 +91,8 @@ export function registerMixingPreparations(api: FastifyInstance, { withAccess, f
             return fail(409, 'invalid_request', 'В рецептуре запуска не указана подготовка этого компонента')
           }
           const time = await tx.query(`SELECT 1 FROM start_authorizations
-            WHERE org_id=$1 AND id=$2 AND $3::timestamptz BETWEEN used_at AND clock_timestamp()`,
-          [org, batch.id, input.occurredAt])
+            WHERE org_id=$1 AND id=$2 AND $3::timestamptz BETWEEN coalesce($4::timestamptz,used_at) AND clock_timestamp()`,
+          [org, batch.id, input.occurredAt, batch.transition?.effectiveAt])
           if (!time.rowCount) return fail(400, 'invalid_request', 'Проверьте время подготовки относительно старта и времени сервера')
           let link
           if ('observationEventId' in input) {

@@ -1,4 +1,5 @@
 import { registerProductionQuality } from './mixing/production-quality.js'
+import { currentBatch } from './mixing/mixing-batch.js'
 import { registerMixingClose } from './mixing/mixing-close.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
@@ -455,15 +456,18 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     const assignment = actor.role === 'operator' && actor.device_id && await assignedOperator(tx, actor, operationId)
     if (!assignment) return fail(403, 'permission_denied', 'Требуется назначение оператора на участке')
     const { order_id: orderId, order_version_id: versionId } = assignment
+    // The issued route and reserve stay with the original approval, including withdrawal controls.
     await routeRequirements(tx, actor.org_id, orderId, versionId)
-    return { orderId, versionId }
+    const batch = await currentBatch(tx, actor, operationId, fail)
+    if (batch.startVersion !== versionId) return fail(409, 'version_stale', 'Проверьте версию запуска')
+    return { orderId, batch }
   }
 
   async function inputs(tx: PoolClient, actor: AuthorizedActor, operationId: string) {
-    const { orderId, versionId } = await assignedBatch(tx, actor, operationId)
-    const sources = await reservedMixingInputs(tx, actor.org_id, operationId, versionId)
+    const { orderId, batch } = await assignedBatch(tx, actor, operationId)
+    const sources = await reservedMixingInputs(tx, actor.org_id, operationId, batch.startVersion)
     if (!sources.length) return fail(404, 'not_found', 'Нет действующего резерва начатого замеса')
-    return { operationId, orderId, versionId, sources }
+    return { operationId, orderId, versionId: batch.effective.version, sources }
   }
 
   api.get<{ Params: Operation }>(inputsPath + '/missing-consumption', { schema: { params } },
@@ -473,10 +477,10 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   api.get<{ Params: Operation }>(inputsPath + '/remaining-bases', { schema: { params } },
     request => withAccess(request, 'read', 'active', async (tx, actor) => {
       const operationId = request.params.operationId.toLowerCase()
-      const { versionId } = await assignedBatch(tx, actor, operationId)
+      const { batch } = await assignedBatch(tx, actor, operationId)
       const { startAuthorizationId, missingConfirmationHandlingUnitIds, sources } =
-        await remainingBases(tx, actor.org_id, operationId, versionId, fail)
-      return { operationId, versionId, startAuthorizationId, missingConfirmationHandlingUnitIds, sources }
+        await remainingBases(tx, actor.org_id, operationId, batch.startVersion, fail, batch.transition)
+      return { operationId, versionId: batch.effective.version, startAuthorizationId, missingConfirmationHandlingUnitIds, sources }
     }))
 
   api.get<{ Params: Operation }>(inputsPath, { schema: { params } },
@@ -517,8 +521,8 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   } }, async (request, reply) => {
     const operationId = request.params.operationId.toLowerCase()
     const result = await withAccess(request, 'write', 'active', async (tx, actor) => {
-      const { versionId } = await assignedBatch(tx, actor, operationId)
-      return confirmRemaining(tx, actor, operationId, versionId, request, command, fail)
+      const { batch } = await assignedBatch(tx, actor, operationId)
+      return confirmRemaining(tx, actor, operationId, batch, request, command, fail)
     })
     return reply.code(result.status).send(result.body)
   })
@@ -529,8 +533,8 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   } }, async (request, reply) => {
     const operationId = request.params.operationId.toLowerCase()
     const result = await withAccess(request, 'write', 'active', async (tx, actor) => {
-      const batch = await assignedBatch(tx, actor, operationId)
-      return consumeMixingInput(tx, actor, { ...batch, operationId }, request, command, fail)
+      const context = await assignedBatch(tx, actor, operationId)
+      return consumeMixingInput(tx, actor, { ...context, operationId }, request, command, fail)
     })
     return reply.code(result.status).send(result.body)
   })
