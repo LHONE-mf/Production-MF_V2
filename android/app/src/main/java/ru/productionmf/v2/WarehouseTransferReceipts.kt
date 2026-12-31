@@ -326,7 +326,7 @@ internal fun TransferReceiptScreen(
                     confirmButton = {
                         OutlinedButton(enabled = snapshot != null && command == null && edit.valid(target.physical) && edit.description.isNotBlank(),
                             onClick = {
-                                if (amounts != edit || command != null || queue == null) return@OutlinedButton
+                                if (selected != transfer || amounts != edit || command != null || queue == null) return@OutlinedButton
                                 val place = ReceiptLocation(target.location, transfer.workshopId, checkNotNull(transfer.receivedLocation))
                                 command = TransferReceiptCommand(transfer, place, UUID.randomUUID().toString(), edit, damageOnly = true)
                             }) { Text("Изолировать") }
@@ -353,11 +353,11 @@ internal fun TransferReceiptScreen(
                                 Text("Недостача или повреждение")
                             } else {
                                 Text("Отправлено ${transfer.amount}. Повреждённое входит в принятое.")
-                                OutlinedTextField(edit.quantity, { amounts = edit.copy(quantity = it) },
+                                OutlinedTextField(edit.quantity, { amounts = amounts?.copy(quantity = it) },
                                     enabled = command == null, label = { Text("Фактически принято") })
-                                OutlinedTextField(edit.damage, { amounts = edit.copy(damage = it) },
+                                OutlinedTextField(edit.damage, { amounts = amounts?.copy(damage = it) },
                                     enabled = command == null, label = { Text("Из них повреждено") })
-                                OutlinedTextField(edit.description, { amounts = edit.copy(description = it) },
+                                OutlinedTextField(edit.description, { amounts = amounts?.copy(description = it) },
                                     enabled = command == null, label = { Text("Описание повреждения") })
                                 if (!edit.valid(total)) Text("Проверьте количества и описание повреждения.")
                             }
@@ -365,12 +365,14 @@ internal fun TransferReceiptScreen(
                     }
                 },
                 confirmButton = {
-                    OutlinedButton(enabled = location != null && command == null && amounts?.valid(total) != false, onClick = {
-                        val place = checkNotNull(location)
-                        if (command == null) {
-                            val key = keys.getOrPut(Triple(transfer.id, place.id, amounts)) { UUID.randomUUID().toString() }
-                            command = TransferReceiptCommand(transfer, place, key, amounts)
-                        }
+                    val checked = amounts
+                    val place = location
+                    val ready = place != null && command == null && checked?.valid(total) != false
+                    OutlinedButton(enabled = ready, onClick = {
+                        if (!ready || command != null || selected != transfer || location != place ||
+                            place == null || checked != amounts || queue == null) return@OutlinedButton
+                        val key = keys.getOrPut(Triple(transfer.id, place.id, checked)) { UUID.randomUUID().toString() }
+                        command = TransferReceiptCommand(transfer, place, key, checked)
                     }) { Text("Подтвердить приёмку упаковки") }
                 },
                 dismissButton = { OutlinedButton(enabled = command == null, onClick = { selected = null }) { Text("Отмена") } },

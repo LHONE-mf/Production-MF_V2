@@ -311,8 +311,11 @@ internal class DraftSync(
 
     private suspend fun commitCritical(access: CriticalAccess, cursor: String) {
         store(access.author).use { db ->
+            trace?.invoke("critical-store")
             db.withTransaction {
+                trace?.invoke("critical-transaction")
                 db.profiles().saveAccess(access)
+                trace?.invoke("critical-profile-written")
                 db.drafts().cursor(LocalCursor("critical", cursor))
             }
         }

@@ -588,6 +588,42 @@ class ReceiptRefreshTest {
         InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString("receiptProbe", step) })
     }
 
+    private fun setter(label: String) = checkNotNull(compose.onNodeWithText(label).assertIsEnabled()
+        .fetchSemanticsNode().config[SemanticsActions.SetText].action)
+
+    @Test fun receiptEditsBeforeNextFrame() {
+        val place = ReceiptLocation("location", "site", "А")
+        val transfer = IncomingTransfer("transfer", "event", "operation", "site", "А", "1", "R3-60", "R3-v4",
+            "Сырьё 3", "60 г", null, "master", true, null, null, null)
+        val queue = TransferReceiptQueue(listOf(transfer), listOf(place), null)
+        val network = MutableStateFlow(2L)
+        val sent = mutableListOf<TransferReceiptCommand>()
+        ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.setContent {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        TransferReceiptScreen(emptyList(), network, { queue }, { sent.add(it); "applied" })
+                    }
+                }
+            }
+            compose.onNodeWithText("Принять · R3-60").performScrollTo().performClick()
+            compose.onNodeWithText(place.code).performClick()
+            compose.onNodeWithText("Недостача или повреждение").performScrollTo().performClick()
+            val quantity = setter("Фактически принято")
+            val damage = setter("Из них повреждено")
+            compose.runOnIdle {
+                assertTrue(quantity(AnnotatedString("58")))
+                assertTrue(damage(AnnotatedString("5")))
+            }
+            val confirm = "Подтвердить приёмку упаковки"
+            compose.onNodeWithText(confirm).assertIsNotEnabled()
+            compose.onNodeWithText("Описание повреждения").performScrollTo().performTextReplacement("Разрыв")
+            compose.onNodeWithText(confirm).assertIsEnabled().performClick()
+            compose.waitForIdle()
+            assertEquals(ReceiptAmounts("58", "5", "Разрыв"), sent.single().amounts)
+        }
+    }
+
     @Test fun damageDuringStatusRefresh() {
         traceReceiptThreads(::trace) {
             exercise(false)
@@ -644,8 +680,6 @@ class ReceiptRefreshTest {
             mark("dialog")
             if (refresh) {
                 // Both accessibility actions can arrive before Compose draws another frame.
-                fun setter(label: String) = checkNotNull(compose.onNodeWithText(label).assertIsEnabled()
-                    .fetchSemanticsNode().config[SemanticsActions.SetText].action)
                 val quantity = setter(field)
                 val reason = setter("Описание повреждения")
                 compose.runOnIdle {
