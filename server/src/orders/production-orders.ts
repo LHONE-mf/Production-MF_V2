@@ -909,4 +909,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     })
     return reply.code(outcome.status).send(outcome.body)
   })
+
+  return async (tx: PoolClient, actor: AuthorizedActor, order: string, version: string) =>
+    (await reviewProposal(tx, actor.org_id, order, version)).preview(actor)
 }

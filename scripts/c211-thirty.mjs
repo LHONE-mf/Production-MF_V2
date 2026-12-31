@@ -2,7 +2,7 @@ import { fork } from 'node:child_process'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
 import assert from 'node:assert/strict'
-import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto'
+import { generateKeyPairSync, randomBytes, randomUUID, sign, verify as verifySignature } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { request } from 'node:https'
 import { remainingCoverage } from '../server/dist/orders/mixing/mixing-consumption.js'
@@ -158,7 +158,7 @@ async function secondShift(fixture) {
       organizationId, deviceId, challengeId, login: account, password,
       deviceSignature: sign('sha256', Buffer.from(nonce, 'base64url'), privateKey).toString('base64'),
     })
-    if (t02) signers.set(account, event => ({
+    if (t02 || t12) signers.set(account, event => ({
       ...event, deviceSignature: sign('sha256', Buffer.from(canonicalJson(event)), privateKey).toString('base64')
     }))
     return { authorization: 'Bearer ' + sessionToken }
@@ -398,8 +398,8 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
       beforeSubmit)
     if (t12) {
       const { checkVersions } = await import('./c211-thirty.versions.mjs')
-      const proof = await checkVersions({ db, owner, get, send, chief, tech, master, operator: a, order, cardId, requirements, draw,
-        dest, workshopId, origin, organizationId, password, otherChief: async () => webLogin(await seed(owner)) }, run)
+      const proof = await checkVersions({ db, owner, sign: signers.get('test-operator'), get, send, chief, tech, master, operator: a, order, cardId, requirements, draw,
+        dest, workshopId, origin, organizationId, password, otherShift: async () => secondShift(await firstShift(await seed(owner))) }, run)
       writeFileSync(state + '/t12.json', JSON.stringify({ organizationId, password, ...proof }), { mode: 0o600 })
     } else await run()
     return
@@ -449,17 +449,24 @@ async function handoff(draw, targets, transferId, post, readJournal, beforeSubmi
   assert.deepEqual([confirmation.handlingUnitId, confirmation.actualRemaining, confirmation.remainingObserved,
     confirmation.lossObserved, confirmation.remeasured], [pack, '2', '2', draw.lossObserved, false])
   context.snapshot = (await readJournal(true)).snapshot
+  let receipt
   if (beforeSubmit) {
-    await beforeSubmit()
-    assert.equal((await readJournal(true)).snapshot, context.snapshot)
-  }
-  const receipt = await post('/mixing-submissions', context, preparationRequired ? 409 : 201)
+    const { race, extra } = await beforeSubmit()
+    facts.push(extra)
+    const refreshed = await readJournal(true)
+    assert.notEqual(refreshed.snapshot, context.snapshot)
+    await post('/mixing-submissions', context, 409)
+    context.snapshot = refreshed.snapshot
+    const [ack, submitted] = await Promise.all([race(), post('/mixing-submissions', context)])
+    assert.ok(ack.applied === false || ack.code === 'version_stale')
+    receipt = submitted
+  } else receipt = await post('/mixing-submissions', context, preparationRequired ? 409 : 201)
   const journal = await readJournal()
   assert.deepEqual([journal.operationId, journal.versionId, journal.operationStatus],
     [operationId, versionId, 'Операция не закрыта'])
   assert.deepEqual(journal.latestMeasurementIds, Object.fromEntries(readings.map(r => [r.mixingIndicator, r.measurementId])))
   assert.equal(journal.suspensionMassMeasurementId, mass.measurementId)
-  assert.equal(journal.measurements.length, 5)
+  assert.equal(journal.measurements.length, facts.length)
   assert.deepEqual(journal.tolerances, t12 ? [{ mixType: 'А' }] : [{ mixType: 'А', toleranceText: '± 0,10 кг по ТК' }])
   assert.deepEqual(journal.balance, { chargedMg: withLoss ? '16000000' : '18000000', differenceMg: '0' })
   assert.deepEqual(new Set(journal.measurements.map(r => [r.measurementId, r.authorId, r.value, r.unit])),
@@ -493,7 +500,7 @@ async function handoff(draw, targets, transferId, post, readJournal, beforeSubmi
   const [event] = submitted.rows
   assert.deepEqual([event.event_id, event.author_id, event.status, event.original.payload, event.original.latestDrawIds],
     [receipt.eventId, authorId, 'applied', context, [draw.eventId]])
-  assert.deepEqual(event.original.readings.map(r => r.measurementId).sort(), facts.map(r => r.measurementId).sort())
+  assert.deepEqual(event.original.readings.map(r => r.measurementId).sort(), facts.filter(r => r.mixingIndicator || r.measurementPurpose).map(r => r.measurementId).sort())
   assert.deepEqual(journal.submissionReview, {
     eventId: receipt.eventId, currentReadings: event.original.readings, matchesSubmittedReadings: true, matchesSubmittedDraws: true
   })
@@ -622,6 +629,25 @@ try {
         AND a.detail->>'versionId'=d.version_id::text AND a.detail->>'orderId'=d.order_id::text
       WHERE d.version_id=ANY($1::uuid[]) ORDER BY d.action`, [audit.rows.map(row => row.id)])
     assert.deepEqual(decisions.rows, [{ action: 'approve' }, { action: 'force_approve' }])
+    const restoredAcks = await owner.query(`
+      SELECT a.event_id, a.base_version_id, a.version_id, e.original_hash, e.original, d.public_key, p.status
+      FROM operation_version_acknowledgements a JOIN server_events e USING(org_id,event_id)
+      JOIN devices d ON (d.org_id,d.id)=(e.org_id,e.device_id)
+      JOIN event_processing p USING(event_id) JOIN security_audit u ON u.detail->>'eventId'=e.event_id::text AND u.action=e.kind
+      WHERE e.original_hash=sha256(convert_to(e.original,'UTF8')) AND e.author_id=a.employee_id
+        AND e.original::jsonb->>'versionId'=a.base_version_id::text AND e.original::jsonb#>>'{payload,versionId}'=a.version_id::text
+        AND NOT EXISTS (SELECT FROM jsonb_array_elements(e.original::jsonb#>'{payload,evidence,facts}') f
+          LEFT JOIN server_events src ON src.event_id=(f->>'eventId')::uuid
+          WHERE encode(sha256(convert_to(src.original,'UTF8')),'hex') IS DISTINCT FROM f->>'hash')`)
+    assert.equal(restoredAcks.rowCount, proof.ackCount)
+    for (const row of restoredAcks.rows) {
+      const { deviceSignature, ...signed } = JSON.parse(row.original)
+      assert.ok(verifySignature('sha256', Buffer.from(canonicalJson(signed)), { key: row.public_key, type: 'spki', format: 'der' },
+        Buffer.from(deviceSignature, 'base64')))
+      console.log('Restored personal ACK', row.event_id, row.original_hash.toString('hex'), row.base_version_id, row.version_id)
+    }
+    assert.ok(restoredAcks.rows.every(row => row.status === 'received'))
+    assert.ok(restoredAcks.rows.some(row => row.original_hash.toString('hex') === proof.ackHash))
     console.log('T12 fresh HTTPS session on restored database matches original journal')
     // Fault injection only in the disposable restored copy, after comparison.
     const fault = await owner.query("UPDATE measurement_corrections SET new_value='99' WHERE id=$1", [proof.correctionId])

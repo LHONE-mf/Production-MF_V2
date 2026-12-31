@@ -1,3 +1,4 @@
+import { registerVersionAck, type PreviewMix } from './version-ack.js'
 import { investigation } from './investigation.js'
 import { reconcile, reconciliationPosition, reconciliationInbox } from './reserve-reconciliation.js'
 import { personalAssignments } from '../orders/workshop-queue.js'
@@ -14,7 +15,7 @@ import { normalizeItem } from '../catalog.js'
 import { applyInbound, webInboundSchema, canReadInventory, inventorySnapshot } from '../inventory.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 import { bootMarkerSchema, editSchema, pushSchema, orderDraftEnvelope, signedEventFields, supportsEventVersion } from './sync-event.js'
-import type { DraftEvent, Edit, Event, InboundEvent, ReserveEvent, Spec } from './sync-event.js'
+import type { VersionAck, DraftEvent, Edit, Event, InboundEvent, ReserveEvent, Spec } from './sync-event.js'
 
 const day = 86_400_000
 const uuid = { type: 'string', pattern: uuidPattern }
@@ -47,7 +48,7 @@ type EventRow = {
 }
 type DraftSyncOptions = RouteAccess & PrivateBackupOptions & {
   receiptChanged: (org: string, author: string, device: string, epoch: string, revision: string) => void;
-  syncEpoch: string;
+  syncEpoch: string; previewMix: PreviewMix;
   profile: (tx: PoolClient, access: AuthorizedActor) => Promise<unknown>;
 }
 
@@ -100,7 +101,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     return permit
   }
 
-  async function verifyOrigin(tx: PoolClient, event: Event | ReserveEvent, permit: Permit, allowRevoked = false) {
+  async function verifyOrigin(tx: PoolClient, event: Event | ReserveEvent | VersionAck, permit: Permit, allowRevoked = false) {
     const found = (await tx.query<{ status: string; public_key: Buffer }>(
       'SELECT status,public_key FROM devices WHERE org_id=$1 AND id=$2',
       [permit.organizationId, permit.deviceId],
@@ -304,7 +305,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
   async function processPending() {
     const { rows } = await db.query<{ org_id: string; author_id: string; event_id: string }>(`
       SELECT e.org_id,e.author_id,e.event_id FROM event_processing p JOIN server_events e USING (event_id)
-      WHERE p.status IN ('received', 'waiting_dependency') AND (p.status='received' OR EXISTS (
+      WHERE e.kind <> 'operation_version_acknowledged' AND p.status IN ('received', 'waiting_dependency') AND (p.status='received' OR EXISTS (
         SELECT 1 FROM server_events d JOIN event_processing q USING (event_id)
         WHERE d.event_id=e.dependency_id AND d.org_id=e.org_id
           AND (e.kind='warehouse_transfer_receipt' OR (d.author_id,d.draft_id)=(e.author_id,e.draft_id))
@@ -345,7 +346,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     if (header?.startsWith('Bearer ' + deliveryPrefix)) return header.slice(7 + deliveryPrefix.length) || badProof()
   }
 
-  // Save exact UTF-8 request text alongside the canonical fingerprint, only for this route.
+  // Save exact UTF-8 request text alongside the canonical fingerprint, only for signed routes.
   const originals = new WeakMap<FastifyRequest, string>()
   void api.register(async events => {
     events.removeContentTypeParser('application/json')
@@ -355,6 +356,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       originals.set(request, text)
       parseJson(request, text, done)
     })
+    registerVersionAck(events, hooks, verifyAck, hooks.previewMix, originals)
     events.post<{ Body: Event | ReserveEvent }>('/sync/events', { config: writeLimit, bodyLimit: draftBodyLimit, schema: { body: pushSchema } }, async (request, reply) => {
       const event = request.body
       if (event.type === 'reserve_released' || event.type === 'accounting_adjusted' || event.type === 'conflict_reviewed' || event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
@@ -743,4 +745,18 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     if (request.query.clientVersion && !['c1.2', 'c1.3', 'c2.1.5'].includes(request.query.clientVersion)) return incompatible()
     return { envelopeVersions: request.query.clientVersion === 'c2.1.5' ? [1, 2, orderDraftEnvelope] : [1, 2], environment }
   }))
+
+  // The permit binds the clock and device. Only the live session and assignment grant ACK access.
+  async function verifyAck(tx: PoolClient, actor: AuthorizedActor, event: VersionAck) {
+    const proof = event.offlineProof
+    const permit = signedValue<Permit>('draft-permit', proof.signedPermit) ?? badProof()
+    const time = Date.parse(permit.issuedAt) + proof.elapsedMillis
+    const now = Date.now()
+    if (permit.environment !== environment || permit.instanceId !== instanceId || permit.organizationId !== actor.org_id ||
+        permit.authorId !== actor.employee_id || permit.deviceId !== actor.device_id ||
+        permit.scopeRevision !== Number(actor.access_revision) || permit.approvalEpoch !== Number(actor.approval_epoch) ||
+        proof.anchorId !== permit.permitId || proof.bootMarker !== permit.bootMarker || proof.elapsedMillis >= day ||
+        Date.parse(event.occurredAt) !== time || time > now || now >= Date.parse(permit.expiresAt)) return badProof()
+    await verifyOrigin(tx, event, permit)
+  }
 }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { chromium } from 'playwright-core'
 
 const root = '/production-orders'
@@ -113,6 +113,8 @@ async function checkProposals(fixture, journal, nextOrder) {
   }
   await send(tech, order + '/decision', { action: 'approve', baseVersionId: first.proposalId, reason }, 409)
   await send(tech, path, edit, 409)
+  const ackPath = '/operations/' + operationId + '/version-acknowledgements'
+  await get(operator, ackPath, 409)
   const decision = preview + '/decision'
   const input = { baseVersionId: versionId, operationId, action: 'approve', reason: 'Порядок проверен' }
   const force = { ...input, action: 'force_approve', reason: 'Срочная проверка цели' }
@@ -164,11 +166,61 @@ async function checkProposals(fixture, journal, nextOrder) {
   await owner.query("UPDATE employees SET role='technologist' WHERE id=$1", [entry.authorId])
   await send(tech, decision, { ...input, reason }, 409, 'POST', approvalKey)
   await send(chief, decision, force, 409)
+  for (const actor of [master, tech, chief]) await get(actor, ackPath, 403)
+  const evidence = await get(operator, ackPath)
+  assert.deepEqual(evidence.diff, await get(chief, preview))
+  assert.equal(evidence.applied, false)
+  assert.ok(evidence.facts.some(f => f.correctionId === evidence.diff.viscosity.correctionId))
+  const sign = async (data, changes = {}) => {
+    const clock = await send(operator, '/auth/offline-permit', { bootMarker: '1' }, 200)
+    return fixture.sign({ envelopeVersion: 1, type: 'operation_version_acknowledged', eventId: randomUUID(),
+      authorId: clock.authorId, deviceId: clock.deviceId, versionId, startAuthorizationId: draw.startAuthorizationId,
+      occurredAt: clock.issuedAt, dependencies: [], files: [], offlineProof: { anchorId: clock.permitId,
+        signedPermit: clock.signedPermit, elapsedMillis: 0, bootMarker: '1' },
+      payload: { operationId, versionId: data.diff.proposalId, reason, completed: 'Измерены четыре показателя и масса', evidence: data },
+      ...changes })
+  }
+  const submit = (body, status, actor = operator) => send(actor, ackPath, body, status, 'POST', body.eventId)
+  const outsider = await fixture.otherShift()
+  await get(outsider.a, ackPath, 403)
+  const stale = await sign(evidence)
+  await submit(stale, 403, outsider.a)
+  await owner.query(`UPDATE operation_assignments SET employee_id=
+    (SELECT id FROM employees WHERE org_id=$1 AND login='test-teammate') WHERE operation_id=$2`, [organizationId, operationId])
+  await submit(stale, 403)
+  await owner.query('UPDATE operation_assignments SET employee_id=$1 WHERE operation_id=$2', [employee, operationId])
+  await submit({ ...stale, occurredAt: new Date(0).toISOString() }, 403)
+  await submit({ ...stale, payload: { ...stale.payload, reason: 'Подмена' } }, 403)
+  await submit(await sign(evidence, { versionId: first.proposalId }), 409)
+  await submit(await sign({ ...evidence, facts: [] }), 409)
+  await submit(stale, 403, master)
+  await owner.query('UPDATE operation_assignments SET revision=2 WHERE operation_id=$1', [operationId])
+  await submit(stale, 403)
+  await owner.query('UPDATE operation_assignments SET revision=1 WHERE operation_id=$1', [operationId])
+  await owner.query("UPDATE employees SET role='supervisor' WHERE id=$1", [employee])
+  await submit(stale, 403)
+  await owner.query("UPDATE employees SET role='operator' WHERE id=$1", [employee])
+  await submit(stale, 403)
+  const staleProposal = await sign(evidence)
+  const attemptsAck = [await sign(evidence), await sign(evidence)]
+  const outcomes = await Promise.allSettled(attemptsAck.map(body => submit(body, [200, 409], { ...operator, 'x-test-drop': '1' })))
+  const won = outcomes.findIndex(r => r.reason?.code === 'ECONNRESET')
+  assert.notEqual(won, -1)
+  assert.equal(outcomes[1 - won].value.code, 'version_stale')
+  const originalAck = attemptsAck[won]
+  const receipt = await submit(originalAck, 200)
+  assert.equal(receipt.applied, false)
+  assert.equal(receipt.originalHash, createHash('sha256').update(JSON.stringify(originalAck)).digest('hex'))
+  assert.deepEqual(await submit(originalAck, 200), receipt)
+  await submit({ ...originalAck, payload: { ...originalAck.payload, completed: 'Другое' } }, 409)
   const update = { ...edit, headVersionId: first.proposalId, nextInstruction: undefined, viscosityTarget: '2' }
   const race = await Promise.all([chief, tech].map(actor => send(actor, path, update, [200, 409])))
   const second = race.find(r => r.proposalId)
   assert.equal(race.filter(r => r.code === 'version_stale').length, 1)
   await get(chief, preview, 409)
+  await submit(staleProposal, 409)
+  await get(operator, ackPath, 409)
+  assert.deepEqual(await submit(originalAck, 200), receipt)
   const latest = path + '/' + second.proposalId
   const result = await get(chief, latest)
   assert.deepEqual(result.projection, { ...projection, missingIfApplied: ['viscosity'] })
@@ -186,9 +238,59 @@ async function checkProposals(fixture, journal, nextOrder) {
   assert.deepEqual([active.currentVersionId, active.approvedVersionId], [versionId, versionId])
   assert.deepEqual(active.versions.map(v => [v.versionId, v.proposal]),
     [[second.proposalId, true], [first.proposalId, true], [versionId, false]])
-  assert.deepEqual(await facts(db), before)
+  const after = await facts(db)
+  assert.equal(after.originals.length, before.originals.length + 1)
+  after.originals = after.originals.filter(e => e.event_id !== originalAck.eventId)
+  assert.deepEqual(after, before)
+  const target = await get(operator, ackPath)
+  assert.deepEqual(target.diff, result)
+  const pending = await sign(target)
+  await setStatus('received')
+  await submit(pending, 409)
+  await setStatus('applied')
+  const damage = hash => owner.query('UPDATE server_events SET original_hash=$2 WHERE event_id=$1', [draw.eventId, hash])
+  const source = before.originals.find(e => e.event_id === draw.eventId)
+  await damage(Buffer.alloc(32))
+  await submit(pending, 409)
+  await damage(source.original_hash)
+  const extra = { measurementId: randomUUID(), parameter: 'Температура', value: '21', unit: '°C' }
+  const op = '/operations/' + operationId
+  await send(operator, op + '/measurements', { ...extra, versionId: second.proposalId,
+    startAuthorizationId: draw.startAuthorizationId, occurredAt: new Date().toISOString(), sampleContext: {} }, 409)
+  // Queue the real measurement before the ACK at the same organization lock.
+  const gate = await owner.connect()
+  let measurement, competing
+  try {
+    await gate.query('BEGIN')
+    await gate.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [organizationId])
+    const waiting = async count => {
+      for (let i = 0; i < 1000; i++) {
+        if ((await gate.query("SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted")).rowCount >= count) return
+      }
+      assert.fail('Expected organization lock waiters')
+    }
+    measurement = send(operator, op + '/measurements', { ...extra, versionId,
+      startAuthorizationId: draw.startAuthorizationId, occurredAt: new Date().toISOString(), sampleContext: {} })
+    await waiting(1)
+    competing = submit(pending, 409)
+    await waiting(2)
+  } finally {
+    await gate.query('ROLLBACK')
+    gate.release()
+  }
+  const [recorded, refused] = await Promise.all([measurement, competing])
+  assert.equal(refused.code, 'version_stale')
+  const refreshed = await get(operator, ackPath)
+  assert.ok(refreshed.facts.some(f => f.eventId === recorded.eventId))
+  const ready = await sign(refreshed)
+  const retry = await sign(refreshed)
   console.log('T12 proposals', first.proposalId, second.proposalId, 'source', reading.measurementId)
-  return { latest, active }
+  return { latest, active, extra, foreign: outsider.chief, ackHash: receipt.originalHash, race: () => submit(ready, [200, 409]),
+    afterHandoff: async () => {
+      await get(operator, ackPath, 409)
+      await submit(retry, 409)
+      assert.deepEqual(await submit(originalAck, 200), receipt)
+    } }
 }
 
 export async function checkVersions(fixture, run) {
@@ -244,10 +346,19 @@ export async function checkVersions(fixture, run) {
     assert.equal(measured.requirementsVersionId, versionId)
     assert.equal(measured.submissionReview, undefined)
     review = await checkProposals(fixture, measured, approved)
-    assert.deepEqual(await journal(), measured)
+    const updated = await journal()
+    assert.equal(updated.measurements.length, measured.measurements.length + 1)
+    updated.measurements = updated.measurements.filter(m => m.measurementId !== review.extra.measurementId)
+    assert.deepEqual(updated, measured)
+    return review
   })
   const { eventId } = submission
   const { latest, active } = review
+  const receiptStatus = status => fixture.owner.query(`UPDATE command_idempotency SET status_code=$2
+    WHERE operation='mixing_submitted' AND response->>'eventId'=$1`, [eventId, status])
+  assert.equal((await receiptStatus(409)).rowCount, 1)
+  await review.afterHandoff()
+  await receiptStatus(201)
   assert.equal((await get(chief, latest)).projection, undefined)
   const submitted = await journal()
   assert.equal(submitted.submissionReview.eventId, eventId)
@@ -316,7 +427,7 @@ export async function checkVersions(fixture, run) {
   await assert.rejects(get({ ...chief, 'x-test-drop': '1' }, archive), { code: 'ECONNRESET' })
   assert.deepEqual(await get(chief, archive), records)
   await browserOrders(fixture, final, approved, mix)
-  const foreign = await fixture.otherChief()
+  const foreign = review.foreign
   await get(foreign, latest, 404)
   await send(foreign, latest + '/decision', { action: 'force_approve', reason, baseVersionId: versionId, operationId }, 404)
   await get(foreign, archive, 404)
@@ -326,7 +437,9 @@ export async function checkVersions(fixture, run) {
   await get(chief, archive, 401)
   assert.deepEqual(await facts(db), closed)
   console.log('T12 Chromium, lost approval, new order', next.currentVersionId, 'closed v1', output.eventId)
-  return { archive, records, latest, correctionId: correction.correctionId }
+  const ackCount = closed.originals.filter(e => e.kind === 'operation_version_acknowledged').length
+  assert.ok([1, 2].includes(ackCount))
+  return { archive, records, latest, ackCount, ackHash: review.ackHash, correctionId: correction.correctionId }
 }
 
 async function browserOrders({ origin, organizationId, password }, current, approved, mix, approval) {

@@ -36,7 +36,7 @@ if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve || ${1:-} == --t12 || 
   createdb restored
   pg_restore --exit-on-error -d restored "$state/route.dump"
   for database in postgres restored; do
-    for relation in server_events event_variants event_processing security_audit stock_movements stock_positions \
+    for relation in server_events operation_version_acknowledgements event_variants event_processing security_audit stock_movements stock_positions \
         command_idempotency physical_actions start_authorizations reservations transfers warehouse_transfer_receipts \
         server_changes measurements measurement_corrections production_orders production_order_versions production_order_drafts order_decisions tech_cards tech_card_versions \
         tech_card_version_decisions route_confirmations operation_dependencies operations operation_issues operation_assignments handling_units incoming_quality_cases quality_reports quality_decisions quality_holds \

@@ -1592,38 +1592,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                required: [proposalId, operationId, baseVersionId, nextStage, field, before, after, viscosity]
-                properties:
-                  proposalId: { type: string, format: uuid }
-                  operationId: { type: string, format: uuid }
-                  baseVersionId: { type: string, format: uuid }
-                  nextStage: { type: string }
-                  field: { enum: [nextInstruction, viscosityTarget] }
-                  before: { type: string }
-                  after: { type: string }
-                  projection:
-                    type: object
-                    additionalProperties: false
-                    description: >-
-                      Только до первой передачи мастеру. Версии старта и действующих требований
-                      остаются прежними. missingIfApplied перечисляет отсутствующие показатели
-                      для proposalId по применённым фактам. Это не проверка массы, расхода,
-                      готовности к передаче или закрытию. Отсутствие поля не разрешает переход.
-                    required: [startAuthorizationId, startVersionId, requirementsVersionId, missingIfApplied]
-                    properties:
-                      startAuthorizationId: { type: string, format: uuid }
-                      startVersionId: { type: string, format: uuid }
-                      requirementsVersionId: { type: string, format: uuid }
-                      missingIfApplied:
-                        type: array
-                        items: { $ref: '#/components/schemas/MixingIndicator' }
-                  viscosity:
-                    type: [object, 'null']
-                    required: [measurementId, correctionId]
-                    properties:
-                      measurementId: { type: string, format: uuid }
-                      correctionId: { type: [string, 'null'], format: uuid }
+                $ref: '#/components/schemas/MixProposalPreview'
         '400': { $ref: '#/components/responses/E400' }
         '401': { $ref: '#/components/responses/E401' }
         '403': { $ref: '#/components/responses/E403' }
@@ -2972,6 +2941,83 @@ paths:
         '404': { $ref: '#/components/responses/E404' }
         '409': { $ref: '#/components/responses/E409' }
         '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/version-acknowledgements:
+    get:
+      operationId: readMixAckEvidence
+      tags: [production-orders]
+      security: [{ bearerSession: [] }]
+      description: Назначенный оператор запуска. Показать различия и границу фактов до личной подписи.
+      parameters:
+      - { name: operationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Последнее утверждённое предложение до первой передачи
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MixAckEvidence' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '409': { $ref: '#/components/responses/E409' }
+    post:
+      operationId: recordPersonalMixAck
+      tags: [production-orders]
+      security: [{ bearerSession: [] }]
+      description: >-
+        Только онлайн на одобренном устройстве. Подпись SHA-256 по canonicalJson всего конверта
+        без deviceSignature. Idempotency-Key равен eventId. Повторить исходные байты.
+        evidence точно повторяет GET. Исходная версия в versionId, цель в payload.versionId.
+        Получение не переключает версию и не разрешает работу по новой редакции.
+      parameters:
+      - { name: operationId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+              - $ref: '#/components/schemas/Event'
+              - type: object
+                required: [deviceId, deviceSignature, offlineProof, startAuthorizationId, versionId]
+                not: { required: [physicalActionId] }
+                properties:
+                  envelopeVersion: { const: 1 }
+                  type: { const: operation_version_acknowledged }
+                  files: { maxItems: 0 }
+                  dependencies: { maxItems: 0 }
+                  payload:
+                    type: object
+                    additionalProperties: false
+                    required: [operationId, versionId, reason, completed, evidence]
+                    properties:
+                      operationId: { type: string, format: uuid }
+                      versionId: { type: string, format: uuid }
+                      reason: { type: string, maxLength: 500, pattern: '\S' }
+                      completed: { type: string, maxLength: 1000, pattern: '\S' }
+                      evidence: { $ref: '#/components/schemas/MixAckEvidence' }
+      responses:
+        '200':
+          description: Оригинал принят без применения
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [eventId, authorId, deviceId, operationId, startAuthorizationId, baseVersionId, proposalId, applied, originalHash, receivedAt]
+                properties:
+                  eventId: { type: string, format: uuid }
+                  authorId: { type: string, format: uuid }
+                  deviceId: { type: string, format: uuid }
+                  operationId: { type: string, format: uuid }
+                  startAuthorizationId: { type: string, format: uuid }
+                  baseVersionId: { type: string, format: uuid }
+                  proposalId: { type: string, format: uuid }
+                  applied: { const: false }
+                  originalHash: { type: string, pattern: '^[a-f0-9]{64}$' }
+                  receivedAt: { type: string, format: date-time }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '409': { $ref: '#/components/responses/E409' }
   /operations/{operationId}/measurements:
     get:
       operationId: listOpenMixingMeasurements
@@ -8563,12 +8609,85 @@ components:
       required:
       - transferId
       - reason
+    MixProposalPreview:
+      type: object
+      required: [proposalId, operationId, baseVersionId, nextStage, field, before, after, viscosity]
+      properties:
+        proposalId: { type: string, format: uuid }
+        operationId: { type: string, format: uuid }
+        baseVersionId: { type: string, format: uuid }
+        nextStage: { type: string }
+        field: { enum: [nextInstruction, viscosityTarget] }
+        before: { type: string }
+        after: { type: string }
+        projection:
+          type: object
+          additionalProperties: false
+          description: >-
+            Только до первой передачи мастеру. Версии старта и действующих требований
+            остаются прежними. missingIfApplied перечисляет отсутствующие показатели
+            для proposalId по применённым фактам. Это не проверка массы, расхода,
+            готовности к передаче или закрытию. Отсутствие поля не разрешает переход.
+          required: [startAuthorizationId, startVersionId, requirementsVersionId, missingIfApplied]
+          properties:
+            startAuthorizationId: { type: string, format: uuid }
+            startVersionId: { type: string, format: uuid }
+            requirementsVersionId: { type: string, format: uuid }
+            missingIfApplied:
+              type: array
+              items: { $ref: '#/components/schemas/MixingIndicator' }
+        viscosity:
+          type: [object, 'null']
+          required: [measurementId, correctionId]
+          properties:
+            measurementId: { type: string, format: uuid }
+            correctionId: { type: [string, 'null'], format: uuid }
+    MixAckEvidence:
+      type: object
+      additionalProperties: false
+      required: [applied, orderId, assignmentRevision, decision, diff, facts]
+      properties:
+        applied: { const: false }
+        orderId: { type: string, format: uuid }
+        assignmentRevision: { type: integer, minimum: 1 }
+        decision:
+          type: object
+          required: [id, authorId, reason, proposedAt, approvedBy, approvedAt, action, decisionReason]
+          properties:
+            id: { type: string, format: uuid }
+            authorId: { type: string, format: uuid }
+            reason: { type: string }
+            proposedAt: { type: string, format: date-time }
+            approvedBy: { type: string, format: uuid }
+            approvedAt: { type: string, format: date-time }
+            action: { enum: [approve, force_approve] }
+            decisionReason: { type: string }
+        diff:
+          allOf:
+          - $ref: '#/components/schemas/MixProposalPreview'
+          - required: [projection]
+        facts:
+          description: Граница фактов исходной версии. Зачёт вязкости определяется только diff.viscosity.
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [eventId, kind, versionId, hash, valid, measurementId, correctionId, receivedAt]
+            properties:
+              eventId: { type: string, format: uuid }
+              kind: { type: string }
+              versionId: { type: string, format: uuid }
+              hash: { type: string, pattern: '^[a-f0-9]{64}$' }
+              valid: { const: true }
+              receivedAt: { type: string, format: date-time }
+              measurementId: { type: [string, 'null'], format: uuid }
+              correctionId: { type: [string, 'null'], format: uuid }
     OperationVersionAcknowledged:
       description: >-
         Для нового перехода versionId конверта задаёт действующую исходную версию ПЗ,
         payload.versionId — отличную утверждённую целевую версию того же ПЗ.
         operationId неизменен. Равенство UUID не переключает версию.
-        Это семантика будущего обработчика. Исторические конверты не меняются.
+        Личный онлайн-ACK до передачи сохраняет доказательство без применения. Исторические конверты не меняются.
       type: object
       properties:
         operationId:
