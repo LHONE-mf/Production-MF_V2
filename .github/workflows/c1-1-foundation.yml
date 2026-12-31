@@ -3,6 +3,10 @@ name: C1 foundation, private drafts and recovery
 on:
   workflow_dispatch:
     inputs:
+      receipt_probe:
+        description: 'Only the isolated API 35 receipt experiment'
+        type: boolean
+        default: false
       apk_kind:
         description: 'Test APK retention (archive acceptance APK separately)'
         type: choice
@@ -41,6 +45,7 @@ permissions:
 
 jobs:
   artifact-policy:
+    if: github.event_name != 'workflow_dispatch' || !inputs.receipt_probe
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
@@ -50,6 +55,7 @@ jobs:
       - run: python3 .github/checks/test_artifact_policy.py
 
   server-web:
+    if: github.event_name != 'workflow_dispatch' || !inputs.receipt_probe
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     services:
@@ -158,6 +164,7 @@ jobs:
           if scripts/c13-server-backup.sh verify "$c13_snapshot"; then exit 1; fi
 
   android:
+    if: github.event_name != 'workflow_dispatch' || !inputs.receipt_probe
     runs-on: ubuntu-24.04
     # #179 reached the last ACK after 32m07s. Rollback and T13 start with clean databases and app data.
     strategy:
@@ -282,6 +289,7 @@ jobs:
           if-no-files-found: error
 
   test-installation:
+    if: github.event_name != 'workflow_dispatch' || !inputs.receipt_probe
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -290,3 +298,75 @@ jobs:
           persist-credentials: false
       - name: Smoke test isolated HTTPS installation and restore
         run: bash .github/checks/c14-test.sh
+
+  receipt-probe:
+    if: github.event_name == 'workflow_dispatch' && inputs.receipt_probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Prepare Android SDK
+        shell: bash
+        run: |
+          c11_sdk="$RUNNER_TEMP/c11-android-sdk"
+          c11_tools="$RUNNER_TEMP/c11-android-tools.zip"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o "$c11_tools"
+          printf '%s  %s\n' '2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258' "$c11_tools" | sha256sum --check
+          unzip -q "$c11_tools" -d "$RUNNER_TEMP/c11-tools"
+          mkdir -p "$c11_sdk/cmdline-tools"
+          mv "$RUNNER_TEMP/c11-tools/cmdline-tools" "$c11_sdk/cmdline-tools/latest"
+          "$c11_sdk/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$c11_sdk" \
+            'platforms;android-35' 'build-tools;35.0.0' < <(yes)
+          printf 'ANDROID_HOME=%s\nANDROID_SDK_ROOT=%s\n' "$c11_sdk" "$c11_sdk" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/c14-android-user"
+          printf 'ANDROID_USER_HOME=%s\n' "$RUNNER_TEMP/c14-android-user" >> "$GITHUB_ENV"
+      - name: Compare stable and refreshed receipts on API 35
+        shell: bash
+        working-directory: android
+        run: |
+          if [[ ! -c /dev/kvm ]]; then
+            printf '%s\n' 'Android instrumentation unavailable on this runner (no KVM).' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          sdk_tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          # The server scenarios use Android framework APIs and need no Google apps.
+          system_image='system-images;android-35;default;x86_64'
+          "$sdk_tools/sdkmanager" --sdk_root="$ANDROID_HOME" platform-tools emulator "$system_image" < <(yes)
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/c14-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'no\n' | "$sdk_tools/avdmanager" create avd --name c14-api35 --package "$system_image"
+          # This fresh test AVD only needs room for the APKs and synthetic data.
+          avd_config="$ANDROID_AVD_HOME/c14-api35.avd/config.ini"
+          sed -i '/^disk\.dataPartition\.size[[:space:]]*=/d' "$avd_config"
+          printf '%s\n' 'disk.dataPartition.size=2G' >> "$avd_config"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -qx c14-api35
+          "$ANDROID_HOME/emulator/emulator" -avd c14-api35 -no-window -no-audio -no-boot-anim \
+            -no-snapshot -partition-size 2048 -gpu swiftshader_indirect > "$RUNNER_TEMP/c14-emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          if ! timeout 240 bash -c '
+            until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do
+              kill -0 "$1" 2>/dev/null || exit 1
+              sleep 2
+            done' _ "$emulator_pid"; then
+            tail -80 "$RUNNER_TEMP/c14-emulator.log"
+            exit 1
+          fi
+          adb shell input keyevent 82
+          ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
+          adb install app/build/outputs/apk/debug/app-debug.apk
+          adb install app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          test "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = 35
+          timeout -k 5s 90s adb shell am instrument -w -r -e class ru.productionmf.v2.ReceiptRefreshTest \
+            ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$RUNNER_TEMP/probe.txt"
+          grep -Fxq 'OK (1 test)' "$RUNNER_TEMP/probe.txt"
