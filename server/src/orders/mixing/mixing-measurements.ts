@@ -97,7 +97,8 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
     request => withAccess(request, 'read', 'active', async (tx, actor) => {
       const operationId = request.params.operationId.toLowerCase()
       await checkJournalAccess(tx, actor, operationId, fail)
-      const { journal, batch, readings, units, coverage, snapshot, submission, current } = await load(tx, actor, operationId, fail)
+      const { journal, batch, readings, units, coverage, snapshot, submission, current, verified } = await load(tx, actor, operationId, fail)
+      if (batch.transition && !verified) return fail(409, 'version_stale', 'Не удалось сверить факты перехода')
       const { missingMixingIndicators, suspensionMassMeasurementId } = journal
       if (actor.role === 'operator') return { ...journal, startAuthorizationId: batch.id, indicatorUnits: units,
         snapshot, submittedEventId: current ? submission.eventId : undefined, resubmissionRequired: !!submission && !current }
@@ -109,7 +110,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       if (typeof coverage === 'string') reviewGaps.push(coverage)
       else if (coverage.missingConfirmationHandlingUnitIds.length) reviewGaps.push('remaining_confirmations')
       if (!batch.effective.requirements?.materials?.length) return { ...journal, reviewGaps }
-      const { missingConsumptionItemIds } = await missingComponentFacts(tx, actor, operationId, fail)
+      const { missingConsumptionItemIds } = await missingComponentFacts(tx, actor, operationId, fail, batch)
       const unconfirmed = new Set(typeof coverage === 'string' ? [] : coverage.missingConfirmationHandlingUnitIds)
       const latestDraws = typeof coverage === 'string' ? undefined : coverage.sources.map(source => ({
         consumptionEventId: source.eventId, remainingConfirmed: !unconfirmed.has(source.handlingUnitId),

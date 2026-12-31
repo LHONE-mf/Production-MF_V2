@@ -130,11 +130,11 @@ export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor,
 
 // Presence of an applied draw is necessary, but never proves the final mass or closes the operation.
 export async function missingComponentFacts(tx: PoolClient, actor: AuthorizedActor, operationId: string,
-  fail: RouteAccess['fail']) {
+  fail: RouteAccess['fail'], batch?: BatchFacts) {
   if (actor.role !== 'chief' && actor.role !== 'supervisor') {
     return fail(403, 'permission_denied', 'Расход проверяет мастер участка или начальник производства')
   }
-  return componentFacts(tx, actor, operationId, fail, await currentBatch(tx, actor, operationId, fail))
+  return componentFacts(tx, actor, operationId, fail, batch ?? await currentBatch(tx, actor, operationId, fail))
 }
 
 async function componentFacts(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail'], batch: BatchFacts) {

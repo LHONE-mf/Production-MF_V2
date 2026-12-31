@@ -55,14 +55,25 @@ export async function stagedMix(tx, fixture, batch, original, expected) {
     assert.deepEqual(bases, expected.coverage)
     const [draw] = bases.sources
     const actor = await access.withAccess({ headers: { role: 'operator' } }, 'write', 'active', (_, actor) => actor)
-    const confirm = version => confirmRemaining(tx, actor, operationId, batch, {
+    const confirm = (version, context = batch) => confirmRemaining(tx, actor, operationId, context, {
       headers: { 'idempotency-key': randomUUID() },
       body: { versionId: version, consumptionEventId: draw.eventId, handlingUnitId: draw.handlingUnitId,
         unit: draw.unit, actualRemaining: draw.remainingObserved, remeasured: false, occurredAt: transition.effectiveAt },
     }, access.command, access.fail)
     await assert.rejects(confirm(startVersion), { code: 'version_stale' })
     const before = (await tx.query('SELECT count(*) FROM stock_movements')).rows[0].count
+    await tx.query('SAVEPOINT delayed')
+    const start = await currentBatch(tx, actor, operationId, access.fail)
+    await confirm(startVersion, start)
+    await assert.rejects(remainingBases(tx, org, operationId, startVersion, access.fail, transition), { code: 'version_stale' })
+    await call('supervisor', op + '/measurements', undefined, 409)
+    await tx.query('ROLLBACK TO delayed')
     const confirmation = await confirm(versionId)
+    const journal = await call('supervisor', op + '/measurements')
+    assert.deepEqual([journal.versionId, journal.requirementsVersionId], [startVersion, versionId])
+    assert.deepEqual(journal.consumptionReview, { missingConsumptionItemIds: [],
+      latestDraws: [{ consumptionEventId: draw.eventId, remainingConfirmed: true }] })
+    assert.equal(journal.balance.chargedMg, bases.chargedMg)
     const refreshed = await batchFacts(tx, org, operationId, batch)
     assert.equal(refreshed.verified, true)
     assert.deepEqual(await remainingBases(tx, org, operationId, startVersion, access.fail, transition), refreshed.coverage)
