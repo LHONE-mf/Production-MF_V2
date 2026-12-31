@@ -1,7 +1,8 @@
 import type { PoolClient } from 'pg'
 import type { OrderPlan } from '../../documents/order-planning.js'
 import { canonicalJson } from '../../db.js'
-import { missingIndicators, readBatch } from './mixing-measurements.js'
+import { missingIndicators } from './batch-facts.js'
+import { readBatch } from './mixing-measurements.js'
 import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
 import { confirmedRoute } from '../route-confirmation.js'
 

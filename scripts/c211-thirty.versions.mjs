@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
+import { batchFacts } from '../server/dist/orders/mixing/batch-facts.js'
+import { recordReading } from '../server/dist/orders/mixing/mixing-measurements.js'
 import { chromium } from 'playwright-core'
 
 const root = '/production-orders'
@@ -72,6 +74,81 @@ export async function publishNext({ db, get, send, chief, tech, master, operator
   assert.deepEqual(await facts(db), before)
   console.log('T12 active', versionId, 'TK', basis.cardVersionId, '→', draft.versionId, 'scope', access.scopeRevision)
   return { current, change }
+}
+
+// Exercise the same writer and journal in an uncommitted transaction. No application event exists.
+async function versionedFacts({ db, organizationId: org, draw }, order, diff, reading) {
+  const { operationId, versionId: startVersion, startAuthorizationId: id } = draw
+  const { proposalId: version, field } = diff
+  const { requirements } = order.versions.find(v => v.versionId === version).snapshot.plan
+  const tx = await db.connect()
+  const fail = (_, code) => assert.fail(code)
+  try {
+    await tx.query('BEGIN')
+    await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [org])
+    const { rows: [actor] } = await tx.query(`
+      SELECT org_id, author_id AS employee_id, device_id, scope_revision AS access_revision
+      FROM measurements JOIN server_events USING(org_id,event_id) WHERE id=$1`, [reading.measurementId])
+    const start = { id, startVersion, closed: false }
+    const base = { version: startVersion, requirements: order.versions.at(-1).snapshot.plan.requirements }
+    const original = await batchFacts(tx, org, operationId, { ...start, effective: base })
+    const transition = { ...diff, startAuthorizationId: diff.projection.startAuthorizationId, eventId: randomUUID() }
+    const batch = { ...start, effective: { version, requirements }, transition }
+    const read = (changes = {}) => batchFacts(tx, org, operationId, { ...batch, ...changes })
+    assert.equal((await read({ transition: undefined })).verified, false)
+    assert.equal((await read({ transition: { ...transition, startAuthorizationId: randomUUID() } })).verified, false)
+    if (diff.viscosity) {
+      const stale = { ...batch.transition, viscosity: { ...diff.viscosity, correctionId: null } }
+      assert.equal((await read({ transition: stale })).verified, false)
+    }
+    const prior = await read()
+    assert.equal(prior.verified, true)
+    // The target-change fixture runs after a genuine v1 handoff.
+    assert.equal(original.current, field === 'viscosityTarget')
+    assert.equal(prior.current, false)
+    assert.notEqual(prior.snapshot, original.snapshot)
+    assert.notEqual(prior.snapshot, (await read({ transition: { ...transition, eventId: randomUUID() } })).snapshot)
+    assert.deepEqual(prior.readings, diff.viscosity ? [{ ...diff.viscosity, versionId: startVersion }] : [])
+    assert.equal(prior.journal.missingMixingIndicators.includes('viscosity'), field === 'viscosityTarget')
+    assert.ok(prior.journal.measurements.every(m => m.versionId === startVersion))
+    const input = { startAuthorizationId: id, versionId: version, measurementId: randomUUID(),
+      occurredAt: (await tx.query('SELECT clock_timestamp()::text AS at')).rows[0].at,
+      mixingIndicator: 'viscosity', parameter: reading.parameter, unit: reading.unit, value: '2', sampleContext: {} }
+    const record = changes => recordReading(tx, actor, operationId, batch, { ...input, ...changes }, fail)
+    await assert.rejects(record({ versionId: startVersion }), /version_stale/)
+    await assert.rejects(record({ unit: 'kg' }), /invalid_request/)
+    for (const { field: parameter, unit, mixingIndicator } of requirements.targets) {
+      if (mixingIndicator !== 'viscosity') await record({ measurementId: randomUUID(), parameter, unit, mixingIndicator })
+    }
+    const mass = randomUUID()
+    await record({ measurementId: mass, parameter: 'Масса суспензии', unit: 'kg', value: '18',
+      measurementPurpose: 'suspension_mass', mixingIndicator: undefined })
+    const prepared = await read()
+    assert.deepEqual(prepared.journal.missingMixingIndicators, diff.viscosity ? [] : ['viscosity'])
+    assert.equal(prepared.journal.suspensionMassMeasurementId, mass)
+    assert.deepEqual(prepared.readings.filter(r => r.versionId === startVersion), prior.readings)
+    const { body } = await record({})
+    const mixed = await read()
+    assert.equal(mixed.verified, true)
+    assert.notEqual(mixed.snapshot, prior.snapshot)
+    assert.deepEqual(mixed.journal.missingMixingIndicators, [])
+    assert.equal(mixed.readings.length, 5)
+    assert.ok(mixed.readings.every(r => r.versionId === version))
+    assert.equal(mixed.journal.latestMeasurementIds.viscosity, input.measurementId)
+    assert.deepEqual(mixed.coverage, original.coverage)
+    const latest = randomUUID()
+    await record({ measurementId: latest, occurredAt: (await tx.query('SELECT clock_timestamp()::text AS at')).rows[0].at })
+    assert.equal((await read()).journal.latestMeasurementIds.viscosity, latest)
+    const { rows: [saved] } = await tx.query(`SELECT original::jsonb AS doc FROM server_events
+      WHERE event_id=$1 AND original_hash=sha256(convert_to(original,'UTF8'))`, [body.eventId])
+    assert.deepEqual([saved.doc.authorId, saved.doc.deviceId, saved.doc.payload.versionId,
+      saved.doc.payload.operationId, saved.doc.payload.startAuthorizationId],
+    [actor.employee_id, actor.device_id, version, operationId, id])
+    assert.equal((await read({ effective: base, transition: undefined })).verified, false)
+  } finally {
+    await tx.query('ROLLBACK')
+    tx.release()
+  }
 }
 
 async function checkProposals(fixture, journal, nextOrder) {
@@ -169,6 +246,7 @@ async function checkProposals(fixture, journal, nextOrder) {
   for (const actor of [master, tech, chief]) await get(actor, ackPath, 403)
   const evidence = await get(operator, ackPath)
   assert.deepEqual(evidence.diff, await get(chief, preview))
+  await versionedFacts(fixture, approved, evidence.diff, reading)
   assert.equal(evidence.applied, false)
   assert.ok(evidence.facts.some(f => f.correctionId === evidence.diff.viscosity.correctionId))
   const sign = async (data, changes = {}) => {
@@ -327,7 +405,7 @@ async function checkProposals(fixture, journal, nextOrder) {
   const ready = await sign(refreshed)
   const retry = await sign(refreshed)
   console.log('T12 proposals', first.proposalId, second.proposalId, 'source', reading.measurementId)
-  return { latest, active, extra, replayAndroid, foreign: outsider.chief, ackHash: receipt.originalHash, race: () => submit(ready, [200, 409]),
+  return { latest, active, extra, result, replayAndroid, foreign: outsider.chief, ackHash: receipt.originalHash, race: () => submit(ready, [200, 409]),
     afterHandoff: async () => {
       await get(operator, ackPath, 409)
       await submit(retry, 409)
@@ -403,12 +481,17 @@ export async function checkVersions(fixture, run) {
   await receiptStatus(201)
   assert.equal((await get(chief, latest)).projection, undefined)
   const submitted = await journal()
+  const source = submitted.measurements.find(m => m.mixingIndicator === 'viscosity')
+  await versionedFacts(fixture, active, review.result, source)
   assert.equal(submitted.submissionReview.eventId, eventId)
   assert.deepEqual((await get(operator, '/operations?workshopId=' + workshopId)).map(r => [r.operationId, r.versionId]),
     [[operationId, versionId]])
   const close = { versionId, submissionEventId: eventId, decision: 'close', locationId: dest,
     lotNumber: 'T12', packageCode: 'T12', packageKind: 'Бак' }
-  const output = await send(master, op + '/close', close)
+  const closeKey = randomUUID()
+  const finish = () => send(master, op + '/close', close, 201, 'POST', closeKey)
+  const output = await finish()
+  assert.deepEqual(await finish(), output)
   assert.equal(output.versionId, versionId)
   if (review.replayAndroid) await review.replayAndroid()
   await get(chief, latest, 409)

@@ -3,6 +3,25 @@ import type { OrderPlan, Requirements } from '../../documents/order-planning.js'
 import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
 import { assignedOperator } from '../operation-assignments.js'
 
+// A proposal or its ACK never supplies this link. currentBatch is pinned to the start.
+export type BatchFacts = {
+  id: string; startVersion: string; closed: boolean
+  effective: { version: string; requirements: Requirements | null }
+  transition?: {
+    eventId: string; operationId: string; startAuthorizationId: string; baseVersionId: string; proposalId: string
+    field: 'nextInstruction' | 'viscosityTarget'
+    viscosity: { measurementId: string; correctionId: string | null } | null
+  }
+}
+
+export function matchesRequirements(batch: BatchFacts, operationId: string) {
+  const { transition, startVersion, effective } = batch
+  if (startVersion === effective.version) return !transition
+  return !!transition?.eventId && transition.operationId === operationId && transition.startAuthorizationId === batch.id &&
+    transition.baseVersionId === startVersion && transition.proposalId === effective.version &&
+    (transition.field === 'nextInstruction' || (transition.field === 'viscosityTarget' && !transition.viscosity))
+}
+
 export async function currentBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {
   const org = actor.org_id
   const { rows: [batch] } = await tx.query<{ id: string; startVersion: string; effectiveVersion: string; closed: boolean; stage: string; route: OrderPlan["route"]; requirements: Requirements | null }>(`

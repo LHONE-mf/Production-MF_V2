@@ -1,4 +1,4 @@
-import { requireOpenMix } from './mixing/mixing-batch.js'
+import { currentBatch, requireOpenMix } from './mixing/mixing-batch.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../db.js'
@@ -38,7 +38,7 @@ export function registerMeasurementCorrections(api: FastifyInstance, { withAcces
       }
       // withAccess holds the organization write lock. Check ownership even on replay.
       const { rows: [source] } = await tx.query(`
-        SELECT e.original::jsonb#>>'{payload,measurementPurpose}' AS purpose, m.original_value, m.authorization_id, a.order_version_id, m.event_id,
+        SELECT e.original::jsonb#>>'{payload,measurementPurpose}' AS purpose, m.original_value, m.authorization_id, lower(e.original::jsonb#>>'{payload,versionId}') AS version, m.event_id,
           $5::timestamptz BETWEEN m.occurred_at AND clock_timestamp() AS in_range
         FROM measurements m
         JOIN server_events e USING (org_id,event_id)
@@ -54,6 +54,10 @@ export function registerMeasurementCorrections(api: FastifyInstance, { withAcces
       return command(tx, request, org, authorId + ':' + deviceId, 'measurement_corrected',
         [operationId, canonicalJson(input)], async () => {
           await requireOpenMix(tx, org, operationId, fail)
+          const batch = await currentBatch(tx, actor, operationId, fail)
+          if (batch.id !== source.authorization_id || batch.effective.version !== source.version) {
+            return fail(409, 'version_stale', 'Нужен замер применимой версии ПЗ')
+          }
           const { rows: [last] } = await tx.query(`
             SELECT id, revision, new_value FROM measurement_corrections
             WHERE (org_id,measurement_id)=($1,$2) ORDER BY revision DESC LIMIT 1`, [org, measurementId])
@@ -67,7 +71,7 @@ export function registerMeasurementCorrections(api: FastifyInstance, { withAcces
           const eventId = randomUUID()
           const correctionId = randomUUID()
           const original = canonicalJson({ type: 'measurement_corrected', eventId, authorId, deviceId, occurredAt,
-            operationId, versionId: source.order_version_id, startAuthorizationId: source.authorization_id,
+            operationId, versionId: source.version, startAuthorizationId: source.authorization_id,
             measurementEventId: source.event_id, correctionId, payload: input })
           const { rows: [event] } = await tx.query(`
             INSERT INTO server_events (org_id,event_id,author_id,device_id,kind,original,original_hash,scope_revision)

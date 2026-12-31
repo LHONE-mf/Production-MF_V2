@@ -1,4 +1,4 @@
-import { requireOpenMix } from './mixing-batch.js'
+import { currentBatch, requireOpenMix } from './mixing-batch.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
@@ -19,7 +19,7 @@ type Batch = { operationId: string; orderId: string; versionId: string }
 export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor, batch: Batch,
   request: FastifyRequest<{ Body: Consumption }>, command: RouteAccess['command'], fail: RouteAccess['fail']) {
   const { org_id: org, employee_id: authorId, device_id: deviceId } = actor
-  const { operationId, versionId } = batch
+  const { operationId, versionId: startVersion } = batch
   const input = request.body
   const { physicalActionId, reservationId, positionId, occurredAt, quantity, remainingObserved, lossObserved } = input
   const scope = authorId + ':' + deviceId
@@ -53,7 +53,8 @@ export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor,
     }
 
     await requireOpenMix(tx, org, operationId, fail)
-    const sources = await reservedMixingInputs(tx, org, operationId, versionId)
+    const sources = await reservedMixingInputs(tx, org, operationId, startVersion)
+    const { effective: { version: versionId } } = await currentBatch(tx, actor, operationId, fail)
     const source = sources.find(row => row.reservationId === reservationId.toLowerCase())
     if (!source || input.versionId.toLowerCase() !== versionId || source.positionId !== positionId.toLowerCase() ||
         source.lotId !== input.lotId.toLowerCase() || source.handlingUnitId !== input.handlingUnitId.toLowerCase() ||
@@ -64,7 +65,7 @@ export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor,
     const { rows: [start] } = await tx.query<{ id: string }>(`
       SELECT a.id FROM reservations r JOIN start_authorizations a ON (a.org_id,a.id)=(r.org_id,r.authorization_id)
       WHERE (r.org_id,r.id,a.operation_id,a.order_version_id)=($1,$2,$3,$4)
-        AND $5::timestamptz BETWEEN a.used_at AND clock_timestamp()`, [org, reservationId, operationId, versionId, occurredAt])
+        AND $5::timestamptz BETWEEN a.used_at AND clock_timestamp()`, [org, reservationId, operationId, startVersion, occurredAt])
     if (!start) return fail(400, 'invalid_request', 'Проверьте время расхода относительно старта и времени сервера')
 
     // Legacy callers confirm the whole line. A partial draw must name the balance it was based on.
@@ -92,7 +93,7 @@ export async function consumeMixingInput(tx: PoolClient, actor: AuthorizedActor,
 
     const eventId = randomUUID()
     const movementId = randomUUID()
-    const payload = { ...input, ...batch, itemId: source.itemId, startAuthorizationId: start.id, movementId }
+    const payload = { ...input, ...batch, versionId, itemId: source.itemId, startAuthorizationId: start.id, movementId }
     const original = canonicalJson({ type: kind, eventId, requestId,
       physicalActionId, versionId, authorId, deviceId, occurredAt, payload })
     const { rows: [event] } = await tx.query<{ received_at: Date }>(`
@@ -188,7 +189,7 @@ const latestDraws = `
   WHERE (a.org_id,a.operation_id,a.order_version_id)=($1,$2,$3)
     AND a.used_at IS NOT NULL AND m.kind='consumption' AND e.kind='material_consumed' AND p.status='applied'`
 
-export async function remainingCoverage(tx: PoolClient, org: string, operationId: string, versionId: string) {
+export async function remainingCoverage(tx: PoolClient, org: string, operationId: string, versionId: string, effective = versionId) {
   const { rows } = await tx.query(`
     WITH draws AS (${latestDraws}), charges AS (
       SELECT event_id, observation, balanced, false AS adjusted FROM draws
@@ -218,7 +219,7 @@ export async function remainingCoverage(tx: PoolClient, org: string, operationId
         WHERE e.org_id=$1 AND e.kind='remaining_confirmed' AND p.status='applied'
           AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
           AND e.original::jsonb->>'eventId'=e.event_id::text AND e.original::jsonb->>'authorId'=e.author_id::text
-          AND e.original::jsonb->>'operationId'=$2::text AND lower(e.original::jsonb#>>'{payload,versionId}')=$3::text
+          AND e.original::jsonb->>'operationId'=$2::text AND lower(e.original::jsonb#>>'{payload,versionId}')=ANY($5::text[])
           AND e.original::jsonb#>>'{payload,unit}'=draws.observation->>'unit'
           AND e.original::jsonb->>'startAuthorizationId'=draws.id::text
           AND lower(e.original::jsonb#>>'{payload,handlingUnitId}')=draws.handling_unit_id::text
@@ -226,7 +227,7 @@ export async function remainingCoverage(tx: PoolClient, org: string, operationId
         ORDER BY e.event_id
       ) AS confirmations
     FROM draws CROSS JOIN totals WHERE recency=1 ORDER BY handling_unit_id`, [org, operationId, versionId,
-    JSON.stringify(massInMilligrams, (_, value) => typeof value === 'bigint' ? String(value) : value)])
+    JSON.stringify(massInMilligrams, (_, value) => typeof value === 'bigint' ? String(value) : value), [versionId, effective]])
   if (!rows.length) return 'no_consumption' as const
   if (new Set(rows.map(row => row.handling_unit_id)).size !== rows.length) return 'ambiguous_consumption' as const
   return { operationId, versionId, startAuthorizationId: rows[0].id, balanced: rows[0].balanced,
@@ -282,8 +283,9 @@ export function confirmRemaining(tx: PoolClient, actor: AuthorizedActor, operati
       FROM (${latestDraws}) draws WHERE handling_unit_id=$4 AND recency=1`,
     [org, operationId, versionId, handlingUnitId, actualRemaining, occurredAt])
     const [source] = rows
+    const { effective } = await currentBatch(tx, actor, operationId, fail)
     if (rows.length !== 1 || source.event_id !== consumptionEventId.toLowerCase() ||
-        input.versionId.toLowerCase() !== versionId || source.observation.unit !== input.unit) {
+        input.versionId.toLowerCase() !== effective.version || source.observation.unit !== input.unit) {
       return fail(409, 'version_stale', 'Проверьте версию ПЗ и последнюю запись расхода упаковки в этом замесе')
     }
     if (!source.in_range) return fail(400, 'invalid_request', 'Проверьте время подтверждения относительно расхода и сервера')

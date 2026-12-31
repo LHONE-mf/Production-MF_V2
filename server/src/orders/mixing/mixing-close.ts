@@ -41,7 +41,7 @@ async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationI
   const { batch, journal, current, submission, coverage, snapshot } = await readBatch(tx, actor, operationId, fail)
   if (batch.closed && !input) return { closed: true as const }
   if (batch.closed || (input && (!current || submission.eventId !== input.submissionEventId.toLowerCase() ||
-      batch.startVersion !== input.versionId.toLowerCase()))) {
+      batch.effective.version !== input.versionId.toLowerCase()))) {
     return fail(409, 'version_stale', 'Обновите журнал и проверьте последнюю передачу открытого замеса')
   }
   const { requirements, output } = singleOutput(batch, fail)
@@ -59,10 +59,10 @@ async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationI
     FROM operations o JOIN organizations g ON g.id=o.org_id
     JOIN locations l ON (l.org_id,l.workshop_id)=(o.org_id,o.workshop_id)
     JOIN items i ON i.org_id=o.org_id AND i.kind='intermediate'
-    JOIN order_decisions d ON (d.org_id,d.order_id,d.version_id)=(o.org_id,o.order_id,o.order_version_id)
+    JOIN order_decisions d ON (d.org_id,d.order_id,d.version_id)=(o.org_id,o.order_id,$5)
     WHERE (o.org_id,o.id,i.id)=($1,$2,$4) AND ($3::uuid IS NULL OR l.id=$3)
       AND d.action IN ('approve','force_approve') ORDER BY l.code`,
-  [org, operationId, input?.locationId, output.itemId])
+  [org, operationId, input?.locationId, output.itemId, batch.effective.version])
   const destination = destinations[0]
   if (!destination || !Object.hasOwn(massInMilligrams, destination.unit)) {
     return fail(409, 'invalid_request', 'Проверьте утверждение ПЗ, единицу выхода и место на участке изготовления')
@@ -82,15 +82,16 @@ async function verifiedOutput(tx: PoolClient, actor: AuthorizedActor, operationI
     JOIN server_events e ON (e.org_id,e.event_id)=(a.org_id,a.event_id)
     WHERE a.org_id=$1 AND a.event_id=ANY($2::uuid[]) AND m.kind='consumption'
       AND lower(e.original::jsonb->>'physicalActionId')=a.action_id::text
-      AND e.original::jsonb @> jsonb_build_object('versionId',$3::text,
+      AND e.original::jsonb @> jsonb_build_object(
         'payload',jsonb_build_object('operationId',$4::text,'itemId',i.id,'unit',i.unit))
+      AND e.original::jsonb->>'versionId'=ANY($3::text[])
       AND lower(e.original::jsonb#>>'{payload,reservationId}')=m.reservation_id::text
       AND lower(e.original::jsonb#>>'{payload,positionId}')=p.id::text
     ORDER BY a.event_id`,
-  [org, coverage.drawEvents, batch.startVersion, operationId])
+  [org, coverage.drawEvents, [batch.startVersion, batch.effective.version], operationId])
   if (inputs.length !== coverage.drawEvents.length || inputs.some((row, i) => row.eventId !== coverage.drawEvents[i])) return fail(409, 'invalid_request', 'Проверьте партии расхода')
   const { unit, manufacturer, workshopId, orderId, name, sku } = destination
-  if (!input) return { closed: false as const, versionId: batch.startVersion, submissionEventId: submission.eventId,
+  if (!input) return { closed: false as const, versionId: batch.effective.version, submissionEventId: submission.eventId,
     itemId: output.itemId, mixType: output.mixType, qcRequired: output.qcRequired, name, sku, unit,
     quantity: weight.quantity, locations: destinations.map(({ id, code }) => ({ id, code })) }
   return { unit, manufacturer, workshopId, orderId, ...output, quantity: weight.quantity, inputs, snapshot, startAuthorizationId: batch.id,
