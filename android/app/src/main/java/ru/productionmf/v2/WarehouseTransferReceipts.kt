@@ -226,6 +226,8 @@ internal fun TransferReceiptScreen(
             try {
                 val loaded = read()
                 currentCoroutineContext().ensureActive()
+                val editing = selected
+                if (editing?.target != null && editing !in loaded.transfers) selected = null
                 queue = loaded
                 keys.keys.removeAll { (id, _) -> loaded.transfers.none { it.id == id && it.receivedLocation == null } }
                 if (loaded.overdueReceipts == null) return@LaunchedEffect
@@ -233,6 +235,7 @@ internal fun TransferReceiptScreen(
                 throw errorResult
             } catch (errorResult: Exception) {
                 queue = null
+                if (selected?.target != null) selected = null
                 error = transferError(errorResult)
                 return@LaunchedEffect
             }
@@ -302,6 +305,9 @@ internal fun TransferReceiptScreen(
                 else OutlinedButton(enabled = command == null, onClick = { selected = transfer }) { Text("Принять · ${transfer.packageCode}") }
             }
         }
+    }
+    // A status refresh temporarily removes the list. Keep the editor mounted until the target is checked.
+    if (visible) {
         selected?.let { transfer ->
             val target = transfer.target
             if (target != null) {
@@ -318,7 +324,7 @@ internal fun TransferReceiptScreen(
                         }
                     },
                     confirmButton = {
-                        OutlinedButton(enabled = command == null && edit.valid(target.physical) && edit.description.isNotBlank(),
+                        OutlinedButton(enabled = snapshot != null && command == null && edit.valid(target.physical) && edit.description.isNotBlank(),
                             onClick = {
                                 val place = ReceiptLocation(target.location, transfer.workshopId, checkNotNull(transfer.receivedLocation))
                                 command = TransferReceiptCommand(transfer, place, UUID.randomUUID().toString(), edit, damageOnly = true)
@@ -328,6 +334,7 @@ internal fun TransferReceiptScreen(
                 )
                 return@let
             }
+            if (snapshot == null) return@let
             val total = transfer.amount.substringBefore(' ')
             AlertDialog(
                 onDismissRequest = { if (command == null) selected = null },
