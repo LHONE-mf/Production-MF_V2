@@ -198,7 +198,7 @@ export async function damageTarget(tx: PoolClient, actor: AuthorizedActor, code:
   const { rows } = await tx.query(`
     SELECT p.id AS "positionId",l.id AS "locationId",l.code AS location,lot.created_event_id AS "sourceId",
       lot.id AS "lotId",lot.number AS "lotNumber",hu.id AS "handlingUnitId",hu.code AS "packageCode",
-      p.physical_quantity::text AS quantity,i.unit,w.code AS workshop
+      p.physical_quantity::text AS quantity,i.unit,w.id AS "workshopId",w.code AS workshop
     ${stockProjection}
     JOIN workshops w ON (w.org_id,w.id)=(l.org_id,l.workshop_id)
     JOIN employee_workshops ew ON (ew.org_id,ew.workshop_id)=(w.org_id,w.id)

@@ -22,14 +22,29 @@ import java.util.UUID
 
 private const val path = "/inventory/output-damage"
 
+internal fun outputDamageOwner(settings: ServerSettings, author: String, code: String) =
+    "${settings.scope}:${settings.deviceId}:$author:output:$code"
+
 internal suspend fun outputDamage(
     wifi: WifiApi, vault: Vault, settings: ServerSettings, token: String, author: String,
     code: String, report: JSONObject?,
 ): JSONObject {
     wifi.confirm(settings)
-    val owner = "${settings.scope}:${settings.deviceId}:$author:output:$code"
+    val owner = outputDamageOwner(settings, author, code)
     if (report == null) {
-        vault.pendingDamage(owner)?.let { return JSONObject(it) }
+        vault.pendingDamage(owner)?.let {
+            val pending = JSONObject(it)
+            val me = wifi.request(settings.origin, "/me", token = token)
+            val employee = me.getJSONObject("employee")
+            val assigned = me.getJSONArray("workshops").objects().any { row ->
+                row.getString("workshopId") == pending.getString("workshopId")
+            }
+            if (!assigned || employee.getString("employeeId") != author || !canReadWorkshopQueue(employee.getString("role")) ||
+                vault.session() != token) {
+                throw ApiRejected(403, "permission_denied", "Нет доступа к участку. Запись сохранена для повтора.")
+            }
+            return pending
+        }
         return wifi.request(settings.origin, "$path?packageCode=${Uri.encode(code)}", token = token)
             .also { require(it.getString("packageCode") == code) }
     }
@@ -50,7 +65,7 @@ internal suspend fun outputDamage(
         vault.finishDamage(owner, data)
         return ack
     } catch (failure: ApiRejected) {
-        if (failure.status in listOf(400, 404, 409)) vault.finishDamage(owner, data)
+        if (failure.status == 400 || failure.code == "stock_conflict") vault.finishDamage(owner, data)
         throw failure
     }
 }

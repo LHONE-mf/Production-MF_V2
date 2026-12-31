@@ -3664,7 +3664,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [positionId, locationId, sourceId, lotId, handlingUnitId, packageCode, quantity, unit, workshop, location, lotNumber]
+                required: [positionId, locationId, sourceId, lotId, handlingUnitId, packageCode, quantity, unit, workshopId, workshop, location, lotNumber]
                 properties:
                   positionId: {type: string, format: uuid}
                   locationId: {type: string, format: uuid}
@@ -3674,6 +3674,7 @@ paths:
                   packageCode: {type: string}
                   quantity: {type: string}
                   unit: {type: string}
+                  workshopId: {type: string, format: uuid}
                   workshop: {type: string}
                   location: {type: string}
                   lotNumber: {type: string}

@@ -186,5 +186,30 @@ export function outputDamageCommands(request: Request, operator: Headers, receiv
       reason: 'Повреждение', deviceSignature: 'AA==',
     }), 403)
   }
-  return { scan, damage, rejectInvalid }
+  async function verifyDamage(full: Record<string, string>, chief: Headers, workshop: string,
+    verifyQuality: (position: string, before: null, after: string, change: () => Promise<void>) => Promise<void>) {
+    const eventId = randomUUID()
+    async function withoutAccess() {
+      const assign = (workshopIds: string[]) => request('PATCH', '/employees/' + receiver,
+        { ...chief, 'idempotency-key': randomUUID() }, { workshopIds })
+      expect(await assign([]), 200)
+      expect(await damage(full, eventId), 404)
+      expect(await assign([workshop]), 200)
+    }
+    await withoutAccess()
+    if (process.env.C218_TEST_TLS_DIR) {
+      await verifyQuality(full.positionId, null, 'output_damage', async () => {
+        await assert.rejects(damage(full, eventId, {}, true), /Receipt lost after commit/)
+      })
+    } else expect(await damage(full, eventId), 200)
+    await withoutAccess()
+    assert.deepEqual(expect(await damage(full, eventId), 200), { eventId, processingStatus: 'applied' })
+    expect(await damage(full, eventId, { reason: 'Замена' }), 409, 'idempotency_mismatch')
+    expect(await damage(full), 409)
+    expect(await scan(full.packageCode), 404)
+    const [held] = expect(await request('GET', '/inventory?lotId=' + full.lotId, chief), 200)
+    assert.deepEqual([held.qualityReason, held.physicalQuantity, held.isolatedQuantity, held.availableQuantity],
+      ['output_damage', '1000', '1000', '0'])
+  }
+  return { scan, damage, rejectInvalid, verifyDamage }
 }

@@ -101,7 +101,15 @@ class OrderRecipeEditorTest {
                     assertEquals("1", report.getString("quantity"))
                     assertEquals("kg", report.getString("unit"))
                     report.put("key", key).put("reason", "Трещина корпуса")
-                    repeat(2) { outputDamage(api, vault, settings, token, author, code, report) }
+                    val owner = outputDamageOwner(settings, author, code)
+                    // Reopen the encrypted command both before delivery and after commit without local ACK.
+                    repeat(2) {
+                        vault.rememberDamage(owner, report.toString())
+                        val reopened = outputDamage(api, vault, settings, token, author, code, null)
+                        assertEquals(key, reopened.getString("key"))
+                        outputDamage(api, vault, settings, token, author, code, reopened)
+                        check(vault.pendingDamage(owner) == null)
+                    }
                     null
                 } else reserve().also {
                     check(!it.getBoolean("replayed") && it.has("confirmationToken"))

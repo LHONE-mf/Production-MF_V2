@@ -1024,7 +1024,7 @@ export async function verifyCriticalStart({
       assert.deepEqual(await choices(), [])
       expect(await (await submit(id)).approve(), 409)
     })
-    const { scan, damage, rejectInvalid } = outputDamageCommands(request, operator, receiver, operatorDevice, signDamage)
+    const { scan, damage, rejectInvalid, verifyDamage } = outputDamageCommands(request, operator, receiver, operatorDevice, signDamage)
     const target = expect(await scan(pendingBatch.operation), 200)
     assert.deepEqual(expect(await scan(pendingBatch.operation, readers.master), 200), target)
     for (const who of [otherOperator, readers.outsideMaster]) expect(await scan(pendingBatch.operation, who), 404)
@@ -1037,21 +1037,10 @@ export async function verifyCriticalStart({
     for (const batch of [freeBatch, failedBatch]) expect(await scan(batch.operation), 404)
     const broken = await checkClose(damagedBatch, true)
     const full = expect(await scan(damagedBatch.operation), 200)
-    const eventId = randomUUID()
     const follow = await prepare(broken.positionId)
     const beforeDamage = await effects()
-    if (process.env.C218_TEST_TLS_DIR) {
-      await verifyQuality(broken.positionId, null, 'output_damage', async () => {
-        await assert.rejects(damage(full, eventId, {}, true), /Receipt lost after commit/)
-      })
-    }
-    assert.deepEqual(expect(await damage(full, eventId), 200), { eventId, processingStatus: 'applied' })
-    expect(await damage(full, eventId, { reason: 'Замена' }), 409, 'idempotency_mismatch')
-    expect(await damage(full), 409)
-    expect(await scan(damagedBatch.operation), 404)
-    const [held] = expect(await request('GET', '/inventory?lotId=' + full.lotId, chief), 200)
-    assert.deepEqual([held.qualityReason, held.physicalQuantity, held.isolatedQuantity, held.availableQuantity],
-      ['output_damage', '1000', '1000', '0'])
+    assert.equal(full.positionId, broken.positionId)
+    await verifyDamage(full, chief, workshop, verifyQuality)
     expect(await send(follow, randomUUID(), undefined, operator, follow.version, '1'), 409, 'quality_restricted')
     const afterDamage = await effects()
     for (const field of ['positions', 'movements', 'reserves'] as const) assert.deepEqual(afterDamage[field], beforeDamage[field])
