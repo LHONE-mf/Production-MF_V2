@@ -293,7 +293,7 @@ class FoundationModel internal constructor(
             mixingPreparation(wifi, vault, settings, secret, author, operationId, action)
         }
 
-    internal suspend fun workshopAck(operation: QueueOperation, confirmation: AckConfirmation?) =
+    internal suspend fun workshopAck(operation: QueueOperation?, confirmation: AckConfirmation?) =
         operatorCommand { settings, secret, author ->
             versionAck(wifi, vault, settings, secret, author, operation, confirmation) { permitClock(getApplication()) }
         }

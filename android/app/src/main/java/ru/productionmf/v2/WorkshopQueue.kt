@@ -110,7 +110,7 @@ internal fun WorkshopQueueScreen(
     prepare: (suspend (String, PreparationAction) -> PreparationView)? = null,
     closeMix: (suspend (String, CloseCommand?) -> CloseState)? = null,
     pollMillis: Long = 15_000,
-    acknowledge: (suspend (QueueOperation, AckConfirmation?) -> AckView)? = null,
+    acknowledge: (suspend (QueueOperation?, AckConfirmation?) -> AckView)? = null,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
     // Keep only the explicit selection while this session refreshes its access.
@@ -271,6 +271,9 @@ internal fun WorkshopQueueScreen(
         }
     }
     OutlinedButton(onClick = { attempt += 1 }) { Text("Обновить очередь") }
+    if (visible && profile.role == "operator" && acknowledge != null) key(viewer, network) {
+        VersionAckControls(null, acknowledge)
+    }
     if (notice.isNotEmpty()) Text(notice)
     val snapshot = result
     val canSubmit = visible && pending == null && error == null && snapshot?.denied == false &&

@@ -286,9 +286,8 @@ async function checkProposals(fixture, journal, nextOrder) {
   const ready = await sign(refreshed)
   const retry = await sign(refreshed)
   console.log('T12 proposals', first.proposalId, second.proposalId, 'source', reading.measurementId)
-  return { latest, active, extra, foreign: outsider.chief, ackHash: receipt.originalHash, race: () => submit(ready, [200, 409]),
+  return { latest, active, extra, replayAndroid, foreign: outsider.chief, ackHash: receipt.originalHash, race: () => submit(ready, [200, 409]),
     afterHandoff: async () => {
-      if (replayAndroid) await replayAndroid()
       await get(operator, ackPath, 409)
       await submit(retry, 409)
       assert.deepEqual(await submit(originalAck, 200), receipt)
@@ -370,6 +369,7 @@ export async function checkVersions(fixture, run) {
     lotNumber: 'T12', packageCode: 'T12', packageKind: 'Бак' }
   const output = await send(master, op + '/close', close)
   assert.equal(output.versionId, versionId)
+  if (review.replayAndroid) await review.replayAndroid()
   await get(chief, latest, 409)
   const closed = await facts(db)
   const history = await journal()

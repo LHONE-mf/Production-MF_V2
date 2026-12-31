@@ -11,7 +11,7 @@ import java.util.UUID
 
 internal data class AckView(
     val author: String, val settings: ServerSettings,
-    val evidence: String?, val pending: String?, val history: List<String>,
+    val evidence: String?, val pending: String?, val history: List<String>, val choices: List<String> = emptyList(),
 )
 
 internal fun ackDetails(data: JSONObject): String = buildString {
@@ -92,12 +92,19 @@ internal fun verifyAckReceipt(body: String, receipt: JSONObject) {
     Instant.parse(receipt.getString("receivedAt"))
 }
 
+private fun JSONObject.ackHistory() = (optJSONArray("records") ?: JSONArray()).objects().asReversed().map {
+    val event = JSONObject(it.getString("body"))
+    val result = if (it.has("receipt")) "Сохранено сервером. Версия не применена."
+        else "Отклонено · " + it.getString("rejection")
+    "$result\nВерсия ${event.getJSONObject("payload").getString("versionId")} · событие ${event.getString("eventId")}"
+}
+
 // Serialize Vault read/modify/write even across overlapping Activity models.
 private val ackLock = Mutex()
 
 internal suspend fun versionAck(
     wifi: WifiApi, vault: Vault, settings: ServerSettings, token: String, author: String,
-    operation: QueueOperation, confirmation: AckConfirmation?, clock: () -> PermitClock,
+    operation: QueueOperation?, confirmation: AckConfirmation?, clock: () -> PermitClock,
 ): AckView = ackLock.withLock {
     val network = wifi.networkChanges.value
     fun active() {
@@ -109,32 +116,36 @@ internal suspend fun versionAck(
     val employee = wifi.request(settings.origin, "/me", token = token).getJSONObject("employee")
     check(employee.getString("role") == "operator" && employee.getString("employeeId") == author)
     active()
-    val id = operation.operationId
+    val address = "version-acks"
+    val journal = vault.criticalStart(settings, author, address) ?: JSONObject()
+    // Closed operations disappear from the queue. The personal journal can only replay an existing original.
+    if (operation == null && confirmation == null) {
+        val entries = journal.keys().asSequence().map { journal.getJSONObject(it) }.toList()
+        val choices = entries.mapNotNull { it.opt("pending") as? String }
+        return@withLock AckView(author, settings, null, null, entries.flatMap { it.ackHistory() }, choices)
+    }
+    val id = operation?.operationId ?: JSONObject(checkNotNull(confirmation?.view?.pending))
+        .getJSONObject("payload").getString("operationId")
     val path = "/operations/$id/version-acknowledgements"
-    val address = "version-ack:$id"
-    val saved = vault.criticalStart(settings, author, address) ?: JSONObject()
+    val saved = if (journal.has(id)) journal.getJSONObject(id) else JSONObject()
     val records = if (saved.has("records")) saved.getJSONArray("records") else JSONArray()
     fun store() {
         active()
-        vault.saveCriticalStart(settings, token, author, address, saved.put("records", records))
+        vault.saveCriticalStart(settings, token, author, address, journal.put(id, saved.put("records", records)))
     }
     fun view(evidence: String? = null): AckView {
-        val history = records.objects().asReversed().map {
-            val event = JSONObject(it.getString("body"))
-            val result = if (it.has("receipt")) "Сохранено сервером. Версия не применена."
-                else "Отклонено · " + it.getString("rejection")
-            "$result\nВерсия ${event.getJSONObject("payload").getString("versionId")} · событие ${event.getString("eventId")}"
-        }
-        return AckView(author, settings, evidence, saved.opt("pending") as? String, history)
+        return AckView(author, settings, evidence, saved.opt("pending") as? String, saved.ackHistory())
     }
 
     // A committed ACK can still be replayed after handoff, when preview is no longer available.
     val pending = if (saved.has("pending")) saved.get("pending") as String else null
     val body = if (pending != null) {
         if (confirmation == null) return@withLock view()
-        check(confirmation.view == view())
+        val selected = confirmation.view
+        check(selected.author == author && selected.settings == settings && selected.pending == pending)
         pending
     } else {
+        checkNotNull(operation)
         val evidence = try {
             wifi.request(settings.origin, path, token = token)
         } catch (failure: ApiRejected) {
@@ -167,7 +178,7 @@ internal suspend fun versionAck(
     val event = JSONObject(body)
     val payload = event.getJSONObject("payload")
     check(body.fitsSyncEnvelope() && event.getString("authorId") == author && event.getString("deviceId") == settings.deviceId &&
-        payload.getString("operationId") == id && payload.getJSONObject("evidence").getString("orderId") == operation.orderId)
+        payload.getString("operationId") == id && (operation == null || payload.getJSONObject("evidence").getString("orderId") == operation.orderId))
     // Commit again on retry. A failed SharedPreferences commit can still be visible in memory.
     store()
     currentCoroutineContext().ensureActive()

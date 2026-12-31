@@ -1304,7 +1304,7 @@ class ServerFlowTest {
         val phase = args.getString("phase")
         val author = data.getString("author")
         val operation = data.getString("operationId")
-        val address = "version-ack:$operation"
+        val address = "version-acks"
         val vault = Vault(application)
         val origin = data.getString("origin")
         val ui = QueueDeviceUi(instrumentation.uiAutomation, application.packageName)
@@ -1312,7 +1312,7 @@ class ServerFlowTest {
         WifiApi(application).use { api ->
             val env = api.request(origin, "/environment")
             val settings = ServerSettings(origin, "test", env.getString("instanceId"), data.getString("org"), data.getString("device"))
-            fun saved() = vault.criticalStart(settings, author, address)
+            fun saved() = vault.criticalStart(settings, author, address)?.optJSONObject(operation)
             if (phase != "lost") assertEquals(data.getString("hash"), sourceChecksum(checkNotNull(saved()).getString("pending")))
             val login = if (phase == "other") "test-supervisor" else "test-operator"
             loginDevice(api, vault, settings, login, data.getString("password"))
@@ -1323,6 +1323,7 @@ class ServerFlowTest {
                     if (phase == "other") {
                         await("Учебный замес")
                         assertMissing(open)
+                        assertMissing("Мои подтверждения версий")
                         assertMissing("Повторить подписанный оригинал")
                         assertEquals(data.getString("hash"), sourceChecksum(checkNotNull(saved()).getString("pending")))
                     } else if (phase == "lost") {
@@ -1342,7 +1343,9 @@ class ServerFlowTest {
                         assertTrue(limit.fitsSyncEnvelope())
                         assertFalse((limit + "a").fitsSyncEnvelope())
                     } else {
-                        press(open)
+                        press("Мои подтверждения версий")
+                        val event = JSONObject(checkNotNull(saved()).getString("pending"))
+                        press("Открыть оригинал · ${event.getString("occurredAt")} · ${event.getString("eventId")}")
                         awaitContaining("Ожидает квитанции")
                         press("Повторить подписанный оригинал")
                         awaitContaining("Сохранено сервером. Версия не применена.")

@@ -20,7 +20,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 @Composable
-internal fun VersionAckControls(operation: QueueOperation, run: suspend (QueueOperation, AckConfirmation?) -> AckView) {
+internal fun VersionAckControls(operation: QueueOperation?, run: suspend (QueueOperation?, AckConfirmation?) -> AckView) {
     val scope = rememberCoroutineScope()
     var view by remember { mutableStateOf<AckView?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -43,7 +43,7 @@ internal fun VersionAckControls(operation: QueueOperation, run: suspend (QueueOp
             }
         }
     }
-    OutlinedButton(enabled = !busy, onClick = { request(null) }) { Text("Версии ПЗ · ${operation.stage}") }
+    OutlinedButton(enabled = !busy, onClick = { request(null) }) { Text(if (operation == null) "Мои подтверждения версий" else "Версии ПЗ · ${operation.stage}") }
     error?.let { Text(it) }
     val current = view ?: return
     key(current) {
@@ -57,11 +57,20 @@ internal fun VersionAckControls(operation: QueueOperation, run: suspend (QueueOp
         }
         AlertDialog(
             onDismissRequest = { if (!busy) view = null },
-            title = { Text("Личное подтверждение · ${operation.stage}") },
+            title = { Text(operation?.let { "Личное подтверждение · ${it.stage}" } ?: "Личные подтверждения") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     Text("Подпись не меняет версию и не подтверждает готовность замеса.")
                     Text("Оператор ${current.author}")
+                    if (operation == null && pending == null) {
+                        if (current.choices.isEmpty() && current.history.isEmpty()) Text("Нет личных подтверждений.")
+                        for (body in current.choices) {
+                            val event = remember(body) { JSONObject(body) }
+                            OutlinedButton(onClick = { view = current.copy(pending = body, choices = emptyList(), history = emptyList()) }) {
+                                Text("Открыть оригинал · ${event.getString("occurredAt")} · ${event.getString("eventId")}")
+                            }
+                        }
+                    }
                     if (pending != null && payload != null) {
                         Text("Ожидает квитанции · ${pending.getString("eventId")}")
                         Text("Подписано · ${pending.getString("occurredAt")}")
