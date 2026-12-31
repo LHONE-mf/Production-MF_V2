@@ -238,6 +238,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
       if (incoming.url === '/api/v1/sync/snapshot') process.stdout.write(`T09 snapshot ${response.statusCode}\n`)
     }
     if (receiptKeys && incoming.url === "/api/v1/inventory/received-damage" && incoming.method === "POST" && response.statusCode === 200) {
+      process.stdout.write(`T15 HTTP ${new Date().toISOString()} POST damage 200${loseDamage ? ' dropped' : ''}\n`)
       appendFileSync(receiptKeys, "damage " + incoming.headers["idempotency-key"] + "\n")
       if (loseDamage) {
         loseDamage = false

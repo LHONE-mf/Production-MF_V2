@@ -54,12 +54,14 @@ import javax.net.ssl.SSLException
 
 // Keep the real Wi-Fi client and channel. No periodic poll is due within the assertion window.
 private class SignalModel(private val app: Application) : ViewModelProvider.Factory {
+    val opening = CompletableDeferred<Unit>()
     val connected = CompletableDeferred<Unit>()
     val frame = CompletableDeferred<SyncSignal>()
     val nextFrame = CompletableDeferred<SyncSignal>()
     val releaseCritical = CompletableDeferred<Unit>()
     override fun <T : ViewModel> create(modelClass: Class<T>): T =
         modelClass.cast(FoundationModel(app, 300_000) { api, settings, token ->
+            opening.complete(Unit)
             api.signals(settings, token).onEach {
                 if (it == SyncSignal.Connected) connected.complete(Unit)
                 else if (!frame.complete(it)) nextFrame.complete(it)
@@ -474,7 +476,7 @@ class ServerFlowTest {
                 val pending = state.inventory?.positions?.count { it.optString("qualityReason") == "incoming_pending" }
                 trace("A5.8 step=$step page=${state.page} role=${state.profile?.role} sites=${state.profile?.workshops?.size} " +
                     "network=${model.queueNetworkChanges.value} synced=${state.receiptNetwork} error=${state.syncError != null} " +
-                    "connected=${watched.connected.isCompleted} frame=${watched.frame.isCompleted} pending=$pending")
+                    "opening=${watched.opening.isCompleted} connected=${watched.connected.isCompleted} frame=${watched.frame.isCompleted} pending=$pending")
             }
             val reassessment = try {
                 withTimeout(30_000) {

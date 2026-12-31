@@ -1127,10 +1127,22 @@ receipt_keys() {
   awk -v id="$dispatch_id" '$1 == id {print $2}' "$state/receipt-keys"
 }
 receive_package() {
+  local status=0
   timeout -k 5s 90s adb shell am instrument -w -r -e class ru.productionmf.v2.LiveTransferReceiptTest \
     -e mfDispatch "$dispatch_id" "${@:2}" -e mfPhase "$1" \
-    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/receive-$1.txt"
-  grep -Fxq 'OK (1 test)' "$state/receive-$1.txt"
+    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/receive-$1.txt" || status=$?
+  if ((status == 0)); then grep -Fxq 'OK (1 test)' "$state/receive-$1.txt" || status=$?; fi
+  if ((status != 0)); then
+    echo "R3-60 $1 exit=$status"
+    queue_window_log
+    if [[ -f $state/room.log ]]; then cat "$state/room.log"; fi
+    queue_database "SELECT 'R3-60',r.position_id,p.physical_quantity,
+      (SELECT sum(quantity) FROM received_damage WHERE position_id=p.id AND writeoff_id IS NULL),
+      (SELECT count(*) FROM stock_movements WHERE position_id=p.id)
+      FROM warehouse_transfer_receipts r JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
+      WHERE r.org_id='$queue_org' AND r.transfer_id='$dispatch_id'" || echo 'R3-60 diagnostic SQL unavailable'
+    return "$status"
+  fi
 }
 before_receipt=$(queue_stock_digest)
 receive_package first

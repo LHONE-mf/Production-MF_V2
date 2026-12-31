@@ -402,10 +402,11 @@ class LiveTransferReceiptTest {
 
     private fun acceptOnScreen(sent: IncomingTransfer, place: ReceiptLocation) {
         fun trace(step: String) {
-            InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply {
-                putString("roomReceipt", "damage=${sent.receivedLocation != null} $step")
-            })
+            val message = "damage=${sent.receivedLocation != null} $step"
+            android.util.Log.i("MFQueueWindow", "R3-60 $message")
+            InstrumentationRegistry.getInstrumentation().sendStatus(2, Bundle().apply { putString("roomReceipt", message) })
         }
+        trace("launch")
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             fun await(text: String, count: Int = 1) {
                 compose.waitUntil(40_000) { compose.onAllNodesWithText(text).fetchSemanticsNodes().size == count }
@@ -417,21 +418,26 @@ class LiveTransferReceiptTest {
                 val model = ViewModelProvider(it)[FoundationModel::class.java]
                 assertEquals("supervisor", model.state.value.profile?.role)
             }
+            trace("open-transfers")
             tap("Приёмка упаковок")
             await("R3-60 · Сырьё 3")
             await("ПЗ ${sent.orderNumber} · А · Выдано · партия R3-v4 · 60 г")
             if (sent.receivedLocation != null) {
                 await("Резерв 0 · доступно 53 г")
+                trace("open-damage")
                 tap("Повреждение · R3-60")
                 await("Повреждено дополнительно")
                 compose.onNodeWithText("Повреждено дополнительно").performTextReplacement("3")
                 compose.onNodeWithText("Описание повреждения").performTextReplacement("Прокол после получения")
-                compose.onNodeWithText("Изолировать").performClick()
+                trace("submit-damage")
+                compose.onNodeWithText("Изолировать").assertIsEnabled().performClick()
+                trace("await-replay")
                 await("Повторить с тем же ID · R3-60")
                 await("Физически 58 · сейчас изолировано 8")
                 await("Резерв 0 · доступно 50 г")
                 trace("before-replay")
                 tap("Повторить с тем же ID · R3-60")
+                trace("await-confirmation")
                 await("Повреждение зарегистрировано.")
                 // The old row already said 58/8. Only a fresh read clears the pending command.
                 await("Повреждение · R3-60")
