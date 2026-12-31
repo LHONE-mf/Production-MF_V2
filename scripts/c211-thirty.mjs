@@ -69,7 +69,8 @@ async function rest(method, path, status, headers = {}, payload, endpoint = orig
   peak = Math.max(peak, ++active)
   let code = 'transport', ok = false
   // Simulate three loopback clients, at most 15 logins per source per minute.
-  const localAddress = shared && path === '/auth/login' ? '127.0.0.' + (1 + Math.floor(logins++ / 15)) : undefined
+  const localAddress = shared && path === '/auth/login' ? '127.0.0.' + (1 + Math.floor(logins++ / 15))
+    : t12 && clients === 'android' ? '127.0.0.2' : undefined
   try {
     const response = await new Promise((resolve, reject) => {
       const req = request(endpoint + '/api/v1' + path, {
@@ -590,8 +591,14 @@ try {
     db, webRoot: clients ? 'web/dist' : undefined, environment: 'test', webOrigin: origin, signingSecret: randomBytes(48),
     https: { key: readFileSync(state + '/key'), cert: readFileSync(state + '/cert'), minVersion: 'TLSv1.2' }
   })
-  let loseExpense = clients === "android"
+  let loseExpense = t02 && clients === "android"
+  let loseAck = t12 && clients === "android"
   if (t02 || t12) app.addHook('onSend', async (request, reply, payload) => {
+    if (loseAck && request.url.endsWith("/version-acknowledgements") && request.method === "POST" &&
+        !request.headers["x-test-drop"] && reply.statusCode === 200 && request.body.payload.completed === "Замес измерен на Android") {
+      loseAck = false
+      reply.raw.destroy()
+    }
     if (loseExpense && request.url === "/api/v1/sync/events" && request.body.type === "material_consumed" && reply.statusCode === 200) {
       loseExpense = false
       reply.raw.destroy()

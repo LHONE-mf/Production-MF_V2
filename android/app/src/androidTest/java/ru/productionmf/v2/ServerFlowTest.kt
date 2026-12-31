@@ -1296,6 +1296,70 @@ class ServerFlowTest {
         return settings
     }
 
+    @Test fun personalVersionAck() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        val encoded = args.getString("mfVersionAck")
+        assumeNotNull(encoded)
+        val data = JSONObject(String(Base64.decode(checkNotNull(encoded), Base64.DEFAULT), Charsets.UTF_8))
+        val phase = args.getString("phase")
+        val author = data.getString("author")
+        val operation = data.getString("operationId")
+        val address = "version-ack:$operation"
+        val vault = Vault(application)
+        val origin = data.getString("origin")
+        val ui = QueueDeviceUi(instrumentation.uiAutomation, application.packageName)
+        ui.awaitTestServer(application, origin)
+        WifiApi(application).use { api ->
+            val env = api.request(origin, "/environment")
+            val settings = ServerSettings(origin, "test", env.getString("instanceId"), data.getString("org"), data.getString("device"))
+            fun saved() = vault.criticalStart(settings, author, address)
+            if (phase != "lost") assertEquals(data.getString("hash"), sourceChecksum(checkNotNull(saved()).getString("pending")))
+            val login = if (phase == "other") "test-supervisor" else "test-operator"
+            loginDevice(api, vault, settings, login, data.getString("password"))
+            ActivityScenario.launch(MainActivity::class.java).use {
+                with(ui) {
+                    val open = "Версии ПЗ · Учебный замес"
+                    press("Очередь участка")
+                    if (phase == "other") {
+                        await("Учебный замес")
+                        assertMissing(open)
+                        assertMissing("Повторить подписанный оригинал")
+                        assertEquals(data.getString("hash"), sourceChecksum(checkNotNull(saved()).getString("pending")))
+                    } else if (phase == "lost") {
+                        press(open)
+                        awaitContaining("Цель изменена. Нужен новый фактический замер вязкости.")
+                        press("Закрыть")
+                        assertNull(saved())
+                        press(open)
+                        type("Причина подтверждения", "Изучена новая цель")
+                        type("Что уже выполнено", "Замес измерен на Android")
+                        press("Подтверждаю лично и подписываю")
+                        awaitContaining("Нет подтверждённого ответа")
+                        val body = checkNotNull(saved()).getString("pending")
+                        assertTrue(body.fitsSyncEnvelope())
+                        assertEquals(data.getString("versionId"), JSONObject(body).getString("versionId"))
+                        val limit = "я".repeat(24 * 1024)
+                        assertTrue(limit.fitsSyncEnvelope())
+                        assertFalse((limit + "a").fitsSyncEnvelope())
+                    } else {
+                        press(open)
+                        awaitContaining("Ожидает квитанции")
+                        press("Повторить подписанный оригинал")
+                        awaitContaining("Сохранено сервером. Версия не применена.")
+                        val journal = checkNotNull(saved())
+                        assertFalse(journal.has("pending"))
+                        val record = journal.getJSONArray("records").objects().single()
+                        val body = record.getString("body")
+                        assertEquals(data.getString("hash"), sourceChecksum(body))
+                        val receipt = record.getJSONObject("receipt")
+                        verifyAckReceipt(body, receipt)
+                        assertTrue(runCatching { verifyAckReceipt(body + " ", receipt) }.isFailure)
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun signedReserveFlow() = runBlocking {
         val args = InstrumentationRegistry.getArguments()
         val encoded = args.getString("mfReserve")

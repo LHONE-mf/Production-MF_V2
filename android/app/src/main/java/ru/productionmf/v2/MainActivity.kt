@@ -293,6 +293,11 @@ class FoundationModel internal constructor(
             mixingPreparation(wifi, vault, settings, secret, author, operationId, action)
         }
 
+    internal suspend fun workshopAck(operation: QueueOperation, confirmation: AckConfirmation?) =
+        operatorCommand { settings, secret, author ->
+            versionAck(wifi, vault, settings, secret, author, operation, confirmation) { permitClock(getApplication()) }
+        }
+
     internal suspend fun workshopSubmission(operationId: String, confirmed: SubmissionView?): SubmissionView =
         operatorCommand { settings, secret, author ->
             mixingSubmission(wifi, vault, settings, secret, author, operationId, confirmed)
@@ -894,7 +899,8 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                         WorkshopQueueScreen(viewer, model.queueNetworkChanges, model::reorderWorkshopQueue,
                             model::requestWorkshopMaterials, model::workshopCriticalStart, model::workshopMeasurement,
                             model::workshopConsumption, model::workshopRemaining, model::workshopSubmission,
-                            model::supervisorReadings, model::workshopPreparation, model::workshopClose, read = model::readWorkshopQueue)
+                            model::supervisorReadings, model::workshopPreparation, model::workshopClose,
+                            acknowledge = model::workshopAck, read = model::readWorkshopQueue)
                     }
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }

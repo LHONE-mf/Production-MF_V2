@@ -282,11 +282,13 @@ async function checkProposals(fixture, journal, nextOrder) {
   assert.equal(refused.code, 'version_stale')
   const refreshed = await get(operator, ackPath)
   assert.ok(refreshed.facts.some(f => f.eventId === recorded.eventId))
+  const replayAndroid = process.env.T14_CLIENTS === "android" ? await androidAck(fixture, refreshed) : null
   const ready = await sign(refreshed)
   const retry = await sign(refreshed)
   console.log('T12 proposals', first.proposalId, second.proposalId, 'source', reading.measurementId)
   return { latest, active, extra, foreign: outsider.chief, ackHash: receipt.originalHash, race: () => submit(ready, [200, 409]),
     afterHandoff: async () => {
+      if (replayAndroid) await replayAndroid()
       await get(operator, ackPath, 409)
       await submit(retry, 409)
       assert.deepEqual(await submit(originalAck, 200), receipt)
@@ -493,5 +495,43 @@ async function browserOrders({ origin, organizationId, password }, current, appr
     }
   } finally {
     await browser.close()
+  }
+}
+
+async function androidAck({ db, send, chief, organizationId, password, draw }, evidence) {
+  const { promisify } = await import('node:util')
+  const { execFile } = await import('node:child_process')
+  const device = randomUUID()
+  const fixture = { origin: 'https://10.0.2.2:38473', org: organizationId, password, device,
+    author: draw.authorId, operationId: draw.operationId, versionId: draw.versionId }
+  const phase = async name => {
+    const register = name === 'register'
+    const { stdout } = await promisify(execFile)('adb', ['shell', 'am', 'instrument', '-w', '-e', 'class',
+      'ru.productionmf.v2.ServerFlowTest#' + (register ? 'signedReserveFlow' : 'personalVersionAck'),
+      '-e', 'phase', name, '-e', register ? 'mfReserve' : 'mfVersionAck', Buffer.from(JSON.stringify(fixture)).toString('base64'),
+      'ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner'], { timeout: 150000 })
+    assert.match(stdout, /OK \(1 test\)/)
+    console.log('T12 Android', name)
+  }
+  await phase('register')
+  await send(chief, '/devices/' + device + '/decision', { status: 'approved', reason: 'Synthetic T12' }, 200)
+  await phase('lost')
+  const stored = async () => {
+    const { rows } = await db.query(`SELECT original, encode(original_hash,'hex') AS hash FROM server_events
+      WHERE org_id=$1 AND device_id=$2 AND kind='operation_version_acknowledged'`, [organizationId, device])
+    assert.equal(rows.length, 1)
+    return rows[0]
+  }
+  const row = await stored()
+  assert.deepEqual(JSON.parse(row.original).payload.evidence, evidence)
+  assert.equal(createHash('sha256').update(row.original).digest('hex'), row.hash)
+  const size = Buffer.byteLength(row.original)
+  assert.ok(size <= 48 * 1024)
+  console.log('T12 Android signed bytes', size, row.hash)
+  fixture.hash = row.hash
+  await phase('other')
+  return async () => {
+    await phase('retry')
+    assert.deepEqual(await stored(), row)
   }
 }

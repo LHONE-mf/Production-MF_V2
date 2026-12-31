@@ -110,6 +110,7 @@ internal fun WorkshopQueueScreen(
     prepare: (suspend (String, PreparationAction) -> PreparationView)? = null,
     closeMix: (suspend (String, CloseCommand?) -> CloseState)? = null,
     pollMillis: Long = 15_000,
+    acknowledge: (suspend (QueueOperation, AckConfirmation?) -> AckView)? = null,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
     // Keep only the explicit selection while this session refreshes its access.
@@ -397,6 +398,9 @@ internal fun WorkshopQueueScreen(
                         if (consume != null) ConsumptionControls(operation.operationId, operation.stage, consume)
                         if (remaining != null) RemainingControls(operation.operationId, operation.stage, refresh, remaining)
                         if (submit != null) SubmissionControls(operation.operationId, operation.stage, submit)
+                        if (acknowledge != null && profile.role == "operator") key(viewer, workshopContext, operation.orderId) {
+                            VersionAckControls(operation, acknowledge)
+                        }
                     }
                 }
             }

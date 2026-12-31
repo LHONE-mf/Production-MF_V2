@@ -350,6 +350,9 @@ if [[ $ci_phase == android || $ci_phase == all ]]; then
   PATH="/usr/lib/postgresql/16/bin:$PATH" CHROME_BIN="$(command -v google-chrome)" \
   T14_CLIENTS=android T14_CA="$debug_ca" T14_KEY="$state/ca.key" scripts/c211-thirty.sh --t02
   adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
+  PATH="/usr/lib/postgresql/16/bin:$PATH" CHROME_BIN="$(command -v google-chrome)" \
+  T14_CLIENTS=android T14_CA="$debug_ca" T14_KEY="$state/ca.key" scripts/c211-thirty.sh --t12
+  adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
   if [[ $ci_phase == android ]]; then exit 0; fi
 fi
 for nss in "$state/browser/.pki/nssdb" "$state/browser/.local/share/pki/nssdb"; do

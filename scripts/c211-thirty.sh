@@ -10,7 +10,7 @@ pg_ctl -D "$state/pg" -l "$state/postgres.log" -o "-c listen_addresses='' -k $st
 trap 'pg_ctl -D "$state/pg" -m fast -w stop && rm -rf -- "$state"' EXIT
 openssl req -x509 -newkey rsa:2048 -noenc -days 1 -subj '/CN=TEST' -addext 'subjectAltName=IP:127.0.0.1,IP:10.0.2.2' \
   -keyout "$state/key" -out "$state/cert" 2>/dev/null
-if [[ ${1:-} == --t12 ]]; then export T14_CLIENTS=web; fi
+if [[ ${1:-} == --t12 ]]; then export T14_CLIENTS=${T14_CLIENTS:-web}; fi
 if [[ -n ${T14_CLIENTS:-} ]]; then
   if [[ $T14_CLIENTS == android ]]; then
     cp "$T14_CA" "$state/ca.pem"
