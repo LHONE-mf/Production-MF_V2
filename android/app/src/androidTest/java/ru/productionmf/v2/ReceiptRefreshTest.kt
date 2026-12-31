@@ -75,7 +75,7 @@ class ReceiptRefreshTest {
                     Column(Modifier.verticalScroll(rememberScrollState())) {
                         TransferReceiptScreen(statuses.value, network, {
                             reads++
-                            if (reads == 2 && refresh) release.await()
+                            if (statuses.value.isNotEmpty()) release.await()
                             queue
                         }, { sent.add(it); "applied" })
                     }
