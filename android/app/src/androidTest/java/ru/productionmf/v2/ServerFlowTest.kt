@@ -949,6 +949,28 @@ class ServerFlowTest {
                 val edit = DraftEdit(target.id, target.revision, checkNotNull(prior.outbox).eventId, DraftSpec(title, ""))
                 store.saveDraft(edit, permit) { permitClock(application) }
                 val event = store.use { it.drafts().pending(2).single() }
+                if (phase == "request") {
+                    // The new revision exists only on this device. A missing receipt must leave
+                    // it available both to normal delivery and to the author's private backup.
+                    var missing = false
+                    val decision = updatePreflight(application, settings, permit.author, "chief", sync::confirm) { path ->
+                        assertEquals("/sync/events/${event.eventId}?original=sha256", path)
+                        try {
+                            api.request(settings.origin, path, token = checkNotNull(vault.session()))
+                        } catch (error: ApiRejected) {
+                            missing = error.status == 404
+                            throw error
+                        }
+                    }
+                    assertTrue(missing)
+                    assertEquals(UpdateDeferral.Queue, decision)
+                    store.use { db ->
+                        assertTrue(db.drafts().pending(2).single() == event)
+                        assertTrue(event in db.drafts().awaitingBackup(15))
+                        assertEquals(DraftOutbox(event.eventId, "local", "pending"), db.drafts().outbox(event.eventId))
+                        assertEquals(previous, db.drafts().cursor("regular"))
+                    }
+                }
                 manifest.appendText("\n${event.eventId}|${permit.author}|${sourceChecksum(event.original)}")
             }
             api.request(settings.origin, "/__ack_phase/$phase", "POST")
