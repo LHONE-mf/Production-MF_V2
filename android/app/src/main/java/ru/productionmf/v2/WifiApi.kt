@@ -35,6 +35,21 @@ import java.util.concurrent.TimeUnit
 class WifiUnavailable : IOException("Подключитесь к доступной сети Wi-Fi")
 class ApiRejected(val status: Int, val code: String, message: String) : IOException(message)
 
+// Only fixed status codes and source locations. Messages can include URLs or server data.
+internal fun syncFailureStatus(error: Exception): String {
+    val http = if (error is ApiRejected) {
+        val code = when (error.code) {
+            "permission_denied", "invalid_offline_proof", "rate_limited", "snapshot_required",
+            "device_not_approved", "password_change_required", "incompatible_version" -> error.code
+            else -> "other"
+        }
+        " http=${error.status} code=$code"
+    } else ""
+    val frame = error.stackTrace.firstOrNull { it.className.startsWith("ru.productionmf.v2.") }
+    return "type=${error.javaClass.simpleName} cause=${error.cause?.javaClass?.simpleName}$http" +
+        " at=${frame?.fileName}:${frame?.lineNumber}"
+}
+
 internal fun serverOrigin(input: String): String {
     val url = input.trim().toHttpUrlOrNull()
     require(url != null && url.isHttps && url.username.isEmpty() && url.password.isEmpty() &&

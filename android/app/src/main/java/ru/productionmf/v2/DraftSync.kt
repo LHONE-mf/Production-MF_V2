@@ -178,7 +178,7 @@ internal suspend fun <T> withInventorySync(readAndCommit: suspend () -> T): T =
 
 internal class DraftSync(
     private val context: Context, private val api: WifiApi, private val vault: Vault, private val settings: ServerSettings,
-    private val sessionToken: String,
+    private val sessionToken: String, private val trace: ((String) -> Unit)? = null,
 ) {
     suspend fun refresh(
         known: OfflinePermit?,
@@ -191,14 +191,19 @@ internal class DraftSync(
             store(known.author).use { it.drafts().markQueued() }
             localChanged()
         }
+        trace?.invoke("environment")
         confirm()
+        trace?.invoke("critical-wait")
         val (access, cursor) = critical(known)
+        trace?.invoke("critical-committed")
         if (known != null) {
             if (!known.matches(access)) discardPermit()
             else if (access.inventory != null || profileView(access.profile).role == "operator") localChanged() // Renewal can lose Wi-Fi after this commit.
         }
+        trace?.invoke("queue-owner")
         withContext(Dispatchers.IO) { vault.bindQueueOwner(sessionToken, access.author) }
 
+        trace?.invoke("permit")
         val current = permit(known, access, reconnected)
         val profile = profileView(access.profile)
         publishAccess(profile, current)
@@ -294,9 +299,12 @@ internal class DraftSync(
     }
 
     private suspend fun critical(known: OfflinePermit?) = withInventorySync {
+        trace?.invoke("critical-get")
         val pkg = pull("critical", null)
+        trace?.invoke("critical-validate")
         val access = pkg.confirmedAccess()
         require(known == null || known.author == access.author)
+        trace?.invoke("critical-commit")
         commitCritical(access, pkg.cursor)
         access to pkg.cursor
     }

@@ -34,6 +34,22 @@ class WifiPolicyTest {
         assertEquals(connected + 6, revision.value)
     }
 
+    @Test fun syncFailureRetainsTypeWithoutServerText() {
+        val failure = ApiRejected(429, "rate_limited", "private response")
+        val status = syncFailureStatus(failure)
+        assertTrue(status.contains("type=ApiRejected cause=null http=429 code=rate_limited"))
+        assertFalse(status.contains("private"))
+        val unknown = syncFailureStatus(ApiRejected(503, "private code", "private message"))
+        assertTrue(unknown.contains("http=503 code=other"))
+        assertFalse(unknown.contains("private"))
+        assertTrue(syncFailureStatus(WifiUnavailable()).startsWith("type=WifiUnavailable "))
+        val tls = javax.net.ssl.SSLHandshakeException("private host")
+        tls.initCause(java.security.cert.CertificateException("private certificate"))
+        val handshake = syncFailureStatus(tls)
+        assertTrue(handshake.startsWith("type=SSLHandshakeException cause=CertificateException "))
+        assertFalse(handshake.contains("private"))
+    }
+
     @Test fun requiresHttpsOrigin() {
         assertEquals("https://mf-test.example:3443", serverOrigin("https://mf-test.example:3443/"))
         for (origin in listOf("http://mf-test.example", "https://mf-test.example/path",

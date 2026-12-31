@@ -53,14 +53,14 @@ import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLException
 
 // Keep the real Wi-Fi client and channel. No periodic poll is due within the assertion window.
-private class SignalModel(private val app: Application) : ViewModelProvider.Factory {
+private class SignalModel(private val app: Application, private val trace: ((String) -> Unit)? = null) : ViewModelProvider.Factory {
     val opening = CompletableDeferred<Unit>()
     val connected = CompletableDeferred<Unit>()
     val frame = CompletableDeferred<SyncSignal>()
     val nextFrame = CompletableDeferred<SyncSignal>()
     val releaseCritical = CompletableDeferred<Unit>()
     override fun <T : ViewModel> create(modelClass: Class<T>): T =
-        modelClass.cast(FoundationModel(app, 300_000) { api, settings, token ->
+        modelClass.cast(FoundationModel(app, 300_000, trace) { api, settings, token ->
             opening.complete(Unit)
             api.signals(settings, token).onEach {
                 if (it == SyncSignal.Connected) connected.complete(Unit)
@@ -467,7 +467,24 @@ class ServerFlowTest {
 
             phase = "A5.8 · назначение повторного контроля"
             withContext(Dispatchers.Main) { store.clear() }
-            val watched = SignalModel(application)
+            val watched = SignalModel(application) { stage ->
+                trace("A5.8 sync=$stage elapsed=${android.os.SystemClock.elapsedRealtime()}")
+                if (stage.startsWith("failed ")) {
+                    val cm = application.getSystemService(ConnectivityManager::class.java)
+                    val route = cm.getNetworkCapabilities(cm.activeNetwork)
+                    val wifi = route?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    val vpn = route?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                    val cellular = route?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                    val candidates = cm.allNetworks.count { network ->
+                        val caps = cm.getNetworkCapabilities(network) ?: return@count false
+                        wifiAllowed(caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN))
+                    }
+                    trace("A5.8 defaultWifi=$wifi defaultVpn=$vpn defaultCellular=$cellular eligibleWifi=$candidates")
+                }
+            }
             model = withContext(Dispatchers.Main) { ViewModelProvider(store, watched)[FoundationModel::class.java] }
             var step = "connect"
             fun signalStep(next: String) {

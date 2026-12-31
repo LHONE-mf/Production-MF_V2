@@ -89,9 +89,10 @@ data class UiState(
 
 class FoundationModel internal constructor(
     application: Application, private val pollMillis: Long,
+    private val syncTrace: ((String) -> Unit)? = null,
     private val signals: (WifiApi, ServerSettings, String) -> kotlinx.coroutines.flow.Flow<SyncSignal>,
 ) : AndroidViewModel(application) {
-    constructor(application: Application) : this(application, 15_000, WifiApi::signals)
+    constructor(application: Application) : this(application, 15_000, signals = WifiApi::signals)
 
     private val wifi = WifiApi(application)
     private val vault = Vault(application)
@@ -587,12 +588,13 @@ class FoundationModel internal constructor(
         if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.ProductionQuality, Page.IncomingQuality, Page.Orders, Page.WorkshopQueue, Page.TransferReceipts)) return
         val secret = token ?: return
         val settings = ui.value.settings ?: return
-        val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
+        val sync = DraftSync(getApplication(), wifi, vault, settings, secret, syncTrace)
         syncPending = false
         syncJob = viewModelScope.launch {
             val known = permit
             val network = wifi.networkChanges.value
             try {
+                syncTrace?.invoke("start network=$network reconnect=$reconnect known=${known != null}")
                 sync.refresh(known, reconnect,
                     discardPermit = {
                         hideLocal()
@@ -600,6 +602,7 @@ class FoundationModel internal constructor(
                     },
                     publishAccess = { profile, current ->
                         session.publishPermit(secret, current)
+                        syncTrace?.invoke("published permit=${current != null}")
                         watchSignals(settings, secret)
                         if (current == null) ui.update { it.copy(profile = profile) }
                         else showLocal(sync, secret, confirmedCritical = true)
@@ -618,11 +621,13 @@ class FoundationModel internal constructor(
                 reconnect = false
                 backoff = 5_000
                 nextSync = SystemClock.elapsedRealtime() + pollMillis
+                syncTrace?.invoke("complete network=${wifi.networkChanges.value}")
                 ui.update { it.copy(syncError = null, receiptNetwork = network) }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 if (token != secret) return@launch
+                syncTrace?.invoke("failed network=${wifi.networkChanges.value} ${syncFailureStatus(error)}")
                 if (error is ApiRejected && error.code == "password_change_required") {
                     stopSignals()
                     hideLocal()
