@@ -140,6 +140,43 @@ async function checkDisposition(conclusion) {
   console.log('T15 negative: restricted, foreign lot hidden, no choice, cached selection refused at approval 409')
 }
 
+async function approveReuse() {
+  const cached = JSON.parse(readFileSync(process.argv[5], 'utf8'))
+  const other = JSON.parse(readFileSync(process.argv[6], 'utf8'))
+  const foreign = await signIn(other.login, { organizationId: other.organizationId, password: other.chiefPassword })
+  await foreign.button('ПЗ').click()
+  const outside = await office(foreign.page)
+  const api = await office((await openOrders()).page)
+  const tech = await office((await openOrders('queue-tech')).page)
+  const root = '/production-orders'
+  const { spec, revision } = await api(root + '/drafts/' + cached.draftId)
+  spec.orderPlan.route.selections = cached.selections
+  async function issue(draftId, baseRevision) {
+    const saved = await api(root + '/drafts/' + draftId, { baseRevision, spec }, 'PUT')
+    const orderId = randomUUID()
+    const path = root + '/' + orderId
+    const stage = 'Замес'
+    const order = await api(root, { draftId, draftRevision: saved.revision, orderId, mixingStage: stage })
+    const baseVersionId = order.currentVersionId
+    const approved = await tech(path + '/decision', { baseVersionId, action: 'approve' })
+    assert.deepEqual([approved.status, approved.approvedVersionId, approved.versions[0].snapshot.plan.route.selections],
+      ['approved', baseVersionId, cached.selections])
+    const operationId = randomUUID()
+    await api(path + '/route', { baseVersionId, selectedInputs: [],
+      operations: [{ operationId, stage, workshopId: fixture.source, predecessorIds: [] }] }, 'PUT')
+    await api(path + '/operations/' + operationId + '/issue', { baseVersionId }, 'PUT')
+    await api('/operations/' + operationId + '/assignment', { employeeId: fixture.first, reason: 'Учебный замес Б' })
+    return { operationId, orderId, versionId: baseVersionId }
+  }
+  const target = await issue(cached.draftId, revision)
+  const competing = await issue(randomUUID(), 0)
+  await assert.rejects(outside(root + '/' + target.orderId), /404 /)
+  const start = '/operations/' + target.operationId + '/critical-start'
+  const body = { versionId: target.versionId, requestedQuantity: '1', unit: 'kg' }
+  for (const actor of [tech, outside]) await assert.rejects(actor(start, body), /403 /)
+  writeFileSync(process.argv[7], JSON.stringify({ target, competing }))
+}
+
 async function signIn(login, { organizationId, password } = fixture) {
   const page = await browser.newPage()
   const button = name => page.getByRole('button', { name, exact: true })
@@ -541,6 +578,8 @@ async function checkJournal() {
 try {
   if (['positive', 'negative'].includes(process.argv[4])) {
     await checkDisposition(process.argv[4])
+  } else if (process.argv[4] === 'approve-reuse') {
+    await approveReuse()
   } else if (process.argv[4] === 'initial') {
     const ids = await checkInitialOrder(openOrders, fixture)
     fixture.inputItems = fixture.initialCard.materials.map(row => row.itemId)

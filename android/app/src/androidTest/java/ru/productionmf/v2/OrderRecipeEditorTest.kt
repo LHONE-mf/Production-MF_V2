@@ -15,6 +15,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
+import java.util.UUID
 import org.json.JSONObject
 import org.junit.Rule
 import org.junit.Test
@@ -58,6 +59,55 @@ class OrderRecipeEditorTest {
             original.getJSONObject("route").getJSONArray("selections").put(JSONObject()
                 .put("positionId", fixture.getString("positionId")).put("quantity", "1").put("unit", "kg"))
             assertEquals(canonicalOrderPlan(original), selected.orderPlan)
+        }
+    }
+
+    @Test fun approvedSuspensionStart() {
+        val value = InstrumentationRegistry.getArguments().getString("mfFollowOn")
+        assumeNotNull(value)
+        val fixture = JSONObject(String(Base64.decode(checkNotNull(value), Base64.DEFAULT), Charsets.UTF_8))
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val vault = Vault(app)
+        val settings = checkNotNull(vault.settings()).copy(origin = fixture.getString("origin"))
+        val token = checkNotNull(vault.session())
+        val author = fixture.getString("first")
+        val target = fixture.getJSONObject("target")
+        val competing = fixture.getJSONObject("competing")
+        runBlocking {
+            WifiApi(app).use { api ->
+                val queue = readWorkshopQueue(api, settings, token, fixture.getString("source"), "operator")
+                fun assigned(order: JSONObject) = queue.operations.single {
+                    it.assignedToMe && it.orderId == order.getString("orderId") && it.operationId == order.getString("operationId")
+                }.operationId
+                val operation = assigned(target)
+                val cached = criticalStart(api, vault, settings, token, author, operation, StartAction.Open, null)
+                assertEquals(StartView("1", "kg", false, false), cached)
+                val path = "/operations/$operation/critical-start"
+                val body = api.request(settings.origin, path, token = token)
+                assertEquals(target.getString("versionId"), body.getString("versionId"))
+                body.remove("operationId")
+                val key = UUID.randomUUID().toString()
+                suspend fun reserve() = api.request(settings.origin, "/operations/${assigned(competing)}/critical-start",
+                    "POST", JSONObject(body.toString()).put("versionId", competing.getString("versionId")), token, key)
+                val receipt = reserve()
+                check(!receipt.getBoolean("replayed") && receipt.has("confirmationToken"))
+                assertEquals(1, receipt.getJSONArray("reservationIds").length())
+                val retry = UUID.randomUUID().toString()
+                repeat(3) { attempt ->
+                    val refusal = runCatching {
+                        if (attempt == 0) criticalStart(api, vault, settings, token, author, operation, StartAction.Check, null)
+                        else api.request(settings.origin, path, "POST", body, token, retry)
+                    }.exceptionOrNull() as ApiRejected
+                    assertEquals(409, refusal.status)
+                    assertEquals("insufficient_quantity", refusal.code)
+                }
+                assertEquals(cached, criticalStart(api, vault, settings, token, author, operation, StartAction.Open, null))
+                val replay = reserve()
+                check(replay.getBoolean("replayed") && !replay.has("confirmationToken"))
+                for (field in listOf("startAuthorizationId", "reservationIds", "operationId", "versionId", "authorizedAt")) {
+                    assertEquals(receipt.get(field).toString(), replay.get(field).toString())
+                }
+            }
         }
     }
 

@@ -975,7 +975,14 @@ check_chief_output() {
   [[ "$(card_state)" == "$original_card" ]]
   [[ $(input_sources) == "$original_inputs" ]]
 }
-negative_digest() {
+restore_copy() {
+  create_backup
+  queue_db=$1
+  export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
+  docker exec "$database" createdb -U postgres "$queue_db"
+  docker exec "$database" pg_restore --exit-on-error --single-transaction -U postgres -d "$queue_db" "$snapshot/database.dump"
+}
+output_digest() {
   submission_digest
   queue_database "SELECT jsonb_agg(jsonb_build_array(e,ep) ORDER BY e.event_id)
       FROM server_events e JOIN event_processing ep USING(event_id)
@@ -1009,9 +1016,53 @@ negative_digest() {
   echo "T15 after QC: unchanged card=$source_card version=$source_version author and decision"
   echo 'T15 HTTPS API 35 → Chromium: source cluster, Android handoff → chief close → QC, one unreserved output'
 
+  check_web_journal approve-reuse "$state/reuse.json" "$fixture" "$state/follow.json"
+  competing=$(jq -er .competing.operationId "$state/follow.json")
+  output=$(jq -er .positionId "$state/reuse.json")
+  # Only the competing authorization and its reservation may be added.
+  unchanged() {
+    queue_database "SELECT to_jsonb(o),to_jsonb(v),to_jsonb(d) FROM production_orders o
+      JOIN production_order_versions v ON v.order_id=o.id JOIN order_decisions d ON d.order_id=o.id
+      WHERE o.org_id='$queue_org' ORDER BY o.id,v.id,d.version_id,d.action;
+      SELECT to_jsonb(a) FROM operation_assignments a WHERE org_id='$queue_org' ORDER BY operation_id,revision;
+      SELECT to_jsonb(h) FROM quality_holds h WHERE org_id='$queue_org' ORDER BY id;
+      SELECT to_jsonb(m) FROM stock_movements m WHERE org_id='$queue_org' ORDER BY id;
+      SELECT to_jsonb(p) FROM stock_positions p WHERE org_id='$queue_org' ORDER BY id;
+      SELECT to_jsonb(a),to_jsonb(r) FROM start_authorizations a LEFT JOIN reservations r ON r.authorization_id=a.id
+        WHERE a.org_id='$queue_org' AND a.operation_id<>'$competing' ORDER BY a.id,r.id;
+      SELECT to_jsonb(s) FROM security_audit s WHERE org_id='$queue_org'
+        AND NOT (action='critical_start_authorized' AND detail->>'operationId'='$competing') ORDER BY id"
+  }
+  before=$(unchanged)
+  [[ -n "$before" ]]
+  timeout -k 5s 60s adb shell am instrument -w -r -e class "$package.OrderRecipeEditorTest#approvedSuspensionStart" \
+    -e mfFollowOn "$(jq -sc 'add' "$state/operator-queue.json" "$state/follow.json" | base64 -w 0)" \
+    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/follow.txt"
+  grep -Fxq 'OK (1 test)' "$state/follow.txt"
+  [[ $(unchanged) == "$before" ]]
+  [[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 2 ]]
+  [[ $(queue_database "SELECT count(*) FROM reservations WHERE position_id='$output'") == 1 ]]
+  [[ $(queue_database "SELECT count(*) FROM start_authorizations a JOIN reservations r ON r.authorization_id=a.id
+      JOIN security_audit s ON s.org_id=a.org_id AND s.detail->>'startAuthorizationId'=a.id::text
+      JOIN command_idempotency c ON c.org_id=a.org_id AND c.response->>'startAuthorizationId'=a.id::text
+      WHERE a.operation_id='$competing' AND a.used_at IS NULL AND a.employee_id='$queue_operator' AND a.device_id='$participant'
+        AND r.position_id='$output' AND r.quantity=1 AND r.remaining=1
+        AND s.action='critical_start_authorized' AND s.actor_id=a.employee_id AND s.device_id=a.device_id
+        AND c.operation='critical_start' AND c.response->'reservationIds'=jsonb_build_array(r.id)") == 1 ]]
   kill "$server_pid"
   wait "$server_pid"
   server_pid=
+  follow_digest() {
+    unchanged
+    output_digest
+    queue_database "SELECT to_jsonb(s) FROM security_audit s WHERE org_id='$queue_org' ORDER BY id;
+      SELECT to_jsonb(c) FROM command_idempotency c WHERE org_id='$queue_org' AND operation IN ('critical_start','critical_start_confirm') ORDER BY actor_scope,operation,request_id"
+  }
+  reserved=$(follow_digest)
+  [[ -n "$reserved" ]]
+  restore_copy mf_reserved_restored
+  [[ $(follow_digest) == "$reserved" ]]
+  echo 'T15 Android: approved target 409 insufficient_quantity, one competing reserve, unchanged orders and stock, exact restore'
   queue_db=mf_negative
   export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
   export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
@@ -1028,13 +1079,9 @@ negative_digest() {
       JOIN active_quality_holds h ON h.org_id=q.org_id AND h.position_id::text=q.original::jsonb->>'positionId'
       WHERE s.org_id='$queue_org' AND s.action=q.kind AND q.kind='production_quality_decided'
         AND h.reason='production_negative'") == 1 ]]
-  rejected=$(negative_digest)
-  create_backup
-  queue_db=mf_negative_restored
-  export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
-  docker exec "$database" createdb -U postgres "$queue_db"
-  docker exec "$database" pg_restore --exit-on-error --single-transaction -U postgres -d "$queue_db" "$snapshot/database.dump"
-  [[ $(negative_digest) == "$rejected" ]]
+  rejected=$(output_digest)
+  restore_copy mf_negative_restored
+  [[ $(output_digest) == "$rejected" ]]
   check_chief_output negative
   [[ $(queue_database "SELECT count(*) FROM active_quality_holds WHERE org_id='$queue_org' AND reason='production_negative'") == 1 ]]
   echo 'T15 negative restore: same originals, lot, hold, receipts, audit, starts, inputs and one output'
