@@ -24,7 +24,7 @@ const ca = readFileSync(state + (clients ? '/ca.pem' : '/cert'))
 const origin = 'https://127.0.0.1:38473'
 const headersWithKey = headers => ({ ...headers, 'Idempotency-Key': randomUUID() })
 
-async function seed(db) {
+async function seed(db, operators = extraOperators) {
   const password = randomUUID()
   const passwordHash = await hashPassword(password)
   const [org, source, empty, locationId, dest, itemId, finished, suspension] = Array.from({ length: 8 }, randomUUID)
@@ -33,7 +33,7 @@ async function seed(db) {
     await tx.query("insert into workshops(org_id,id,code) values($1,$2,'Замес'),($1,$3,'Склад')", [org, source, empty])
     await tx.query("insert into locations(org_id,id,workshop_id,code) values($1,$2,$3,'Склад'),($1,$4,$5,'Замес')", [org, locationId, empty, dest, source])
     const accounts = ['chief', 'operator', 'technologist', 'warehouse', 'qa', 'supervisor']
-    accounts.push(...extraOperators)
+    accounts.push(...operators)
     if (t02 || fillMode) accounts.push('teammate')
     for (const account of accounts) {
       const role = account === 'teammate' || extraOperators.includes(account) ? 'operator' : account
@@ -43,20 +43,36 @@ async function seed(db) {
       if (role === 'chief') await tx.query("insert into items(org_id,id,sku,name,kind,unit,created_by) values ($1,$2,'TEST-RAW','Сырьё','raw','kg',$4),($1,$3,'TEST-FIN','Изделие','finished','шт',$4),($1,$5,'TEST-SUSP','Суспензия','intermediate','kg',$4)", [org, itemId, finished, id, suspension])
     }
   })
-  return { organizationId: org, password, workshopId: source, locationId, dest, itemId, finished, suspension }
+  return { organizationId: org, operators, password, workshopId: source, locationId, dest, itemId, finished, suspension }
 }
 
 let active = 0, peak = 0
 const codes = new Map()
 const durations = []
+const samples = new Map()
+let logins = 0
+function reportOperations() {
+  for (const [operation, rows] of samples) {
+    const times = rows.map(r => r.ms).sort((a, b) => a - b)
+    const percentile = p => times[Math.ceil(times.length * p) - 1].toFixed(1)
+    console.log(operation, JSON.stringify({
+      n: rows.length, elapsedMs: (Math.max(...rows.map(r => r.end)) - Math.min(...rows.map(r => r.start))).toFixed(1),
+      p50: percentile(.5), p95: percentile(.95), errors: rows.filter(r => !r.ok).length,
+      codes: Object.fromEntries(Object.entries(Object.groupBy(rows, r => r.code)).map(([k, v]) => [k, v.length]))
+    }))
+  }
+}
 async function rest(method, path, status, headers = {}, payload, endpoint = origin) {
   const start = performance.now()
   peak = Math.max(peak, ++active)
-  let code = 'transport'
+  let code = 'transport', ok = false
+  // Simulate three loopback clients, at most 15 logins per source per minute.
+  const localAddress = shared && path === '/auth/login' ? '127.0.0.' + (1 + Math.floor(logins++ / 15)) : undefined
   try {
     const response = await new Promise((resolve, reject) => {
       const req = request(endpoint + '/api/v1' + path, {
         method, ca, rejectUnauthorized: true,
+        localAddress,
         headers: { Origin: origin, ...(payload && { 'Content-Type': 'application/json' }), ...headers },
       }, res => {
         let raw = ''
@@ -66,16 +82,30 @@ async function rest(method, path, status, headers = {}, payload, endpoint = orig
         res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, raw }))
       })
       req.on('error', reject)
-      req.setTimeout(5000, () => req.destroy(new Error('HTTPS timeout')))
+      req.setTimeout(shared ? 30000 : 5000, () => req.destroy(new Error('HTTPS timeout')))
       req.end(payload && JSON.stringify(payload))
     })
     code = response.status
     assert.ok([status].flat().includes(code), method + ' ' + path.split('?')[0] + ' HTTP ' + code)
-    return { status: code, headers: response.headers, body: response.raw && JSON.parse(response.raw) }
+    const body = response.raw && JSON.parse(response.raw)
+    ok = true
+    return { status: code, headers: response.headers, body }
+  } catch (error) {
+    if (shared && error.code === 'ECONNRESET' && headers['Idempotency-Key'] === lost?.key) {
+      code = 'lost201'
+      ok = true
+    }
+    throw error
   } finally {
     active--
     codes.set(code, (codes.get(code) ?? 0) + 1)
-    durations.push(performance.now() - start)
+    const end = performance.now()
+    durations.push(end - start)
+    if (shared) {
+      const operation = method + ' ' + path.split('?')[0].replace(/[a-f0-9-]{36}/gi, ':id')
+      if (!samples.has(operation)) samples.set(operation, [])
+      samples.get(operation).push({ start, end, ms: end - start, code, ok })
+    }
   }
 }
 
@@ -135,11 +165,9 @@ async function secondShift(fixture) {
   const master = await login('test-supervisor')
   const teammate = t02 || fillMode ? await login('test-teammate') : undefined
   const session = { ...fixture, tech, a, master, signers, teammate }
-  if (shared) {
-    // Six route accounts + nine operators, then fifteen more within the login limit.
+  if (fixture.operators.length) {
     const crew = [a]
     for (const account of extraOperators) {
-      if (crew.length === 10) await delay(60_000)
       crew.push(await login('test-' + account))
     }
     session.crew = await checkStaff(session, crew)
@@ -159,16 +187,17 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
     criteria: [{ field: 'Признак', unit: 'категория', criterion: 'TEST-CRITERION', method: 'TEST-METHOD' }],
     reason
   })
-  await send(wh, '/inventory/receipts', {
+  const receive = (lotId, handlingUnitId, key, suffix) => send(wh, '/inventory/receipts', {
     itemId,
     positionId: randomUUID(),
-    lotId: rawLot,
+    lotId,
     locationId,
-    lotNumber: 'LOT-30',
+    lotNumber: 'LOT-30' + suffix,
     supplier: 'TEST',
     quantity: '20',
-    packaging: [{ handlingUnitId: pack, code: 'UNIT-30', kind: 'Пакет', quantity: '20' }]
-  }, 200, 'POST', arrival)
+    packaging: [{ handlingUnitId, code: 'UNIT-30' + suffix, kind: 'Пакет', quantity: '20' }]
+  }, 200, 'POST', key)
+  await receive(rawLot, pack, arrival, '')
   const raw = async () => (await get(wh, '/inventory?lotId=' + rawLot))[0]
   assert.equal((await raw()).availableQuantity, '0')
   const cases = '/incoming-quality/cases'
@@ -310,6 +339,7 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
       movementId, eventId, receivedAt, authorId, reservedRemaining: singleBatch ? '0' : '15' })
     return receipt
   }
+  const otherLot = crew && randomUUID()
   const readers = [
     async () => {
       const current = await get(chief, order)
@@ -327,7 +357,7 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
         [[cardId, card.versionId, card.versionId, [card.versionId]]])
     },
     // After transfer, QA at the warehouse opens its active queue, not the workshop's lot.
-    async () => assert.deepEqual((await get(qa, cases)).cases, []),
+    async () => assert.deepEqual((await get(qa, cases)).cases.map(c => c.lotId), crew ? [otherLot] : []),
     async () => {
       const requests = await get(wh, '/inventory/material-requests')
       assert.deepEqual(requests.map(r => [r.operationId, 'ПЗ-' + r.orderNumber, r.workshopCode, r.at, r.materials]),
@@ -346,7 +376,13 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
     else await checkReconciliation(debit, master, signers, chief, dest, a)
     return debit
   }
-  if (crew) return sharedReserve({ crew, readers, master, path, source, versionId, operationId, get })
+  if (crew) return sharedReserve({ crew, readers, master, path, source, versionId, operationId, get, organizationId,
+    inbound: () => receive(otherLot, randomUUID(), randomUUID(), '-pending'),
+    warehouse: async () => {
+      const [row] = await get(wh, '/inventory?lotId=' + otherLot)
+      assert.equal(row.availableQuantity, '0')
+    }
+  })
   if (singleBatch) {
     for (const read of readers) await read()
     await handoff(await consume(), requirements.targets, t.transferId,
@@ -507,10 +543,15 @@ async function verify(db) {
 const pool = user => connect('postgres://' + user + '@localhost/postgres?host=' + state)
 const owner = pool('fixture')
 const db = pool('mf_thirty')
-let app, rendezvous
+let app, rendezvous, lost, targetPosition
 try {
   await owner.query('CREATE ROLE mf_thirty LOGIN')
   await migrate(owner, 'test', 'mf_thirty')
+  if (shared) {
+    const role = await db.query(`SELECT current_user FROM pg_roles WHERE rolname=current_user AND NOT rolsuper
+      AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolbypassrls AND NOT has_table_privilege('security_audit','SELECT')`)
+    assert.deepEqual(role.rows, [{ current_user: 'mf_thirty' }])
+  }
   app = await buildApp({
     db, webRoot: clients ? 'web/dist' : undefined, environment: 'test', webOrigin: origin, signingSecret: randomBytes(48),
     https: { key: readFileSync(state + '/key'), cert: readFileSync(state + '/cert'), minVersion: 'TLSv1.2' }
@@ -524,11 +565,21 @@ try {
     if (request.headers['x-test-drop'] && reply.statusCode === 200) reply.raw.destroy()
     return payload
   })
-  if (shared) app.addHook('preHandler', async request => rendezvous?.(request.headers))
+  if (shared) {
+    app.addHook('preHandler', async request => rendezvous?.(request))
+    app.addHook('onSend', async (request, reply, payload) => {
+      if (!lost && request.url.endsWith('/consume') && reply.statusCode === 201 && request.body.positionId === targetPosition) {
+        lost = { key: request.headers['idempotency-key'], receipt: JSON.parse(payload) }
+        reply.raw.destroy()
+      }
+      return payload
+    })
+  }
   await app.listen({ host: '127.0.0.1', port: 38473 })
   if (t02 || singleBatch || shared) await route(await secondShift(await firstShift(await seed(owner))))
   else await runThirty()
 } finally {
+  if (shared) reportOperations()
   await app?.close()
   await db.end()
   await owner.end()
@@ -559,7 +610,8 @@ async function checkStaff({ chief, tech, wh, qa, master, workshopId, organizatio
   return members
 }
 
-async function sharedReserve({ crew, readers, master, path, source, versionId, operationId, get }) {
+async function sharedReserve({ crew, readers, master, path, source, versionId, operationId, get, organizationId, inbound, warehouse }) {
+  const control = await secondShift(await firstShift(await seed(owner, [])))
   const { reservationId, positionId, handlingUnitId, lotId, unit } = source
   const commands = crew.slice(0, 2).map(({ headers, employeeId }) => {
     const input = { versionId, reservationId, positionId, handlingUnitId, lotId, unit,
@@ -567,7 +619,7 @@ async function sharedReserve({ crew, readers, master, path, source, versionId, o
       physicalActionId: randomUUID(), occurredAt: new Date().toISOString() }
     const write = (auth, status) => rest('POST', path + '/consume', status, auth, input)
     const keyed = headersWithKey(headers)
-    return { employeeId, input, run: () => write(keyed, [201, 409]), retry: () => write(headersWithKey(headers), 201) }
+    return { employeeId, input, keyed, run: () => write(keyed, [201, 409]), retry: () => write(headersWithKey(headers), 201) }
   })
   const denied = await rest('POST', path + '/consume', 403, headersWithKey(master),
     { ...commands[0].input, physicalActionId: randomUUID() })
@@ -577,53 +629,145 @@ async function sharedReserve({ crew, readers, master, path, source, versionId, o
     assert.equal(sources.length, 1)
     const [row] = sources
     assert.deepEqual([row.positionId, row.reservationId, row.handlingUnitId, row.lotId], [positionId, reservationId, handlingUnitId, lotId])
-    assert.deepEqual([row.physicalQuantity, row.reservedRemaining], row.physicalQuantity === '20' ? ['20', '18'] : ['17', '15'])
+    assert.deepEqual([row.physicalQuantity, row.reservedRemaining, row.eligible], ['20', '18', true])
   }
 
-  // Hold validated requests at Fastify until all distinct sessions reach the server.
-  const sessions = new Set()
-  const gate = Promise.withResolvers()
-  rendezvous = ({ authorization, cookie }) => {
-    sessions.add(authorization ?? cookie)
-    if (sessions.size === 30) gate.resolve()
-    return gate.promise
+  targetPosition = positionId
+  await Promise.all(crew.slice(0, 2).map(observe))
+  const foreign = await rest('POST', path + '/consume', 403, headersWithKey(control.a), commands[0].input)
+  assert.equal(foreign.body.code, 'permission_denied')
+  const originals = async () => (await db.query(
+    'SELECT event_id, original, original_hash FROM server_events WHERE org_id=$1 ORDER BY event_id', [organizationId])).rows
+  const attempt = async command => {
+    try {
+      const result = await command.run()
+      assert.equal(result.status, 409, 'Successful response must be lost before the client sees it')
+      return result
+    } catch (error) {
+      assert.equal(error.code, 'ECONNRESET')
+      assert.equal(lost.key, command.keyed['Idempotency-Key'])
+      return { status: 201, body: lost.receipt }
+    }
   }
-  let results
-  try {
-    results = await wave('shared reserve', [
-      ...commands.map(c => c.run), ...crew.slice(2).map(member => () => observe(member)), ...readers
-    ])
-  } finally {
-    rendezvous = undefined
-    gate.resolve()
-  }
-  console.log('Concurrent HTTPS sessions:', sessions.size)
-  assert.equal(sessions.size, 30)
-  const writes = results.slice(0, 2)
-  assert.deepEqual(writes.map(r => r.status).sort(), [201, 409])
-  const winner = writes.findIndex(r => r.status === 201)
-  const { employeeId, input, retry } = commands[winner]
-  const receipt = writes[winner].body
-  assert.equal(writes[1 - winner].body.code, 'invalid_request')
+  const writes = await transaction(owner, async tx => {
+    const lock = await tx.query('SELECT pg_backend_pid() AS pid FROM stock_positions WHERE org_id=$1 AND id=$2 FOR UPDATE',
+      [organizationId, positionId])
+    // A row lock alone must not obstruct another lot in the warehouse of this organization.
+    assert.equal(lock.rowCount, 1)
+    await inbound()
+    const before = await originals()
+    const sessions = new Set()
+    const ready = Promise.withResolvers(), reading = Promise.withResolvers()
+    rendezvous = ({ headers, method }) => {
+      sessions.add(headers.authorization ?? headers.cookie)
+      if (sessions.size === 30) ready.resolve()
+      return method === 'POST' ? ready.promise : reading.promise
+    }
+    const start = performance.now()
+    const attempts = Promise.allSettled(commands.map(attempt))
+    const reads = Promise.allSettled([...crew.slice(2).map(observe), ...readers.map(read => read())])
+    try {
+      const chain = await blockedWriters(lock.rows[0].pid)
+      assert.equal(sessions.size, 30)
+      rendezvous = undefined
+      reading.resolve()
+      const independent = await route(control)
+      const other = await independent.consume()
+      assert.notEqual(other.positionId, positionId)
+      await warehouse()
+      for (const result of await reads) if (result.status === 'rejected') throw result.reason
+      assert.deepEqual(await blockedWriters(lock.rows[0].pid), chain)
+      console.log('30 sessions, blocked PG writers', chain, '28 reads and control route completed before unlock ms',
+        (performance.now() - start).toFixed(1))
+      // Return the pending promises without awaiting them inside the row lock.
+      return { attempts, other, before, start }
+    } finally {
+      rendezvous = undefined
+      ready.resolve()
+      reading.resolve()
+    }
+  })
+  const results = (await writes.attempts).map(result => {
+    if (result.status === 'rejected') throw result.reason
+    return result.value
+  })
+  assert.deepEqual(results.map(r => r.status).sort(), [201, 409])
+  console.log('30 sessions through lost ACK and rejection ms', (performance.now() - writes.start).toFixed(1))
+  const winner = results.findIndex(r => r.status === 201)
+  const { employeeId, input, retry, keyed } = commands[winner]
+  const receipt = results[winner].body
+  assert.equal(lost.key, keyed['Idempotency-Key'])
+  assert.equal(results[1 - winner].body.code, 'invalid_request')
   assert.deepEqual([receipt.authorId, receipt.physicalActionId, receipt.reservedRemaining], [employeeId, input.physicalActionId, '15'])
+  const committed = await originals()
+  const event = committed.find(row => row.event_id === receipt.eventId)
+  assert.deepEqual(committed.filter(row => row !== event), writes.before)
+  assert.deepEqual(event.original_hash, hashSecret(event.original))
+  const { authorId, eventId, receivedAt, reservedRemaining, ...payload } = receipt
+  const identity = await db.query('SELECT device_id FROM sessions WHERE token_hash=$1 AND employee_id=$2',
+    [hashSecret(keyed.authorization.slice('Bearer '.length)), employeeId])
+  const deviceId = identity.rows[0].device_id
+  const original = JSON.parse(event.original)
+  for (const [field, value] of Object.entries(input)) assert.equal(payload[field], value)
+  assert.deepEqual(original, { type: 'material_consumed', authorId, deviceId, eventId, requestId: lost.key,
+    physicalActionId: input.physicalActionId, versionId, occurredAt: input.occurredAt, payload })
+  const verifyBoth = async () => {
+    await checkDebit(receipt, input, employeeId, operationId, 1, organizationId)
+    await checkDebit(writes.other, writes.other, writes.other.authorId, writes.other.operationId, 1, control.organizationId)
+  }
+  await verifyBoth()
   for (const [i, command] of commands.entries()) {
     const replay = await command.run()
-    assert.equal(replay.status, writes[i].status)
-    assert.deepEqual(replay.body, writes[i].body)
+    assert.equal(replay.status, results[i].status)
+    assert.deepEqual(replay.body, results[i].body)
   }
   assert.deepEqual((await retry()).body, receipt)
-  await checkDebit(receipt, input, employeeId, operationId)
+  const stale = { ...input, physicalActionId: randomUUID(), remainingObserved: '14' }
+  const key = headersWithKey(crew[1 - winner].headers)
+  const repeat = async () => (await rest('POST', path + '/consume', 409, key, stale)).body
+  const refused = await repeat()
+  assert.equal(refused.code, 'version_stale')
+  assert.deepEqual(await repeat(), refused)
+  const changed = { ...input, quantity: '4', remainingObserved: '16' }
+  const mismatch = await rest('POST', path + '/consume', 409, keyed, changed)
+  assert.equal(mismatch.body.code, 'idempotency_mismatch')
+  const variants = await db.query('SELECT original, original_hash FROM event_variants WHERE event_id=$1', [eventId])
+  assert.equal(variants.rowCount, 1)
+  const variant = variants.rows[0]
+  assert.deepEqual(variant.original_hash, hashSecret(variant.original))
+  assert.deepEqual(JSON.parse(variant.original), { type: 'material_consumed', authorId, deviceId, operationId,
+    requestId: lost.key, input: changed })
+  assert.deepEqual((await commands[winner].run()).body, receipt)
+  const rejected = await db.query('SELECT action_id FROM physical_actions WHERE action_id IN ($1,$2)',
+    [commands[1 - winner].input.physicalActionId, stale.physicalActionId])
+  assert.equal(rejected.rowCount, 0)
+  assert.deepEqual(await originals(), committed)
+  await verifyBoth()
 }
 
-async function checkDebit(receipt, input, employeeId, operationId, events = 1) {
+async function blockedWriters(holder) {
+  const deadline = performance.now() + 5000
+  do {
+    const { rows } = await owner.query(`
+      SELECT w.pid AS writer, q.pid AS waiter
+      FROM pg_stat_activity w JOIN pg_stat_activity q ON w.pid=ANY(pg_blocking_pids(q.pid))
+      WHERE w.usename='mf_thirty' AND q.usename='mf_thirty' AND w.wait_event_type='Lock'
+        AND $1=ANY(pg_blocking_pids(w.pid)) AND w.query ILIKE '%UPDATE stock_positions%'
+        AND q.wait_event='advisory' AND q.query LIKE '%pg_advisory_xact_lock%'`, [holder])
+    if (rows.length === 1) return rows[0]
+  } while (performance.now() < deadline)
+  assert.fail('Missing fixture → stock update → organization lock chain')
+}
+
+async function checkDebit(receipt, input, employeeId, operationId, events = 1, org = null) {
   const { positionId, reservationId } = input
   const counts = await db.query(`
-    SELECT (SELECT count(*)::int FROM stock_movements WHERE kind='consumption') AS debits,
-      (SELECT count(*)::int FROM server_events WHERE kind='material_consumed') AS events`)
+    SELECT (SELECT count(*)::int FROM stock_movements WHERE kind='consumption' AND ($1::uuid IS NULL OR org_id=$1)) AS debits,
+      (SELECT count(*)::int FROM server_events WHERE kind='material_consumed' AND ($1::uuid IS NULL OR org_id=$1)) AS events`, [org])
   assert.deepEqual(counts.rows, [{ debits: 1, events }])
   // Only the isolated fixture owner can read the append-only audit.
   const audit = await owner.query(`
-    SELECT actor_id, detail->>'eventId' AS event FROM security_audit WHERE action='material_consumed'`)
+    SELECT actor_id, detail->>'eventId' AS event FROM security_audit WHERE action='material_consumed' AND ($1::uuid IS NULL OR org_id=$1)`, [org])
   assert.deepEqual(audit.rows, [{ actor_id: employeeId, event: receipt.eventId }])
   const effects = await db.query(`
     SELECT m.id, m.quantity::text, m.position_id, m.reservation_id, a.action_id, e.event_id, e.author_id,
@@ -632,7 +776,7 @@ async function checkDebit(receipt, input, employeeId, operationId, events = 1) {
     JOIN server_events e USING(org_id, event_id) JOIN event_processing ep USING(event_id)
     JOIN reservations r ON (r.org_id,r.id,r.position_id)=(m.org_id,m.reservation_id,m.position_id)
     JOIN stock_positions p ON (p.org_id,p.id)=(m.org_id,m.position_id)
-    WHERE m.kind='consumption' AND e.kind='material_consumed'`)
+    WHERE m.kind='consumption' AND e.kind='material_consumed' AND ($1::uuid IS NULL OR m.org_id=$1)`, [org])
   assert.deepEqual(effects.rows, [{ id: receipt.movementId, quantity: '-3', position_id: positionId,
     reservation_id: reservationId, action_id: input.physicalActionId, event_id: receipt.eventId,
     author_id: employeeId, operation: operationId, status: 'applied', physical_quantity: '17', remaining: '15' }])

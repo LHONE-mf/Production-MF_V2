@@ -29,17 +29,19 @@ if [[ -n ${T14_CLIENTS:-} ]]; then
   done
 fi
 node scripts/c211-thirty.mjs "$state" "$@"
-if [[ ${T14_RELEASE:-} == 1 ]]; then
+if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve ]]; then
   export PGHOST="$state" PGUSER=fixture
   pg_dump -Fc postgres -f "$state/route.dump"
   createdb restored
   pg_restore --exit-on-error -d restored "$state/route.dump"
   for database in postgres restored; do
     for relation in server_events event_variants event_processing security_audit stock_movements stock_positions \
-        physical_actions reservations quality_holds active_quality_holds transferable_quality_holds c11_migrations; do
+        command_idempotency physical_actions start_authorizations reservations transfers warehouse_transfer_receipts \
+        operation_assignments handling_units incoming_quality_cases quality_reports quality_decisions quality_holds \
+        active_quality_holds transferable_quality_holds c11_migrations; do
       psql -XAt -v ON_ERROR_STOP=1 -d "$database" -c "SELECT to_jsonb(t) FROM $relation t ORDER BY 1" >> "$state/$database.rows"
     done
   done
   cmp "$state/postgres.rows" "$state/restored.rows"
-  echo 'T14 restored ledger, original evidence, audit and holds match'
+  echo 'Restored ledger, original evidence, audit and holds match'
 fi
