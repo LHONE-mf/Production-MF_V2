@@ -449,6 +449,14 @@ class ServerFlowTest {
             legacy.getJSONArray("positions").objects().forEach { it.remove("isolatedQuantity") }
             assertEquals(2, InventorySnapshot.from(legacy).positions.size)
             val row = legacy.getJSONArray("positions").getJSONObject(0)
+            row.remove("qualityReason")
+            assertEquals(2, InventorySnapshot.from(legacy).positions.size)
+            for (reason in listOf("expired", "incoming_negative", false)) {
+                row.put("qualityReason", reason)
+                assertTrue(runCatching { InventorySnapshot.from(legacy) }.isFailure)
+            }
+            row.put("qualityReason", JSONObject.NULL)
+            assertEquals(2, InventorySnapshot.from(legacy).positions.size)
             for (bad in listOf(JSONObject.NULL, 1, "-1", "0.5", "1e2")) {
                 row.put("isolatedQuantity", bad)
                 assertTrue(runCatching { InventorySnapshot.from(legacy) }.isFailure)

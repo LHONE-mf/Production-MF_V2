@@ -45,6 +45,9 @@ data class InventorySnapshot(val asOf: Instant, val locations: List<StorageLocat
                 val reserved = amount("reservedQuantity")
                 val isolated = if (row.has("isolatedQuantity")) amount("isolatedQuantity") else BigDecimal.ZERO
                 require(isolated <= physical)
+                if (!row.isNull("qualityReason")) {
+                    require((row.get("qualityReason") as String).isNotBlank() && row.get("qualityState") != "eligible")
+                }
                 val expected = when (row.get("qualityState")) {
                     "eligible" -> (physical - reserved - isolated).max(BigDecimal.ZERO)
                     "restricted", "unknown" -> BigDecimal.ZERO
@@ -252,9 +255,9 @@ internal fun InventoryScreen(
     else snapshot.positions.forEach { row ->
         Text("${row.getString("sku")} · ${row.getString("lotNumber")} · ${row.getString("packageCode")} · ${row.getString("locationCode")}")
         Text("Физически ${row.getString("physicalQuantity")} · Доступно ${row.getString("availableQuantity")} ${row.getString("unit")}")
-        val reason = row.optString("qualityReason")
+        val reason = row.opt("qualityReason") as? String
         when {
-            reason.isNotBlank() -> Text(qualityReasonLabel(reason))
+            reason != null -> Text(qualityReasonLabel(reason))
             row.getString("qualityState") == "unknown" -> Text("Ожидает входного ОТК")
             row.getString("qualityState") == "restricted" -> Text("Выдача заблокирована")
         }
