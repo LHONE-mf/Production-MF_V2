@@ -11,6 +11,7 @@ import { canonicalJson, connect, hashSecret, hashPassword, migrate, transaction 
 
 const state = process.argv[2]
 const clients = process.env.T14_CLIENTS
+const expenseReplies = []
 const t02 = process.argv[3] === '--t02'
 const shared = process.argv[3] === '--shared-reserve'
 const extraOperators = shared ? Array.from({ length: 24 }, () => 'operator-' + randomUUID()) : []
@@ -43,6 +44,9 @@ async function seed(db, operators = extraOperators) {
       const id = randomUUID()
       await tx.query('insert into employees(org_id,id,name,login,role,password_hash,must_change_password) values($1,$2,$3,$3,$4,$5,false)', [org, id, 'test-' + account, role, passwordHash])
       if (['operator', 'supervisor', 'warehouse', 'qa'].includes(role)) await tx.query('insert into employee_workshops(org_id,employee_id,workshop_id) values($1,$2,$3)', [org, id, ['warehouse', 'qa'].includes(account) ? empty : source])
+      if (account === 'qa' && t02 && clients === 'web') {
+        await tx.query('INSERT INTO employee_workshops(org_id,employee_id,workshop_id) VALUES ($1,$2,$3)', [org, id, source])
+      }
       if (role === 'chief') await tx.query("insert into items(org_id,id,sku,name,kind,unit,created_by) values ($1,$2,'TEST-RAW','Сырьё','raw','kg',$4),($1,$3,'TEST-FIN','Изделие','finished','шт',$4),($1,$5,'TEST-SUSP','Суспензия','intermediate','kg',$4)", [org, itemId, finished, id, suspension])
     }
   })
@@ -186,7 +190,7 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
   const send = async (h, path, data, status = 201, method = 'POST', key = randomUUID()) => (await rest(method, path, status, { ...h, 'Idempotency-Key': key }, data)).body
   chief['X-MF-Draft-Plan'] = '3'
   const reason = 'Синтетическая проверка', rawLot = randomUUID(), pack = randomUUID(), arrival = randomUUID()
-  await send(qa, '/incoming-quality/items/' + itemId + '/versions', {
+  const quality = await send(qa, '/incoming-quality/items/' + itemId + '/versions', {
     baseRevision: 0,
     required: true,
     program: 'TEST-PROGRAM',
@@ -384,7 +388,8 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
   const inspect = async () => assert.deepEqual((await get(a, path)).sources, sources)
   if (t02) {
     const debit = await consume()
-    if (clients) await clientRoute(debit, master, signers, chief, a, organizationId, password, dest, async () => {
+    if (clients) await clientRoute(debit, master, signers, chief, a, organizationId, password, dest, () =>
+      send(qa, '/incoming-quality/lots/' + rawLot + '/assign', { versionId: quality.versionId, reason }), async () => {
       const { publishNext } = await import('./c211-thirty.versions.mjs')
       await publishNext({ db, get, send, chief, tech, master, operator: a, order, cardId, requirements, draw: debit })
     })
@@ -599,7 +604,6 @@ try {
     https: { key: readFileSync(state + '/key'), cert: readFileSync(state + '/cert'), minVersion: 'TLSv1.2' }
   }
   app = await buildApp(settings)
-  let loseExpense = t02 && clients === "android"
   let loseAck = t12 && clients === "android"
   if (t02 || t12) app.addHook('onSend', async (request, reply, payload) => {
     if (loseAck && request.url.endsWith("/version-acknowledgements") && request.method === "POST" &&
@@ -607,9 +611,9 @@ try {
       loseAck = false
       reply.raw.destroy()
     }
-    if (loseExpense && request.url === "/api/v1/sync/events" && request.body.type === "material_consumed" && reply.statusCode === 200) {
-      loseExpense = false
-      reply.raw.destroy()
+    if (t02 && clients === "android" && request.url === "/api/v1/sync/events" && request.body.type === "material_consumed" && reply.statusCode === 200) {
+      expenseReplies.push(JSON.parse(payload))
+      if (expenseReplies.length === 1) reply.raw.destroy()
     }
     if (request.headers['x-test-drop'] && reply.statusCode === 200) reply.raw.destroy()
     return payload
@@ -1414,7 +1418,7 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
   }
 }
 
-async function clientRoute(debit, master, signers, chief, operator, org, password, location, publishNext) {
+async function clientRoute(debit, master, signers, chief, operator, org, password, location, assignQuality, publishNext) {
   const inbox = async headers => (await rest('GET', '/sync/reconciliations', 200, headers)).body
   for (const access of [operator, master]) {
     const { records } = await inbox(access)
@@ -1435,6 +1439,13 @@ async function clientRoute(debit, master, signers, chief, operator, org, passwor
   const { chiefRoute } = await import('./t14-web.mjs')
   const inclusion = process.env.T14_INCLUSION || 'included'
   const expected = await chiefRoute(origin, org, password, inclusion, variant)
+  if (clients === 'android') {
+    const { ack } = (await inbox(chief)).records[0]
+    const card = async () => (await rest('GET', '/sync/investigations/' + ack, 200, chief)).body
+    const posted = await card()
+    await delivery.retry()
+    assert.deepEqual(await card(), posted)
+  }
   const { rows } = await db.query(`SELECT e.original,e.original_hash,p.status FROM server_events e JOIN event_processing p USING(event_id)
     WHERE e.org_id=$1 AND e.kind='material_consumed' AND e.dependency_id=$2`, [org, debit.eventId])
   assert.equal(rows.length, 1)
@@ -1444,9 +1455,9 @@ async function clientRoute(debit, master, signers, chief, operator, org, passwor
   const stock = (await rest('GET', '/inventory?lotId=' + debit.lotId, 200, chief)).body.find(r => r.positionId === debit.positionId)
   assert.deepEqual([stock.physicalQuantity, stock.reservedQuantity, balance.used, stock.availableQuantity].map(Number), expected)
   assert.equal((await owner.query("SELECT FROM security_audit WHERE org_id=$1 AND action='material_consumed_conflict'", [org])).rowCount, 1)
-  const repeat = delivery && inclusion === 'included' && process.env.T14_REPEAT === '1'
+  const repeat = variant && inclusion === 'included' && process.env.T14_REPEAT === '1'
   if (repeat) {
-    await repeatDispute(delivery, (await inbox(chief)).records[0].ack, chief, operator, master, org, password)
+    await repeatDispute(delivery, (await inbox(chief)).records[0].ack, chief, operator, master, org, password, assignQuality)
   }
   if (variant && inclusion !== 'physical_check_required') {
     await variant('3')
@@ -1465,7 +1476,7 @@ async function clientRoute(debit, master, signers, chief, operator, org, passwor
   console.log('T14', clients, '→ Chromium', inclusion, expected)
 }
 
-async function repeatDispute({ contradiction, uncertain }, ack, chief, operator, master, org, password) {
+async function repeatDispute({ contradiction, uncertain }, ack, chief, operator, master, org, password, assignQuality) {
   const card = async () => (await rest('GET', '/sync/investigations/' + ack, 200, chief)).body
   const send = async (headers, body, status = 200) => (await rest('POST', '/sync/events', status, headers, body)).body
   const before = await card()
@@ -1487,6 +1498,29 @@ async function repeatDispute({ contradiction, uncertain }, ack, chief, operator,
   const reopened = await card()
   assert.deepEqual(reopened.repeatConflicts, [contradiction.eventId])
   assert.equal(reopened.priorReleaseId, release.eventId)
+  await assignQuality()
+  const { positionId, lotId } = contradiction.payload
+  await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'isolation')", [org, positionId])
+  await owner.query('UPDATE lots SET original_expires_at=now() WHERE id=$1', [lotId])
+  const adjustment = before.documents.find(d => d.type === 'accounting_adjusted')
+  async function restricted(current) {
+    const rejected = await send(chief, {
+      envelopeVersion: 1, type: release.type, eventId: randomUUID(), dependencies: [adjustment.eventId],
+      versionId: current.version, startAuthorizationId: current.start, files: [], authorId: release.authorId,
+      occurredAt: new Date().toISOString(), payload: { ...release.payload, snapshot: current.snapshot,
+        sources: [...current.documents.map(d => d.eventId), ...current.confirmations],
+        variants: current.documents.flatMap(d => d.variants.map(v => v.id)) },
+    }, 409)
+    assert.equal(rejected.code, 'version_stale')
+    assert.deepEqual(await card(), current)
+    assert.deepEqual(current.holds.map(h => h.reason), ['incoming_pending', 'isolation', 'reserve_dispute'])
+    assert.deepEqual(current.movements, before.movements)
+    const inventory = (await rest('GET', '/inventory?lotId=' + lotId, 200, chief)).body
+    const row = inventory.find(r => r.positionId === positionId)
+    assert.deepEqual([row.physicalQuantity, row.reservedQuantity, row.availableQuantity, row.qualityReason],
+      ['16', '14', '0', 'expired'])
+  }
+  await restricted(await card())
   const { repeatReview } = await import('./t14-web.mjs')
   const decision = await repeatReview(origin, org, password, contradiction.eventId, async () => {
     const saved = await send(operator, uncertain)
@@ -1513,7 +1547,7 @@ async function repeatDispute({ contradiction, uncertain }, ack, chief, operator,
   assert.deepEqual(after.repeatConflicts, [uncertain.eventId])
   assert.deepEqual(after.movements, before.movements)
   assert.deepEqual([after.physical, after.reserved, after.proposal], ['16', '14', null])
-  assert.deepEqual(after.holds, [{ reason: 'reserve_dispute' }])
+  await restricted(after)
   for (const event of [contradiction, uncertain]) {
     const result = await db.query('SELECT original,original_hash,author_id FROM server_events WHERE event_id=$1', [event.eventId])
     assert.deepEqual(result.rows, [{ original: JSON.stringify(event), original_hash: hashSecret(canonicalJson(event)), author_id: event.authorId }])
@@ -1532,14 +1566,13 @@ async function androidRoute(org, password, chief, debit, source, publishNext) {
   const fixture = { origin: 'https://10.0.2.2:38473', org, password, device, author: debit.authorId,
     operationId: debit.operationId, versionId: debit.versionId, startId: debit.startAuthorizationId,
     option: source.stage + ' · ' + source.packageCode + ' · партия ' + source.lotNumber }
-  for (const phase of ['register', 'capture', 'master', 'lost', 'retry']) {
+  async function instrument(phase) {
     const { stdout } = await promisify(execFile)('adb', ['shell', 'am', 'instrument', '-w', '-e', 'class',
       'ru.productionmf.v2.ServerFlowTest#signedReserveFlow', '-e', 'phase', phase,
       '-e', 'mfReserve', Buffer.from(JSON.stringify(fixture)).toString('base64'),
       'ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner'])
     assert.match(stdout, /OK \(1 test\)/)
     console.log('T14 instrumentation', phase)
-    if (phase === 'lost') await publishNext()
     if (phase === 'retry') {
       const { stdout: checksum } = await promisify(execFile)('adb', ['shell', 'run-as', 'ru.productionmf.v2', 'cat', 'files/reserve.sha256'])
       const result = await db.query("SELECT original FROM server_events WHERE org_id=$1 AND device_id=$2 AND kind='material_consumed'", [org, device])
@@ -1550,4 +1583,21 @@ async function androidRoute(org, password, chief, debit, source, publishNext) {
     if (phase === 'lost' || phase === 'retry') assert.equal((await db.query(
       "SELECT FROM server_events WHERE org_id=$1 AND device_id=$2 AND kind='material_consumed'", [org, device])).rowCount, 1)
   }
+  for (const phase of ['register', 'capture', 'master', 'lost']) await instrument(phase)
+  assert.equal(expenseReplies.length, 1)
+  const [lost] = expenseReplies
+  assert.deepEqual([lost.processingStatus, lost.conflictId], ['conflict', lost.eventId])
+  await publishNext()
+  return { async retry() {
+    await instrument('retry')
+    assert.deepEqual(expenseReplies, [lost, lost])
+    await rest('PATCH', '/employees/' + debit.authorId, 200, headersWithKey(chief), { role: 'supervisor' })
+    await instrument('role')
+    await rest('POST', '/devices/' + device + '/decision', 200, headersWithKey(chief),
+      { status: 'revoked', reason: 'Synthetic T14' })
+    await instrument('revoked')
+    const challenge = await rest('POST', '/devices/' + device + '/challenge', 403, {}, {})
+    assert.equal(challenge.body.code, 'device_not_approved')
+    assert.deepEqual(expenseReplies, [lost, lost])
+  } }
 }

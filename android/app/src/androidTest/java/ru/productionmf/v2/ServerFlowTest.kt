@@ -1504,6 +1504,30 @@ class ServerFlowTest {
             suspend fun original() = store.use { it.drafts().reserveOriginals().single() }
             val saved = application.filesDir.resolve("reserve.sha256")
             if (phase != "capture") assertEquals(saved.readText(), sourceChecksum(original().original))
+            if (phase == "role" || phase == "revoked") {
+                val row = original()
+                val token = checkNotNull(vault.session())
+                suspend fun denied(session: String, status: Int) {
+                    val failure = runCatching {
+                        api.request(origin, "/sync/events", "POST", token = session, rawBody = row.original)
+                    }.exceptionOrNull()
+                    check(failure is ApiRejected)
+                    assertEquals(status, failure.status)
+                    assertEquals(if (status == 403) "permission_denied" else "authentication_required", failure.code)
+                }
+                if (phase == "role") {
+                    denied(token, 403)
+                    api.request(origin, "/auth/logout", "POST", token = token)
+                    denied(token, 401)
+                    loginDevice(api, vault, settings, "test-teammate", fixture.getString("password"))
+                    denied(checkNotNull(vault.session()), 403)
+                } else denied(token, 401)
+                assertEquals(row.original, original().original)
+                val status = store.use { checkNotNull(it.drafts().outbox(row.eventId)) }
+                assertEquals("received", status.delivery)
+                assertEquals("conflict", status.processing)
+                return@use
+            }
             val login = if (operator) "test-operator" else "test-supervisor"
             loginDevice(api, vault, settings, login, fixture.getString("password"))
             if (phase == "lost" || phase == "retry") {

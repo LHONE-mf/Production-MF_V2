@@ -35,6 +35,9 @@ export function repeatReview(origin, organizationId, password, conflict, changeE
     await page.getByRole('button', { name: /Карточка/ }).click()
     await page.getByText(/Спор открыт повторно/).waitFor()
     await page.getByText('Склад 16 · резерв 14 · доступно 0', { exact: true }).waitFor()
+    for (const reason of ['incoming_pending', 'isolation']) {
+      await page.getByText('Ограничение склада · ' + reason, { exact: true }).waitFor()
+    }
     for (const status of [409, 200]) {
       await page.getByLabel('Поздний расход').selectOption(conflict)
       await page.getByLabel('Проверки и доказательства').fill('Подписаны 1 и 4 кг для одного действия')

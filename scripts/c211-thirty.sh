@@ -40,7 +40,7 @@ if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve || ${1:-} == --t12 || 
       for relation in mix_version_errors server_events submission_resolutions operation_version_applications operation_version_acknowledgements event_variants event_processing security_audit stock_movements stock_positions \
           command_idempotency closed_operations physical_actions start_authorizations reservations transfers warehouse_transfer_receipts \
           server_changes measurements measurement_corrections production_orders production_order_versions production_order_drafts order_decisions tech_cards tech_card_versions \
-          tech_card_version_decisions route_confirmations operation_dependencies operations operation_issues operation_assignments handling_units incoming_quality_cases quality_reports quality_decisions quality_holds \
+          tech_card_version_decisions lots route_confirmations operation_dependencies operations operation_issues operation_assignments handling_units incoming_quality_cases quality_reports quality_decisions quality_holds \
           active_quality_holds transferable_quality_holds c11_migrations; do
         psql -XAt -v ON_ERROR_STOP=1 -d "$database" -c "SELECT to_jsonb(t) FROM $relation t ORDER BY 1" >> "$state/$database.rows"
       done
