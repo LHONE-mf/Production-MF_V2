@@ -3320,6 +3320,9 @@ paths:
         '404':
           $ref: '#/components/responses/E404'
           description: Замес не начат, отсутствует или находится вне действующей области доступа.
+        '409':
+          $ref: '#/components/responses/E409'
+          description: Не удалось сверить измерения или историю исправлений с исходными событиями либо подтвердить переход версии.
         '503': { $ref: '#/components/responses/E503' }
     post:
       operationId: recordMixingMeasurement

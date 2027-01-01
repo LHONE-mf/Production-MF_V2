@@ -25,13 +25,12 @@ export async function observations(tx: PoolClient, org: string, operationId: str
     SELECT m.id AS "measurementId", m.parameter,
       lower(e.original::jsonb#>>'{payload,versionId}') AS "versionId",
       (e.original_hash=sha256(convert_to(e.original,'UTF8')) AND coalesce(history.valid,true)
-       AND ($5::timestamptz IS NULL OR (
-         (e.original::jsonb->>'occurredAt')::timestamptz=m.occurred_at
-         AND e.original::jsonb#>>'{payload,parameter}'=m.parameter
-         AND lower(e.original::jsonb#>>'{payload,lotId}') IS NOT DISTINCT FROM m.lot_id::text
-         AND m.occurred_at BETWEEN a.used_at AND e.received_at
-         AND CASE WHEN lower(e.original::jsonb#>>'{payload,versionId}')=a.order_version_id::text
-           THEN e.received_at < $5 ELSE m.occurred_at >= $5 END))
+       AND (e.original::jsonb->>'occurredAt')::timestamptz=m.occurred_at
+       AND e.original::jsonb#>>'{payload,parameter}'=m.parameter
+       AND lower(e.original::jsonb#>>'{payload,lotId}') IS NOT DISTINCT FROM m.lot_id::text
+       AND m.occurred_at BETWEEN a.used_at AND e.received_at
+       AND ($5::timestamptz IS NULL OR CASE WHEN lower(e.original::jsonb#>>'{payload,versionId}')=a.order_version_id::text
+         THEN e.received_at < $5 ELSE m.occurred_at >= $5 END)
        AND e.original::jsonb @> jsonb_build_object('authorId',e.author_id,'eventId',e.event_id,
          'payload',jsonb_build_object('value',m.original_value,'unit',m.unit,'operationId',$4::uuid))
        AND e.original::jsonb#>'{payload,sampleContext}'=m.sample_context
@@ -53,16 +52,15 @@ export async function observations(tx: PoolClient, org: string, operationId: str
         AND ce.original::jsonb->>'versionId'=lower(e.original::jsonb#>>'{payload,versionId}')
         AND ce.original::jsonb->>'startAuthorizationId'=m.authorization_id::text
         AND ce.original::jsonb->>'operationId'=$4::uuid::text
-        AND ($5::timestamptz IS NULL OR (
-          (ce.original::jsonb->>'occurredAt')::timestamptz=c.occurred_at
-          AND ce.original::jsonb @> jsonb_build_object('type','measurement_corrected','eventId',ce.event_id,
-            'authorId',ce.author_id,'payload',jsonb_build_object('oldValue',c.old_value,'reason',c.reason))
-          AND lower(ce.original::jsonb#>>'{payload,measurementId}')=m.id::text
-          AND lower(ce.original::jsonb#>>'{payload,previousCorrectionId}') IS NOT DISTINCT FROM c.previous_id::text
-          AND c.occurred_at BETWEEN m.occurred_at AND ce.received_at
-          AND (lower(e.original::jsonb#>>'{payload,versionId}')<>a.order_version_id::text OR ce.received_at < $5)))
+        AND (ce.original::jsonb->>'occurredAt')::timestamptz=c.occurred_at
+        AND lower(ce.original::jsonb#>>'{payload,measurementId}')=m.id::text
+        AND lower(ce.original::jsonb#>>'{payload,previousCorrectionId}') IS NOT DISTINCT FROM c.previous_id::text
+        AND c.occurred_at BETWEEN m.occurred_at AND ce.received_at
+        AND ($5::timestamptz IS NULL OR lower(e.original::jsonb#>>'{payload,versionId}')<>a.order_version_id::text OR ce.received_at < $5)
         AND ce.author_id=e.author_id AND ce.original::jsonb @> jsonb_build_object(
-          'correctionId',c.id,'measurementEventId',m.event_id,'payload',jsonb_build_object('newValue',c.new_value))) IS TRUE) AS valid,
+          'type','measurement_corrected','eventId',ce.event_id,'authorId',ce.author_id,
+          'correctionId',c.id,'measurementEventId',m.event_id,
+          'payload',jsonb_build_object('oldValue',c.old_value,'newValue',c.new_value,'reason',c.reason))) IS TRUE) AS valid,
         jsonb_agg(jsonb_build_object(
         'correctionId',c.id,'previousCorrectionId',c.previous_id,'oldValue',c.old_value,'newValue',c.new_value,
         'reason',c.reason,'authorId',ce.author_id,'occurredAt',c.occurred_at,'receivedAt',ce.received_at

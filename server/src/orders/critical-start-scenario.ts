@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { Pool } from 'pg'
-import { seedIssuedMix, outputDamageCommands, verifyProductionChain, operatorDelivery, expect, type Headers, type Request, type RawReceipt } from './production-chain-scenario.js'
+import { correctDensity, seedIssuedMix, outputDamageCommands, verifyProductionChain, operatorDelivery, expect, type Headers, type Request, type RawReceipt } from './production-chain-scenario.js'
 import { hashSecret, transaction } from '../db.js'
 
 function oneMicrosecondBefore(startedAt: string) {
@@ -1163,7 +1163,8 @@ export async function verifyCriticalStart({
       handlingUnitId: source.handlingUnitId, lotId: raw?.payload.lotId ?? fixture.lossLot, physicalActionId: randomUUID().toUpperCase(), unit: 'kg',
       quantity: '8', remainingObserved: '0', lossObserved: '0', occurredAt: start.startedAt }
     const debit = expect(await post(path + '/consume', draw), 201)
-    const [reading] = await recordReviewReadings(batch, start)
+    const [reading, density] = await recordReviewReadings(batch, start)
+    const verifyDensity = batch === pendingBatch && await correctDensity(owner, request, operator, root, density)
     const access = qcRequired ? readers.master : chief
     const decision = { versionId: batch.version, decision: 'close', submissionEventId: randomUUID(),
       locationId: fixture.location, packageCode: batch.operation, packageKind: 'Бак', lotNumber: batch.version }
@@ -1224,7 +1225,9 @@ export async function verifyCriticalStart({
     expect(await close(), 409, 'version_stale')
     await submit()
     const ids = [randomUUID(), randomUUID()]
-    const race = await Promise.all([close(ids[0]), close(ids[1]), edit()])
+    const revise = () => post('/measurements/corrections', { measurementId: reading.measurementId, occurredAt: new Date().toISOString(),
+      oldValue: reading.value, newValue: '1.02', reason: 'Исправлена вязкость' })
+    const race = await Promise.all([close(ids[0]), close(ids[1]), verifyDensity ? revise() : edit()])
     if (race[2].statusCode === 201) {
       expect(race[0], 409)
       expect(race[1], 409)
@@ -1290,7 +1293,15 @@ export async function verifyCriticalStart({
       WHERE org_id=$1 AND kind='production_quality_decided' AND (original::jsonb->>'resultEventId')::uuid=$2`,
     [org, receipt.resultEventId])).rows
     const retryKey = randomUUID()
-    if (batch === pendingBatch) {
+    if (verifyDensity) {
+      expect(await revise(), 409, 'version_stale')
+      await verifyDensity(reviewed.checks[0], [chief, readers.master, readers.localQa, readers.foreignQa], async () => {
+        expect(await read(access, batch.operation), 409, 'version_stale')
+        expect(await decide(), 409, 'version_stale')
+        assert.deepEqual(await queue(), [])
+        const stock = await inventory()
+        assert.deepEqual(stock, [{ ...position, asOf: stock[0].asOf }])
+      })
       for (const change of [{ method: 'Другой метод' }, { mixingIndicator: undefined }, { comparison: 'unknown' }]) {
         const altered = structuredClone(plan)
         Object.assign(altered.plan.requirements.criteria[0], change)
@@ -1334,6 +1345,7 @@ export async function verifyCriticalStart({
     assert.equal(original.closeEventId, input.closeEventId)
     assert.equal(original.checks[0].passed, !negative)
     assert.deepEqual(original.checks[0].criterion, plan.plan.requirements.criteria[0])
+    expect(await revise(), 409, 'version_stale')
     assert.deepEqual(await originals(), events)
     assert.deepEqual(await effects(), after)
     const [updated] = await inventory()

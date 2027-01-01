@@ -18,6 +18,41 @@ export function expect(response: Response, status: number, code?: string) {
   return result
 }
 
+export async function correctDensity(owner: Pool, request: Request, operator: Headers, root: string,
+  density: { measurementId: string; value: string }) {
+  const { measurementId, value: oldValue } = density
+  const input = { measurementId, oldValue, newValue: '1.01', reason: 'Исправлена плотность', occurredAt: new Date().toISOString() }
+  const key = randomUUID()
+  const send = (who = operator, id = key, lose = false) => request('POST', root + '/measurements/corrections',
+    { ...who, 'idempotency-key': id }, input, lose)
+  const original = async () => (await owner.query(`
+    SELECT e.original,e.original_hash,e.author_id,m.occurred_at,m.original_value FROM measurements m
+    JOIN server_events e USING (org_id,event_id) WHERE m.id=$1`, [measurementId])).rows
+  const before = await original()
+  assert.equal(before.length, 1)
+  assert.deepEqual(before[0].original_hash, hashSecret(before[0].original))
+  if (process.env.C218_TEST_TLS_DIR) await assert.rejects(send(operator, key, true), /Receipt lost after commit/)
+  const receipt = expect(await send(), 201)
+  assert.equal(receipt.replayed, !!process.env.C218_TEST_TLS_DIR)
+
+  return async (check: { correctionId: string; value: string }, denied: Headers[], verifyBlocked: () => Promise<void>) => {
+    assert.equal(check.correctionId, receipt.correctionId)
+    assert.equal(check.value, input.newValue)
+    assert.deepEqual(expect(await send(), 201), { ...receipt, replayed: true })
+    for (const who of denied) expect(await send(who, randomUUID()), 403)
+    assert.deepEqual(await original(), before)
+    const setReason = (reason: string) => owner.query('UPDATE measurement_corrections SET reason=$2 WHERE id=$1',
+      [receipt.correctionId, reason])
+    await setReason('Не совпадает с оригиналом')
+    try { await verifyBlocked() } finally { await setReason(input.reason) }
+    const shift = (interval: string) => owner.query(
+      'UPDATE measurements SET occurred_at=occurred_at+$2::interval WHERE id=$1', [measurementId, interval])
+    await shift('1 microsecond')
+    try { await verifyBlocked() } finally { await shift('-1 microsecond') }
+    assert.deepEqual(await original(), before)
+  }
+}
+
 export function operatorDelivery(owner: Pool, org: string, request: Request,
   operator: Headers, receiver: string, operatorDevice: string, operation: string, startId: string) {
   return async function deliver(path: string, input: object) {

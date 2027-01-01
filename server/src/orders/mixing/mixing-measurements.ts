@@ -158,7 +158,8 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       const { journal, batch, readings, units, coverage, snapshot, submission, current, verified } = facts
       const { pending, resolved } = actor.role === 'operator' ? { pending: [], resolved: [] }
         : await lateSubmissions(tx, actor.org_id, operationId, batch)
-      if (batch.transition && !verified) {
+      if (!verified) {
+        if (!batch.transition) return fail(409, 'version_stale', 'Не удалось сверить измерения замеса')
         if (pending.length) return fail(409, 'late_mixing_submission',
           'Конфликт передачи ' + pending[0].source.eventId + ' блокирует закрытие. Не удалось сверить факты перехода')
         return fail(409, 'version_stale', 'Не удалось сверить факты перехода')
