@@ -1,5 +1,5 @@
-import { storedVersionAck } from '../../sync/version-ack.js'
-import { randomUUID, verify } from 'node:crypto'
+import { storedVersionAck, signedByDevice } from './mixing-signatures.js'
+import { randomUUID } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret } from '../../db.js'
 import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
@@ -24,9 +24,7 @@ export async function verifySubmission(tx: PoolClient, actor: AuthorizedActor, o
   if (signedOriginal !== canonicalJson({ ...event, deviceSignature })) return denied()
   const { rows: [device] } = await tx.query(
     "SELECT public_key FROM devices WHERE org_id=$1 AND id=$2 AND status='approved'", [actor.org_id, actor.device_id])
-  const signature = Buffer.from(deviceSignature, 'base64')
-  if (!device || signature.toString('base64') !== deviceSignature ||
-      !verify('sha256', Buffer.from(canonicalJson(event)), { key: device.public_key, type: 'spki', format: 'der' }, signature)) return denied()
+  if (!device || !signedByDevice(event, deviceSignature, device.public_key)) return denied()
   return { event, original: signedOriginal }
 }
 

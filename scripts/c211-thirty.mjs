@@ -638,7 +638,7 @@ try {
         AND a.detail->>'versionId'=d.version_id::text AND a.detail->>'orderId'=d.order_id::text
       WHERE d.version_id=ANY($1::uuid[]) ORDER BY d.action`, [audit.rows.map(row => row.id)])
     assert.deepEqual(decisions.rows, [{ action: 'approve' }, { action: 'force_approve' }])
-    const { storedVersionAck } = await import('../server/dist/sync/version-ack.js')
+    const { storedVersionAck } = await import('../server/dist/orders/mixing/mixing-signatures.js')
     const restoredAcks = await owner.query(`
       SELECT a.event_id, a.base_version_id, a.version_id, e.original_hash, e.original, d.public_key, p.status
       FROM operation_version_acknowledgements a JOIN server_events e USING(org_id,event_id)

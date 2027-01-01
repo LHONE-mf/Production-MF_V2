@@ -1,4 +1,3 @@
-import { verify } from 'node:crypto'
 import type { CatalogItem } from '../catalog.js'
 import { proposedItemsSchema } from '../catalog.js'
 import { canonicalJson, uuidPattern } from '../db.js'
@@ -201,9 +200,3 @@ export type DisputeRelease = Envelope & {
     snapshot: string; accountingOnly: true; sources: string[]; variants: string[] }
 }
 export type ReserveEvent = DisputeRelease | Adjustment | Reconciliation | LateConsumption | ConflictReview
-
-export function validEventSignature(event: Event | ReserveEvent | VersionAck, key: Buffer) {
-  const signature = Buffer.from(event.deviceSignature ?? '', 'base64')
-  return signature.toString('base64') === event.deviceSignature &&
-    verify('sha256', signedEventFields(event), { key, type: 'spki', format: 'der' }, signature)
-}
