@@ -1313,14 +1313,34 @@ class ServerFlowTest {
             val env = api.request(origin, "/environment")
             val settings = ServerSettings(origin, "test", env.getString("instanceId"), data.getString("org"), data.getString("device"))
             fun saved() = vault.criticalStart(settings, author, address)?.optJSONObject(operation)
-            if (phase != "lost" && phase != "apply") assertEquals(data.getString("hash"), sourceChecksum(checkNotNull(saved()).getString("pending")))
-            val login = if (phase == "other") "test-supervisor" else "test-operator"
+            if (phase == "other" || phase == "retry") assertEquals(data.getString("hash"), sourceChecksum(checkNotNull(saved()).getString("pending")))
+            val login = when (phase) {
+                "other", "blocked", "close", "retryClose" -> "test-supervisor"
+                "quality" -> "test-mixqa"
+                else -> "test-operator"
+            }
             loginDevice(api, vault, settings, login, data.getString("password"))
             ActivityScenario.launch(MainActivity::class.java).use {
                 with(ui) {
                     val open = "Версии ПЗ · Учебный замес"
+                    if (phase == "quality") {
+                        press("Производственный контроль")
+                        awaitContaining("Партия LIVE")
+                        awaitContaining("Версия ПЗ " + data.getString("effective"))
+                        awaitContaining("г/см³ · Соответствует")
+                        type("Основание решения", "Плотность проверена")
+                        press("Допустить")
+                        press("Подтвердить решение")
+                        awaitContaining("Решение подтверждено сервером")
+                        return@with
+                    }
                     press("Очередь участка")
-                    if (phase == "other") {
+                    if (phase == "blocked" || phase == "close") {
+                        reviewTransition(data, phase == "blocked")
+                    } else if (phase == "retryClose") {
+                        press("Повторить исходное закрытие")
+                        awaitContaining("Приход подтверждён сервером")
+                    } else if (phase == "other") {
                         await("Учебный замес")
                         assertMissing(open)
                         assertMissing("Мои подтверждения версий")
@@ -1329,13 +1349,15 @@ class ServerFlowTest {
                     } else if (phase == "apply") {
                         press(open)
                         type("Причина подтверждения", "Проверена новая цель")
-                        type("Что уже выполнено", "Сверены остатки")
+                        type("Что уже выполнено", "Измерены четыре показателя и масса, сверены остатки")
                         press("Лично подписать и применить новую цель к этому замесу")
                         awaitContaining("Версия применена сервером.")
                         val record = checkNotNull(saved()).getJSONArray("records").objects().single()
                         val body = record.getString("body")
                         assertEquals(APPLY_VERSION, JSONObject(body).getString("type"))
                         verifyAckReceipt(body, record.getJSONObject("receipt"))
+                        press("Закрыть")
+                        measureAndSubmit(data.getString("effective"))
                     } else if (phase == "lost") {
                         press(open)
                         awaitContaining("Цель изменена. Нужен новый фактический замер вязкости.")

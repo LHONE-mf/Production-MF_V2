@@ -417,23 +417,10 @@ async function checkProposals(fixture, journal, nextOrder) {
   execFileSync('createdb', ['late'], { env })
   execFileSync('pg_restore', ['--exit-on-error', '-d', 'late', dump], { env })
   execFileSync('createdb', ['-T', 'late', 'applied'], { env })
+  await applyCopy(fixture, active, pending, application, ackPath, outsider.chief)
   if (process.env.T14_CLIENTS === 'web') {
-    await applyCopy(fixture, active, pending, application, ackPath)
     execFileSync('createdb', ['-T', 'late', 'disputed'], { env })
     await disputedDraw(fixture, pending, ackPath)
-  } else {
-    const db = connect('postgres://mf_thirty@localhost/applied?host=' + fixture.state)
-    const origin = 'https://127.0.0.1:38475'
-    const app = await buildApp({ ...fixture.settings, db, webOrigin: origin })
-    try {
-      await app.listen({ host: '127.0.0.1', port: 38475 })
-      const send = (actor, url, body, status) => fixture.rest('POST', url, status,
-        { ...actor, Origin: origin, 'Idempotency-Key': randomUUID() }, body, origin)
-      await androidAck({ ...fixture, db, send }, target, true)
-      const current = await fixture.rest('GET', '/operations/' + operationId + '/measurements', 200,
-        { ...operator, Origin: origin }, undefined, origin)
-      assert.equal(current.body.requirementsVersionId, result.proposalId)
-    } finally { await app.close(); await db.end() }
   }
   const copy = connect('postgres://mf_thirty@localhost/late?host=' + fixture.state)
   try {
@@ -724,12 +711,18 @@ async function disputedDraw({ state, settings, rest, operator, draw }, ack, ackP
   } finally { await app.close(); await db.end() }
 }
 
-async function applyCopy(fixture, order, ack, application, path) {
+async function applyCopy(fixture, order, ack, application, path, foreign) {
+  const android = process.env.T14_CLIENTS === 'android'
+  const attempts = []
   const { chief, master, operator, rest, settings, draw, state, sign } = fixture
   const origin = 'https://127.0.0.1:38475'
   const db = connect('postgres://mf_thirty@localhost/applied?host=' + state)
   const app = await buildApp({ ...settings, db, webOrigin: origin })
   app.addHook('onSend', async (request, reply, payload) => {
+    if (android && request.url.endsWith('/close') && reply.statusCode === 201) {
+      attempts.push([request.headers['idempotency-key'], request.body, JSON.parse(payload)])
+      if (attempts.length === 1) reply.raw.destroy()
+    }
     if (request.headers['x-test-drop'] && reply.statusCode === 200) reply.raw.destroy()
     return payload
   })
@@ -752,78 +745,123 @@ async function applyCopy(fixture, order, ack, application, path) {
     const receipt = await submit(ack, 200)
     assert.equal(receipt.applied, false)
     assert.deepEqual(await journal(), old)
-    await assert.rejects(submit(application, 200, { ...operator, 'x-test-drop': '1' }), { code: 'ECONNRESET' })
-    const applied = await submit(application, 200)
-    assert.equal(applied.applied, true)
-    assert.equal(applied.originalHash, createHash('sha256').update(JSON.stringify(application)).digest('hex'))
-    assert.deepEqual(await submit(ack, 200), receipt)
-    await submit({ ...application, payload: { ...application.payload, reason: 'Замена' } }, 409)
-    const after = await facts(db)
-    after.originals = after.originals.filter(e => ![application.eventId, ack.eventId].includes(e.event_id))
-    assert.deepEqual(after, before)
-    const bases = await call(operator, op + '/mixing-inputs/remaining-bases', 200)
-    assert.deepEqual([bases.startVersionId, bases.versionId], [base, versionId])
-    const remaining = JSON.parse(before.originals.find(row => row.kind === 'remaining_confirmed').original)
-    const confirmPath = op + '/mixing-inputs/confirm-remaining'
-    const recovered = await call(operator, confirmPath, 201, remaining.payload, remaining.requestId)
-    assert.equal(recovered.eventId, remaining.eventId)
-    assert.equal(recovered.versionId, base)
-    await call(operator, confirmPath, 409, remaining.payload)
-    const current = await journal()
-    assert.deepEqual([current.versionId, current.requirementsVersionId], [base, versionId])
-    assert.ok(current.measurements.every(m => m.versionId === base))
-    assert.ok(current.missingMixingIndicators.includes('viscosity'))
-    const context = { versionId, startAuthorizationId }
-    const send = (body, status) => call(operator, op + '/mixing-submissions', status, body)
-    await send({ ...context, snapshot: current.snapshot }, 409)
-    const record = (input, status = 201) => call(operator, op + '/measurements', status, {
-      ...context, measurementId: randomUUID(), occurredAt: new Date().toISOString(), sampleContext: {}, ...input })
-    const targets = order.versions[0].snapshot.plan.requirements.targets
-    for (const { field: parameter, unit, mixingIndicator } of targets) {
-      const reading = { parameter, unit, mixingIndicator, value: '2' }
-      await record({ ...reading, versionId: base }, 409)
-      await record(reading)
+    let phase, submitted, applied
+    if (android) {
+      const send = (actor, url, body, status) => call(actor, url, status, body)
+      phase = await androidAck({ ...fixture, db, send }, application.payload.evidence, true)
+      const current = await journal()
+      assert.deepEqual([current.versionId, current.requirementsVersionId], [base, versionId])
+      assert.ok(current.submittedEventId)
+      submitted = { eventId: current.submittedEventId }
+      const fresh = current.measurements.filter(m => m.versionId === versionId)
+      assert.equal(fresh.length, 5)
+      assert.equal(current.latestMeasurementIds.viscosity, fresh.find(m => m.mixingIndicator === 'viscosity').measurementId)
+    } else {
+      await assert.rejects(submit(application, 200, { ...operator, 'x-test-drop': '1' }), { code: 'ECONNRESET' })
+      applied = await submit(application, 200)
+      assert.equal(applied.applied, true)
+      assert.equal(applied.originalHash, createHash('sha256').update(JSON.stringify(application)).digest('hex'))
+      assert.deepEqual(await submit(ack, 200), receipt)
+      await submit({ ...application, payload: { ...application.payload, reason: 'Замена' } }, 409)
+      const after = await facts(db)
+      after.originals = after.originals.filter(e => ![application.eventId, ack.eventId].includes(e.event_id))
+      assert.deepEqual(after, before)
+      const bases = await call(operator, op + '/mixing-inputs/remaining-bases', 200)
+      assert.deepEqual([bases.startVersionId, bases.versionId], [base, versionId])
+      const remaining = JSON.parse(before.originals.find(row => row.kind === 'remaining_confirmed').original)
+      const confirmPath = op + '/mixing-inputs/confirm-remaining'
+      const recovered = await call(operator, confirmPath, 201, remaining.payload, remaining.requestId)
+      assert.equal(recovered.eventId, remaining.eventId)
+      assert.equal(recovered.versionId, base)
+      await call(operator, confirmPath, 409, remaining.payload)
+      const current = await journal()
+      assert.deepEqual([current.versionId, current.requirementsVersionId], [base, versionId])
+      assert.ok(current.measurements.every(m => m.versionId === base))
+      assert.ok(current.missingMixingIndicators.includes('viscosity'))
+      const context = { versionId, startAuthorizationId }
+      const send = (body, status) => call(operator, op + '/mixing-submissions', status, body)
+      await send({ ...context, snapshot: current.snapshot }, 409)
+      const record = (input, status = 201) => call(operator, op + '/measurements', status, {
+        ...context, measurementId: randomUUID(), occurredAt: new Date().toISOString(), sampleContext: {}, ...input })
+      const targets = order.versions[0].snapshot.plan.requirements.targets
+      for (const { field: parameter, unit, mixingIndicator } of targets) {
+        const reading = { parameter, unit, mixingIndicator, value: '2' }
+        await record({ ...reading, versionId: base }, 409)
+        await record(reading)
+      }
+      await record({ parameter: 'Масса суспензии', unit: 'kg', measurementPurpose: 'suspension_mass', value: '18' })
+      const ready = await journal()
+      const signed = signedHandoff(sign, application.deviceId, application.authorId, operationId,
+        { ...context, snapshot: ready.snapshot })
+      submitted = await call(operator, op + '/mixing-submissions', 201, signed.body, signed.key)
+      // A later variant must block use of disputed material without hiding the application or losing late v1.
+      const env = { ...process.env, PGHOST: state, PGUSER: 'fixture' }
+      const dump = state + '/applied.dump'
+      execFileSync('pg_dump', ['-Fc', 'applied', '-f', dump], { env })
+      execFileSync('createdb', ['variant'], { env })
+      execFileSync('pg_restore', ['--exit-on-error', '-d', 'variant', dump], { env })
+      const restored = connect('postgres://mf_thirty@localhost/variant?host=' + state)
+      const endpoint = 'https://127.0.0.1:38476'
+      const fork = await buildApp({ ...settings, db: restored, webOrigin: endpoint })
+      try {
+        await fork.listen({ host: '127.0.0.1', port: 38476 })
+        const post = (url, status, body, key) => rest('POST', url, status,
+          { ...operator, Origin: endpoint, 'Idempotency-Key': key }, body, endpoint)
+        await post(confirmPath, 409, { ...remaining.payload, remeasured: true }, remaining.requestId)
+        assert.deepEqual((await post(path, 200, application, application.eventId)).body, applied)
+        await rest('GET', op + '/close-review', 409, { ...master, Origin: endpoint }, undefined, endpoint)
+        const delayed = await post(op + '/mixing-submissions', 409, late.body, late.key)
+        assert.equal(delayed.body.code, 'late_mixing_submission')
+        assert.deepEqual((await post(op + '/mixing-submissions', 409, late.body, late.key)).body, delayed.body)
+      } finally { await fork.close(); await restored.end() }
     }
-    await record({ parameter: 'Масса суспензии', unit: 'kg', measurementPurpose: 'suspension_mass', value: '18' })
-    const ready = await journal()
-    const signed = signedHandoff(sign, application.deviceId, application.authorId, operationId,
-      { ...context, snapshot: ready.snapshot })
-    const submitted = await call(operator, op + '/mixing-submissions', 201, signed.body, signed.key)
-    // A later variant must block use of disputed material without hiding the application or losing late v1.
-    const env = { ...process.env, PGHOST: state, PGUSER: 'fixture' }
-    const dump = state + '/applied.dump'
-    execFileSync('pg_dump', ['-Fc', 'applied', '-f', dump], { env })
-    execFileSync('createdb', ['variant'], { env })
-    execFileSync('pg_restore', ['--exit-on-error', '-d', 'variant', dump], { env })
-    const restored = connect('postgres://mf_thirty@localhost/variant?host=' + state)
-    const endpoint = 'https://127.0.0.1:38476'
-    const fork = await buildApp({ ...settings, db: restored, webOrigin: endpoint })
-    try {
-      await fork.listen({ host: '127.0.0.1', port: 38476 })
-      const post = (url, status, body, key) => rest('POST', url, status,
-        { ...operator, Origin: endpoint, 'Idempotency-Key': key }, body, endpoint)
-      await post(confirmPath, 409, { ...remaining.payload, remeasured: true }, remaining.requestId)
-      assert.deepEqual((await post(path, 200, application, application.eventId)).body, applied)
-      await rest('GET', op + '/close-review', 409, { ...master, Origin: endpoint }, undefined, endpoint)
-      const delayed = await post(op + '/mixing-submissions', 409, late.body, late.key)
-      assert.equal(delayed.body.code, 'late_mixing_submission')
-      assert.deepEqual((await post(op + '/mixing-submissions', 409, late.body, late.key)).body, delayed.body)
-    } finally { await fork.close(); await restored.end() }
+    const original = async kind => {
+      const rows = (await facts(db)).originals.filter(e => e.kind === kind)
+      assert.equal(rows.length, 1)
+      return JSON.parse(rows[0].original)
+    }
+    const transition = await original('operation_version_apply')
+    const accepted = await original('mixing_submitted')
+    assert.deepEqual([accepted.eventId, accepted.versionId, accepted.revision], [submitted.eventId, versionId, 1])
+    assert.equal(JSON.parse(accepted.payload.signedOriginal).eventId, submitted.eventId)
+    const close = { versionId, submissionEventId: submitted.eventId,
+      decision: 'close', locationId: fixture.dest, lotNumber: 'LIVE', packageCode: 'LIVE', packageKind: 'Бак' }
+    const rejectClose = body => call(master, op + '/close', 409, body)
+    assert.equal((await rejectClose({ ...close, submissionEventId: late.key })).code, 'version_stale')
     const deliver = () => call(operator, op + '/mixing-submissions', 409, late.body, late.key)
     const conflict = await deliver()
-    assert.equal(conflict.transitionId, application.eventId)
+    assert.equal(conflict.transitionId, transition.eventId)
+    assert.equal(conflict.originalHash, createHash('sha256').update(late.body.signedOriginal).digest('hex'))
+    assert.equal((await rejectClose(close)).code, 'late_mixing_submission')
+    const { submissionConflicts: [pending] } = await call(chief, op + '/measurements', 200)
+    const decision = { conflictId: conflict.conflictId, reviewHash: pending.reviewHash, decision: 'resolve', reason }
+    for (const actor of [operator, master, fixture.tech]) await call(actor, op + '/submission-resolutions', 403, decision)
+    await call(foreign, op + '/submission-resolutions', 404, decision)
+    if (android) await phase('blocked', submitted.eventId)
     assert.deepEqual(await deliver(), conflict)
     assert.equal((await call(master, op + '/close-review', 409)).code, 'late_mixing_submission')
     await browserOrders({ ...fixture, origin }, order, null, null, { resolve: true })
     const review = await call(master, op + '/close-review', 200)
     assert.deepEqual([review.versionId, review.submissionEventId], [versionId, submitted.eventId])
-    await call(master, op + '/close', 201, { versionId, submissionEventId: submitted.eventId,
-      decision: 'close', locationId: fixture.dest, lotNumber: 'LIVE', packageCode: 'LIVE', packageKind: 'Бак' })
+    if (android) {
+      await phase('close', submitted.eventId)
+      await phase('retryClose')
+      assert.equal(attempts.length, 2)
+      assert.deepEqual(attempts[1], attempts[0])
+      assert.deepEqual(attempts[0][1], close)
+      await phase('quality')
+      const quality = await original('production_quality_decided')
+      assert.deepEqual([quality.versionId, quality.submissionEventId, quality.conclusion], [versionId, submitted.eventId, 'positive'])
+    } else await call(master, op + '/close', 201, close)
     const [closed] = await call(chief, fixture.order + '/versions/' + base + '/closed-mixes', 200)
-    assert.equal(closed.transition.eventId, application.eventId)
-    assert.deepEqual(await submit(application, 200), applied)
-    assert.equal((await facts(db)).ledger.filter(m => m.kind === 'consumption').length, 1)
-    console.log('T12 HTTPS signed application, lost response, late v1, Chromium resolution, whole v2 closed')
+    assert.equal(closed.transition.eventId, transition.eventId)
+    assert.deepEqual(await original('operation_version_apply'), transition)
+    assert.deepEqual(await original('mixing_submitted'), accepted)
+    assert.deepEqual(await submit(ack, 200), receipt)
+    if (!android) assert.deepEqual(await submit(application, 200), applied)
+    const { ledger } = await facts(db)
+    for (const kind of ['consumption', 'output']) assert.equal(ledger.filter(m => m.kind === kind).length, 1)
+    console.log('T12 HTTPS signed application, lost response, late v1, Chromium resolution, whole v2 closed', process.env.T14_CLIENTS)
   } finally { await app.close(); await db.end() }
 }
 
@@ -992,7 +1030,14 @@ async function androidAck({ db, send, chief, organizationId, password, draw }, e
   }
   await phase('register')
   await send(chief, '/devices/' + device + '/decision', { status: 'approved', reason: 'Synthetic T12' }, 200)
-  if (apply) return phase('apply')
+  if (apply) {
+    fixture.effective = evidence.diff.proposalId
+    await phase('apply')
+    return (name, submission) => {
+      fixture.submission = submission
+      return phase(name)
+    }
+  }
   await phase('lost')
   const stored = async () => {
     const { rows } = await db.query(`SELECT original, encode(original_hash,'hex') AS hash FROM server_events

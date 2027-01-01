@@ -57,6 +57,12 @@ if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve || ${1:-} == --t12 || 
         AND c.operation=e.kind AND c.response->>'originalHash'=encode(e.original_hash,'hex')
       WHERE e.kind='operation_version_apply' AND p.status='applied' AND c.response->'applied'='true'::jsonb
         AND e.original_hash=sha256(convert_to(e.original,'UTF8'))" | grep -qx 1
+    psql -XAt -v ON_ERROR_STOP=1 -d applied_restored -c "
+      SELECT count(*) FROM operation_version_acknowledgements a JOIN server_events e USING(org_id,event_id)
+      JOIN event_processing p USING(event_id) JOIN command_idempotency c ON c.org_id=e.org_id AND c.request_id=e.event_id
+        AND c.operation=e.kind AND c.response->>'originalHash'=encode(e.original_hash,'hex')
+      WHERE e.kind='operation_version_acknowledged' AND p.status='received' AND c.response->'applied'='false'::jsonb
+        AND e.original_hash=sha256(convert_to(e.original,'UTF8'))" | grep -qx 2
     verify_restore late late_restored
     expected=2
     if [[ $T14_CLIENTS == android ]]; then expected=1; fi

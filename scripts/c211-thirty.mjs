@@ -35,13 +35,14 @@ async function seed(db, operators = extraOperators) {
     await tx.query("insert into workshops(org_id,id,code) values($1,$2,'Замес'),($1,$3,'Склад')", [org, source, empty])
     await tx.query("insert into locations(org_id,id,workshop_id,code) values($1,$2,$3,'Склад'),($1,$4,$5,'Замес')", [org, locationId, empty, dest, source])
     const accounts = ['chief', 'operator', 'technologist', 'warehouse', 'qa', 'supervisor']
+    if (t12) accounts.push('mixqa')
     accounts.push(...operators)
     if (t02 || fillMode || t12) accounts.push('teammate')
     for (const account of accounts) {
-      const role = account === 'teammate' || extraOperators.includes(account) ? 'operator' : account
+      const role = account === 'mixqa' ? 'qa' : account === 'teammate' || extraOperators.includes(account) ? 'operator' : account
       const id = randomUUID()
       await tx.query('insert into employees(org_id,id,name,login,role,password_hash,must_change_password) values($1,$2,$3,$3,$4,$5,false)', [org, id, 'test-' + account, role, passwordHash])
-      if (['operator', 'supervisor', 'warehouse', 'qa'].includes(role)) await tx.query('insert into employee_workshops(org_id,employee_id,workshop_id) values($1,$2,$3)', [org, id, ['warehouse', 'qa'].includes(role) ? empty : source])
+      if (['operator', 'supervisor', 'warehouse', 'qa'].includes(role)) await tx.query('insert into employee_workshops(org_id,employee_id,workshop_id) values($1,$2,$3)', [org, id, ['warehouse', 'qa'].includes(account) ? empty : source])
       if (role === 'chief') await tx.query("insert into items(org_id,id,sku,name,kind,unit,created_by) values ($1,$2,'TEST-RAW','Сырьё','raw','kg',$4),($1,$3,'TEST-FIN','Изделие','finished','шт',$4),($1,$5,'TEST-SUSP','Суспензия','intermediate','kg',$4)", [org, itemId, finished, id, suspension])
     }
   })
