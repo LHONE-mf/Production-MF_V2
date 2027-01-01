@@ -90,7 +90,8 @@ export async function investigation(tx: PoolClient, org: string, ackId: string, 
   const release = documents.find(d => d.type === 'reserve_released')
   const repeatConflicts = release && posted && holds.some(h => h.reason === 'reserve_dispute')
     ? documents.filter(d => d.type === 'material_consumed' && d.status === 'conflict' &&
-        d.physicalActionId === posted.physicalActionId && !release.payload.sources.includes(d.eventId) &&
+        d.physicalActionId?.toLowerCase() === posted.physicalActionId.toLowerCase() &&
+        !release.payload.sources.includes(d.eventId) &&
         !documents.some(r => r.type === 'conflict_reviewed' && r.payload.conflictId === d.eventId))
       .map(d => d.eventId)
     : []

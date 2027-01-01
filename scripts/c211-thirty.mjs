@@ -1044,7 +1044,7 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
   await stock('2')
   const late = { versionId, reservationId, positionId, lotId: debit.lotId.toLowerCase(), handlingUnitId: debit.handlingUnitId,
     unit, quantity: '1', remainingObserved: '16', lossObserved: '0', expectedReservedRemaining: '15',
-    physicalActionId: randomUUID(), occurredAt: debit.occurredAt }
+    physicalActionId: 'a' + randomUUID().slice(1), occurredAt: debit.occurredAt }
   const { body: phone } = await rest('POST', '/auth/offline-permit', 200, headersWithKey(operator), { bootMarker: '1' })
   const { physicalActionId, occurredAt, versionId: version, ...input } = late
   const expense = { envelopeVersion: 1, type: 'material_consumed', eventId: randomUUID(), dependencies: [eventId],
@@ -1052,7 +1052,7 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
     occurredAt: phone.issuedAt, offlineProof: { anchorId: phone.permitId, signedPermit: phone.signedPermit,
       elapsedMillis: 0, bootMarker: '1' }, payload: { ...input, operationId: debit.operationId } }
   const signed = signExpense(expense)
-  const contradiction = signExpense({ ...expense, eventId: randomUUID(),
+  const contradiction = signExpense({ ...expense, eventId: randomUUID(), physicalActionId: physicalActionId.toUpperCase(),
     payload: { ...expense.payload, quantity: '4', remainingObserved: '13' } })
   const uncertain = signExpense({ ...expense, eventId: randomUUID(),
     offlineProof: { ...expense.offlineProof, bootMarker: '2' } })
@@ -1466,6 +1466,8 @@ async function repeatDispute({ contradiction, uncertain }, ack, chief, operator,
   assert.deepEqual(before.holds, [])
   const release = before.documents.find(d => d.type === 'reserve_released')
   const original = before.documents.find(d => d.type === 'conflict_reviewed')
+  assert.notEqual(contradiction.physicalActionId, original.payload.evidence.physicalActionId)
+  assert.equal(contradiction.physicalActionId.toLowerCase(), original.payload.evidence.physicalActionId)
   await send(master, contradiction, 403)
   await send(operator, { ...contradiction, occurredAt: new Date().toISOString() }, 403)
   assert.deepEqual(await card(), before)
@@ -1486,12 +1488,15 @@ async function repeatDispute({ contradiction, uncertain }, ack, chief, operator,
     assert.deepEqual(await send(operator, uncertain), saved)
     const current = await card()
     for (const inclusion of ['included', 'not_included']) {
-      const evidence = { ...original.payload.evidence, snapshot: current.snapshot, inclusion }
+      const evidence = { ...original.payload.evidence, physicalActionId: contradiction.physicalActionId,
+        snapshot: current.snapshot, inclusion }
       await send(chief, { envelopeVersion: 1, type: original.type, eventId: randomUUID(), dependencies: [ack],
         versionId: current.version, startAuthorizationId: current.start, files: [], authorId: original.authorId,
         occurredAt: new Date().toISOString(), payload: { ...original.payload, conflictId: contradiction.eventId, evidence } }, 409)
     }
   })
+  assert.equal(decision.payload.evidence.physicalActionId, contradiction.physicalActionId)
+  assert.deepEqual(await send(operator, contradiction), receipt)
   const saved = await send(chief, decision)
   assert.equal(saved.processingStatus, 'applied')
   assert.deepEqual((await rest('GET', '/sync/events/' + decision.eventId, 200, chief)).body, saved)
@@ -1511,7 +1516,7 @@ async function repeatDispute({ contradiction, uncertain }, ack, chief, operator,
     WHERE org_id=$1 AND action IN ('material_consumed_conflict','conflict_reviewed')
       AND detail->>'eventId' IN ($2,$3) ORDER BY action`, [org, contradiction.eventId, decision.eventId])
   assert.deepEqual(audit.rows, ['conflict_reviewed','material_consumed_conflict'].map(action => ({ action, prior: release.eventId })))
-  console.log('T14 repeat: signed contradiction, uncertain time, chief physical check, unchanged ledger')
+  console.log('T14 repeat: signed mixed-case UUID contradiction, uncertain time, chief physical check, unchanged ledger')
 }
 
 async function androidRoute(org, password, chief, debit, source, publishNext) {
