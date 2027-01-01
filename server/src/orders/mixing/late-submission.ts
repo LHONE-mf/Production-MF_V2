@@ -1,3 +1,4 @@
+import { storedVersionAck } from '../../sync/version-ack.js'
 import { randomUUID, verify } from 'node:crypto'
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret } from '../../db.js'
@@ -78,25 +79,7 @@ export async function lateSubmissions(tx: PoolClient, org: string, operation: st
     WHERE e.org_id=$1 AND e.kind='mixing_submission' AND e.original::jsonb->>'startAuthorizationId'=$2
     ORDER BY e.received_at,e.event_id`, [org, id, operation, startVersion, effective.version, transition?.eventId])
   if (!rows.length) return { pending: [], resolved: [] }
-  const { rows: [ack] } = await tx.query(`
-    SELECT e.event_id AS "eventId", e.author_id AS "authorId", encode(e.original_hash,'hex') AS hash,
-      e.original::jsonb#>>'{payload,completed}' AS completed, e.original::jsonb#>>'{payload,reason}' AS reason,
-      e.original::jsonb#>'{payload,evidence,diff}' AS diff, to_jsonb(e.received_at) AS "receivedAt"
-    FROM operation_version_acknowledgements a JOIN server_events e USING(org_id,event_id)
-    JOIN event_processing p USING(event_id)
-    JOIN start_authorizations s ON (s.org_id,s.operation_id,s.employee_id)=(a.org_id,a.operation_id,a.employee_id)
-    JOIN command_idempotency c ON (c.org_id,c.operation,c.actor_scope,c.request_id)=
-      (e.org_id,e.kind,e.author_id::text||':'||e.device_id::text,e.event_id)
-    WHERE (a.org_id,s.id,a.operation_id,a.base_version_id,a.version_id)=($1,$2,$3,$4,$5)
-      AND e.kind='operation_version_acknowledged' AND e.author_id=a.employee_id AND p.status='received'
-      AND e.received_at <= $6 AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
-      AND e.original::jsonb @> jsonb_build_object('type',e.kind,'eventId',e.event_id,'authorId',e.author_id,
-        'deviceId',e.device_id,'startAuthorizationId',s.id,'versionId',a.base_version_id,
-        'payload',jsonb_build_object('operationId',a.operation_id,'versionId',a.version_id))
-      AND c.status_code=200 AND c.response @> jsonb_build_object('eventId',e.event_id,'authorId',e.author_id,
-        'operationId',a.operation_id,'startAuthorizationId',s.id,'proposalId',a.version_id,
-        'baseVersionId',a.base_version_id,'originalHash',encode(e.original_hash,'hex'),'applied',false)`,
-  [org, id, operation, startVersion, effective.version, transition?.effectiveAt])
+  const ack = transition && await storedVersionAck(tx, org, id, operation, startVersion, effective.version, transition.effectiveAt)
   const pending = [], resolved = []
   for (const { original, hash, valid, evidence, chief, reason, decidedAt, ...source } of rows) {
     const verified = valid && transition && ack && ack.diff?.field === transition.field &&

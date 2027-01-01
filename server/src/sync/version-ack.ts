@@ -3,13 +3,45 @@ import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../db.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 import { eligibleMixInputs } from '../inventory.js'
-import { ackSchema, type VersionAck } from './sync-event.js'
+import { validEventSignature, ackSchema, type VersionAck } from './sync-event.js'
 import type { registerProductionOrders } from '../orders/production-orders.js'
 
 type Start = { id: string; event_id: string; order_id: string; order_version_id: string; assignment_revision: number }
 type Params = { operationId: string }
 export type PreviewMix = ReturnType<typeof registerProductionOrders>
 type VerifyAck = (tx: PoolClient, actor: AuthorizedActor, event: VersionAck) => Promise<void>
+
+// A historical receipt proves delivery only. Never renew a permit or infer activation from it.
+export async function storedVersionAck(tx: PoolClient, org: string, start: string, operation: string,
+  base: string, proposal: string, through?: string) {
+  const { rows } = await tx.query(`
+    SELECT e.original, d.public_key, e.event_id AS "eventId", e.author_id AS "authorId", encode(e.original_hash,'hex') AS hash,
+      e.original::jsonb#>>'{payload,completed}' AS completed, e.original::jsonb#>>'{payload,reason}' AS reason,
+      e.original::jsonb#>'{payload,evidence,diff}' AS diff, to_jsonb(e.received_at) AS "receivedAt"
+    FROM operation_version_acknowledgements a JOIN server_events e USING(org_id,event_id)
+    JOIN devices d ON (d.org_id,d.id)=(e.org_id,e.device_id)
+    JOIN event_processing p USING(event_id)
+    JOIN start_authorizations s ON (s.org_id,s.order_id,s.order_version_id,s.operation_id,s.employee_id)=
+      (a.org_id,a.order_id,a.base_version_id,a.operation_id,a.employee_id)
+    JOIN command_idempotency c ON (c.org_id,c.operation,c.actor_scope,c.request_id)=
+      (e.org_id,e.kind,e.author_id::text||':'||e.device_id::text,e.event_id)
+    WHERE (a.org_id,s.id,a.operation_id,a.base_version_id,a.version_id)=($1,$2,$3,$4,$5)
+      AND e.kind='operation_version_acknowledged' AND e.author_id=a.employee_id AND p.status='received'
+      AND ($6::timestamptz IS NULL OR e.received_at <= $6) AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+      AND e.original::jsonb @> jsonb_build_object('type',e.kind,'eventId',e.event_id,'authorId',e.author_id,
+        'deviceId',e.device_id,'startAuthorizationId',s.id,'versionId',a.base_version_id,
+        'payload',jsonb_build_object('operationId',a.operation_id,'versionId',a.version_id))
+      AND c.status_code=200 AND c.response = jsonb_build_object('eventId',e.event_id,'authorId',e.author_id,
+        'deviceId',e.device_id,'receivedAt',to_char(e.received_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+        'operationId',a.operation_id,'startAuthorizationId',s.id,'proposalId',a.version_id,
+        'baseVersionId',a.base_version_id,'originalHash',encode(e.original_hash,'hex'),'applied',false)`,
+  [org, start, operation, base, proposal, through])
+  if (rows.length !== 1) return
+  const { original, public_key, ...ack } = rows[0]
+  const event: VersionAck = JSON.parse(original)
+  if (!validEventSignature(event, public_key)) return
+  return ack
+}
 
 export function registerVersionAck(api: FastifyInstance, { withAccess, command, fail }: RouteAccess, verify: VerifyAck,
   preview: PreviewMix, originals: WeakMap<FastifyRequest, string>) {
@@ -71,7 +103,8 @@ export function registerVersionAck(api: FastifyInstance, { withAccess, command, 
       SELECT e.kind, to_jsonb(e.received_at) AS "receivedAt", e.event_id AS "eventId", encode(e.original_hash,'hex') AS hash,
         coalesce(doc->>'versionId',doc#>>'{payload,versionId}') AS "versionId",
         doc#>>'{payload,measurementId}' AS "measurementId", doc->>'correctionId' AS "correctionId",
-        p.status='applied' AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+        p.status='applied' AND NOT EXISTS (SELECT FROM event_variants v WHERE v.event_id=e.event_id)
+          AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
           AND doc @> jsonb_build_object('eventId',e.event_id,'authorId',e.author_id,'type',e.kind,'deviceId',e.device_id)
           AND lower(coalesce(doc->>'operationId',doc#>>'{payload,operationId}'))=$3 AS valid
       FROM server_events e LEFT JOIN event_processing p USING(event_id)
@@ -107,7 +140,7 @@ export function registerVersionAck(api: FastifyInstance, { withAccess, command, 
       const start = await assignment(tx, actor, operation)
       const org = actor.org_id
       const hash = hashSecret(original)
-      return command(tx, request, org, authorId + ':' + deviceId, type, [operation, hash.toString('hex')], async () => {
+      const outcome = await command(tx, request, org, authorId + ':' + deviceId, type, [operation, hash.toString('hex')], async () => {
         await verify(tx, actor, event)
         const current = await evidence(tx, actor, operation, start)
         const signedAt = Date.parse(event.occurredAt)
@@ -131,6 +164,13 @@ export function registerVersionAck(api: FastifyInstance, { withAccess, command, 
         await audit(tx, org, type, { actor: authorId, device: deviceId, reason: payload.reason, detail: body })
         return { status: 200, body }
       })
+      if (outcome.replayed) {
+        const ack = await storedVersionAck(tx, org, startAuthorizationId, operation, versionId, payload.versionId)
+        if (ack?.eventId !== eventId || ack.hash !== hash.toString('hex')) {
+          return fail(409, 'idempotency_mismatch', 'Не удалось сверить квитанцию с подписанным оригиналом. Сохраните его для повтора')
+        }
+      }
+      return outcome
     })
     return reply.code(result.status).send(result.body)
   })

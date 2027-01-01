@@ -14,7 +14,7 @@ import type { PrivateBackupOptions } from './private-backups.js'
 import { normalizeItem } from '../catalog.js'
 import { applyInbound, webInboundSchema, canReadInventory, inventorySnapshot } from '../inventory.js'
 import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
-import { bootMarkerSchema, editSchema, pushSchema, orderDraftEnvelope, signedEventFields, supportsEventVersion } from './sync-event.js'
+import { bootMarkerSchema, editSchema, pushSchema, orderDraftEnvelope, validEventSignature, supportsEventVersion } from './sync-event.js'
 import type { VersionAck, DraftEvent, Edit, Event, InboundEvent, ReserveEvent, Spec } from './sync-event.js'
 
 const day = 86_400_000
@@ -107,9 +107,7 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
       [permit.organizationId, permit.deviceId],
     )).rows[0]
     if (!found || (!allowRevoked && found.status !== 'approved')) return notApproved()
-    const signature = Buffer.from(event.deviceSignature ?? '', 'base64')
-    if (signature.toString('base64') !== event.deviceSignature ||
-        !verify('sha256', signedEventFields(event), { key: found.public_key, type: 'spki', format: 'der' }, signature)) badProof()
+    if (!validEventSignature(event, found.public_key)) badProof()
   }
 
   const readDraft = async (tx: PoolClient, org: string, owner: string, id: string) =>

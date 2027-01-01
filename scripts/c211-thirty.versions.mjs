@@ -327,6 +327,17 @@ async function checkProposals(fixture, journal, nextOrder) {
   assert.equal(receipt.originalHash, createHash('sha256').update(JSON.stringify(originalAck)).digest('hex'))
   assert.deepEqual(await submit(originalAck, 200), receipt)
   await submit({ ...originalAck, payload: { ...originalAck.payload, completed: 'Другое' } }, 409)
+  // The replay key alone cannot attest to a damaged receipt.
+  const replaceReceipt = body => owner.query(
+    'UPDATE command_idempotency SET response=$2 WHERE request_id=$1 AND operation=$3',
+    [originalAck.eventId, body, originalAck.type])
+  for (const change of [{ deviceId: randomUUID() }, { receivedAt: new Date(0).toISOString() }, { applied: true }]) {
+    await replaceReceipt({ ...receipt, ...change })
+    try {
+      assert.equal((await submit(originalAck, 409)).code, 'idempotency_mismatch')
+    } finally { await replaceReceipt(receipt) }
+  }
+  assert.deepEqual(await submit(originalAck, 200), receipt)
   const hold = randomUUID()
   await owner.query("INSERT INTO quality_holds (org_id,id,position_id,reason) VALUES ($1,$2,$3,'isolation')",
     [organizationId, hold, draw.positionId])
@@ -376,6 +387,10 @@ async function checkProposals(fixture, journal, nextOrder) {
   execFileSync('pg_dump', ['-Fc', 'postgres', '-f', dump], { env })
   execFileSync('createdb', ['late'], { env })
   execFileSync('pg_restore', ['--exit-on-error', '-d', 'late', dump], { env })
+  if (process.env.T14_CLIENTS === 'web') {
+    execFileSync('createdb', ['-T', 'late', 'disputed'], { env })
+    await disputedDraw(fixture, pending, ackPath)
+  }
   const copy = connect('postgres://mf_thirty@localhost/late?host=' + fixture.state)
   try {
     const fork = { ...fixture, db: copy, persistConflict: true }
@@ -641,6 +656,26 @@ export async function checkVersions(fixture, run) {
   return { archive, records, latest, ackCount, ackHash: review.ackHash, correctionId: correction.correctionId }
 }
 
+async function disputedDraw({ state, settings, rest, operator, draw }, ack, ackPath) {
+  const db = connect('postgres://mf_thirty@localhost/disputed?host=' + state)
+  const origin = 'https://127.0.0.1:38474'
+  const app = await buildApp({ ...settings, db, webOrigin: origin })
+  const post = (url, body, key) => rest('POST', url, 409, { ...operator, Origin: origin, 'Idempotency-Key': key }, body, origin)
+  try {
+    await app.listen({ host: '127.0.0.1', port: 38474 })
+    const before = await facts(db)
+    const { versionId, reservationId, positionId, handlingUnitId, lotId, physicalActionId, unit, occurredAt } = draw
+    const conflict = await post('/operations/' + draw.operationId + '/mixing-inputs/consume', {
+      versionId, reservationId, positionId, handlingUnitId, lotId, physicalActionId, unit, occurredAt,
+      expectedReservedRemaining: '18', quantity: '17', remainingObserved: '3', lossObserved: '0',
+    }, randomUUID())
+    assert.equal(conflict.body.code, 'idempotency_mismatch')
+    assert.equal((await post(ackPath, ack, ack.eventId)).body.code, 'version_stale')
+    assert.deepEqual(await facts(db), before)
+    console.log('T12 HTTPS: disputed draw blocks new ACK, one debit, no activation')
+  } finally { await app.close(); await db.end() }
+}
+
 async function resolveCopy(fixture, order, diff, reading, ack, ackPath, foreign) {
   const { db, chief, master, operator, rest, settings, draw } = fixture
   const origin = 'https://127.0.0.1:38474'
@@ -658,12 +693,21 @@ async function resolveCopy(fixture, order, diff, reading, ack, ackPath, foreign)
     { ...actor, Origin: origin, 'Idempotency-Key': key }, body, origin)
   try {
     await app.listen({ host: '127.0.0.1', port: 38474 })
-    await call(operator, ackPath, 200, ack, ack.eventId)
+    const receipt = await call(operator, ackPath, 200, ack, ack.eventId)
     staged = await versionedFacts(fixture, order, diff, reading)
     const journal = async () => (await call(chief, op + '/measurements', 200)).body
     const { submissionConflicts: [first], latestSubmission } = await journal()
     assert.equal(first.ack.eventId, ack.eventId)
     const decision = { conflictId: first.conflictId, reviewHash: first.reviewHash, decision: 'resolve', reason: 'Проверены партия и измерения' }
+    const damaged = connect('postgres://fixture@localhost/late?host=' + fixture.state)
+    try {
+      const replace = response => damaged.query('UPDATE command_idempotency SET response=$2 WHERE request_id=$1 AND operation=$3',
+        [ack.eventId, response, ack.type])
+      await replace({ ...receipt.body, deviceId: randomUUID() })
+      assert.equal((await journal()).submissionConflicts[0].reviewHash, undefined)
+      await call(chief, path, 409, decision)
+      await replace(receipt.body)
+    } finally { await damaged.end() }
     for (const actor of [operator, master, fixture.tech]) await call(actor, path, 403, decision)
     await call(foreign, path, 404, decision)
     await call(chief, path, 409, { ...decision, reviewHash: '0'.repeat(64) })

@@ -75,15 +75,17 @@ internal class QueueDeviceUi(private val automation: UiAutomation, private val p
         throw AssertionError("Текст не исчез: $text")
     }
 
-    fun assertMissing(text: String, substring: Boolean = false) {
+    fun assertMissing(vararg labels: String, substring: Boolean = false) {
         for (direction in listOf(AccessibilityAction.ACTION_SCROLL_BACKWARD, AccessibilityAction.ACTION_SCROLL_FORWARD)) {
             val deadline = SystemClock.uptimeMillis() + 10_000
             do {
                 val nodes = activeNodes()
                 assertTrue("Активное окно приложения недоступно", nodes.isNotEmpty())
-                assertTrue("Не ожидался текст: $text", nodes.none { it.matches(text, substring) })
+                for (text in labels) {
+                    assertTrue("Не ожидался текст: $text", nodes.none { it.matches(text, substring) })
+                }
                 if (!scroll(nodes, direction)) break
-                assertTrue("Не удалось проверить всю прокручиваемую область: $text", SystemClock.uptimeMillis() < deadline)
+                assertTrue("Не удалось проверить всю прокручиваемую область: ${labels.joinToString()}", SystemClock.uptimeMillis() < deadline)
             } while (true)
         }
     }

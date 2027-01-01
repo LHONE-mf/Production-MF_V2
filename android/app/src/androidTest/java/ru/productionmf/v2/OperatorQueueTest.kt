@@ -328,15 +328,13 @@ class OperatorQueueTest {
                 login("queue-b")
                 await(stage)
                 await("Выдано")
-                assertMissing("Назначено вам")
-                assertMissing("Б · Пусто")
+                assertMissing("Назначено вам", "Б · Пусто")
                 press("На главный экран")
                 press("Выйти")
                 mark("master login")
                 login("queue-master")
                 await(stage)
-                assertMissing("Назначено вам")
-                assertMissing("Б · Пусто")
+                assertMissing("Назначено вам", "Б · Пусто")
                 await("Приоритет ПЗ: Высокий")
                 assertMissing("Ниже · Учебная стадия high")
 
@@ -455,10 +453,7 @@ class OperatorQueueTest {
                 await("Обновить очередь") { masterReady(1, "Б · Пусто") }
                 press("Обновить очередь")
                 await("Участок больше не закреплён за вами.") { masterReady(1, "Б · Пусто") }
-                assertMissing(stage)
-                assertMissing("Повторить перестановку")
-                assertMissing(materialAction)
-                assertMissing(quantity)
+                assertMissing(stage, "Повторить перестановку", materialAction, quantity)
                 runBlocking {
                     office.request("/employees/${fixture.getString("supervisor")}",
                         JSONObject().put("workshopIds", JSONArray(listOf(source))), method = "PATCH")
@@ -482,11 +477,8 @@ class OperatorQueueTest {
                 login("queue-a")
                 await(stage)
                 await("Назначено вам")
-                assertMissing("Повторить перестановку")
-                assertMissing(materialAction)
-                assertMissing(quantity)
-                assertMissing("Приоритет ПЗ:", substring = true)
-                assertMissing("Ниже ·", substring = true)
+                assertMissing("Повторить перестановку", materialAction, quantity)
+                assertMissing("Приоритет ПЗ:", "Ниже ·", substring = true)
                 runBlocking {
                     WifiApi(application).use { api ->
                         val rejection = runCatching {
@@ -535,8 +527,7 @@ class OperatorQueueTest {
                 press("Выйти")
                 login("queue-b")
                 await(criticalStage)
-                assertMissing(parameters)
-                assertMissing(recoverReceipt)
+                assertMissing(parameters, recoverReceipt)
                 criticalAttempts("criticalCheck", 1)
                 press("На главный экран")
                 press("Выйти")
@@ -642,9 +633,7 @@ class OperatorQueueTest {
                 press("Выйти")
                 login("queue-b")
                 await(criticalStage)
-                assertMissing(measure)
-                assertMissing("Повторить измерение")
-                assertMissing("-2.500")
+                assertMissing(measure, "Повторить измерение", "-2.500")
                 press("На главный экран")
                 press("Выйти")
                 login("queue-a")
@@ -680,8 +669,7 @@ class OperatorQueueTest {
                 val reason = unpack(response).getString("message")
                 val detail = "$oldTime\nПроба · 3.1400 test\nsynthetic\n$reason"
                 await(detail)
-                assertMissing("Повторить измерение")
-                assertMissing(success)
+                assertMissing("Повторить измерение", success)
                 press("Закрыть")
                 scenario.recreate()
                 press(measure)
