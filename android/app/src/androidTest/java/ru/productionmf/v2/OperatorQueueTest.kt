@@ -414,7 +414,18 @@ class OperatorQueueTest {
                         while (probeCount("queueReads") == readsBeforeSelection) kotlinx.coroutines.delay(100)
                     }
                 }
-                await("Повторить перестановку")
+                await("Повторить перестановку") { model.queueReady("supervisor") }
+                fun masterPermit() = vault.activePermit(masterToken)?.let { OfflinePermit.restore(settings, it) }
+                val beforeRevocation = checkNotNull(masterPermit())
+                assertEquals(fixture.getString("supervisor"), beforeRevocation.author)
+                // A queue GET can finish before critical sync replaces the old permit.
+                fun masterReady(change: Long, workshop: String): Boolean {
+                    val current = masterPermit() ?: return false
+                    return current.author == beforeRevocation.author && current.approvalEpoch == beforeRevocation.approvalEpoch &&
+                        current.scopeRevision == beforeRevocation.scopeRevision + change &&
+                        current.time(permitClock(application)) != null && model.queueReady("supervisor") &&
+                        model.state.value.profile?.workshops == listOf(workshop)
+                }
                 runBlocking {
                     val secret = checkNotNull(vault.session())
                     WifiApi(application).use { api ->
@@ -436,7 +447,7 @@ class OperatorQueueTest {
                     }
                 }
                 press("Обновить очередь")
-                await("Участок больше не закреплён за вами.")
+                await("Участок больше не закреплён за вами.") { masterReady(1, "Б · Пусто") }
                 assertMissing(stage)
                 assertMissing("Повторить перестановку")
                 assertMissing(materialAction)
@@ -446,7 +457,7 @@ class OperatorQueueTest {
                         JSONObject().put("workshopIds", JSONArray(listOf(source))), method = "PATCH")
                 }
                 press("Обновить очередь")
-                await(stage)
+                await(stage) { masterReady(2, "А · Выдано") }
                 assertMissing("Повторить перестановку")
                 awaitReceipt("Отзыв участка", 1)
 
