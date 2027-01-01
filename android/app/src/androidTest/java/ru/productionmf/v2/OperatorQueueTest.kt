@@ -225,7 +225,10 @@ class OperatorQueueTest {
                 // Each changes access_revision once. The original two-site profile looks identical.
                 val expectedRevision = initialPermit.scopeRevision + 2
                 lateinit var model: FoundationModel
-                scenario.onActivity { model = ViewModelProvider(it)[FoundationModel::class.java] }
+                scenario.onActivity {
+                    model = ViewModelProvider(it)[FoundationModel::class.java]
+                    model.refresh()
+                }
                 var earlyLabel = false
                 await("Назначено вам") {
                     val permit = operatorPermit()
@@ -447,6 +450,8 @@ class OperatorQueueTest {
                         assertEquals(404, rejection.status)
                     }
                 }
+                // Request critical sync now, without waiting for the next periodic poll.
+                scenario.onActivity { model.refresh() }
                 await("Обновить очередь") { masterReady(1, "Б · Пусто") }
                 press("Обновить очередь")
                 await("Участок больше не закреплён за вами.") { masterReady(1, "Б · Пусто") }
@@ -458,6 +463,7 @@ class OperatorQueueTest {
                     office.request("/employees/${fixture.getString("supervisor")}",
                         JSONObject().put("workshopIds", JSONArray(listOf(source))), method = "PATCH")
                 }
+                scenario.onActivity { model.refresh() }
                 await("Обновить очередь") { masterReady(2, "А · Выдано") }
                 press("Обновить очередь")
                 await(stage) { masterReady(2, "А · Выдано") }
