@@ -115,7 +115,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     return
   }
   // Opening the form succeeds. Only the first pre-submit check is unavailable.
-  if (incoming.method === 'GET' && incoming.url.endsWith('/measurements') && ++measurementReads === 2) {
+  if (incoming.method === 'GET' && incoming.url.endsWith('/measurements') && ++measurementReads === 2 && !preparationOnly) {
     outgoing.writeHead(503, { 'Content-Type': 'application/json' })
     outgoing.end(JSON.stringify({ code: 'storage_unavailable', message: 'Сервис временно недоступен' }))
     return
