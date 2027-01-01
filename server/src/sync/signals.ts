@@ -1,4 +1,4 @@
-import { personalAssignments } from '../orders/workshop-queue.js'
+import { workshopScope } from '../orders/workshop-queue.js'
 import { TLSSocket } from 'node:tls'
 import type { Server } from 'node:https'
 import type { Pool } from 'pg'
@@ -19,9 +19,9 @@ export function registerSignals(server: Server, db: Pool) {
     return transaction(db, async tx => {
       const devices = await activeDevices(tx, hashes)
       const revisions = await qualityRevisions(tx, devices)
-      const assignments = await personalAssignments(tx, devices)
+      const assignments = await workshopScope(tx, devices)
       return devices.map(device => ({
-        ...device, quality: revisions.get(device.id), assignments: assignments.get(device.id)?.join(),
+        ...device, quality: revisions.get(device.id), assignments: JSON.stringify(assignments.get(device.id)),
       }))
     }, 'read-only')
   }

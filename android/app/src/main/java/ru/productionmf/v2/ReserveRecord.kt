@@ -97,6 +97,14 @@ internal suspend fun ProfileStore.captureReserve(input: ReserveInput, permit: Of
     use { db -> db.withTransaction {
         val dao = db.drafts()
         check(employeeId == permit.author && dao.reserveHistory(checkNotNull(permit.reserveType)).none { it.draw == input.basis.draw })
+        val confirmed = JSONObject(checkNotNull(db.profiles().get(employeeId)).confirmedJson)
+        check(confirmed.getLong("scopeRevision") == permit.scopeRevision &&
+            confirmed.getLong("approvalEpoch") == permit.approvalEpoch)
+        val profile = profileView(confirmed)
+        if (input.amount != null) {
+            check(profile.assignmentIds?.contains(input.basis.operation) == true)
+            check(profile.mixErrors[input.basis.operation]?.permitted != false)
+        }
         val original = input.original(permit, checkNotNull(permit.time(clock())))
         dao.append(original)
         dao.queue(DraftOutbox(original.eventId, "queued", "pending"))

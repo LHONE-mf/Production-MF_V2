@@ -32,7 +32,7 @@ internal data class QueueWorkshop(val id: String, val code: String)
 internal data class QueueOperation(
     val stage: String, val orderId: String, val assignedToMe: Boolean = false,
     val operationId: String = "", val priority: String? = null, val materialRequestVersion: String? = null,
-    val versionWarning: String? = null,
+    val versionWarning: String? = null, val blocked: Boolean = false,
 )
 internal data class QueueMove(val operationId: String, val rank: Int, val revision: String)
 internal data class QueueCommand(val move: QueueMove, val reason: String, val key: String = UUID.randomUUID().toString())
@@ -97,11 +97,9 @@ internal suspend fun readWorkshopQueue(
             row.optJSONObject("versionError")?.let {
                 when {
                     !it.getBoolean("started") -> "Ошибка версии ПЗ."
-                    it.getString("severity") == "critical" -> "Критическая ошибка. Безопасно остановите работу и изолируйте замес."
-                    it.getBoolean("permitted") -> "Некритическая ошибка. Разрешён только текущий цикл."
-                    else -> "Ошибка версии. Дождитесь решения перед продолжением."
+                    else -> MixWarning(row.getString("orderId"), it.getString("severity") == "critical", it.getBoolean("permitted")).message
                 }
-            })
+            }, row.optJSONObject("versionError")?.let { !it.getBoolean("permitted") } == true)
     }, revision = queueRevision.takeIf { role == "supervisor" })
 }
 
@@ -189,7 +187,7 @@ internal fun WorkshopQueueScreen(
 
     var refresh by remember { mutableStateOf(0) }
     // The default workshop comes from this read. Publishing it must not restart the load.
-    LaunchedEffect(viewer, network, visible, attempt, profile.assignmentIds) {
+    LaunchedEffect(viewer, network, visible, attempt, profile.assignmentIds, profile.mixErrors) {
         if (!visible) return@LaunchedEffect
         // Withdraw stale controls immediately, keeping forms for unaffected operations.
         // Only a new online queue read can add a personal mark.
@@ -363,12 +361,16 @@ internal fun WorkshopQueueScreen(
         snapshot.workshops.isEmpty() -> Text("Участки не закреплены.")
         snapshot.operations.isEmpty() -> Text("На этот участок пока ничего не выдано.")
         else -> snapshot.operations.forEachIndexed { rank, operation ->
+            val warning = profile.mixErrors[operation.operationId]
+            val blocked = operation.blocked || warning?.permitted == false
+            val message = if (operation.blocked && warning?.critical != true) operation.versionWarning
+                else warning?.message ?: operation.versionWarning
             HorizontalDivider()
             Column {
                 Text(operation.stage, style = MaterialTheme.typography.titleMedium)
                 Text("ПЗ ${operation.orderId}")
                 Text("Выдано")
-                operation.versionWarning?.let { Text("$it Новые циклы запрещены.", color = MaterialTheme.colorScheme.error) }
+                message?.let { Text("$it Новые циклы запрещены.", color = MaterialTheme.colorScheme.error) }
                 operation.priority?.let { Text("Приоритет ПЗ: ${priorityLabels[it]}") }
                 val revision = snapshot.revision
                 if (profile.role == "supervisor" && reorder != null && revision != null && operation.priority != null) {
@@ -392,7 +394,7 @@ internal fun WorkshopQueueScreen(
                     key(viewer, workshopContext, operation.operationId, materialVersion, network) {
                         SupervisorMeasurements(operation.operationId, materialVersion, operation.stage,
                             close = { journal, dismiss ->
-                                if (canSubmit && closeMix != null && closure != null && closure?.pending == null && closing == null) {
+                                if (!blocked && canSubmit && closeMix != null && closure != null && closure?.pending == null && closing == null) {
                                     CloseForm(journal, { readings(it, JournalSection.Close) }) {
                                         closing = it
                                         dismiss()
@@ -406,14 +408,16 @@ internal fun WorkshopQueueScreen(
                 if (operation.assignedToMe) {
                     Text("Назначено вам")
                     if (start != null) key(operation.operationId, network) {
-                        CriticalStartControls(operation.operationId, operation.stage, start)
-                        if (measure != null) MeasurementControls(operation.operationId, operation.stage, measure)
-                        if (prepare != null) key(viewer, workshopContext, materialVersion) {
-                            PreparationControls(operation.operationId, operation.stage, prepare)
+                        if (!blocked) {
+                            CriticalStartControls(operation.operationId, operation.stage, start)
+                            if (measure != null) MeasurementControls(operation.operationId, operation.stage, measure)
+                            if (prepare != null) key(viewer, workshopContext, materialVersion) {
+                                PreparationControls(operation.operationId, operation.stage, prepare)
+                            }
+                            if (consume != null) ConsumptionControls(operation.operationId, operation.stage, consume)
+                            if (remaining != null) RemainingControls(operation.operationId, operation.stage, refresh, remaining)
                         }
-                        if (consume != null) ConsumptionControls(operation.operationId, operation.stage, consume)
-                        if (remaining != null) RemainingControls(operation.operationId, operation.stage, refresh, remaining)
-                        if (submit != null) SubmissionControls(operation.operationId, operation.stage, submit)
+                        if (submit != null) SubmissionControls(operation.operationId, operation.stage, blocked, submit)
                         if (acknowledge != null && profile.role == "operator") key(viewer, workshopContext, operation.orderId) {
                             VersionAckControls(operation, acknowledge)
                         }

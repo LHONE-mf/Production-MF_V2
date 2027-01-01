@@ -46,6 +46,7 @@ private fun JSONObject.rejectedSubmissions(version: String, start: String): List
     }
 }
 
+private class SubmissionBlocked : Exception()
 private class SnapshotChanged : Exception()
 private class ReceiptMismatch : Exception()
 
@@ -88,6 +89,7 @@ private suspend fun submitOrRead(
         saved.rejectedSubmissions(version, start) + (if (version == base) emptyList() else previous?.rejectedSubmissions(base, start).orEmpty()),
         batch.getString("snapshot"), batch.getBoolean("resubmissionRequired"))
     if (confirmed == null || view.event != null) return view
+    if (command == null && batch.optBoolean("submissionBlocked")) throw SubmissionBlocked()
     if (command == null && confirmed.snapshot != view.snapshot) throw SnapshotChanged()
     check(confirmed.copy(snapshot = view.snapshot, stale = view.stale) == view)
     fun store() {
@@ -115,6 +117,19 @@ private suspend fun submitOrRead(
                 idempotencyKey = original.getString("key"), rawBody = original.getString("body"))
         } catch (failure: ApiRejected) {
             if (failure.status == 400 || failure.status == 409) {
+                if (failure.code == "late_mixing_submission") {
+                    val receipt = checkNotNull(failure.conflict)
+                    val signed = JSONObject(original.getString("body")).getString("signedOriginal")
+                    val event = JSONObject(signed)
+                    if (failure.status != 409 || receipt.optString("status") != "conflict" ||
+                        receipt.optString("eventId") != original.getString("key") ||
+                        receipt.optString("originalHash") != sourceChecksum(signed) ||
+                        !validUuid(receipt.optString("conflictId")) ||
+                        listOf("operationId", "authorId", "deviceId", "versionId", "startAuthorizationId", "occurredAt")
+                            .any { receipt.opt(it) != event.get(it) }) throw ReceiptMismatch()
+                    Instant.parse(receipt.getString("receivedAt"))
+                    original.put("receipt", receipt)
+                }
                 val rejected = saved.optJSONArray("rejected") ?: JSONArray()
                 saved.put("rejected", rejected.put(original.put("code", failure.code).put("reason", failure.message)))
                 saved.remove("pending")
@@ -144,7 +159,7 @@ private suspend fun submitOrRead(
 }
 
 @Composable
-internal fun SubmissionControls(operation: String, stage: String, run: suspend (String, SubmissionView?) -> SubmissionView) {
+internal fun SubmissionControls(operation: String, stage: String, blocked: Boolean, run: suspend (String, SubmissionView?) -> SubmissionView) {
     val scope = rememberCoroutineScope()
     var view by remember { mutableStateOf<SubmissionView?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -158,6 +173,9 @@ internal fun SubmissionControls(operation: String, stage: String, run: suspend (
                 view = run(operation, confirmed)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: SubmissionBlocked) {
+                view = null
+                error = "Ошибка версии. Новая передача запрещена."
             } catch (_: SnapshotChanged) {
                 view = null
                 error = "Данные изменились. Проверьте весь замес и откройте передачу снова."
@@ -182,6 +200,7 @@ internal fun SubmissionControls(operation: String, stage: String, run: suspend (
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("Версия передачи · ${current.version}")
+                if (blocked) Text("Ошибка версии. Новая передача запрещена.")
                 Text(when {
                     current.event != null -> "Замес передан на проверку. Квитанция ${current.event}"
                     current.pending != null -> "Ответ не получен. Повторить исходный запрос с тем же ключом?"
@@ -192,7 +211,7 @@ internal fun SubmissionControls(operation: String, stage: String, run: suspend (
             }
         },
         confirmButton = {
-            if (current.event == null) OutlinedButton(enabled = !busy, onClick = { request(current) }) {
+            if (current.event == null && (!blocked || current.pending != null)) OutlinedButton(enabled = !busy, onClick = { request(current) }) {
                 Text(if (current.pending == null) "Передать весь замес на проверку" else "Повторить исходный запрос")
             }
         },

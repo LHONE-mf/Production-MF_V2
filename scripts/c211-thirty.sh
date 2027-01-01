@@ -51,7 +51,7 @@ if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve || ${1:-} == --t12 || 
   verify_restore postgres restored
   if [[ ${1:-} == --t12 ]]; then
     verify_restore applied applied_restored
-    if [[ $T14_CLIENTS == web ]]; then verify_restore disputed disputed_restored; fi
+    verify_restore disputed disputed_restored
     psql -XAt -v ON_ERROR_STOP=1 -d applied_restored -c "
       SELECT count(*) FROM operation_version_applications a JOIN server_events e USING(org_id,event_id)
       JOIN event_processing p USING(event_id) JOIN command_idempotency c ON c.org_id=e.org_id AND c.request_id=e.event_id

@@ -3180,6 +3180,7 @@ paths:
                     pattern: '^[a-f0-9]{64}$'
                     description: Оператору для передачи всего замеса по текущим фактам.
                   submittedEventId: { type: string, format: uuid, description: Оператору при актуальной передаче. }
+                  submissionBlocked: { type: boolean, description: Ошибка версии запрещает новую передачу. Подписанный оригинал можно повторить. }
                   resubmissionRequired: { type: boolean, description: Оператору при чтении журнала. }
                   latestSubmission:
                     type: object
@@ -9645,6 +9646,17 @@ components:
         data:
           type: object
           properties:
+            mixErrors:
+              type: array
+              description: Полный список ошибок начатых незакрытых замесов по назначениям оператора или участкам мастера. Не является разрешением на запись.
+              items:
+                type: object
+                required: [operationId, orderId, severity, permitted]
+                properties:
+                  operationId: { type: string, format: uuid }
+                  orderId: { type: string, format: uuid }
+                  severity: { type: string, enum: [critical, noncritical] }
+                  permitted: { type: boolean }
             assignmentIds:
               type: array
               uniqueItems: true

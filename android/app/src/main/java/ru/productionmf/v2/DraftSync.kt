@@ -115,6 +115,11 @@ internal data class CriticalAccess(
                 ids.operationIds()
                 profile.put("assignmentIds", ids)
             }
+            if (data.has("mixErrors")) {
+                require(canReadWorkshopQueue(role))
+                profile.put("mixErrors", data.getJSONArray("mixErrors"))
+                profileView(profile)
+            }
             val inventory = if (role in inventoryRoles && data.has("inventory")) data.getJSONObject("inventory").also {
                 require(it.whole("scopeRevision") == data.whole("scopeRevision"))
                 InventorySnapshot.from(it)
@@ -132,17 +137,39 @@ internal fun JSONArray.operationIds(): Set<String> =
         require(ids.size == length() && ids.all(::validUuid))
     }
 
-data class Profile(val name: String, val role: String, val workshops: List<String>, val assignmentIds: Set<String>? = null)
+data class MixWarning(val order: String, val critical: Boolean, val permitted: Boolean) {
+    val message get() = when {
+        critical -> "Критическая ошибка. Безопасно остановите работу и изолируйте замес."
+        permitted -> "Некритическая ошибка. Разрешён только текущий цикл."
+        else -> "Ошибка версии. Дождитесь решения перед продолжением."
+    }
+}
+
+data class Profile(val name: String, val role: String, val workshops: List<String>, val assignmentIds: Set<String>? = null,
+    val mixErrors: Map<String, MixWarning> = emptyMap())
 
 internal fun profileView(json: JSONObject): Profile {
     val employee = json.getJSONObject("employee")
     val name = employee.get("name") as String
     val role = employee.get("role") as String
     require(role in setOf("chief", "technologist", "supervisor", "operator", "warehouse", "qa"))
+    val assignments = json.optJSONArray("assignmentIds")?.operationIds()
+    val warnings = buildMap<String, MixWarning> {
+        for (row in json.optJSONArray("mixErrors")?.objects().orEmpty()) {
+            val operation = row.get("operationId") as String
+            val order = row.get("orderId") as String
+            val severity = row.get("severity") as String
+            val permitted = row.get("permitted") as Boolean
+            require(validUuid(operation) && validUuid(order) && operation !in this)
+            require(role == "supervisor" || (role == "operator" && assignments?.contains(operation) == true))
+            require(severity == "noncritical" || (severity == "critical" && !permitted))
+            put(operation, MixWarning(order, severity == "critical", permitted))
+        }
+    }
     return Profile(name, role, json.getJSONArray("workshops").objects().map {
         require(validUuid(it.get("workshopId") as String))
         it.get("code") as String
-    }, json.optJSONArray("assignmentIds")?.operationIds())
+    }, assignments, warnings)
 }
 
 internal class SyncPackage(json: JSONObject, val stream: String) {
@@ -198,7 +225,7 @@ internal class DraftSync(
         trace?.invoke("critical-committed")
         if (known != null) {
             if (!known.matches(access)) discardPermit()
-            else if (access.inventory != null || profileView(access.profile).role == "operator") localChanged() // Renewal can lose Wi-Fi after this commit.
+            else if (access.inventory != null || canReadWorkshopQueue(profileView(access.profile).role)) localChanged() // Renewal can lose Wi-Fi after this commit.
         }
         trace?.invoke("queue-owner")
         withContext(Dispatchers.IO) { vault.bindQueueOwner(sessionToken, access.author) }

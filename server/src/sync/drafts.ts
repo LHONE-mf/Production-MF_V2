@@ -1,7 +1,7 @@
 import { registerVersionAck, type PreviewMix } from './version-ack.js'
 import { investigation } from './investigation.js'
 import { reconcile, reconciliationPosition, reconciliationInbox } from './reserve-reconciliation.js'
-import { personalAssignments } from '../orders/workshop-queue.js'
+import { workshopScope } from '../orders/workshop-queue.js'
 import { randomUUID, timingSafeEqual, verify } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
@@ -675,10 +675,10 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
     const deviceId = device(access)
     if (stream === 'critical') {
       const inventory = canReadInventory(access) ? await inventorySnapshot(tx, access) : undefined
-      const assignmentIds = (await personalAssignments(tx, [access])).get(access.id)
-      if (!cursor || snapshot || inventory || assignmentIds) changes.push({
+      const scope = (await workshopScope(tx, [access])).get(access.id)
+      if (!cursor || snapshot || inventory || scope) changes.push({
         kind: 'permission', action: 'upsert', id: access.employee_id,
-        data: { assignmentIds, inventory, profile: await profile(tx, access), scopeRevision: Number(access.access_revision),
+        data: { ...scope, inventory, profile: await profile(tx, access), scopeRevision: Number(access.access_revision),
           approvalEpoch: Number(access.approval_epoch), canWriteDrafts: access.role === 'chief',
           canRecordInbound: access.role === 'warehouse' },
       })

@@ -1315,7 +1315,7 @@ class ServerFlowTest {
             fun saved() = vault.criticalStart(settings, author, address)?.optJSONObject(operation)
             if (phase == "other" || phase == "retry") assertEquals(data.getString("hash"), sourceChecksum(checkNotNull(saved()).getString("pending")))
             val login = when (phase) {
-                "other", "blocked", "close", "retryClose" -> "test-supervisor"
+                "watch", "other", "blocked", "close", "retryClose" -> "test-supervisor"
                 "quality" -> "test-mixqa"
                 else -> "test-operator"
             }
@@ -1332,6 +1332,67 @@ class ServerFlowTest {
                         press("Допустить")
                         press("Подтвердить решение")
                         awaitContaining("Решение подтверждено сервером")
+                        return@with
+                    }
+                    if (phase in listOf("cache", "watch", "resume")) {
+                        val address = submissionAddress(operation, data.getString("versionId"), data.getString("startId"))
+                        fun record() = vault.criticalStart(settings, author, address)
+                        val stop = "Безопасно остановите работу и изолируйте замес."
+                        val initial = record()?.optJSONObject("pending")
+                        val action = "На проверку · Учебный замес"
+                        if (phase != "cache") awaitContaining(stop)
+                        else awaitContaining("Некритическая ошибка. Разрешён только текущий цикл.")
+                        press("Очередь участка")
+                        if (phase == "cache") {
+                            assertNull(initial)
+                            press(action)
+                            press("Передать весь замес на проверку")
+                            await("Тест потери связи")
+                            val pending = checkNotNull(record()).getJSONObject("pending")
+                            val event = JSONObject(JSONObject(pending.getString("body")).getString("signedOriginal"))
+                            assertEquals(pending.getString("key"), event.getString("eventId"))
+                            assertEquals(author, event.getString("authorId"))
+                            assertEquals(settings.deviceId, event.getString("deviceId"))
+                            awaitContaining(stop)
+                            assertMissing("Измерение · Учебный замес")
+                            try {
+                                wifi(false)
+                                awaitWifi(false)
+                                awaitContaining("Очередь участка доступна при подключении к серверу по Wi-Fi.")
+                                awaitContaining(stop)
+                                assertEquals(pending.toString(), record()?.optJSONObject("pending").toString())
+                            } finally {
+                                wifi(true)
+                                awaitWifiServer(origin)
+                            }
+                            await("Учебный замес")
+                            awaitContaining(stop)
+                        } else if (phase == "watch") {
+                            await("Учебный замес")
+                            assertMissing(action)
+                            assertEquals(checkNotNull(initial).toString(), record()?.optJSONObject("pending").toString())
+                        } else {
+                            await(action)
+                            assertMissing("Измерение · Учебный замес")
+                            repeat(3) { attempt ->
+                                press(action)
+                                await("Повторить исходный запрос")
+                                assertMissing("Передать весь замес на проверку")
+                                press("Повторить исходный запрос")
+                                if (attempt < 2) {
+                                    await(if (attempt == 0) "Нет квитанции. Откройте передачу снова по Wi-Fi."
+                                        else "Квитанция относится к другой передаче. Откройте передачу снова по Wi-Fi.")
+                                    assertEquals(checkNotNull(initial).toString(), record()?.optJSONObject("pending").toString())
+                                } else awaitContaining("Передача сохранена как конфликт при запрете работы.")
+                            }
+                            val rejected = checkNotNull(record())
+                            assertFalse(rejected.has("pending"))
+                            val original = rejected.getJSONArray("rejected").objects().single()
+                            assertEquals(checkNotNull(initial).getString("body"), original.getString("body"))
+                            assertEquals(initial.getString("key"), original.getString("key"))
+                            assertEquals("late_mixing_submission", original.getString("code"))
+                            assertEquals(initial.getString("key"), original.getJSONObject("receipt").getString("eventId"))
+                        }
                         return@with
                     }
                     press("Очередь участка")

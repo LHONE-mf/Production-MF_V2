@@ -33,7 +33,7 @@ import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
 class WifiUnavailable : IOException("Подключитесь к доступной сети Wi-Fi")
-class ApiRejected(val status: Int, val code: String, message: String) : IOException(message)
+class ApiRejected(val status: Int, val code: String, message: String, val conflict: JSONObject? = null) : IOException(message)
 
 // Only fixed status codes and source locations. Messages can include URLs or server data.
 internal fun syncFailureStatus(error: Exception): String {
@@ -265,7 +265,8 @@ class WifiApi(context: Context) : Closeable {
                 if (!response.isSuccessful) {
                     val error = runCatching { JSONObject(raw) }.getOrNull()
                     throw ApiRejected(response.code, error?.optString("code").orEmpty(),
-                        error?.optString("message").orEmpty().ifBlank { "Сервер отклонил запрос" })
+                        error?.optString("message").orEmpty().ifBlank { "Сервер отклонил запрос" },
+                        error?.takeIf { it.optString("code") == "late_mixing_submission" })
                 }
                 decode(if (response.code == 204) "{}" else raw, response.header("X-Queue-Revision"))
             }

@@ -48,6 +48,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -110,6 +111,11 @@ class FoundationModel internal constructor(
 
     init {
         runAction { restore() }
+        viewModelScope.launch {
+            wifi.networkChanges.drop(1).collect {
+                if (canReadWorkshopQueue(ui.value.profile?.role)) syncPending = true
+            }
+        }
         viewModelScope.launch {
             while (isActive) {
                 delay(1_000)
@@ -821,6 +827,10 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
             ui.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             ui.syncError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (ui.busy) Text("Выполняется действие…")
+            ui.profile?.mixErrors?.forEach { (operation, warning) ->
+                Text("Последние подтверждённые данные · ПЗ ${warning.order} · замес $operation\n" +
+                    "${warning.message} Новые циклы запрещены.", color = MaterialTheme.colorScheme.error)
+            }
             if (ui.transferStatuses.isNotEmpty()) {
                 val network by model.queueNetworkChanges.collectAsStateWithLifecycle()
                 ReceiptIndicator(ui.transferStatuses, ui.syncError != null || network != ui.receiptNetwork,

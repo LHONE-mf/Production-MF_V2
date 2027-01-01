@@ -27,22 +27,35 @@ const issuedOperations = `FROM operations o
       AND p.status='approved' AND NOT EXISTS (SELECT 1 FROM closed_operations c WHERE (c.org_id,c.operation_id)=(o.org_id,o.id))`
 
 // Same membership projection for the personal endpoint, critical pull and one batch of connected sessions.
-export async function personalAssignments(tx: PoolClient, actors: AuthorizedActor[], workshop?: string) {
-  const operators = actors.filter(actor => actor.role === 'operator')
-  const result = new Map(operators.map(actor => [actor.id, [] as string[]]))
-  if (!operators.length) return result
-  const { rows } = await tx.query<{ session: string; operation: string }>(`
-    SELECT viewer.session, o.id AS operation
+export async function workshopScope(tx: PoolClient, actors: AuthorizedActor[], workshop?: string) {
+  const viewers = actors.filter(a => a.role === 'operator' || a.role === 'supervisor')
+  type Warning = { operationId: string; orderId: string; severity: string; permitted: boolean }
+  const result = new Map(viewers.map(a => [a.id, {
+    assignmentIds: a.role === 'operator' ? [] as string[] : undefined, mixErrors: [] as Warning[],
+  }]))
+  if (!viewers.length) return result
+  const { rows } = await tx.query<{ session: string; operation: string; warning: Warning | null }>(`
+    SELECT viewer.session, o.id AS operation,
+      CASE WHEN e.id IS NOT NULL THEN jsonb_build_object('operationId',o.id,'orderId',o.order_id,
+        'severity',e.severity,'permitted',e.permitted) END AS warning
     ${issuedOperations}
-    JOIN current_operation_assignments a ON (a.org_id,a.order_id,a.order_version_id,a.operation_id)=
+    LEFT JOIN current_mix_errors e ON (e.org_id,e.order_id,e.operation_id)=(o.org_id,o.order_id,o.id)
+      AND e.start_id IS NOT NULL
+    LEFT JOIN current_operation_assignments a ON (a.org_id,a.order_id,a.order_version_id,a.operation_id)=
       (o.org_id,o.order_id,o.order_version_id,o.id)
     JOIN employee_workshops ew ON (ew.org_id,ew.workshop_id)=(o.org_id,o.workshop_id)
-    JOIN unnest($1::uuid[], $2::uuid[], $3::uuid[]) viewer(session,org,employee)
+    JOIN unnest($1::uuid[], $2::uuid[], $3::uuid[], $5::boolean[]) viewer(session,org,employee,master)
       ON (viewer.org,viewer.employee)=(ew.org_id,ew.employee_id)
     WHERE ($4::uuid IS NULL OR o.workshop_id=$4)
-      AND (a.employee_id=viewer.employee OR viewer.employee=ANY(a.crew_employee_ids))
-    ORDER BY o.id`, [operators.map(a => a.id), operators.map(a => a.org_id), operators.map(a => a.employee_id), workshop])
-  for (const row of rows) result.get(row.session)!.push(row.operation)
+      AND CASE WHEN viewer.master THEN e.id IS NOT NULL
+        ELSE a.employee_id=viewer.employee OR viewer.employee=ANY(a.crew_employee_ids) END
+    ORDER BY o.id`, [viewers.map(a => a.id), viewers.map(a => a.org_id), viewers.map(a => a.employee_id),
+    workshop, viewers.map(a => a.role === 'supervisor')])
+  for (const row of rows) {
+    const scope = result.get(row.session)!
+    scope.assignmentIds?.push(row.operation)
+    if (row.warning) scope.mixErrors.push(row.warning)
+  }
   return result
 }
 

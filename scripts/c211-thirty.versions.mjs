@@ -7,6 +7,9 @@ import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
 import { batchFacts } from '../server/dist/orders/mixing/batch-facts.js'
 import { recordReading } from '../server/dist/orders/mixing/mixing-measurements.js'
+import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
+import { WebSocket } from 'ws'
 import { chromium } from 'playwright-core'
 
 const root = '/production-orders'
@@ -398,6 +401,13 @@ async function checkProposals(fixture, journal, nextOrder) {
     await dropped
     assert.equal((await work).code, 'quality_restricted')
   } finally { boundary.release(true) }
+  const warnings = async (actor, permitted) => {
+    const data = (await get(actor, '/sync/critical')).changes[0].data
+    assert.deepEqual(data.mixErrors, [{ operationId, orderId: order.split('/').at(-1), severity: 'noncritical', permitted }])
+  }
+  await warnings(operator, false)
+  await warnings(master, false)
+  assert.deepEqual((await get(outsider.a, '/sync/critical')).changes[0].data.mixErrors, [])
   const reported = await report(tech)
   assert.deepEqual(await report(tech), reported)
   assert.equal(reported.versionError.permitted, false)
@@ -408,6 +418,8 @@ async function checkProposals(fixture, journal, nextOrder) {
   force.applicability = { ...applicability, kind: 'noncritical', errorId: reported.versionError.id }
   const active = await browserOrders(fixture, await get(chief, order), nextOrder, undefined, { latest, force })
   assert.equal(active.versionError.permitted, true)
+  await warnings(operator, true)
+  await warnings(master, true)
   const queue = await get(operator, '/operations?workshopId=' + workshopId)
   assert.deepEqual(queue.find(row => row.operationId === operationId).versionError, { severity: 'noncritical', permitted: true, started: true })
   assert.equal((await get(operator, '/operations/' + operationId + '/critical-start', 409)).code, 'quality_restricted')
@@ -459,10 +471,9 @@ async function checkProposals(fixture, journal, nextOrder) {
   execFileSync('pg_restore', ['--exit-on-error', '-d', 'late', dump], { env })
   execFileSync('createdb', ['-T', 'late', 'applied'], { env })
   await applyCopy(fixture, active, pending, application, ackPath, outsider.chief)
-  if (process.env.T14_CLIENTS === 'web') {
-    execFileSync('createdb', ['-T', 'late', 'disputed'], { env })
-    await disputedDraw(fixture, pending, ackPath, active)
-  }
+  execFileSync('createdb', ['-T', 'late', 'disputed'], { env })
+  if (process.env.T14_CLIENTS === 'web') await disputedDraw(fixture, pending, ackPath, active, outsider.a)
+  else await androidStop(fixture, active)
   const copy = connect('postgres://mf_thirty@localhost/late?host=' + fixture.state)
   try {
     const fork = { ...fixture, db: copy, persistConflict: true }
@@ -558,9 +569,13 @@ async function checkProposals(fixture, journal, nextOrder) {
     assert.deepEqual(await deliver(phone, 201), accepted)
     await deliver(operator, 403)
     await owner.query("UPDATE operation_assignments SET employee_id=(SELECT id FROM employees WHERE org_id=$1 AND login='test-teammate') WHERE operation_id=$2", [organizationId, operationId])
-    try { await deliver(phone, 403) } finally {
+    try {
+      await deliver(phone, 403)
+      for (const actor of [operator, phone]) assert.deepEqual((await get(actor, '/sync/critical')).changes[0].data.mixErrors, [])
+    } finally {
       await owner.query('UPDATE operation_assignments SET employee_id=$1 WHERE operation_id=$2', [employee, operationId])
     }
+    await warnings(phone, true)
     assert.deepEqual(await deliver(phone, 201), accepted)
     return accepted
   }, foreign: outsider.chief, ackHash: receipt.originalHash, race: () => submit(ready, [200, 409]),
@@ -772,7 +787,7 @@ export async function raceStart({ state, settings, rest, tech, a, order, operati
   } finally { gate.release(true); await app.close(); await db.end() }
 }
 
-async function disputedDraw(fixture, ack, ackPath, active) {
+async function disputedDraw(fixture, ack, ackPath, active, outsider) {
   const { state, settings, rest, operator, draw, sign } = fixture
   const db = connect('postgres://mf_thirty@localhost/disputed?host=' + state)
   const origin = 'https://127.0.0.1:38474'
@@ -789,7 +804,25 @@ async function disputedDraw(fixture, ack, ackPath, active) {
     assert.equal(conflict.body.code, 'idempotency_mismatch')
     assert.equal((await post(ackPath, ack, ack.eventId)).body.code, 'version_stale')
     assert.deepEqual(await facts(db), before)
-    const stopped = await browserOrders({ ...fixture, origin }, active, null, null, { stop: true })
+    const peers = [operator, fixture.master, outsider].map(headers =>
+      new WebSocket('wss://127.0.0.1:38474/api/v1/sync/signals', { headers, ca: readFileSync(state + '/ca.pem') }))
+    const leaked = []
+    peers[2].on('message', data => leaked.push(String(data)))
+    let stopped
+    try {
+      await Promise.all(peers.map(peer => once(peer, 'open')))
+      const frames = peers.slice(0, 2).map(peer => once(peer, 'message', { signal: AbortSignal.timeout(15000) }))
+      ;[stopped] = await Promise.all([browserOrders({ ...fixture, origin }, active, null, null, { stop: true }), ...frames])
+      for (const [data, binary] of await Promise.all(frames)) assert.deepEqual([String(data), binary], ['critical', false])
+      assert.equal(peers[2].readyState, WebSocket.OPEN)
+      assert.deepEqual(leaked, [])
+      for (const actor of [operator, fixture.master, outsider]) {
+        const { body } = await rest('GET', '/sync/critical', 200, { ...actor, Origin: origin }, undefined, origin)
+        assert.deepEqual(body.changes[0].data.mixErrors, actor === outsider ? [] :
+          [{ operationId: draw.operationId, orderId: active.orderId, severity: 'critical', permitted: false }])
+      }
+      console.log('A5.8 WSS operator + supervisor, scoped HTTPS stop, foreign session silent')
+    } finally { peers.forEach(peer => peer.terminate()) }
     assert.equal(stopped.versionError.severity, 'critical')
     assert.equal(stopped.versionError.permitted, false)
     assert.equal((await post(ackPath, ack, ack.eventId)).body.code, 'quality_restricted')
@@ -808,7 +841,7 @@ async function disputedDraw(fixture, ack, ackPath, active) {
     assert.equal(event.original, late.body.signedOriginal)
     after.originals = after.originals.filter(e => e !== event)
     assert.deepEqual(after, before)
-    console.log('T12 critical stop, isolated WIP, preserved signed conflict, no ledger change')
+    console.log('T12 critical warning, preserved signed conflict, no ledger change')
     console.log('T12 HTTPS: disputed draw blocks new ACK, one debit, no activation')
   } finally { await app.close(); await db.end() }
 }
@@ -1123,11 +1156,64 @@ async function browserOrders({ origin, organizationId, password }, current, appr
   }
 }
 
-async function androidAck({ db, send, chief, organizationId, password, draw }, evidence, apply = false) {
+async function androidStop(fixture, active) {
+  const { state, settings, rest, draw } = fixture
+  const db = connect('postgres://mf_thirty@localhost/disputed?host=' + state)
+  const origin = 'https://127.0.0.1:38474'
+  const app = await buildApp({ ...settings, db, webOrigin: origin })
+  const attempts = []
+  const receipts = []
+  const ready = Promise.withResolvers()
+  app.addHook('preHandler', async (request, reply) => {
+    if (request.url.endsWith('/mixing-submissions')) {
+      attempts.push([request.headers['idempotency-key'], request.body])
+      if (attempts.length === 1) {
+        ready.resolve()
+        return reply.code(503).send({ message: 'Тест потери связи' })
+      }
+    }
+  })
+  app.addHook('onSend', async (request, reply, payload) => {
+    if (request.url.endsWith('/mixing-submissions') && reply.statusCode === 409) {
+      receipts.push(JSON.parse(payload))
+      if (receipts.length === 1) reply.raw.destroy()
+      if (receipts.length === 2) return JSON.stringify({ ...receipts[1], eventId: randomUUID() })
+    }
+    return payload
+  })
+  try {
+    await app.listen({ host: '127.0.0.1', port: 38474 })
+    const before = await facts(db)
+    const send = (actor, url, body, status) => rest('POST', url, status,
+      { ...actor, Origin: origin, 'Idempotency-Key': randomUUID() }, body, origin)
+    const phase = await androidAck({ ...fixture, db, send }, null, false, 38474)
+    const watch = phase('cache')
+    await Promise.race([ready.promise, watch.then(() => assert.fail('Missing pending handoff'))])
+    const [stopped] = await Promise.all([browserOrders({ ...fixture, origin }, active, null, null, { stop: true }), watch])
+    assert.equal(attempts.length, 1)
+    await phase('watch')
+    await phase('resume')
+    assert.deepEqual(attempts, Array(4).fill(attempts[0]))
+    const [key, body] = attempts[0]
+    assert.deepEqual(receipts, Array(3).fill(receipts[0]))
+    assert.equal(receipts[0].errorId, stopped.versionError.id)
+    assert.equal(receipts[0].eventId, key)
+    assert.equal(receipts[0].operationId, draw.operationId)
+    assert.equal(receipts[0].status, 'conflict')
+    const after = await facts(db)
+    const event = after.originals.find(e => e.event_id === key)
+    assert.equal(event.original, body.signedOriginal)
+    after.originals = after.originals.filter(e => e !== event)
+    assert.deepEqual(after, before)
+    console.log('T12 Android cached handoff, supervisor refresh, operator reconnect, exact conflict replay, unchanged ledger')
+  } finally { await app.close(); await db.end() }
+}
+
+async function androidAck({ db, send, chief, organizationId, password, draw }, evidence, apply = false, port = apply ? 38475 : 38473) {
   const { promisify } = await import('node:util')
   const { execFile } = await import('node:child_process')
   const device = randomUUID()
-  const fixture = { origin: apply ? 'https://10.0.2.2:38475' : 'https://10.0.2.2:38473', org: organizationId, password, device,
+  const fixture = { origin: 'https://10.0.2.2:' + port, org: organizationId, password, device,
     author: draw.authorId, operationId: draw.operationId, versionId: draw.versionId, startId: draw.startAuthorizationId }
   const phase = async name => {
     const register = name === 'register'
@@ -1140,6 +1226,7 @@ async function androidAck({ db, send, chief, organizationId, password, draw }, e
   }
   await phase('register')
   await send(chief, '/devices/' + device + '/decision', { status: 'approved', reason: 'Synthetic T12' }, 200)
+  if (!evidence) return phase
   if (apply) {
     fixture.effective = evidence.diff.proposalId
     await phase('apply')
