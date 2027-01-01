@@ -803,6 +803,8 @@ class FoundationModel internal constructor(
 @Composable
 private fun FoundationApp(model: FoundationModel = viewModel()) {
     val ui by model.state.collectAsStateWithLifecycle()
+    // Keep only the workshop ID across removal of the queue controls during a rights refresh.
+    val queueSelection = remember(model.queueSessionIdentity, ui.page) { mutableStateOf<String?>(null) }
     LifecycleResumeEffect(model) {
         model.refresh()
         onPauseOrDispose { }
@@ -909,7 +911,7 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                             model::requestWorkshopMaterials, model::workshopCriticalStart, model::workshopMeasurement,
                             model::workshopConsumption, model::workshopRemaining, model::workshopSubmission,
                             model::supervisorReadings, model::workshopPreparation, model::workshopClose,
-                            acknowledge = model::workshopAck, read = model::readWorkshopQueue)
+                            acknowledge = model::workshopAck, selection = queueSelection, read = model::readWorkshopQueue)
                     }
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
                 }

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,17 +48,21 @@ class MaterialRetryTest {
         val finished = CompletableDeferred<Unit>()
         val requests = mutableListOf<String?>()
         compose.setContent {
+            val selection = remember { mutableStateOf<String?>(null) }
+            // Recreate the queue controls while keeping the same signed-in session.
             Column {
-                WorkshopQueueScreen(profile.value, network) { selected ->
-                    requests += selected
-                    when (requests.size) {
-                        1 -> initial
-                        2 -> withContext(NonCancellable) {
-                            release.await()
-                            finished.complete(Unit)
-                            initial
+                key(profile.value?.role) {
+                    WorkshopQueueScreen(profile.value, network, selection = selection) { selected ->
+                        requests += selected
+                        when (requests.size) {
+                            1 -> initial
+                            2 -> withContext(NonCancellable) {
+                                release.await()
+                                finished.complete(Unit)
+                                initial
+                            }
+                            else -> OperatorQueueSnapshot(listOf(b), selected ?: b.id, emptyList(), denied = selected == a.id)
                         }
-                        else -> OperatorQueueSnapshot(listOf(b), selected ?: b.id, emptyList(), denied = selected == a.id)
                     }
                 }
             }

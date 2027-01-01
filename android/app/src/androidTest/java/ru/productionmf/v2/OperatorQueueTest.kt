@@ -400,6 +400,7 @@ class OperatorQueueTest {
                 type("Причина перестановки", "Отзыв участка")
                 confirmMove()
                 mark("workshop revocation")
+                val masterWatch = dialogs.watchReceipts()
                 awaitReceipt("Отзыв участка", 1)
                 wifi(false)
                 await("Очередь участка доступна при подключении к серверу по Wi-Fi.")
@@ -446,6 +447,7 @@ class OperatorQueueTest {
                         assertEquals(404, rejection.status)
                     }
                 }
+                await("Обновить очередь") { masterReady(1, "Б · Пусто") }
                 press("Обновить очередь")
                 await("Участок больше не закреплён за вами.") { masterReady(1, "Б · Пусто") }
                 assertMissing(stage)
@@ -456,8 +458,10 @@ class OperatorQueueTest {
                     office.request("/employees/${fixture.getString("supervisor")}",
                         JSONObject().put("workshopIds", JSONArray(listOf(source))), method = "PATCH")
                 }
+                await("Обновить очередь") { masterReady(2, "А · Выдано") }
                 press("Обновить очередь")
                 await(stage) { masterReady(2, "А · Выдано") }
+                masterWatch.cancel()
                 assertMissing("Повторить перестановку")
                 awaitReceipt("Отзыв участка", 1)
 

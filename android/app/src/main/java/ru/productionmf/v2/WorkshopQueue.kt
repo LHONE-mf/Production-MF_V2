@@ -9,6 +9,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -111,10 +112,10 @@ internal fun WorkshopQueueScreen(
     closeMix: (suspend (String, CloseCommand?) -> CloseState)? = null,
     pollMillis: Long = 15_000,
     acknowledge: (suspend (QueueOperation?, AckConfirmation?) -> AckView)? = null,
+    selection: MutableState<String?> = remember { mutableStateOf<String?>(null) },
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
-    // Keep the displayed workshop while this session refreshes its access.
-    var selected by remember { mutableStateOf<String?>(null) }
+    var selected by selection
     if (profile == null) {
         Text("Подтвердите полномочия по Wi-Fi")
         return
