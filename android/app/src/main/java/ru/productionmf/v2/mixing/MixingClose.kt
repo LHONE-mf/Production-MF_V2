@@ -49,7 +49,7 @@ internal suspend fun closeMix(wifi: WifiApi, vault: Vault, settings: ServerSetti
 @Composable
 internal fun CloseForm(journal: JSONObject, read: suspend (String) -> JSONObject, send: (CloseCommand) -> Unit) {
     val operation = journal.getString("operationId")
-    val version = journal.getString("versionId")
+    val version = journal.optString("requirementsVersionId", journal.getString("versionId"))
     Text("Версия ПЗ $version")
     var output by remember(journal) { mutableStateOf<JSONObject?>(null) }
     var message by remember(journal) { mutableStateOf("Проверка условий закрытия…") }

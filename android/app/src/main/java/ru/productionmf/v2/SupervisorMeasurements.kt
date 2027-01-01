@@ -241,7 +241,7 @@ internal fun SupervisorMeasurements(
                     Text("История измерений", style = MaterialTheme.typography.titleMedium)
                     if (data.history.isEmpty()) Text("Подтверждённых измерений пока нет.")
                     data.history.forEach { Text(it); HorizontalDivider() }
-                    if (readPreparations != null) PreparationJournal(operation, version, readPreparations)
+                    if (readPreparations != null) PreparationJournal(operation, checkNotNull(source).optString("requirementsVersionId", version), readPreparations)
                 }
             }
         },

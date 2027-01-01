@@ -50,7 +50,8 @@ internal fun ackDetails(data: JSONObject): String = buildString {
         appendLine("Применимый замер вязкости · ${source.getString("measurementId")}")
         (source.opt("correctionId") as? String)?.let { appendLine("Последняя правка · $it") }
     }
-    appendLine("Предварительно не хватает при переходе · ${projection.getJSONArray("missingIfApplied")}")
+    if (target) appendLine("Для передачи по новой цели заново измерьте все четыре показателя и массу суспензии.")
+    else appendLine("Предварительно не хватает при переходе · ${projection.getJSONArray("missingIfApplied")}")
     appendLine("Граница фактов запуска ${projection.getString("startAuthorizationId")}")
     for (fact in data.getJSONArray("facts").objects()) {
         appendLine("${fact.getString("kind")} · ${fact.getString("receivedAt")}")

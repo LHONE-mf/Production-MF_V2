@@ -2577,6 +2577,7 @@ paths:
                 properties:
                   operationId: { type: string, format: uuid }
                   versionId: { type: string, format: uuid }
+                  startVersionId: { type: string, format: uuid, description: После перехода адрес прежних подтверждений по запуску }
                   startAuthorizationId: { type: string, format: uuid }
                   missingConfirmationHandlingUnitIds:
                     type: array
@@ -8830,7 +8831,8 @@ components:
           description: >-
             Только до первой передачи мастеру. Версии старта и действующих требований
             остаются прежними. missingIfApplied перечисляет отсутствующие показатели
-            для proposalId по применённым фактам. Это не проверка массы, расхода,
+            по предварительному сравнению только вязкости с исходным журналом.
+            При применении цели нужны все четыре новых показателя и масса. Это не проверка расхода,
             готовности к передаче или закрытию. Отсутствие поля не разрешает переход.
           required: [startAuthorizationId, startVersionId, requirementsVersionId, missingIfApplied]
           properties:

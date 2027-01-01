@@ -89,7 +89,9 @@ internal suspend fun confirmRemaining(
     check(batch.getString("operationId") == operation)
     val version = batch.getString("versionId")
     val start = batch.getString("startAuthorizationId")
-    val address = "remaining:$operation:$version:$start"
+    // A lost v1 receipt and later v2 observations belong to the same start journal.
+    val base = batch.optString("startVersionId", version)
+    val address = "remaining:$operation:$base:$start"
     val saved = vault.criticalStart(settings, author, address) ?: JSONObject()
     fun store() {
         checkSession()
@@ -105,7 +107,7 @@ internal suspend fun confirmRemaining(
     val results = saved.optJSONArray("results") ?: JSONArray()
     fun confirmed(receipt: JSONObject): RemainingView.Confirmed {
         check(receipt.getString("operationId") == operation && receipt.getString("authorId") == author &&
-            receipt.getString("versionId") == version && receipt.getString("startAuthorizationId") == start)
+            receipt.getString("versionId") in listOf(base, version) && receipt.getString("startAuthorizationId") == start)
         val event = UUID.fromString(receipt.getString("eventId"))
         return RemainingView.Confirmed(receipt.getString("handlingUnitId"),
             receipt.getString("actualRemaining") + " " + receipt.getString("unit"), event.toString())
@@ -117,7 +119,7 @@ internal suspend fun confirmRemaining(
     val command = if (pending != null) {
         check(pending.getString("authorId") == author)
         val body = JSONObject(pending.getString("body"))
-        check(body.getString("versionId") == version)
+        check(body.getString("versionId") in listOf(base, version))
         val key = pending.getString("key")
         if (action !is RemainingAction.Retry) {
             return snapshot.copy(pending = RemainingView.Pending(key, body.getString("handlingUnitId"),
@@ -271,6 +273,7 @@ private fun RemainingReceipt(result: RemainingView.Confirmed) {
 private fun RemainingForm(sources: List<RemainingBasis>, busy: Boolean, submit: (RemainingAction) -> Unit) {
     var selected by remember(sources) { mutableStateOf(sources.singleOrNull()) }
     val basis = selected
+    basis?.let { Text("Версия подтверждения · ${it.version}") }
     if (basis == null) {
         Text("Выберите упаковку по её идентификатору")
         for (row in sources) {

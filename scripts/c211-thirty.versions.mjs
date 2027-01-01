@@ -761,6 +761,14 @@ async function applyCopy(fixture, order, ack, application, path) {
     const after = await facts(db)
     after.originals = after.originals.filter(e => ![application.eventId, ack.eventId].includes(e.event_id))
     assert.deepEqual(after, before)
+    const bases = await call(operator, op + '/mixing-inputs/remaining-bases', 200)
+    assert.deepEqual([bases.startVersionId, bases.versionId], [base, versionId])
+    const remaining = JSON.parse(before.originals.find(row => row.kind === 'remaining_confirmed').original)
+    const confirmPath = op + '/mixing-inputs/confirm-remaining'
+    const recovered = await call(operator, confirmPath, 201, remaining.payload, remaining.requestId)
+    assert.equal(recovered.eventId, remaining.eventId)
+    assert.equal(recovered.versionId, base)
+    await call(operator, confirmPath, 409, remaining.payload)
     const current = await journal()
     assert.deepEqual([current.versionId, current.requirementsVersionId], [base, versionId])
     assert.ok(current.measurements.every(m => m.versionId === base))
@@ -781,6 +789,26 @@ async function applyCopy(fixture, order, ack, application, path) {
     const signed = signedHandoff(sign, application.deviceId, application.authorId, operationId,
       { ...context, snapshot: ready.snapshot })
     const submitted = await call(operator, op + '/mixing-submissions', 201, signed.body, signed.key)
+    // A later variant must block use of disputed material without hiding the application or losing late v1.
+    const env = { ...process.env, PGHOST: state, PGUSER: 'fixture' }
+    const dump = state + '/applied.dump'
+    execFileSync('pg_dump', ['-Fc', 'applied', '-f', dump], { env })
+    execFileSync('createdb', ['variant'], { env })
+    execFileSync('pg_restore', ['--exit-on-error', '-d', 'variant', dump], { env })
+    const restored = connect('postgres://mf_thirty@localhost/variant?host=' + state)
+    const endpoint = 'https://127.0.0.1:38476'
+    const fork = await buildApp({ ...settings, db: restored, webOrigin: endpoint })
+    try {
+      await fork.listen({ host: '127.0.0.1', port: 38476 })
+      const post = (url, status, body, key) => rest('POST', url, status,
+        { ...operator, Origin: endpoint, 'Idempotency-Key': key }, body, endpoint)
+      await post(confirmPath, 409, { ...remaining.payload, remeasured: true }, remaining.requestId)
+      assert.deepEqual((await post(path, 200, application, application.eventId)).body, applied)
+      await rest('GET', op + '/close-review', 409, { ...master, Origin: endpoint }, undefined, endpoint)
+      const delayed = await post(op + '/mixing-submissions', 409, late.body, late.key)
+      assert.equal(delayed.body.code, 'late_mixing_submission')
+      assert.deepEqual((await post(op + '/mixing-submissions', 409, late.body, late.key)).body, delayed.body)
+    } finally { await fork.close(); await restored.end() }
     const deliver = () => call(operator, op + '/mixing-submissions', 409, late.body, late.key)
     const conflict = await deliver()
     assert.equal(conflict.transitionId, application.eventId)

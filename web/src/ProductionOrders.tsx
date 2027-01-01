@@ -196,7 +196,7 @@ function OrderHistory({ order, items, csrf, decide, busy, chief }: {
   return <details>
     <summary>Версии и решения</summary>
     {order.decisions.map(entry => <p key={entry.versionId + entry.action}>
-      {order.versions.some(v => v.versionId === entry.versionId && v.proposal) && 'Предложение без применения · '}
+      {order.versions.some(v => v.versionId === entry.versionId && v.proposal) && 'Предложение без применения ко всему ПЗ. Версию замеса смотрите в журнале · '}
       {entry.applicability && <>Плановая правка · разрешено продолжить текущий цикл · {entry.applicability.reason}<br /></>}
       {actionNames[entry.action]} · версия {order.versions.find(v => v.versionId === entry.versionId)?.version} · {new Date(entry.at).toLocaleString()} · {entry.reason}<br /><small>Автор {entry.authorId}</small>
     </p>)}

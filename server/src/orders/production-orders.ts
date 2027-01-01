@@ -481,7 +481,8 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       const { batch } = await assignedBatch(tx, actor, operationId)
       const { startAuthorizationId, missingConfirmationHandlingUnitIds, sources } =
         await remainingBases(tx, actor.org_id, operationId, batch.startVersion, fail, batch.transition)
-      return { operationId, versionId: batch.effective.version, startAuthorizationId, missingConfirmationHandlingUnitIds, sources }
+      return { operationId, versionId: batch.effective.version, startAuthorizationId, missingConfirmationHandlingUnitIds, sources,
+        ...(batch.transition && { startVersionId: batch.startVersion }) }
     }))
 
   api.get<{ Params: Operation }>(inputsPath, { schema: { params } },

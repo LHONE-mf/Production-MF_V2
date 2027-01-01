@@ -33,8 +33,7 @@ export async function storedVersionAck(tx: PoolClient, org: string, start: strin
         LEFT JOIN event_processing sp ON sp.event_id=src.event_id
         WHERE sp.status IS DISTINCT FROM 'applied' OR src.received_at>=e.received_at
           OR to_jsonb(src.received_at)<>fact->'receivedAt' OR src.original_hash<>sha256(convert_to(src.original,'UTF8'))
-          OR encode(src.original_hash,'hex')<>fact->>'hash'
-          OR EXISTS (SELECT FROM event_variants v WHERE v.event_id=src.event_id)))
+          OR encode(src.original_hash,'hex')<>fact->>'hash'))
       AND lower(e.original::jsonb->>'eventId')=e.event_id::text
       AND e.original::jsonb @> jsonb_build_object('type',e.kind,'authorId',e.author_id,
         'deviceId',e.device_id,'startAuthorizationId',s.id,'versionId',a.base_version_id,

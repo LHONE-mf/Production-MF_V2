@@ -1,3 +1,4 @@
+import { mixingIndicator } from '../documents/order-planning.js'
 import { readBatch } from '../orders/mixing/mixing-measurements.js'
 import { singleOutput } from '../orders/mixing/mixing-close.js'
 import { submissionDraws } from '../orders/mixing/mixing-consumption.js'
@@ -137,9 +138,11 @@ export function registerVersionAck(api: FastifyInstance, { withAccess, command, 
       })
       // Validate the persisted boundary, including the new receipt, before committing any change.
       if (apply && !outcome.replayed) {
-        const { batch, verified, coverage } = await readBatch(tx, actor, operation, fail)
+        const { batch, verified, coverage, units } = await readBatch(tx, actor, operation, fail)
         if (!verified || batch.transition?.eventId !== eventId.toLowerCase()) return stale()
-        singleOutput(batch, fail)
+        const { requirements } = singleOutput(batch, fail)
+        if (mixingIndicator.enum.some(code => !units[code]) ||
+            [...requirements.targets ?? [], ...requirements.criteria ?? []].some(row => !row.mixingIndicator)) return stale()
         await submissionDraws(tx, actor, operation, fail, coverage, batch)
       }
       if (outcome.replayed) {

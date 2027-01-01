@@ -256,7 +256,8 @@ export async function materialEvidence(tx: PoolClient, org: string, coverage: Aw
   const materials = (await tx.query(`
     SELECT event_id, lower(coalesce(original::jsonb->>'versionId',original::jsonb#>>'{payload,versionId}')) AS version,
       encode(original_hash,'hex') AS digest
-    FROM server_events WHERE org_id=$1 AND event_id=ANY($2::uuid[])
+    FROM server_events e WHERE org_id=$1 AND event_id=ANY($2::uuid[])
+      AND NOT EXISTS (SELECT FROM event_variants v WHERE v.event_id=e.event_id)
       AND original_hash=sha256(convert_to(original,'UTF8'))
       AND (original::jsonb->>'occurredAt')::timestamptz <= received_at
       AND lower(original::jsonb#>>'{payload,versionId}')=lower(coalesce(original::jsonb->>'versionId',original::jsonb#>>'{payload,versionId}'))
