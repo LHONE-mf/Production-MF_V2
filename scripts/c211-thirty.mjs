@@ -406,7 +406,7 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
       beforeSubmit)
     if (t12) {
       const { checkVersions } = await import('./c211-thirty.versions.mjs')
-      const proof = await checkVersions({ db, owner, state, rest, settings, secondPhone, signers, sign: signers.get('test-operator'), get, send, chief, tech, master, operator: a, order, cardId, requirements, draw,
+      const proof = await checkVersions({ db, owner, state, rest, server: app.server, settings, secondPhone, signers, sign: signers.get('test-operator'), get, send, chief, tech, master, operator: a, order, cardId, requirements, draw,
         dest, workshopId, origin, organizationId, password, otherShift: async () => secondShift(await firstShift(await seed(owner))) }, run)
       writeFileSync(state + '/t12.json', JSON.stringify({ organizationId, password, ...proof }), { mode: 0o600 })
     } else await run()

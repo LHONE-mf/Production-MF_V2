@@ -416,7 +416,16 @@ async function checkProposals(fixture, journal, nextOrder) {
   assert.equal((await get(operator, '/operations/' + operationId + '/critical-start', 409)).code, 'quality_restricted')
   await send(chief, latest + '/decision', force, 409)
   force.applicability = { ...applicability, kind: 'noncritical', errorId: reported.versionError.id }
-  const active = await browserOrders(fixture, await get(chief, order), nextOrder, undefined, { latest, force })
+  let observing
+  if (process.env.T14_CLIENTS === 'android') {
+    const phase = await androidAck(fixture, null)
+    const connected = once(fixture.server, 'upgrade', { signal: AbortSignal.timeout(40000) })
+    observing = phase('observe')
+    await Promise.race([connected, observing.then(() => assert.fail('Missing WSS connection'))])
+  }
+  const [active] = await Promise.all([
+    browserOrders(fixture, await get(chief, order), nextOrder, undefined, { latest, force }), observing,
+  ])
   assert.equal(active.versionError.permitted, true)
   await warnings(operator, true)
   await warnings(master, true)
@@ -821,6 +830,8 @@ async function disputedDraw(fixture, ack, ackPath, active, outsider) {
         assert.deepEqual(body.changes[0].data.mixErrors, actor === outsider ? [] :
           [{ operationId: draw.operationId, orderId: active.orderId, severity: 'critical', permitted: false }])
       }
+      const journal = await rest('GET', '/operations/' + draw.operationId + '/measurements', 200, { ...operator, Origin: origin }, undefined, origin)
+      assert.equal(journal.body.submissionBlocked, true)
       console.log('A5.8 WSS operator + supervisor, scoped HTTPS stop, foreign session silent')
     } finally { peers.forEach(peer => peer.terminate()) }
     assert.equal(stopped.versionError.severity, 'critical')
@@ -1164,7 +1175,17 @@ async function androidStop(fixture, active) {
   const attempts = []
   const receipts = []
   const ready = Promise.withResolvers()
+  let missed = 0
+  let offline = true
+  app.server.prependListener('upgrade', (_request, socket) => {
+    if (offline) {
+      missed++
+      socket.destroy()
+    }
+  })
   app.addHook('preHandler', async (request, reply) => {
+    // Let the workshop poll observe the block first, then lose Wi-Fi before critical catches up.
+    if (offline && attempts.length && request.url.endsWith('/sync/critical')) return reply.code(503).send({})
     if (request.url.endsWith('/mixing-submissions')) {
       attempts.push([request.headers['idempotency-key'], request.body])
       if (attempts.length === 1) {
@@ -1177,7 +1198,8 @@ async function androidStop(fixture, active) {
     if (request.url.endsWith('/mixing-submissions') && reply.statusCode === 409) {
       receipts.push(JSON.parse(payload))
       if (receipts.length === 1) reply.raw.destroy()
-      if (receipts.length === 2) return JSON.stringify({ ...receipts[1], eventId: randomUUID() })
+      if (receipts.length === 2) return '{'
+      if (receipts.length === 3) return JSON.stringify({ ...receipts[2], eventId: randomUUID() })
     }
     return payload
   })
@@ -1191,11 +1213,13 @@ async function androidStop(fixture, active) {
     await Promise.race([ready.promise, watch.then(() => assert.fail('Missing pending handoff'))])
     const [stopped] = await Promise.all([browserOrders({ ...fixture, origin }, active, null, null, { stop: true }), watch])
     assert.equal(attempts.length, 1)
+    assert.ok(missed > 0)
+    offline = false
     await phase('watch')
     await phase('resume')
-    assert.deepEqual(attempts, Array(4).fill(attempts[0]))
+    assert.deepEqual(attempts, Array(5).fill(attempts[0]))
     const [key, body] = attempts[0]
-    assert.deepEqual(receipts, Array(3).fill(receipts[0]))
+    assert.deepEqual(receipts, Array(4).fill(receipts[0]))
     assert.equal(receipts[0].errorId, stopped.versionError.id)
     assert.equal(receipts[0].eventId, key)
     assert.equal(receipts[0].operationId, draw.operationId)

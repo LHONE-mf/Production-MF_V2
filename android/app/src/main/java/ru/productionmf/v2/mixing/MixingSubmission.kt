@@ -117,6 +117,7 @@ private suspend fun submitOrRead(
                 idempotencyKey = original.getString("key"), rawBody = original.getString("body"))
         } catch (failure: ApiRejected) {
             if (failure.status == 400 || failure.status == 409) {
+                if (failure.code.isBlank()) throw ReceiptMismatch()
                 if (failure.code == "late_mixing_submission") {
                     val receipt = checkNotNull(failure.conflict)
                     val signed = JSONObject(original.getString("body")).getString("signedOriginal")

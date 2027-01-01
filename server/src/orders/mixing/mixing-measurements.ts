@@ -167,7 +167,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       const change = batch.transition && { transition: batch.transition,
         viscosityTarget: batch.effective.requirements?.targets?.find(t => t.mixingIndicator === 'viscosity') }
       if (actor.role === 'operator') return { ...journal, ...change,
-        submissionBlocked: (await versionError(tx, actor.org_id, operationId))?.permitted === false,
+        submissionBlocked: (await versionError(tx, actor.org_id, operationId))?.permitted === false || undefined,
         startAuthorizationId: batch.id, indicatorUnits: units,
         snapshot, submittedEventId: current ? submission.eventId : undefined, resubmissionRequired: !!submission && !current }
 

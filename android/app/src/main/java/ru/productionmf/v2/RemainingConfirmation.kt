@@ -172,7 +172,7 @@ internal suspend fun confirmRemaining(
 }
 
 @Composable
-internal fun RemainingControls(operation: String, stage: String, refresh: Int, run: suspend (String, RemainingAction) -> RemainingView) {
+internal fun RemainingControls(operation: String, stage: String, refresh: Int, blocked: Boolean = false, run: suspend (String, RemainingAction) -> RemainingView) {
     val scope = rememberCoroutineScope()
     var view by remember { mutableStateOf<RemainingView?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -252,7 +252,7 @@ internal fun RemainingControls(operation: String, stage: String, refresh: Int, r
                 } else if (current.pending == null && current.confirmed == null) {
                     Text("На этом устройстве ваших квитанций нет")
                 }
-                if (current.pending == null && current.confirmed == null) {
+                if (!blocked && current.pending == null && current.confirmed == null) {
                     Text("Новое подтверждение")
                     RemainingForm(current.sources, busy, ::submit)
                 }

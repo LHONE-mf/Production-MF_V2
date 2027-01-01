@@ -1334,6 +1334,12 @@ class ServerFlowTest {
                         awaitContaining("Решение подтверждено сервером")
                         return@with
                     }
+                    if (phase == "observe") {
+                        awaitContaining("Дождитесь решения перед продолжением.")
+                        awaitContaining("Некритическая ошибка. Разрешён только текущий цикл.")
+                        assertMissing("Дождитесь решения перед продолжением.", substring = true)
+                        return@with
+                    }
                     if (phase in listOf("cache", "watch", "resume")) {
                         val address = submissionAddress(operation, data.getString("versionId"), data.getString("startId"))
                         fun record() = vault.criticalStart(settings, author, address)
@@ -1354,12 +1360,13 @@ class ServerFlowTest {
                             assertEquals(author, event.getString("authorId"))
                             assertEquals(settings.deviceId, event.getString("deviceId"))
                             awaitContaining(stop)
-                            assertMissing("Измерение · Учебный замес")
+                            assertMissing("Разрешён только текущий цикл.", substring = true)
                             try {
                                 wifi(false)
                                 awaitWifi(false)
                                 awaitContaining("Очередь участка доступна при подключении к серверу по Wi-Fi.")
                                 awaitContaining(stop)
+                                assertMissing("Разрешён только текущий цикл.", substring = true)
                                 assertEquals(pending.toString(), record()?.optJSONObject("pending").toString())
                             } finally {
                                 wifi(true)
@@ -1373,13 +1380,16 @@ class ServerFlowTest {
                             assertEquals(checkNotNull(initial).toString(), record()?.optJSONObject("pending").toString())
                         } else {
                             await(action)
-                            assertMissing("Измерение · Учебный замес")
-                            repeat(3) { attempt ->
+                            press("Измерение · Учебный замес")
+                            await("Ошибка версии. Новое измерение запрещено.")
+                            assertMissing("Отправить измерение")
+                            press("Закрыть")
+                            repeat(4) { attempt ->
                                 press(action)
                                 await("Повторить исходный запрос")
                                 assertMissing("Передать весь замес на проверку")
                                 press("Повторить исходный запрос")
-                                if (attempt < 2) {
+                                if (attempt < 3) {
                                     await(if (attempt == 0) "Нет квитанции. Откройте передачу снова по Wi-Fi."
                                         else "Квитанция относится к другой передаче. Откройте передачу снова по Wi-Fi.")
                                     assertEquals(checkNotNull(initial).toString(), record()?.optJSONObject("pending").toString())

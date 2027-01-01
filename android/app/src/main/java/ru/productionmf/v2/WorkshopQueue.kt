@@ -32,7 +32,7 @@ internal data class QueueWorkshop(val id: String, val code: String)
 internal data class QueueOperation(
     val stage: String, val orderId: String, val assignedToMe: Boolean = false,
     val operationId: String = "", val priority: String? = null, val materialRequestVersion: String? = null,
-    val versionWarning: String? = null, val blocked: Boolean = false,
+    val mixError: MixWarning? = null, val beforeStart: Boolean = false,
 )
 internal data class QueueMove(val operationId: String, val rank: Int, val revision: String)
 internal data class QueueCommand(val move: QueueMove, val reason: String, val key: String = UUID.randomUUID().toString())
@@ -94,12 +94,9 @@ internal suspend fun readWorkshopQueue(
             if (role == "supervisor" && row.optBoolean("materialRequestApplicable")) {
                 row.optString("versionId").takeIf { it.isNotBlank() }
             } else null,
-            row.optJSONObject("versionError")?.let {
-                when {
-                    !it.getBoolean("started") -> "Ошибка версии ПЗ."
-                    else -> MixWarning(row.getString("orderId"), it.getString("severity") == "critical", it.getBoolean("permitted")).message
-                }
-            }, row.optJSONObject("versionError")?.let { !it.getBoolean("permitted") } == true)
+            row.optJSONObject("versionError")?.takeIf { it.getBoolean("started") }?.let {
+                MixWarning(row.getString("orderId"), it.getString("severity") == "critical", it.getBoolean("permitted"))
+            }, row.optJSONObject("versionError")?.getBoolean("started") == false)
     }, revision = queueRevision.takeIf { role == "supervisor" })
 }
 
@@ -361,10 +358,10 @@ internal fun WorkshopQueueScreen(
         snapshot.workshops.isEmpty() -> Text("Участки не закреплены.")
         snapshot.operations.isEmpty() -> Text("На этот участок пока ничего не выдано.")
         else -> snapshot.operations.forEachIndexed { rank, operation ->
-            val warning = profile.mixErrors[operation.operationId]
-            val blocked = operation.blocked || warning?.permitted == false
-            val message = if (operation.blocked && warning?.critical != true) operation.versionWarning
-                else warning?.message ?: operation.versionWarning
+            val cached = profile.mixErrors[operation.operationId]
+            val warning = cached?.takeIf { it.critical } ?: operation.mixError ?: cached
+            val blocked = operation.beforeStart || warning?.permitted == false
+            val message = if (operation.beforeStart) "Ошибка версии ПЗ." else warning?.message
             HorizontalDivider()
             Column {
                 Text(operation.stage, style = MaterialTheme.typography.titleMedium)
@@ -408,15 +405,13 @@ internal fun WorkshopQueueScreen(
                 if (operation.assignedToMe) {
                     Text("Назначено вам")
                     if (start != null) key(operation.operationId, network) {
-                        if (!blocked) {
-                            CriticalStartControls(operation.operationId, operation.stage, start)
-                            if (measure != null) MeasurementControls(operation.operationId, operation.stage, measure)
-                            if (prepare != null) key(viewer, workshopContext, materialVersion) {
-                                PreparationControls(operation.operationId, operation.stage, prepare)
-                            }
-                            if (consume != null) ConsumptionControls(operation.operationId, operation.stage, consume)
-                            if (remaining != null) RemainingControls(operation.operationId, operation.stage, refresh, remaining)
+                        if (!blocked) CriticalStartControls(operation.operationId, operation.stage, start)
+                        if (measure != null) MeasurementControls(operation.operationId, operation.stage, blocked, measure)
+                        if (prepare != null) key(viewer, workshopContext, materialVersion) {
+                            PreparationControls(operation.operationId, operation.stage, blocked, prepare)
                         }
+                        if (consume != null) ConsumptionControls(operation.operationId, operation.stage, blocked, consume)
+                        if (remaining != null) RemainingControls(operation.operationId, operation.stage, refresh, blocked, remaining)
                         if (submit != null) SubmissionControls(operation.operationId, operation.stage, blocked, submit)
                         if (acknowledge != null && profile.role == "operator") key(viewer, workshopContext, operation.orderId) {
                             VersionAckControls(operation, acknowledge)

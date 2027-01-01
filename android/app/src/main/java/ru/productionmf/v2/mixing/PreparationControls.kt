@@ -19,7 +19,7 @@ import kotlinx.coroutines.launch
 
 @Composable
 internal fun PreparationControls(
-    operation: String, stage: String, run: suspend (String, PreparationAction) -> PreparationView,
+    operation: String, stage: String, blocked: Boolean = false, run: suspend (String, PreparationAction) -> PreparationView,
 ) {
     val scope = rememberCoroutineScope()
     var view by remember { mutableStateOf<PreparationView?>(null) }
@@ -72,6 +72,11 @@ internal fun PreparationControls(
                         OutlinedButton(enabled = !busy, onClick = {
                             request(PreparationAction.Retry(current.start, current.version, current.pending))
                         }) { Text("Повторить запись подготовки") }
+                    }
+                    blocked -> {
+                        Text("Ошибка версии. Новая запись подготовки запрещена.")
+                        current.receipts.forEach { Text("Квитанция подготовки $it") }
+                        RejectedCommands(current.rejected)
                     }
                     step != null -> {
                         var mode by remember(step) { mutableStateOf("") }

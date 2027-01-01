@@ -336,6 +336,37 @@ internal class DraftSync(
         access to pkg.cursor
     }
 
+    // A queue poll can see a stop before the signal or critical pull. It can only add
+    // restrictions to the same scope, never grant permission or advance the cursor.
+    suspend fun rememberBlocks(permit: OfflinePermit, role: String, operations: List<QueueOperation>) {
+        val blocks = operations.filter { it.mixError?.permitted == false && (role == "supervisor" || it.assignedToMe) }
+        if (blocks.isEmpty()) return
+        withInventorySync {
+            store(permit.author).use { db ->
+                val dao = db.profiles()
+                val row = dao.get(permit.author) ?: return@use
+                val json = JSONObject(row.confirmedJson)
+                val profile = profileView(json)
+                if (profile.role != role || json.getLong("scopeRevision") != permit.scopeRevision ||
+                    json.getLong("approvalEpoch") != permit.approvalEpoch) return@use
+                val warnings = profile.mixErrors.toMutableMap()
+                for (operation in blocks) {
+                    val id = operation.operationId
+                    if (role == "operator" && profile.assignmentIds?.contains(id) != true) continue
+                    val warning = checkNotNull(operation.mixError)
+                    if (warning.critical || id !in warnings) warnings[id] = warning
+                }
+                if (warnings == profile.mixErrors) return@use
+                json.put("mixErrors", JSONArray(warnings.map { (id, warning) ->
+                    JSONObject().put("operationId", id).put("orderId", warning.order)
+                        .put("severity", if (warning.critical) "critical" else "noncritical")
+                        .put("permitted", warning.permitted)
+                }))
+                dao.save(row.copy(confirmedJson = json.toString()))
+            }
+        }
+    }
+
     private suspend fun commitCritical(access: CriticalAccess, cursor: String) {
         store(access.author).use { db ->
             trace?.invoke("critical-store")

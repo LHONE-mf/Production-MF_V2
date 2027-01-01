@@ -364,7 +364,15 @@ class FoundationModel internal constructor(
         val secret = checkNotNull(token)
         val settings = checkNotNull(ui.value.settings)
         val role = checkNotNull(ui.value.profile).role
+        val current = permit
         val result = readWorkshopQueue(wifi, settings, secret, workshop, role)
+        if (current != null && session.owns(secret, current) && result.operations.any {
+                it.mixError?.permitted == false && it.mixError != ui.value.profile?.mixErrors?.get(it.operationId)
+            }) {
+            val sync = DraftSync(getApplication(), wifi, vault, settings, secret)
+            sync.rememberBlocks(current, role, result.operations)
+            showLocal(sync, secret)
+        }
         if (token != secret || ui.value.profile?.role != role || ui.value.page != Page.WorkshopQueue) throw CancellationException()
         return result
     }

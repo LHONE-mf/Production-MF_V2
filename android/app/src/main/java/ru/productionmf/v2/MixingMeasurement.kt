@@ -162,7 +162,7 @@ internal suspend fun mixingMeasurement(
 
 @Composable
 internal fun MeasurementControls(
-    operationId: String, stage: String, run: suspend (String, MeasurementInput?) -> MeasurementView,
+    operationId: String, stage: String, blocked: Boolean = false, run: suspend (String, MeasurementInput?) -> MeasurementView,
 ) {
     val scope = rememberCoroutineScope()
     var view by remember { mutableStateOf<MeasurementView?>(null) }
@@ -202,12 +202,13 @@ internal fun MeasurementControls(
     val input = current.input
     var choosing by remember(current.input.authorization) { mutableStateOf(false) }
     var freeUnit by remember(current.input.authorization) { mutableStateOf("") }
-    val editable = !busy && input.pendingId == null && current.confirmedAt == null
+    val editable = !blocked && !busy && input.pendingId == null && current.confirmedAt == null
     AlertDialog(
         onDismissRequest = { if (!busy) view = null },
         title = { Text("Измерение · $stage") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (blocked) Text("Ошибка версии. Новое измерение запрещено.")
                 Text("Версия измерения · ${input.version}")
                 current.target?.let { Text("Новая цель вязкости · $it") }
                 if (current.rejections.isNotEmpty()) {
@@ -263,9 +264,9 @@ internal fun MeasurementControls(
             }
         },
         confirmButton = {
-            if (current.rejections.isNotEmpty()) {
+            if (!blocked && current.rejections.isNotEmpty()) {
                 OutlinedButton(onClick = { view = current.copy(rejections = emptyList()) }) { Text("Новое измерение") }
-            } else if (current.confirmedAt == null) OutlinedButton(enabled = !busy && input.valid(), onClick = {
+            } else if (current.confirmedAt == null && (!blocked || input.pendingId != null)) OutlinedButton(enabled = !busy && input.valid(), onClick = {
                 view?.input?.takeIf { it.valid() }?.let { submit(it) }
             }) {
                 Text(when {

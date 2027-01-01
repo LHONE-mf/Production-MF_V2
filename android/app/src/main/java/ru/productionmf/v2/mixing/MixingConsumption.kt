@@ -206,7 +206,7 @@ internal suspend fun mixingConsumption(
 }
 
 @Composable
-internal fun ConsumptionControls(operation: String, stage: String, run: suspend (String, ConsumptionAction) -> ConsumptionView) {
+internal fun ConsumptionControls(operation: String, stage: String, blocked: Boolean = false, run: suspend (String, ConsumptionAction) -> ConsumptionView) {
     val scope = rememberCoroutineScope()
     var view by remember { mutableStateOf<ConsumptionView?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -249,6 +249,10 @@ internal fun ConsumptionControls(operation: String, stage: String, run: suspend 
         title = { Text(if (current is ConsumptionView.History) "Отклонённые расходы · $stage" else "Расход · $stage") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (blocked && (current is ConsumptionView.Choose || current is ConsumptionView.Preview)) {
+                    Text("Ошибка версии. Новый расход запрещён.")
+                    return@Column
+                }
                 when (current) {
                     is ConsumptionView.History -> {
                         if (current.entries.isEmpty()) Text("У вас нет отказов по этой версии ПЗ.")
@@ -329,14 +333,14 @@ internal fun ConsumptionControls(operation: String, stage: String, run: suspend 
         },
         confirmButton = {
             when (current) {
-                is ConsumptionView.Choose -> selected?.let { row ->
+                is ConsumptionView.Choose -> if (!blocked) selected?.let { row ->
                     val input = if (noLoss || loss != null)
                         ConsumptionInput.read(current.version, row, remaining, amount, loss, reason) else null
                     OutlinedButton(enabled = !busy && input != null, onClick = {
                         if (input != null) submit(ConsumptionAction.Preview(input))
                     }) { Text("Рассчитать без списания") }
                 }
-                is ConsumptionView.Preview -> if (current.difference == "0") {
+                is ConsumptionView.Preview -> if (!blocked && current.difference == "0") {
                     OutlinedButton(enabled = !busy, onClick = { submit(ConsumptionAction.Confirm(current.input)) }) {
                         Text(if (current.input.lossReason == null) "Подтвердить расход онлайн" else "Подтвердить расход и потери онлайн")
                     }
