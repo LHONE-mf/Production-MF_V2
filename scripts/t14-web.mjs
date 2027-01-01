@@ -1,7 +1,7 @@
 import { chromium } from 'playwright-core'
 import assert from 'node:assert/strict'
 
-export async function chiefRoute(origin, organizationId, password, inclusion, variant) {
+async function withChief(origin, organizationId, password, run) {
   const browser = await chromium.launch({ env: { ...process.env, HOME: process.env.T14_HOME }, executablePath: process.env.CHROME_BIN || '/usr/bin/chromium', args: ['--no-proxy-server'] })
   try {
     const page = await browser.newPage()
@@ -14,7 +14,7 @@ export async function chiefRoute(origin, organizationId, password, inclusion, va
     await button('Войти')
     await button('Сверки')
     await button('Обновить сверки')
-    await page.getByRole('button', { name: /Новый замер/ }).click()
+
     async function confirm(name, expectedStatus = 200) {
       await page.getByLabel('Основание').fill('Сверены оригиналы, журнал и остатки упаковки')
       await page.getByRole('checkbox').check()
@@ -24,7 +24,36 @@ export async function chiefRoute(origin, organizationId, password, inclusion, va
       assert.equal(ack.status(), expectedStatus, await ack.text())
       if (expectedStatus === 409) return assert.equal((await ack.json()).code, 'version_stale')
       assert.equal((await ack.json()).processingStatus, 'applied')
+      return ack.request().postDataJSON()
     }
+    return await run(page, button, confirm)
+  } finally { await browser.close() }
+}
+
+export function repeatReview(origin, organizationId, password, conflict, changeEvidence) {
+  return withChief(origin, organizationId, password, async (page, button, confirm) => {
+    await page.getByRole('button', { name: /Карточка/ }).click()
+    await page.getByText(/Спор открыт повторно/).waitFor()
+    await page.getByText('Склад 16 · резерв 14 · доступно 0', { exact: true }).waitFor()
+    for (const status of [409, 200]) {
+      await page.getByLabel('Поздний расход').selectOption(conflict)
+      await page.getByLabel('Проверки и доказательства').fill('Подписаны 1 и 4 кг для одного действия')
+      await page.getByLabel('Качество и прослеживаемость').fill('До повторного взвешивания влияние не исключено')
+      await page.getByLabel('Вывод').selectOption('physical_check_required')
+      if (status === 409) await changeEvidence()
+      const decision = await confirm('Записать вывод', status)
+      if (decision) {
+        await page.getByText(/Подписаны 1 и 4 кг/).waitFor()
+        return decision
+      }
+      await page.getByText('Время подписи не подтверждено').waitFor()
+    }
+  })
+}
+
+export function chiefRoute(origin, organizationId, password, inclusion, variant) {
+  return withChief(origin, organizationId, password, async (page, button, confirm) => {
+    await page.getByRole('button', { name: /Новый замер/ }).click()
     await page.getByText(/Исходный расход 3 kg/).waitFor()
     await confirm('Подтвердить документ')
     async function review() {
@@ -55,5 +84,5 @@ export async function chiefRoute(origin, organizationId, password, inclusion, va
     await page.getByText('Склад ' + physical + ' · резерв ' + reserved + ' · доступно ' + free, { exact: true }).waitFor()
     assert.equal(await page.locator('.reconciliation form').count(), 0)
     return expected
-  } finally { await browser.close() }
+  })
 }

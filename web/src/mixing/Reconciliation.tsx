@@ -10,6 +10,7 @@ type Measurement = {
 type Inbox = { authorId: string; records: Measurement[] }
 type Proposal = { reviewEventId: string; conflictId: string; spec: Record<string, string> }
 type Document = {
+  uncertainTime?: boolean
   type: string; eventId: string; authorId: string; occurredAt: string; status: string; physicalActionId: string
   payload: { quantity?: string; lotId?: string; remainingObserved?: string; reason?: string; conflictId?: string
     evidence?: Record<string, string>; spec?: Proposal['spec'] }
@@ -17,6 +18,7 @@ type Document = {
   sha256: string
 }
 type Card = {
+  repeatConflicts: string[]; priorReleaseId?: string
   unchanged: boolean; snapshot: string; draw: string; measurement: string; position: string; documents: Document[]
   holds: { reason: string }[]; confirmations: string[]; proposal: Proposal | null
 }
@@ -45,6 +47,7 @@ function Evidence({ card, stock }: { card: Card; stock: Stock }) {
       const p = d.payload
       return <li key={d.eventId}>
         <strong>{labels[d.type]} {d.status === 'conflict' ? '· конфликт' : '· применено'}</strong>
+        {d.uncertainTime && <p>Время подписи не подтверждено</p>}
         {p.quantity && <p>Количество {p.quantity} · остаток {p.remainingObserved} · партия {p.lotId}</p>}
         {p.evidence && <p>{conclusions.get(p.evidence.inclusion)} · {p.evidence.checks} · {p.evidence.qualityAndTraceability}</p>}
         {p.spec && <Amounts spec={p.spec} />}
@@ -113,7 +116,9 @@ export function Reconciliation({ csrf, busy, run }: {
   const posted = card?.documents.find(d => d.type === 'accounting_adjusted')
   const released = card?.documents.some(d => d.type === 'reserve_released')
   const release = posted && !released && card?.unchanged && card.holds.length === 1 && card.holds[0].reason === 'reserve_dispute'
-  const review = card && !reviewed && conflicts.length > 0
+  const choices = reviewed ? conflicts.filter(d => card?.repeatConflicts.includes(d.eventId)) : conflicts
+  const review = card && choices.length > 0
+  const physicalOnly = reviewed || card?.documents.some(d => d.uncertainTime)
   const action = !card ? 'Подтвердить документ' : review ? 'Записать вывод' : card.proposal ? 'Провести корректировку'
     : release ? 'Снять блокировку спора' : undefined
 
@@ -170,6 +175,8 @@ export function Reconciliation({ csrf, busy, run }: {
       <p>{selected.payload.reason}</p>
       <p>Мастер {selected.authorId} · операция {selected.operation} · резерв {selected.payload.reservationId}</p>
       {detail && <Evidence {...detail} />}
+      {released && card?.holds.some(h => h.reason === 'reserve_dispute') &&
+        <p>Спор открыт повторно. Доступность заблокирована. Предыдущее снятие блокировки {card.priorReleaseId}</p>}
       {card?.proposal && <><h2>Расчёт сервера</h2><Amounts spec={card.proposal.spec} /></>}
       {!card && <p>Подтверждение документа не меняет остатки.</p>}
       {action ? <form onSubmit={e => {
@@ -179,11 +186,11 @@ export function Reconciliation({ csrf, busy, run }: {
       }}>
         {review && <>
           <label>Поздний расход<select required name="source"><option value="">Выберите оригинал</option>
-            {conflicts.map(d => <option key={d.eventId} value={d.eventId}>{d.payload.quantity} · {d.eventId}</option>)}</select></label>
+            {choices.map(d => <option key={d.eventId} value={d.eventId}>{d.payload.quantity} · {d.eventId}</option>)}</select></label>
           <label>Проверки и доказательства<textarea required name="checks" maxLength={2000}/></label>
           <label>Качество и прослеживаемость<textarea required name="quality" maxLength={1000}/></label>
           <label>Вывод<select required name="inclusion"><option value="">Выберите вывод</option>
-            {[...conclusions].map(([key, text]) => <option key={key} value={key}>{text}</option>)}</select></label>
+            {[...conclusions].filter(([key]) => !physicalOnly || key === 'physical_check_required').map(([key, text]) => <option key={key} value={key}>{text}</option>)}</select></label>
         </>}
         <label>Основание<textarea required name="reason" maxLength={1000}/></label>
         <label className="checkbox"><input type="checkbox" required/>{release

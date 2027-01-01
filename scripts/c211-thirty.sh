@@ -30,7 +30,7 @@ if [[ -n ${T14_CLIENTS:-} ]]; then
   done
 fi
 node scripts/c211-thirty.mjs "$state" "$@"
-if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve || ${1:-} == --t12 || ${T14_CLIENTS:-} == android ]]; then
+if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve || ${1:-} == --t12 || -n ${T14_CLIENTS:-} ]]; then
   export PGHOST="$state" PGUSER=fixture
   verify_restore() {
     pg_dump -Fc "$1" -f "$state/route.dump"

@@ -29,7 +29,7 @@ export async function investigation(tx: PoolClient, org: string, ackId: string, 
   const stale = () => fail(409, 'version_stale', 'Обновите материалы расследования')
   const { measurement, draw, reservation, position, operation, version, start, hold, reserved, physical } = basis
   const { rows } = await tx.query(`
-    SELECT e.event_id,e.original,e.original_hash,e.author_id,e.device_id,e.kind,p.status,p.conflict_id,
+    SELECT e.event_id,e.original,e.original_hash,e.author_id,e.device_id,e.kind,p.status,p.conflict_id,p.reason_code,
       ARRAY(SELECT jsonb_build_object('id',v.id,'sha256',encode(v.original_hash,'hex'),
         'authorId',v.original::jsonb->>'authorId','deviceId',v.original::jsonb->>'deviceId',
         'quantity',coalesce(v.original::jsonb#>>'{payload,quantity}',v.original::jsonb#>>'{input,quantity}'),
@@ -51,6 +51,7 @@ export async function investigation(tx: PoolClient, org: string, ackId: string, 
         (event.startAuthorizationId ?? event.payload.startAuthorizationId) !== start) return stale()
     return { eventId: row.event_id, authorId: row.author_id, deviceId: row.device_id, occurredAt: event.occurredAt,
       type: event.type, physicalActionId: event.physicalActionId ?? null, payload: event.payload,
+      ...(row.reason_code === 'invalid_offline_proof' && { uncertainTime: true }),
       status: row.status, conflictId: row.conflict_id, variants: row.variants, sha256: row.original_hash.toString('hex') }
   })
   const fact = documents.find(d => d.eventId === measurement)
@@ -84,8 +85,17 @@ export async function investigation(tx: PoolClient, org: string, ackId: string, 
     documents: documents.filter(d => d !== posted), draws: card.draws.filter(id => id !== posted.eventId),
     movements: card.movements.filter((id: string) => id !== posted.eventId),
   })).toString('hex') === spec.snapshot
-  const outcome = { ...card, snapshot, unchanged }
-  if (posted || !review || review.variants.length || !late || late.status !== 'conflict' ||
+  // Only a new original for the already posted action can reopen this review.
+  // Never reuse the first decision or issue another movement for that action.
+  const release = documents.find(d => d.type === 'reserve_released')
+  const repeatConflicts = release && posted && holds.some(h => h.reason === 'reserve_dispute')
+    ? documents.filter(d => d.type === 'material_consumed' && d.status === 'conflict' &&
+        d.physicalActionId === posted.physicalActionId && !release.payload.sources.includes(d.eventId) &&
+        !documents.some(r => r.type === 'conflict_reviewed' && r.payload.conflictId === d.eventId))
+      .map(d => d.eventId)
+    : []
+  const outcome = { ...card, snapshot, unchanged, repeatConflicts, priorReleaseId: release?.eventId }
+  if (posted || documents.some(d => d.uncertainTime) || !review || review.variants.length || !late || late.status !== 'conflict' ||
       late.conflictId !== late.eventId || late.physicalActionId !== evidence.physicalActionId ||
       evidence.inclusion === 'physical_check_required' || !coverage.balanced || coverage.drawEvents.length !== 1 ||
       documents.some(d => d.type === 'material_consumed' && d.eventId !== draw &&
@@ -132,22 +142,25 @@ export async function reviewConflict(tx: PoolClient, actor: AuthorizedActor, eve
   }
   const card = await investigation(tx, org, ackId, fail)
   const late = card.documents.find(d => d.eventId === conflictId)
+  const repeat = card.repeatConflicts.includes(conflictId)
   if (card.snapshot !== evidence.snapshot || card.measurement !== evidence.measurementId || card.draw !== evidence.drawId ||
       card.version !== event.versionId || card.start !== event.startAuthorizationId || card.reservation !== reservationId ||
       late?.type !== 'material_consumed' || late.status !== 'conflict' || late.conflictId !== conflictId ||
-      late.physicalActionId !== physicalActionId || card.documents.some(d => d.type === 'conflict_reviewed') ||
+      late.physicalActionId !== physicalActionId ||
+      ((repeat || card.documents.some(d => d.uncertainTime)) && inclusion !== 'physical_check_required') ||
+      (!repeat && card.documents.some(d => d.type === 'conflict_reviewed')) ||
       !(await tx.query(`SELECT WHERE $1::timestamptz <= clock_timestamp()
         AND NOT EXISTS (SELECT FROM server_events WHERE org_id=$2 AND event_id=ANY($3::uuid[]) AND received_at>$1)
         AND NOT EXISTS (SELECT FROM event_variants WHERE event_id=ANY($3::uuid[]) AND received_at>$1)
-        AND NOT EXISTS (SELECT FROM physical_actions WHERE org_id=$2 AND action_id=$4)
+        AND ($6 OR (NOT EXISTS (SELECT FROM physical_actions WHERE org_id=$2 AND action_id=$4)
         AND NOT EXISTS (SELECT FROM server_events WHERE org_id=$2 AND kind='conflict_reviewed' AND event_id<>$5
-          AND (original::jsonb#>>'{payload,evidence,physicalActionId}')::uuid=$4)`,
-      [event.occurredAt, org, card.documents.map(d => d.eventId), physicalActionId, eventId])).rowCount) {
+          AND (original::jsonb#>>'{payload,evidence,physicalActionId}')::uuid=$4)))`,
+      [event.occurredAt, org, card.documents.map(d => d.eventId), physicalActionId, eventId, repeat])).rowCount) {
     return fail(409, 'version_stale', 'Проверьте конфликт и актуальность сверки')
   }
   await tx.query("UPDATE event_processing SET status='applied', revision=revision+1 WHERE event_id=$1", [eventId])
   await audit(tx, org, event.type, { actor: actor.employee_id, reason,
-    detail: { eventId, ackId, conflictId, reservationId, physicalActionId, inclusion, snapshot: evidence.snapshot,
+    detail: { eventId, ackId, priorReleaseId: card.priorReleaseId, conflictId, reservationId, physicalActionId, inclusion, snapshot: evidence.snapshot,
       sources: card.documents.map(d => ({ eventId: d.eventId, variants: d.variants.map((v: { id: string }) => v.id) })) } })
 }
 

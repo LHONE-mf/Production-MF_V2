@@ -1052,6 +1052,10 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
     occurredAt: phone.issuedAt, offlineProof: { anchorId: phone.permitId, signedPermit: phone.signedPermit,
       elapsedMillis: 0, bootMarker: '1' }, payload: { ...input, operationId: debit.operationId } }
   const signed = signExpense(expense)
+  const contradiction = signExpense({ ...expense, eventId: randomUUID(),
+    payload: { ...expense.payload, quantity: '4', remainingObserved: '13' } })
+  const uncertain = signExpense({ ...expense, eventId: randomUUID(),
+    offlineProof: { ...expense.offlineProof, bootMarker: '2' } })
   await send(operator, signed, 409)
   const { body: permit } = await rest('POST', '/auth/offline-permit', 200, headersWithKey(master), { bootMarker: '1' })
   const fact = { envelopeVersion: 1, type: 'reserve_reconciled', eventId: randomUUID(), dependencies: [eventId],
@@ -1064,12 +1068,13 @@ async function checkReconciliation(debit, master, signers, chief, location, oper
   if (clients) {
     await send(master, measurement)
     await send(operator, signed)
-    return async quantity => {
+    async function variantFor(quantity) {
       const changed = signExpense({ ...expense, payload: { ...expense.payload, quantity, remainingObserved: String(17 - Number(quantity)) } })
       const mismatch = await send(operator, changed, 409)
       assert.equal(mismatch.code, 'idempotency_mismatch')
       return mismatch.conflictId
     }
+    return { contradiction, uncertain, variant: variantFor }
   }
   await send(operator, measurement, 403)
   const membership = await owner.query('DELETE FROM employee_workshops WHERE employee_id=$1 RETURNING workshop_id', [fact.authorId])
@@ -1411,9 +1416,10 @@ async function clientRoute(debit, master, signers, chief, operator, org, passwor
     assert.equal(records[0].draw, debit.eventId)
     assert.equal(records[0].reservationId, debit.reservationId)
   }
-  const variant = clients === 'android'
+  const delivery = clients === 'android'
     ? await androidRoute(org, password, chief, debit, (await inbox(operator)).records[0], publishNext)
     : await checkReconciliation(debit, master, signers, chief, location, operator)
+  const variant = delivery?.variant
   if (clients !== 'android') await publishNext()
   await rest('GET', '/sync/reconciliations', 403, { cookie: chief.cookie })
   const list = await inbox(chief)
@@ -1432,6 +1438,10 @@ async function clientRoute(debit, master, signers, chief, operator, org, passwor
   const stock = (await rest('GET', '/inventory?lotId=' + debit.lotId, 200, chief)).body.find(r => r.positionId === debit.positionId)
   assert.deepEqual([stock.physicalQuantity, stock.reservedQuantity, balance.used, stock.availableQuantity].map(Number), expected)
   assert.equal((await owner.query("SELECT FROM security_audit WHERE org_id=$1 AND action='material_consumed_conflict'", [org])).rowCount, 1)
+  const repeat = delivery && inclusion === 'included' && process.env.T14_REPEAT === '1'
+  if (repeat) {
+    await repeatDispute(delivery, (await inbox(chief)).records[0].ack, chief, operator, master, org, password)
+  }
   if (variant && inclusion !== 'physical_check_required') {
     await variant('3')
     const after = await rest('GET', '/inventory?lotId=' + debit.lotId, 200, chief)
@@ -1439,7 +1449,69 @@ async function clientRoute(debit, master, signers, chief, operator, org, passwor
     assert.equal((await db.query("SELECT FROM stock_movements WHERE kind='accounting_adjusted'")).rowCount, 1)
     console.log('T14 new variant after release → blocked, one adjustment')
   }
+  if (repeat) {
+    const { contradiction } = delivery
+    await rest('PATCH', '/employees/' + contradiction.authorId, 200, headersWithKey(chief), { blocked: true })
+    await rest('POST', '/sync/events', 401, operator, contradiction)
+    assert.equal((await db.query('SELECT author_id FROM server_events WHERE event_id=$1',
+      [contradiction.eventId])).rows[0].author_id, contradiction.authorId)
+  }
   console.log('T14', clients, '→ Chromium', inclusion, expected)
+}
+
+async function repeatDispute({ contradiction, uncertain }, ack, chief, operator, master, org, password) {
+  const card = async () => (await rest('GET', '/sync/investigations/' + ack, 200, chief)).body
+  const send = async (headers, body, status = 200) => (await rest('POST', '/sync/events', status, headers, body)).body
+  const before = await card()
+  assert.deepEqual(before.holds, [])
+  const release = before.documents.find(d => d.type === 'reserve_released')
+  const original = before.documents.find(d => d.type === 'conflict_reviewed')
+  await send(master, contradiction, 403)
+  await send(operator, { ...contradiction, occurredAt: new Date().toISOString() }, 403)
+  assert.deepEqual(await card(), before)
+  const [, receipt] = await Promise.all([
+    assert.rejects(send({ ...operator, 'x-test-drop': '1' }, contradiction), { code: 'ECONNRESET' }),
+    send(operator, contradiction),
+  ])
+  assert.deepEqual([receipt.processingStatus, receipt.conflictId], ['conflict', contradiction.eventId])
+  assert.deepEqual((await rest('GET', '/sync/events/' + contradiction.eventId, 200, operator)).body, receipt)
+  assert.deepEqual(await send(operator, contradiction), receipt)
+  const reopened = await card()
+  assert.deepEqual(reopened.repeatConflicts, [contradiction.eventId])
+  assert.equal(reopened.priorReleaseId, release.eventId)
+  const { repeatReview } = await import('./t14-web.mjs')
+  const decision = await repeatReview(origin, org, password, contradiction.eventId, async () => {
+    const saved = await send(operator, uncertain)
+    assert.equal(saved.reasonCode, 'invalid_offline_proof')
+    assert.deepEqual(await send(operator, uncertain), saved)
+    const current = await card()
+    for (const inclusion of ['included', 'not_included']) {
+      const evidence = { ...original.payload.evidence, snapshot: current.snapshot, inclusion }
+      await send(chief, { envelopeVersion: 1, type: original.type, eventId: randomUUID(), dependencies: [ack],
+        versionId: current.version, startAuthorizationId: current.start, files: [], authorId: original.authorId,
+        occurredAt: new Date().toISOString(), payload: { ...original.payload, conflictId: contradiction.eventId, evidence } }, 409)
+    }
+  })
+  const saved = await send(chief, decision)
+  assert.equal(saved.processingStatus, 'applied')
+  assert.deepEqual((await rest('GET', '/sync/events/' + decision.eventId, 200, chief)).body, saved)
+  const after = await card()
+  assert.deepEqual(after.documents.filter(d => before.documents.some(old => old.eventId === d.eventId)), before.documents)
+  await send(chief, { ...decision, eventId: randomUUID(), occurredAt: new Date().toISOString(),
+    payload: { ...decision.payload, evidence: { ...decision.payload.evidence, snapshot: after.snapshot } } }, 409)
+  assert.deepEqual(after.repeatConflicts, [uncertain.eventId])
+  assert.deepEqual(after.movements, before.movements)
+  assert.deepEqual([after.physical, after.reserved, after.proposal], ['16', '14', null])
+  assert.deepEqual(after.holds, [{ reason: 'reserve_dispute' }])
+  for (const event of [contradiction, uncertain]) {
+    const result = await db.query('SELECT original,original_hash,author_id FROM server_events WHERE event_id=$1', [event.eventId])
+    assert.deepEqual(result.rows, [{ original: JSON.stringify(event), original_hash: hashSecret(canonicalJson(event)), author_id: event.authorId }])
+  }
+  const audit = await owner.query(`SELECT action,detail->>'priorReleaseId' AS prior FROM security_audit
+    WHERE org_id=$1 AND action IN ('material_consumed_conflict','conflict_reviewed')
+      AND detail->>'eventId' IN ($2,$3) ORDER BY action`, [org, contradiction.eventId, decision.eventId])
+  assert.deepEqual(audit.rows, ['conflict_reviewed','material_consumed_conflict'].map(action => ({ action, prior: release.eventId })))
+  console.log('T14 repeat: signed contradiction, uncertain time, chief physical check, unchanged ledger')
 }
 
 async function androidRoute(org, password, chief, debit, source, publishNext) {

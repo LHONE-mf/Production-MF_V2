@@ -27,12 +27,12 @@ export async function reconciliationPosition(tx: PoolClient, actor: AuthorizedAc
 // Runs under the organization write lock, in the same transaction as receipt.
 // Only a separate chief confirmation can post an adjustment.
 export async function reconcile(tx: PoolClient, actor: AuthorizedActor, event: ReserveEvent,
-  line: Awaited<ReturnType<typeof reconciliationPosition>>, fail: RouteAccess['fail']) {
+  line: Awaited<ReturnType<typeof reconciliationPosition>>, fail: RouteAccess['fail'], uncertainTime: boolean) {
   const { org_id: org } = actor
   if (event.type === 'reserve_released') return releaseDispute(tx, actor, event, fail)
   if (event.type === 'accounting_adjusted') return adjustAccounting(tx, actor, event, fail)
   if (event.type === 'conflict_reviewed') return reviewConflict(tx, actor, event, fail)
-  if (event.type === 'material_consumed') return recordLateConsumption(tx, actor, event, line, fail)
+  if (event.type === 'material_consumed') return recordLateConsumption(tx, actor, event, line, fail, uncertainTime)
   const { payload, eventId, dependencies: [basis] } = event
   const { reservationId, stage, physicalQuantity, reservedRemaining, actualRemaining, unit, reason } = payload
   const stale = () => fail(409, 'version_stale', 'Проверьте основание сверки, остаток и резерв')
@@ -87,7 +87,7 @@ export async function reconcile(tx: PoolClient, actor: AuthorizedActor, event: R
 
 // A phone can cite the applied draw, but cannot know the later measurement ID.
 async function recordLateConsumption(tx: PoolClient, actor: AuthorizedActor, event: LateConsumption,
-  line: Awaited<ReturnType<typeof reconciliationPosition>>, fail: RouteAccess['fail']) {
+  line: Awaited<ReturnType<typeof reconciliationPosition>>, fail: RouteAccess['fail'], uncertainTime: boolean) {
   const { org_id: org } = actor
   const { payload, eventId, versionId, physicalActionId, dependencies: [draw] } = event
   const { operationId, reservationId, positionId, lotId, handlingUnitId, unit } = payload
@@ -133,7 +133,7 @@ async function recordLateConsumption(tx: PoolClient, actor: AuthorizedActor, eve
       prior.versionId !== versionId || prior.payload.unit !== unit) return stale()
 
   await tx.query(`UPDATE event_processing SET status='conflict', revision=revision+1,
-    reason_code='version_stale', conflict_id=event_id WHERE event_id=$1`, [eventId])
+    reason_code=$2, conflict_id=event_id WHERE event_id=$1`, [eventId, uncertainTime ? 'invalid_offline_proof' : 'version_stale'])
   await audit(tx, org, 'material_consumed_conflict', { actor: actor.employee_id, device: actor.device_id,
     detail: { eventId, physicalActionId, reservationId, measurementId: measurement.event_id, priorReleaseId: measurement.release_id } })
 }

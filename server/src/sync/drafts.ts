@@ -365,20 +365,22 @@ export function registerDraftSync(api: FastifyInstance, hooks: DraftSyncOptions)
           const measured = event.type === 'reserve_reconciled' && event.payload.stage === 'measured'
           if (access.role !== (late ? 'operator' : measured ? 'supervisor' : 'chief') || access.employee_id !== event.authorId ||
               access.device_id !== (event.deviceId ?? null)) return denied()
+          let uncertainTime = false
           if (late || measured) {
             const permit = deviceProof(event)
             const proof = event.offlineProof!
             const time = Date.parse(permit.issuedAt) + proof.elapsedMillis
             if (permit.organizationId !== access.org_id || permit.scopeRevision !== Number(access.access_revision) ||
-                permit.approvalEpoch !== Number(access.approval_epoch) || proof.anchorId !== permit.permitId ||
-                proof.bootMarker !== permit.bootMarker || proof.elapsedMillis >= day ||
-                Date.parse(event.occurredAt) !== time) return badProof()
+                permit.approvalEpoch !== Number(access.approval_epoch) || proof.anchorId !== permit.permitId) return badProof()
+            uncertainTime = proof.bootMarker !== permit.bootMarker || proof.elapsedMillis >= day ||
+              Date.parse(event.occurredAt) !== time
+            if (uncertainTime && !late) return badProof()
             await verifyOrigin(tx, event, permit)
           } else if (access.device_id || event.deviceSignature || event.offlineProof) return badProof()
           const line = await reconciliationPosition(tx, access, event.payload.reservationId, fail)
           const accepted = await receive(tx, access.org_id, event, access.access_revision, originals.get(request))
           if (accepted.status !== 202) return accepted
-          await reconcile(tx, access, event, line, fail)
+          await reconcile(tx, access, event, line, fail, uncertainTime)
           return { status: 200, body: await receipt(tx, access.org_id, event.authorId, event.eventId) }
         })
         return reply.code(outcome.status).send(outcome.body)

@@ -103,6 +103,7 @@ jobs:
           export PATH="/usr/lib/postgresql/16/bin:$PATH"
           postgres --version
           CHROME_BIN="$(command -v google-chrome)" scripts/c211-thirty.sh --t12
+          CHROME_BIN="$(command -v google-chrome)" T14_CLIENTS=web T14_INCLUSION=included T14_REPEAT=1 scripts/c211-thirty.sh --t02
           scripts/c211-thirty.sh --shared-reserve
           scripts/c211-thirty.sh --t02
           T14_INCLUSION=included scripts/c211-thirty.sh --t02
