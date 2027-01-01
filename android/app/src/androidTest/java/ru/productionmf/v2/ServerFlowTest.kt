@@ -1348,6 +1348,7 @@ class ServerFlowTest {
                         assertEquals(data.getString("hash"), sourceChecksum(checkNotNull(saved()).getString("pending")))
                     } else if (phase == "apply") {
                         press(open)
+                        awaitContaining("Исправление некритической ошибки")
                         type("Причина подтверждения", "Проверена новая цель")
                         type("Что уже выполнено", "Измерены четыре показателя и масса, сверены остатки")
                         press("Лично подписать и применить новую цель к этому замесу")

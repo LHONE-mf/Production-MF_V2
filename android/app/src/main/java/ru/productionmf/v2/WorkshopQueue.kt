@@ -32,6 +32,7 @@ internal data class QueueWorkshop(val id: String, val code: String)
 internal data class QueueOperation(
     val stage: String, val orderId: String, val assignedToMe: Boolean = false,
     val operationId: String = "", val priority: String? = null, val materialRequestVersion: String? = null,
+    val versionWarning: String? = null,
 )
 internal data class QueueMove(val operationId: String, val rank: Int, val revision: String)
 internal data class QueueCommand(val move: QueueMove, val reason: String, val key: String = UUID.randomUUID().toString())
@@ -92,7 +93,14 @@ internal suspend fun readWorkshopQueue(
             if (role == "supervisor") row.optString("priority").takeIf { it in priorityLabels } else null,
             if (role == "supervisor" && row.optBoolean("materialRequestApplicable")) {
                 row.optString("versionId").takeIf { it.isNotBlank() }
-            } else null)
+            } else null,
+            row.optJSONObject("versionError")?.let {
+                when {
+                    it.getString("severity") == "critical" -> "Критическая ошибка. Безопасно остановите работу и изолируйте замес."
+                    it.getBoolean("permitted") -> "Некритическая ошибка. Разрешён только текущий цикл."
+                    else -> "Ошибка версии. Дождитесь решения перед продолжением."
+                }
+            })
     }, revision = queueRevision.takeIf { role == "supervisor" })
 }
 
@@ -359,6 +367,7 @@ internal fun WorkshopQueueScreen(
                 Text(operation.stage, style = MaterialTheme.typography.titleMedium)
                 Text("ПЗ ${operation.orderId}")
                 Text("Выдано")
+                operation.versionWarning?.let { Text("$it Новые циклы запрещены.", color = MaterialTheme.colorScheme.error) }
                 operation.priority?.let { Text("Приоритет ПЗ: ${priorityLabels[it]}") }
                 val revision = snapshot.revision
                 if (profile.role == "supervisor" && reorder != null && revision != null && operation.priority != null) {

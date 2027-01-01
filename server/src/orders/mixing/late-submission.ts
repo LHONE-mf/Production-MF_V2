@@ -29,11 +29,12 @@ export async function verifySubmission(tx: PoolClient, actor: AuthorizedActor, o
 }
 
 export async function conflictSubmission(tx: PoolClient, actor: AuthorizedActor, batch: BatchFacts,
-  signed: NonNullable<Awaited<ReturnType<typeof verifySubmission>>>, fail: RouteAccess['fail']) {
+  signed: NonNullable<Awaited<ReturnType<typeof verifySubmission>>>, fail: RouteAccess['fail'], errorId?: string) {
   const { event, original } = signed
   const { eventId, operationId, versionId, startAuthorizationId, authorId, deviceId, occurredAt } = event
   const org = actor.org_id
-  if (!batch.transition || batch.startVersion !== versionId || batch.id !== startAuthorizationId ||
+  const blocked = errorId && versionId === batch.effective.version
+  if ((!blocked && (!batch.transition || batch.startVersion !== versionId)) || batch.id !== startAuthorizationId ||
       !await matchesRequirements(tx, org, batch, operationId)) {
     return fail(409, 'version_stale', 'Проверьте версию передачи')
   }
@@ -48,8 +49,8 @@ export async function conflictSubmission(tx: PoolClient, actor: AuthorizedActor,
     VALUES ($1,'conflict','late_mixing_submission',$2)`, [eventId, conflictId])
   const body = { code: 'late_mixing_submission', status: 'conflict', conflictId, eventId, operationId, versionId,
     startAuthorizationId, authorId, deviceId, occurredAt, receivedAt: saved.received_at.toISOString(),
-    originalHash: hash.toString('hex'), requirementsVersionId: batch.effective.version, transitionId: batch.transition.eventId,
-    message: 'Передача сохранена как конфликт прежней версии. Закрытие замеса заблокировано.' }
+    originalHash: hash.toString('hex'), requirementsVersionId: batch.effective.version, transitionId: batch.transition?.eventId ?? null, ...(blocked && { errorId }),
+    message: blocked ? 'Передача сохранена как конфликт при запрете работы. Закрытие заблокировано.' : 'Передача сохранена как конфликт прежней версии. Закрытие замеса заблокировано.' }
   await audit(tx, org, event.type, { actor: authorId, device: deviceId, detail: body })
   return { status: 409, body }
 }

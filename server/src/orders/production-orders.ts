@@ -1,5 +1,5 @@
 import { registerProductionQuality } from './mixing/production-quality.js'
-import { currentBatch } from './mixing/mixing-batch.js'
+import { currentBatch, versionError } from './mixing/mixing-batch.js'
 import { registerMixingClose } from './mixing/mixing-close.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
@@ -39,7 +39,7 @@ const object = (properties: object, required = Object.keys(properties)) =>
 const orderParams = object({ orderId: uuid })
 const draftInputs = { draftId: uuid, draftRevision: { type: 'integer', minimum: 1, maximum: 2147483647 },
   mixingStage: orderPlanSchema.properties.route.properties.mixingStage }
-type Applicability = { kind: 'planned'; continuation: 'current_cycle'; reason: string }
+type Applicability = { kind: 'planned' | 'noncritical'; errorId?: string; continuation: 'current_cycle'; reason: string }
 const decisionActions = ['approve', 'force_approve', 'return', 'resubmit', 'continue_after_withdrawal', 'pause_after_withdrawal'] as const
 
 type DraftInput = { draftId: string; draftRevision: number; mixingStage?: string }
@@ -114,6 +114,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     const { rows } = await tx.query<{
       status: OrderStatus; currentVersionId: string; approvedVersionId: string | null;
       versions: { versionId: string; snapshot: Snapshot }[];
+      versionError?: Awaited<ReturnType<typeof versionError>>;
       routeConfirmation?: NonNullable<Awaited<ReturnType<typeof confirmedRoute>>> & {
         mixingOperation?: { operationId: string; workshopId: string; closed?: true };
       };
@@ -133,6 +134,11 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
           FROM order_decisions d WHERE (d.org_id,d.order_id)=(o.org_id,o.id)), '[]') AS decisions
       FROM production_orders o WHERE o.org_id=$1 AND o.id=$2`, [org, id])
     const order = rows[0] ?? missing()
+    const { rows: [error] } = await tx.query(`
+      SELECT id, severity, reason, author_id AS "authorId", at, start_id AS "startId",
+        operation_id AS "operationId", version_id AS "versionId", permitted
+      FROM current_mix_errors WHERE (org_id,order_id)=($1,$2)`, [org, id])
+    if (error) order.versionError = error
     const version = order.approvedVersionId
     if (order.status === 'approved' && version && version === order.currentVersionId) {
       const confirmation = await confirmedRoute(tx, org, id, version)
@@ -630,6 +636,35 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     return reply.code(outcome.status).send(outcome.body)
   })
 
+  type MixError = { versionId: string; operationId: string; severity: 'critical' | 'noncritical'; reason: string }
+  api.post<{ Params: { orderId: string }; Body: MixError }>(root + '/:orderId/mix-errors', {
+    schema: { params: orderParams, body: object({
+      versionId: uuid, operationId: uuid, severity: { enum: ['critical', 'noncritical'] }, reason: text(500),
+    }) },
+  }, async (request, reply) => {
+    const id = request.params.orderId.toLowerCase()
+    const { severity, versionId, operationId } = request.body
+    const outcome = await runWrite(request, 'mix_error', [id, canonicalJson(request.body)], 'engineering', async (tx, actor) => {
+      const org = actor.org_id
+      const reason = request.body.reason.trim()
+      if (!reason) return invalid('Обоснуйте критичность ошибки')
+      const order = await detail(tx, org, id)
+      const mix = order.routeConfirmation?.mixingOperation
+      if (!mix || mix.closed || mix.operationId !== operationId.toLowerCase() || order.approvedVersionId !== versionId.toLowerCase() ||
+          (order.versionError && (order.versionError.operationId !== mix.operationId || order.versionError.severity === 'critical' || severity !== 'critical'))) {
+        return fail(409, 'version_stale', 'Проверьте версию, замес и ранее зарегистрированные ошибки')
+      }
+      const { rows: [error] } = await tx.query(`
+        INSERT INTO mix_version_errors(org_id,order_id,version_id,operation_id,start_id,severity,reason,author_id)
+        VALUES ($1,$2,$3,$4,(SELECT id FROM start_authorizations WHERE org_id=$1 AND operation_id=$4 AND used_at IS NOT NULL),
+          $5,$6,$7) RETURNING id, start_id`, [org, id, versionId, operationId, severity, reason, actor.employee_id])
+      await audit(tx, org, 'production_order_mix_error', { actor: actor.employee_id, device: actor.device_id, reason,
+        detail: { orderId: id, operationId, versionId, severity, errorId: error.id, startAuthorizationId: error.start_id } })
+      return { status: 200, body: await detail(tx, org, id) }
+    })
+    return reply.code(outcome.status).send(outcome.body)
+  })
+
   type ProposalParams = { orderId: string; proposalId: string }
   const proposalParams = object({ orderId: uuid, proposalId: uuid })
   const proposalPath = proposals + '/:proposalId'
@@ -661,7 +696,8 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   api.post<{ Params: ProposalParams; Body: MixDecision }>(proposalPath + '/decision', {
     schema: { params: proposalParams, body: object({
       baseVersionId: uuid, operationId: uuid, action: { enum: ['approve', 'force_approve'] }, reason: text(500),
-      applicability: object({ kind: { const: 'planned' }, continuation: { const: 'current_cycle' }, reason: text(500) }),
+      applicability: object({ kind: { enum: ['planned','noncritical'] }, errorId: uuid,
+        continuation: { const: 'current_cycle' }, reason: text(500) }, ['kind','continuation','reason']),
     }, ['baseVersionId', 'operationId', 'action', 'applicability']) },
   }, async (request, reply) => {
     const id = request.params.orderId.toLowerCase()
@@ -674,6 +710,11 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       const org = actor.org_id
       const applicability = { ...request.body.applicability, reason: request.body.applicability.reason.trim() }
       if (!applicability.reason) return invalid('Обоснуйте продолжение текущего цикла')
+      if ((applicability.kind === 'noncritical') !== !!applicability.errorId) return invalid('Проверьте ссылку на ошибку')
+      const error = await versionError(tx, org, operationId)
+      if (error?.id !== applicability.errorId || (error && (error.severity !== 'noncritical' || !error.startId))) {
+        return fail(409, 'quality_restricted', 'Проверьте решение об ошибке версии')
+      }
       const { diff, snapshot } = await reviewProposal(tx, org, id, version)
       if (diff.operationId !== operationId.toLowerCase() || diff.baseVersionId !== baseVersionId.toLowerCase() ||
           (await tx.query('SELECT 1 FROM order_decisions WHERE (org_id,order_id,version_id)=($1,$2,$3)', [org, id, version])).rowCount) {

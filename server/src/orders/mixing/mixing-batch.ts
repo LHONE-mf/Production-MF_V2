@@ -1,3 +1,4 @@
+import { eligibleMixInputs } from '../../inventory.js'
 import { storedVersionAck } from './mixing-signatures.js'
 import { canonicalJson } from '../../db.js'
 import type { PoolClient } from 'pg'
@@ -96,8 +97,26 @@ export async function checkJournalAccess(tx: PoolClient, actor: AuthorizedActor,
   }
 }
 
+export async function versionError(tx: PoolClient, org: string, operation: string) {
+  const { rows: [error] } = await tx.query(`
+    SELECT id, severity, reason, author_id AS "authorId", at, start_id AS "startId", permitted
+    FROM current_mix_errors WHERE (org_id,operation_id)=($1,$2)`, [org, operation])
+  return error
+}
+
+async function requireContinuation(tx: PoolClient, org: string, operation: string, fail: RouteAccess['fail']) {
+  const error = await versionError(tx, org, operation)
+  if (error?.permitted && !await eligibleMixInputs(tx, org, error.startId)) {
+    return fail(409, 'quality_restricted', 'Проверьте качество сырья и обеспечение резервов замеса')
+  }
+  if (error && !error.permitted) return fail(409, 'quality_restricted', error.severity === 'critical'
+    ? 'Критическая ошибка версии. Требуются безопасная остановка и изоляция замеса. Выпуск запрещён.'
+    : 'Ошибка версии. Нужно решение о продолжении текущего цикла.')
+}
+
 // Called inside the idempotent command, after replay lookup, under the organization write lock.
 export async function requireOpenMix(tx: PoolClient, org: string, operationId: string, fail: RouteAccess['fail']) {
+  await requireContinuation(tx, org, operationId, fail)
   if ((await tx.query('SELECT 1 FROM closed_operations WHERE (org_id,operation_id)=($1,$2)', [org, operationId])).rowCount) {
     return fail(409, 'version_stale', 'Операция закрыта. Для исправления требуется отдельное разрешение')
   }

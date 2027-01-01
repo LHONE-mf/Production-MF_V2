@@ -46,6 +46,9 @@ export function registerCriticalStart(api: FastifyInstance, { withAccess, comman
   async function checkedContext(tx: PoolClient, actor: AuthorizedActor, operationId: string, versionId?: string) {
     const assigned = await assignedOperator(tx, actor, operationId) ?? denied()
     if (versionId && assigned.order_version_id !== versionId) return stale()
+    if ((await tx.query('SELECT FROM mix_version_errors WHERE org_id=$1 AND order_id=$2', [actor.org_id, assigned.order_id])).rowCount) {
+      return fail(409, 'quality_restricted', 'До разрешения ошибки версии новый запуск запрещён')
+    }
     const context = await resolve(tx, actor.org_id, assigned.order_id, operationId, assigned.order_version_id)
     return { assigned, context }
   }

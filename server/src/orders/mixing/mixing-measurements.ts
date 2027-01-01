@@ -8,7 +8,7 @@ import type { PoolClient } from 'pg'
 import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
 import { batchFacts, indicatorUnits, observations } from './batch-facts.js'
 import { missingComponentFacts, submissionDraws } from './mixing-consumption.js'
-import { type BatchFacts, matchesRequirements, checkJournalAccess, currentBatch, requireOpenMix } from './mixing-batch.js'
+import { type BatchFacts, matchesRequirements, checkJournalAccess, currentBatch, requireOpenMix, versionError } from './mixing-batch.js'
 import { assignedOperator } from '../operation-assignments.js'
 
 type Reading = {
@@ -220,12 +220,13 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         }
         // The organization write lock covers assignment, observations, consumption and this event.
         return command(tx, request, org, authorId + ':' + deviceId, kind, [operationId, canonicalJson(request.body)], async () => {
-          await requireOpenMix(tx, org, operationId, fail)
           const { batch, journal, readings, coverage, snapshot, submission, current, verified } = await load(tx, actor, operationId, fail)
           const signed = await verifySubmission(tx, actor, operationId, request.headers['idempotency-key'] as string, request.body, fail)
-          if (signed && batch.effective.version !== signed.event.versionId) {
-            return conflictSubmission(tx, actor, batch, signed, fail)
+          const error = signed && !batch.closed && await versionError(tx, org, operationId)
+          if (signed && !batch.closed && (batch.effective.version !== signed.event.versionId || (error && !error.permitted))) {
+            return conflictSubmission(tx, actor, batch, signed, fail, error?.id)
           }
+          await requireOpenMix(tx, org, operationId, fail)
           if (batch.id !== request.body.startAuthorizationId.toLowerCase() || batch.effective.version !== request.body.versionId.toLowerCase()) {
             return fail(409, 'version_stale', 'Проверьте запуск и утверждённую версию ПЗ')
           }

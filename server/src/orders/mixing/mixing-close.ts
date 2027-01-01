@@ -1,3 +1,4 @@
+import { requireOpenMix } from './mixing-batch.js'
 import { lateSubmissions } from './late-submission.js'
 import { eligibleMixInputs } from '../../inventory.js'
 import { randomUUID } from 'node:crypto'
@@ -41,6 +42,7 @@ export function singleOutput(batch: Awaited<ReturnType<typeof readBatch>>['batch
 async function verifiedOutput(load: typeof readBatch, tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Decision | null,
   fail: RouteAccess['fail']) {
   const { batch, journal, current, submission, coverage, snapshot } = await load(tx, actor, operationId, fail)
+  if (!batch.closed) await requireOpenMix(tx, actor.org_id, operationId, fail)
   if ((await lateSubmissions(tx, actor.org_id, operationId, batch)).pending.length) {
     return fail(409, 'late_mixing_submission', 'Конфликт передачи прежней версии блокирует закрытие замеса')
   }

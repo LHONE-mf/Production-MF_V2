@@ -1,3 +1,4 @@
+import { requireOpenMix } from '../orders/mixing/mixing-batch.js'
 import { mixingIndicator } from '../documents/order-planning.js'
 import { readBatch } from '../orders/mixing/mixing-measurements.js'
 import { singleOutput } from '../orders/mixing/mixing-close.js'
@@ -39,6 +40,7 @@ export function registerVersionAck(api: FastifyInstance, { withAccess, command, 
   async function evidence(tx: PoolClient, actor: AuthorizedActor, operation: string, start: Start) {
     const org = actor.org_id
     // Only new evidence depends on live admission and quality. Replay returns the stored receipt.
+    await requireOpenMix(tx, org, operation, fail)
     const admission = await tx.query(`
       SELECT FROM start_authorizations a
       JOIN server_events e ON (e.org_id,e.event_id,e.author_id,e.device_id,e.scope_revision)=

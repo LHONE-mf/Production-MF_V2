@@ -37,7 +37,8 @@ type Snapshot = { title: string; description: string; plan: Planning; proposedIt
 type Version = { versionId: string; baseVersionId: string | null; version: number; reason: string; authorId: string; at: string; proposal: boolean;
   cardWithdrawn: boolean; cardVersionId: string | null; cardDraftVersionId: string | null; snapshot: Snapshot }
 type Order = { orderId: string; number: string; status: string; currentVersionId: string; approvedVersionId: string | null;
-  routeConfirmation?: ConfirmedRoute; versions: Version[]; decisions: { applicability?: { kind: 'planned'; continuation: 'current_cycle'; reason: string }; action: string; reason: string; versionId: string; authorId: string; at: string }[] }
+  versionError?: { id: string; operationId: string; versionId: string; severity: 'critical' | 'noncritical'; reason: string; authorId: string; at: string; permitted: boolean }
+  routeConfirmation?: ConfirmedRoute; versions: Version[]; decisions: { applicability?: { kind: 'planned' | 'noncritical'; continuation: 'current_cycle'; reason: string }; action: string; reason: string; versionId: string; authorId: string; at: string }[] }
 type Read = <T>(path: string) => Promise<T>
 type Write = <T>(path: string, body: object, key: string) => Promise<T>
 type Run = (action: () => Promise<unknown>, success?: string) => Promise<void>
@@ -193,11 +194,32 @@ function OrderHistory({ order, items, csrf, decide, busy, chief }: {
   decide: (segment: string, body: object) => void
 }) {
   const mix = order.routeConfirmation?.mixingOperation
+  const error = order.versionError
   return <details>
     <summary>Версии и решения</summary>
+    {error && <p role="alert">
+      {error.severity === 'critical'
+        ? 'Критическая ошибка. Требуются безопасная остановка и изоляция. Физическое выполнение не подтверждено.'
+        : error.permitted ? 'Некритическая ошибка. Решение относится только к исходному циклу.' : 'Некритическая ошибка. Продолжение запрещено до решения.'}
+      {' '}Новые циклы запрещены. Версия {order.versions.find(v => v.versionId === error.versionId)?.version} · {error.reason} · {error.authorId} · {new Date(error.at).toLocaleString()}
+    </p>}
+    {mix && !mix.closed && (!error || (error.operationId === mix.operationId && error.severity !== 'critical')) && <form key={error?.id ?? 'new'} className="inline-form" onSubmit={event => {
+      event.preventDefault()
+      const data = new FormData(event.currentTarget)
+      decide('/mix-errors', { versionId: order.approvedVersionId, operationId: mix.operationId,
+        severity: data.get('severity'), reason: data.get('errorReason') })
+    }}>
+      <label>Ошибка версии запуска<select required name="severity" defaultValue="">
+        <option value="">Выберите критичность</option>
+        {!error && <option value="noncritical">Некритическая · ждать решения по предложению</option>}
+        <option value="critical">Критическая · требуются безопасная остановка и изоляция замеса</option>
+      </select></label>
+      <label>Обоснование критичности<textarea name="errorReason" maxLength={500} required /></label>
+      <button disabled={busy}>Зарегистрировать ошибку и запретить новые циклы</button>
+    </form>}
     {order.decisions.map(entry => <p key={entry.versionId + entry.action}>
       {order.versions.some(v => v.versionId === entry.versionId && v.proposal) && 'Предложение без применения ко всему ПЗ. Версию замеса смотрите в журнале · '}
-      {entry.applicability && <>Плановая правка · разрешено продолжить текущий цикл · {entry.applicability.reason}<br /></>}
+      {entry.applicability && <>{entry.applicability.kind === 'planned' ? 'Плановая правка' : 'Исправление некритической ошибки'} · разрешено продолжить текущий цикл · {entry.applicability.reason}<br /></>}
       {actionNames[entry.action]} · версия {order.versions.find(v => v.versionId === entry.versionId)?.version} · {new Date(entry.at).toLocaleString()} · {entry.reason}<br /><small>Автор {entry.authorId}</small>
     </p>)}
     {order.versions.map(version => <details key={version.versionId}>
@@ -207,21 +229,20 @@ function OrderHistory({ order, items, csrf, decide, busy, chief }: {
       {version.cardVersionId && <p>Версия техкарты {version.cardVersionId}{version.cardWithdrawn ? ' · Отозвана' : ''}</p>}
       {version.cardDraftVersionId && <p>Черновая версия техкарты {version.cardDraftVersionId}</p>}
       <PlanSummary snapshot={version.snapshot} items={items} />
-      {version.proposal && version === order.versions[0] && mix && !mix.closed && !version.cardWithdrawn &&
+      {version.proposal && version === order.versions[0] && mix && !mix.closed && error?.severity !== 'critical' && !version.cardWithdrawn &&
         version.baseVersionId === order.currentVersionId && !order.decisions.some(d => d.versionId === version.versionId) &&
-        <form className="inline-form" onSubmit={(event: FormEvent<HTMLFormElement>) => {
+        <form key={error?.id ?? 'planned'} className="inline-form" onSubmit={(event: FormEvent<HTMLFormElement>) => {
           event.preventDefault()
           const form = new FormData(event.currentTarget)
           decide('/mix-proposals/' + version.versionId + '/decision', {
             baseVersionId: version.baseVersionId, operationId: mix.operationId,
             action: chief ? 'force_approve' : 'approve', reason: form.get('reason'),
-            applicability: { kind: form.get('kind'), continuation: form.get('continuation'), reason: form.get('basis') },
+            applicability: { kind: form.get('kind'), errorId: error?.id, continuation: form.get('continuation'), reason: form.get('basis') },
           })
         }}>
           <p>Это решение не переключает требования. Оператор подтверждает переход лично.</p>
-          <p>Исправление ошибки здесь утвердить нельзя. Критическая ошибка требует безопасной остановки и изоляции.
-            При некритической нужен отдельный выбор ответственного. До решения новые циклы запрещены.</p>
-          <label><input type="checkbox" name="kind" value="planned" required />Плановая правка</label>
+          {error ? <label><input type="checkbox" name="kind" value="noncritical" required />Исправление некритической ошибки</label>
+            : <label><input type="checkbox" name="kind" value="planned" required />Плановая правка</label>}
           <label><input type="checkbox" name="continuation" value="current_cycle" required />Разрешаю продолжить текущий цикл</label>
           <label>Обоснование продолжения<textarea name="basis" maxLength={500} required /></label>
           <label>Причина утверждения предложения<textarea name="reason" maxLength={500} required={chief} /></label>
@@ -298,7 +319,7 @@ export function ProductionOrders({ chief, busy, read, write, run, queueSession }
     const key = pending.current.key
     void run(async () => {
       const result = await write<Order>(path, body, key)
-      setOrder(segment.startsWith('/mix-proposals/') ? await read<Order>(ordersPath + '/' + order.orderId) : result)
+      setOrder(segment === '/mix-errors' || segment.startsWith('/mix-proposals/') ? await read<Order>(ordersPath + '/' + order.orderId) : result)
       pending.current = undefined
       setEdit(undefined)
       setAction(undefined)

@@ -295,6 +295,11 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
   assert.deepEqual([requestedQuantity, unit], ['18', 'kg'])
   const startRequestId = randomUUID()
   const { body: { confirmationToken, startAuthorizationId } } = await rest('POST', start, 200, { ...a, 'Idempotency-Key': startRequestId }, { versionId, requestedQuantity, unit })
+  if (t12 && clients === 'web') {
+    const { raceStart } = await import('./c211-thirty.versions.mjs')
+    await raceStart({ state, settings, rest, tech, a, order, operationId, organizationId },
+      { startRequestId, confirmationToken, startAuthorizationId, versionId })
+  }
   const { body: { startedAt } } = await rest('POST', start + '/confirm', 200, headersWithKey(a), { startRequestId, confirmationToken, startAuthorizationId, versionId })
   const path = op + '/mixing-inputs'
   const { body: { sources } } = await rest('GET', path, 200, a)

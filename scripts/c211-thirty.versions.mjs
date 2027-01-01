@@ -376,7 +376,48 @@ async function checkProposals(fixture, journal, nextOrder) {
   assert.deepEqual([result.field, result.before, result.after, result.viscosity], ['viscosityTarget', '1', '2', null])
   await send(tech, decision, input, 409)
   assert.deepEqual(await approve(tech), approved)
+  const errors = order + '/mix-errors'
+  const issue = { operationId, versionId, severity: 'noncritical', reason: 'Ошибка цели вязкости' }
+  for (const actor of [master, operator]) await send(actor, errors, issue, 403)
+  await send(outsider.chief, errors, issue, 404)
+  await send(tech, errors, { ...issue, reason: '  ' }, 400)
+  const reportKey = randomUUID()
+  const report = actor => send(actor, errors, issue, 200, 'POST', reportKey)
+  const boundary = await owner.connect()
+  try {
+    await boundary.query('BEGIN')
+    await boundary.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [organizationId])
+    const dropped = assert.rejects(report({ ...tech, 'x-test-drop': '1' }), { code: 'ECONNRESET' })
+    await waitForLock(boundary, 1)
+    const work = send(operator, '/operations/' + operationId + '/measurements', {
+      versionId, startAuthorizationId: draw.startAuthorizationId, occurredAt: new Date().toISOString(),
+      measurementId: randomUUID(), parameter: 'Температура', value: '21', unit: '°C', sampleContext: {},
+    }, 409)
+    await waitForLock(boundary, 2)
+    await boundary.query('COMMIT')
+    await dropped
+    assert.equal((await work).code, 'quality_restricted')
+  } finally { boundary.release(true) }
+  const reported = await report(tech)
+  assert.deepEqual(await report(tech), reported)
+  assert.equal(reported.versionError.permitted, false)
+  assert.equal(reported.versionError.startId, draw.startAuthorizationId)
+  assert.equal((await get(operator, ackPath, 409)).code, 'quality_restricted')
+  assert.equal((await get(operator, '/operations/' + operationId + '/critical-start', 409)).code, 'quality_restricted')
+  await send(chief, latest + '/decision', force, 409)
+  force.applicability = { ...applicability, kind: 'noncritical', errorId: reported.versionError.id }
   const active = await browserOrders(fixture, await get(chief, order), nextOrder, undefined, { latest, force })
+  assert.equal(active.versionError.permitted, true)
+  const queue = await get(operator, '/operations?workshopId=' + workshopId)
+  assert.deepEqual(queue.find(row => row.operationId === operationId).versionError, { severity: 'noncritical', permitted: true })
+  assert.equal((await get(operator, '/operations/' + operationId + '/critical-start', 409)).code, 'quality_restricted')
+  await owner.query("INSERT INTO quality_holds (org_id,id,position_id,reason) VALUES ($1,$2,$3,'isolation')",
+    [organizationId, hold, draw.positionId])
+  try {
+    assert.equal((await get(operator, ackPath, 409)).code, 'quality_restricted')
+    assert.deepEqual(await submit(originalAck, 200), receipt)
+  } finally { await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold]) }
+  assert.deepEqual(await report(tech), reported)
   assert.deepEqual(await get(chief, order), active)
   assert.deepEqual(active.decisions.slice(0, -1), approved.decisions)
   const forced = active.decisions.at(-1)
@@ -420,7 +461,7 @@ async function checkProposals(fixture, journal, nextOrder) {
   await applyCopy(fixture, active, pending, application, ackPath, outsider.chief)
   if (process.env.T14_CLIENTS === 'web') {
     execFileSync('createdb', ['-T', 'late', 'disputed'], { env })
-    await disputedDraw(fixture, pending, ackPath)
+    await disputedDraw(fixture, pending, ackPath, active)
   }
   const copy = connect('postgres://mf_thirty@localhost/late?host=' + fixture.state)
   try {
@@ -468,16 +509,10 @@ async function checkProposals(fixture, journal, nextOrder) {
   try {
     await gate.query('BEGIN')
     await gate.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [organizationId])
-    const waiting = async count => {
-      for (let i = 0; i < 1000; i++) {
-        if ((await gate.query("SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted")).rowCount >= count) return
-      }
-      assert.fail('Expected organization lock waiters')
-    }
     // Revoke while a fresh signature and a committed receipt are waiting for the same lock.
     await gate.query("UPDATE devices SET status='revoked' WHERE id=$1", [pending.deviceId])
     const revoked = Promise.all([submit(pending, 403), submit(originalAck, 403)])
-    await waiting(2)
+    await waitForLock(gate, 2)
     await gate.query('COMMIT')
     assert.deepEqual((await revoked).map(r => r.code), ['device_not_approved', 'device_not_approved'])
     await gate.query("UPDATE devices SET status='approved' WHERE id=$1", [pending.deviceId])
@@ -486,9 +521,9 @@ async function checkProposals(fixture, journal, nextOrder) {
     await gate.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [organizationId])
     measurement = send(operator, op + '/measurements', { ...extra, versionId,
       startAuthorizationId: draw.startAuthorizationId, occurredAt: new Date().toISOString(), sampleContext: {} })
-    await waiting(1)
+    await waitForLock(gate, 1)
     competing = submit(pending, 409)
-    await waiting(2)
+    await waitForLock(gate, 2)
   } finally {
     await gate.query('ROLLBACK')
     gate.release()
@@ -656,6 +691,7 @@ export async function checkVersions(fixture, run) {
   const reapproved = await send(tech, order + '/decision', approve2, 200)
   assert.equal(reapproved.approvedVersionId, revision2.currentVersionId)
   assert.equal(reapproved.routeConfirmation, undefined)
+  assert.deepEqual(reapproved.versionError, active.versionError)
   assert.deepEqual(reapproved.versions.slice(1), active.versions)
   assert.equal(reapproved.versions[0].cardVersionId, change.replacementCard.versionId)
   const staleKey = randomUUID()
@@ -691,7 +727,48 @@ export async function checkVersions(fixture, run) {
   return { archive, records, latest, ackCount, ackHash: review.ackHash, correctionId: correction.correctionId }
 }
 
-async function disputedDraw({ state, settings, rest, operator, draw }, ack, ackPath) {
+async function waitForLock(gate, count) {
+  for (let i = 0; i < 1000; i++) {
+    if ((await gate.query("SELECT FROM pg_locks WHERE locktype='advisory' AND NOT granted")).rowCount >= count) return
+  }
+  assert.fail('Expected organization lock waiters')
+}
+
+export async function raceStart({ state, settings, rest, tech, a, order, operationId, organizationId }, confirmation) {
+  const env = { ...process.env, PGHOST: state, PGUSER: 'fixture' }
+  const dump = state + '/permit.dump'
+  execFileSync('pg_dump', ['-Fc', 'postgres', '-f', dump], { env })
+  execFileSync('createdb', ['permit'], { env })
+  execFileSync('pg_restore', ['--exit-on-error', '-d', 'permit', dump], { env })
+  const db = connect('postgres://mf_thirty@localhost/permit?host=' + state)
+  const origin = 'https://127.0.0.1:38479'
+  const app = await buildApp({ ...settings, db, webOrigin: origin })
+  const post = (actor, url, status, body) => rest('POST', url, status,
+    { ...actor, Origin: origin, 'Idempotency-Key': randomUUID() }, body, origin)
+  const gate = await db.connect()
+  try {
+    await app.listen({ host: '127.0.0.1', port: 38479 })
+    const before = await facts(db)
+    await gate.query('BEGIN')
+    await gate.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [organizationId])
+    const error = post(tech, order + '/mix-errors', 200, { operationId, versionId: confirmation.versionId,
+      severity: 'critical', reason: 'Ошибка до подтверждения запуска' })
+    await waitForLock(gate, 1)
+    const start = '/operations/' + operationId + '/critical-start'
+    const confirm = post(a, start + '/confirm', 409, confirmation)
+    await waitForLock(gate, 2)
+    await gate.query('COMMIT')
+    assert.equal((await error).body.versionError.startId, null)
+    assert.equal((await confirm).body.code, 'quality_restricted')
+    assert.equal((await post(a, start, 409, { versionId: confirmation.versionId,
+      requestedQuantity: '18', unit: 'kg' })).body.code, 'quality_restricted')
+    assert.deepEqual(await facts(db), before)
+    console.log('T12 error wins confirmation race, permit unused, ledger unchanged')
+  } finally { gate.release(true); await app.close(); await db.end() }
+}
+
+async function disputedDraw(fixture, ack, ackPath, active) {
+  const { state, settings, rest, operator, draw, sign } = fixture
   const db = connect('postgres://mf_thirty@localhost/disputed?host=' + state)
   const origin = 'https://127.0.0.1:38474'
   const app = await buildApp({ ...settings, db, webOrigin: origin })
@@ -707,6 +784,26 @@ async function disputedDraw({ state, settings, rest, operator, draw }, ack, ackP
     assert.equal(conflict.body.code, 'idempotency_mismatch')
     assert.equal((await post(ackPath, ack, ack.eventId)).body.code, 'version_stale')
     assert.deepEqual(await facts(db), before)
+    const stopped = await browserOrders({ ...fixture, origin }, active, null, null, { stop: true })
+    assert.equal(stopped.versionError.severity, 'critical')
+    assert.equal(stopped.versionError.permitted, false)
+    assert.equal((await post(ackPath, ack, ack.eventId)).body.code, 'quality_restricted')
+    const op = '/operations/' + draw.operationId
+    const context = { versionId, startAuthorizationId: draw.startAuthorizationId }
+    const measurement = { ...context, measurementId: randomUUID(), parameter: 'Температура',
+      value: '21', unit: '°C', occurredAt: new Date().toISOString(), sampleContext: {} }
+    assert.equal((await post(op + '/measurements', measurement, randomUUID())).body.code, 'quality_restricted')
+    const late = signedHandoff(sign, ack.deviceId, ack.authorId, draw.operationId, { ...context, snapshot: 'a'.repeat(64) })
+    const resend = () => post(op + '/mixing-submissions', late.body, late.key)
+    const receipt = (await resend()).body
+    assert.equal(receipt.status, 'conflict')
+    assert.deepEqual((await resend()).body, receipt)
+    const after = await facts(db)
+    const event = after.originals.find(e => e.event_id === late.key)
+    assert.equal(event.original, late.body.signedOriginal)
+    after.originals = after.originals.filter(e => e !== event)
+    assert.deepEqual(after, before)
+    console.log('T12 critical stop, isolated WIP, preserved signed conflict, no ledger change')
     console.log('T12 HTTPS: disputed draw blocks new ACK, one debit, no activation')
   } finally { await app.close(); await db.end() }
 }
@@ -949,7 +1046,7 @@ async function browserOrders({ origin, organizationId, password }, current, appr
     await click('Войти')
     await click('ПЗ')
     await click('Обновить ПЗ')
-    for (const order of mix || approval?.resolve ? [current] : [approved, current]) {
+    for (const order of mix || approval?.resolve || approval?.stop ? [current] : [approved, current]) {
       const { title, plan } = order.versions.find(v => v.versionId === order.currentVersionId).snapshot
       const response = page.waitForResponse(r => r.url().endsWith('/production-orders/' + order.orderId))
       await click(order.number + ' · ' + title)
@@ -974,10 +1071,18 @@ async function browserOrders({ origin, organizationId, password }, current, appr
       return
     }
     await page.getByText('Версии и решения', { exact: true }).click()
+    if (approval?.stop) {
+      await page.getByLabel('Ошибка версии запуска').selectOption('critical')
+      await page.getByLabel('Обоснование критичности').fill('Риск качества замеса')
+      const response = page.waitForResponse(r => r.url().endsWith('/mix-errors'))
+      await click('Зарегистрировать ошибку и запретить новые циклы')
+      await page.getByText(/Физическое выполнение не подтверждено/).waitFor()
+      return await (await response).json()
+    }
     if (!mix) {
       const head = current.versions[0]
       await page.getByText('Версия ' + head.version + ' · Предложение · ' + head.reason, { exact: true }).click()
-      for (const label of ['Плановая правка', 'Разрешаю продолжить текущий цикл']) {
+      for (const label of ['Исправление некритической ошибки', 'Разрешаю продолжить текущий цикл']) {
         const control = page.getByLabel(label)
         assert.equal(await control.isChecked(), false)
         await control.check()
@@ -1017,7 +1122,7 @@ async function androidAck({ db, send, chief, organizationId, password, draw }, e
   const { promisify } = await import('node:util')
   const { execFile } = await import('node:child_process')
   const device = randomUUID()
-  const fixture = { origin: apply ? 'https://10.0.2.2:38475' : 'https://10.0.2.2:38473', org: organizationId, password, device,
+  const fixture = { origin: apply ? 'https://10.0.2.2:38475' : 'https://10.0.2.2:38479', org: organizationId, password, device,
     author: draw.authorId, operationId: draw.operationId, versionId: draw.versionId, startId: draw.startAuthorizationId }
   const phase = async name => {
     const register = name === 'register'

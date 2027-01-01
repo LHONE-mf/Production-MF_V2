@@ -5,11 +5,12 @@ import type { AuthorizedActor, RouteAccess } from '../identity/route-access.js'
 
 type QueueRow = {
   operationId: string; orderId: string; versionId: string; workshopId: string; stage: string; status: 'planned';
+  versionError?: { severity: string; permitted: boolean }
   priority: number | null; position: string; revision: string | null;
 }
 
-export function queueEntry({ priority, position, revision, ...entry }: QueueRow) {
-  return entry
+export function queueEntry({ priority, position, revision, versionError, ...entry }: QueueRow) {
+  return versionError ? { ...entry, versionError } : entry
 }
 
 export function queueRevision(workshop: string, rows: QueueRow[]) {
@@ -64,6 +65,8 @@ export async function workshopQueue(tx: PoolClient, actor: AuthorizedActor, work
     SELECT o.id AS "operationId", o.order_id AS "orderId", o.order_version_id AS "versionId",
       o.workshop_id AS "workshopId", o.stage, 'planned' AS status,
       CASE v.snapshot #>> '{plan,priority}' WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END AS priority,
+      (SELECT jsonb_build_object('severity',e.severity,'permitted',e.permitted AND e.operation_id=o.id)
+        FROM current_mix_errors e WHERE (e.org_id,e.order_id)=(o.org_id,o.order_id)) AS "versionError",
       COALESCE(r.position, o.id) AS position, r.revision
     ${issuedOperations}
     LEFT JOIN LATERAL (

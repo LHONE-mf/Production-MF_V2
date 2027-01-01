@@ -38,8 +38,15 @@ internal fun ackDetails(data: JSONObject): String = buildString {
     appendLine("${decision.getString("approvedBy")} · ${decision.getString("approvedAt")}")
     (decision.opt("decisionReason") as? String)?.let { appendLine(it) }
     decision.optJSONObject("applicability")?.let {
-        check(it.getString("kind") == "planned" && it.getString("continuation") == "current_cycle")
-        appendLine("Плановая правка · разрешено продолжить текущий цикл")
+        check(it.getString("continuation") == "current_cycle")
+        when (it.getString("kind")) {
+            "planned" -> appendLine("Плановая правка · разрешено продолжить текущий цикл")
+            "noncritical" -> {
+                check(it.getString("errorId").isNotBlank())
+                appendLine("Исправление некритической ошибки · разрешён только текущий цикл. Новые циклы запрещены.")
+            }
+            else -> error("Нет разрешения продолжить цикл")
+        }
         appendLine("Обоснование · ${it.getString("reason")}")
     } ?: appendLine("Применимость не подтверждена")
     val source = diff.optJSONObject("viscosity")
