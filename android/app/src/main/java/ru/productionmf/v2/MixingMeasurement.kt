@@ -75,9 +75,9 @@ private fun rejectedHistory(saved: JSONObject, author: String, batch: Measuremen
         for (i in history.length() - 1 downTo 0) {
             val record = history.getJSONObject(i)
             val item = record.observation()
-            if (record.getString("authorId") != author ||
-                item.authorization != batch.authorization) continue
-            add(listOf(item.version, item.originalTime, item.mixingIndicator?.label, "${item.parameter} · ${item.value} ${item.unit}",
+            if (record.getString("authorId") != author || item.authorization != batch.authorization) continue
+            if (item.version != batch.version) add("Исходная версия отклонённого измерения · ${item.version}")
+            add(listOf(item.originalTime, item.mixingIndicator?.label, "${item.parameter} · ${item.value} ${item.unit}",
                 item.context.takeIf { it.isNotBlank() }, record.getString("reason")).filterNotNull().joinToString("\n"))
         }
     }
