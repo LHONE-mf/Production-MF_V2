@@ -96,6 +96,7 @@ internal suspend fun readWorkshopQueue(
             } else null,
             row.optJSONObject("versionError")?.let {
                 when {
+                    !it.getBoolean("started") -> "Ошибка версии ПЗ."
                     it.getString("severity") == "critical" -> "Критическая ошибка. Безопасно остановите работу и изолируйте замес."
                     it.getBoolean("permitted") -> "Некритическая ошибка. Разрешён только текущий цикл."
                     else -> "Ошибка версии. Дождитесь решения перед продолжением."

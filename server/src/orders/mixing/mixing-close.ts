@@ -43,8 +43,11 @@ async function verifiedOutput(load: typeof readBatch, tx: PoolClient, actor: Aut
   fail: RouteAccess['fail']) {
   const { batch, journal, current, submission, coverage, snapshot } = await load(tx, actor, operationId, fail)
   if (!batch.closed) await requireOpenMix(tx, actor.org_id, operationId, fail)
-  if ((await lateSubmissions(tx, actor.org_id, operationId, batch)).pending.length) {
-    return fail(409, 'late_mixing_submission', 'Конфликт передачи прежней версии блокирует закрытие замеса')
+  const { pending } = await lateSubmissions(tx, actor.org_id, operationId, batch)
+  if (pending.length) {
+    return fail(409, 'late_mixing_submission', pending.some(row => row.source.versionId === batch.effective.version)
+      ? 'Конфликт передачи действующей версии блокирует закрытие замеса'
+      : 'Конфликт передачи прежней версии блокирует закрытие замеса')
   }
   if (batch.closed && !input) return { closed: true as const }
   if (batch.closed || (input && (!current || submission.eventId !== input.submissionEventId.toLowerCase() ||

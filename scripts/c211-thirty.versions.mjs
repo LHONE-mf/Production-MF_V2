@@ -409,7 +409,7 @@ async function checkProposals(fixture, journal, nextOrder) {
   const active = await browserOrders(fixture, await get(chief, order), nextOrder, undefined, { latest, force })
   assert.equal(active.versionError.permitted, true)
   const queue = await get(operator, '/operations?workshopId=' + workshopId)
-  assert.deepEqual(queue.find(row => row.operationId === operationId).versionError, { severity: 'noncritical', permitted: true })
+  assert.deepEqual(queue.find(row => row.operationId === operationId).versionError, { severity: 'noncritical', permitted: true, started: true })
   assert.equal((await get(operator, '/operations/' + operationId + '/critical-start', 409)).code, 'quality_restricted')
   await owner.query("INSERT INTO quality_holds (org_id,id,position_id,reason) VALUES ($1,$2,$3,'isolation')",
     [organizationId, hold, draw.positionId])
@@ -758,7 +758,12 @@ export async function raceStart({ state, settings, rest, tech, a, order, operati
     const confirm = post(a, start + '/confirm', 409, confirmation)
     await waitForLock(gate, 2)
     await gate.query('COMMIT')
-    assert.equal((await error).body.versionError.startId, null)
+    const stopped = (await error).body
+    assert.equal(stopped.versionError.startId, null)
+    const queue = await rest('GET', '/operations?workshopId=' + stopped.routeConfirmation.mixingOperation.workshopId,
+      200, { ...a, Origin: origin }, undefined, origin)
+    assert.deepEqual(queue.body.find(row => row.operationId === operationId).versionError,
+      { severity: 'critical', permitted: false, started: false })
     assert.equal((await confirm).body.code, 'quality_restricted')
     assert.equal((await post(a, start, 409, { versionId: confirmation.versionId,
       requestedQuantity: '18', unit: 'kg' })).body.code, 'quality_restricted')
@@ -1122,7 +1127,7 @@ async function androidAck({ db, send, chief, organizationId, password, draw }, e
   const { promisify } = await import('node:util')
   const { execFile } = await import('node:child_process')
   const device = randomUUID()
-  const fixture = { origin: apply ? 'https://10.0.2.2:38475' : 'https://10.0.2.2:38479', org: organizationId, password, device,
+  const fixture = { origin: apply ? 'https://10.0.2.2:38475' : 'https://10.0.2.2:38473', org: organizationId, password, device,
     author: draw.authorId, operationId: draw.operationId, versionId: draw.versionId, startId: draw.startAuthorizationId }
   const phase = async name => {
     const register = name === 'register'

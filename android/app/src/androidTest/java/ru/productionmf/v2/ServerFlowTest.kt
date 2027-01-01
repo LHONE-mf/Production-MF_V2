@@ -1347,6 +1347,7 @@ class ServerFlowTest {
                         assertMissing("Повторить подписанный оригинал")
                         assertEquals(data.getString("hash"), sourceChecksum(checkNotNull(saved()).getString("pending")))
                     } else if (phase == "apply") {
+                        awaitContaining("Некритическая ошибка. Разрешён только текущий цикл. Новые циклы запрещены.")
                         press(open)
                         awaitContaining("Исправление некритической ошибки")
                         type("Причина подтверждения", "Проверена новая цель")

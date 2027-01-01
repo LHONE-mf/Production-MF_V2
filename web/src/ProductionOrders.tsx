@@ -37,7 +37,7 @@ type Snapshot = { title: string; description: string; plan: Planning; proposedIt
 type Version = { versionId: string; baseVersionId: string | null; version: number; reason: string; authorId: string; at: string; proposal: boolean;
   cardWithdrawn: boolean; cardVersionId: string | null; cardDraftVersionId: string | null; snapshot: Snapshot }
 type Order = { orderId: string; number: string; status: string; currentVersionId: string; approvedVersionId: string | null;
-  versionError?: { id: string; operationId: string; versionId: string; severity: 'critical' | 'noncritical'; reason: string; authorId: string; at: string; permitted: boolean }
+  versionError?: { id: string; startId: string | null; operationId: string; versionId: string; severity: 'critical' | 'noncritical'; reason: string; authorId: string; at: string; permitted: boolean }
   routeConfirmation?: ConfirmedRoute; versions: Version[]; decisions: { applicability?: { kind: 'planned' | 'noncritical'; continuation: 'current_cycle'; reason: string }; action: string; reason: string; versionId: string; authorId: string; at: string }[] }
 type Read = <T>(path: string) => Promise<T>
 type Write = <T>(path: string, body: object, key: string) => Promise<T>
@@ -198,7 +198,8 @@ function OrderHistory({ order, items, csrf, decide, busy, chief }: {
   return <details>
     <summary>Версии и решения</summary>
     {error && <p role="alert">
-      {error.severity === 'critical'
+      {!error.startId ? (error.severity === 'critical' ? 'Критическая' : 'Некритическая') + ' ошибка до запуска.'
+        : error.severity === 'critical'
         ? 'Критическая ошибка. Требуются безопасная остановка и изоляция. Физическое выполнение не подтверждено.'
         : error.permitted ? 'Некритическая ошибка. Решение относится только к исходному циклу.' : 'Некритическая ошибка. Продолжение запрещено до решения.'}
       {' '}Новые циклы запрещены. Версия {order.versions.find(v => v.versionId === error.versionId)?.version} · {error.reason} · {error.authorId} · {new Date(error.at).toLocaleString()}

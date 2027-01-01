@@ -18,7 +18,7 @@ export function SubmissionConflict({ row, operation, csrf, reasons, refresh }: {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   return <section style={{ overflowWrap: 'anywhere' }}>
-    <h4>Конфликт передачи v1 · закрытие заблокировано</h4>
+    <h4>Конфликт передачи версии {row.versionId} · закрытие заблокировано</h4>
     <p>{row.eventId} · Автор {row.authorId} · Получено {row.receivedAt}</p>
     {conflictId && reviewHash && ack && transition && materials && row.original ? <>
       <details><summary>Подписанный оригинал v1</summary>{row.original}<p>SHA-256 {row.hash}</p></details>
