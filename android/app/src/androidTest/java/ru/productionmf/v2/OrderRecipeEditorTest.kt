@@ -1,6 +1,9 @@
 package ru.productionmf.v2
 
 import android.util.Base64
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performClick
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.flow.first
@@ -18,6 +21,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import java.util.UUID
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Rule
 import org.junit.Test
@@ -64,6 +68,67 @@ class OrderRecipeEditorTest {
         }
     }
 
+    private suspend fun registerDamage(
+        fixture: JSONObject, api: WifiApi, vault: Vault, settings: ServerSettings, token: String, author: String,
+    ) {
+        val proxy = settings.copy(origin = fixture.getString("proxyOrigin"))
+        val owner = outputDamageOwner(proxy, author, "web-pack")
+        val reason = "Трещина корпуса"
+        fun await(text: String) {
+            compose.waitUntil(10_000) { compose.onAllNodesWithText(text).fetchSemanticsNodes().size == 1 }
+            compose.onNodeWithText(text).performScrollTo().assertIsDisplayed()
+        }
+        fun find() {
+            compose.onNodeWithText("Повреждение выпуска").performClick()
+            compose.onNodeWithText("Код упаковки").performTextReplacement("web-pack")
+            compose.onNodeWithText("Найти выпуск").performClick()
+        }
+        suspend fun posts() = api.request(proxy.origin, "/__queue_probe").getJSONArray("outputKeys")
+        compose.setContent {
+            OutputDamageButton { code, report -> outputDamage(api, vault, proxy, token, author, code, report) }
+        }
+        find()
+        await("Партия web-1 · А · Выдано / Android mix")
+        await("Целиком · 1 kg")
+        compose.onNodeWithText("web-pack").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Опишите повреждение").performScrollTo().performTextReplacement(reason)
+        compose.onNodeWithText("Подтверждаю повреждение всей упаковки").performClick()
+        await("Нет подтверждения. Повторите поиск по тому же коду.")
+        compose.onNodeWithText("Закрыть").performClick()
+        val saved = checkNotNull(vault.pendingDamage(owner))
+        val report = JSONObject(saved)
+        assertEquals(fixture.getString("positionId"), report.getString("positionId"))
+        assertEquals(reason, report.getString("reason"))
+        val keys = JSONArray().put(report.getString("key"))
+        assertEquals(keys.toString(), posts().toString())
+
+        val office = ServerFlowTest.Office(settings.origin)
+        office.request("/auth/login", JSONObject().put("organizationId", fixture.getString("organizationId"))
+            .put("login", "queue-chief").put("password", fixture.getString("password")))
+        suspend fun scope(vararg ids: String) {
+            office.request("/employees/$author", JSONObject().put("workshopIds", JSONArray(ids.toList())), method = "PATCH")
+        }
+        val empty = fixture.getString("empty")
+        scope(empty)
+        try {
+            find()
+            await("Нет доступа к участку. Запись сохранена для повтора.")
+            compose.onNodeWithText("Повторить отправку").assertDoesNotExist()
+            compose.onNodeWithText("Закрыть").performClick()
+            assertEquals(saved, vault.pendingDamage(owner))
+            assertEquals(keys.toString(), posts().toString())
+        } finally {
+            scope(fixture.getString("source"), empty)
+        }
+        find()
+        await("Подтвердите повтор прежней записи")
+        compose.onNodeWithText(reason).performScrollTo().assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText("Повторить отправку").performClick()
+        await("Повреждение зарегистрировано. Вся упаковка изолирована.")
+        assertEquals(keys.put(report.getString("key")).toString(), posts().toString())
+        check(vault.pendingDamage(owner) == null)
+    }
+
     @Test fun approvedSuspensionStart() {
         val value = InstrumentationRegistry.getArguments().getString("mfFollowOn")
         assumeNotNull(value)
@@ -95,21 +160,7 @@ class OrderRecipeEditorTest {
                     "POST", JSONObject(body.toString()).put("versionId", competing.getString("versionId")), token, key)
                 val damage = fixture.optBoolean("damage")
                 val receipt = if (damage) {
-                    val code = "web-pack"
-                    val report = outputDamage(api, vault, settings, token, author, code, null)
-                    assertEquals(fixture.getString("positionId"), report.getString("positionId"))
-                    assertEquals("1", report.getString("quantity"))
-                    assertEquals("kg", report.getString("unit"))
-                    report.put("key", key).put("reason", "Трещина корпуса")
-                    val owner = outputDamageOwner(settings, author, code)
-                    // Reopen the encrypted command both before delivery and after commit without local ACK.
-                    repeat(2) {
-                        vault.rememberDamage(owner, report.toString())
-                        val reopened = outputDamage(api, vault, settings, token, author, code, null)
-                        assertEquals(key, reopened.getString("key"))
-                        outputDamage(api, vault, settings, token, author, code, reopened)
-                        check(vault.pendingDamage(owner) == null)
-                    }
+                    registerDamage(fixture, api, vault, settings, token, author)
                     null
                 } else reserve().also {
                     check(!it.getBoolean("replayed") && it.has("confirmationToken"))

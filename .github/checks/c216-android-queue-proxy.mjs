@@ -5,6 +5,7 @@ import { checkServerIdentity } from 'node:tls'
 const [caFile, port, receiptKeys] = process.argv.slice(2)
 let loseInput = process.argv[5]
 let loseDamage = true
+const outputKeys = []
 const ca = readFileSync(caFile)
 // Separate listener lifetime for the two-draft API 35 test. Never log cursors or envelopes.
 const t13 = process.env.MF_T13 === '1'
@@ -108,7 +109,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   }
   if (incoming.url === '/api/v1/__queue_probe') {
     outgoing.setHeader('Content-Type', 'application/json')
-    outgoing.end(JSON.stringify({ ...attempts, preflight, recoveryTrace, submissionPosts, materialPostsReceived, queueReads, measurementReads }))
+    outgoing.end(JSON.stringify({ ...attempts, outputKeys, preflight, recoveryTrace, submissionPosts, materialPostsReceived, queueReads, measurementReads }))
     return
   }
   // Opening the form succeeds. Only the first pre-submit check is unavailable.
@@ -122,6 +123,8 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   if (receiptKeys && transfer && incoming.method === 'POST') {
     appendFileSync(receiptKeys, transfer[1] + ' ' + incoming.headers['idempotency-key'] + '\n')
   }
+  const outputDamage = incoming.url === '/api/v1/inventory/output-damage' && incoming.method === 'POST'
+  if (outputDamage) outputKeys.push(incoming.headers['idempotency-key'])
   const queueMove = incoming.method === 'PATCH' && /^\/api\/v1\/operations\/[a-f0-9-]+\/queue$/.test(incoming.url)
   const materialPath = /^\/api\/v1\/production-orders\/[a-f0-9-]+\/material-request$/.test(incoming.url)
   const materialRequest = incoming.method === 'POST' && materialPath
@@ -236,6 +239,12 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
         process.stdout.write('T09 regular 409\n')
       }
       if (incoming.url === '/api/v1/sync/snapshot') process.stdout.write(`T09 snapshot ${response.statusCode}\n`)
+    }
+    if (outputDamage && outputKeys.length === 1 && response.statusCode === 200) {
+      console.log('T15 output damage 200 dropped')
+      response.resume()
+      outgoing.destroy()
+      return
     }
     if (receiptKeys && incoming.url === "/api/v1/inventory/received-damage" && incoming.method === "POST" && response.statusCode === 200) {
       process.stdout.write(`T15 HTTP ${new Date().toISOString()} POST damage 200${loseDamage ? ' dropped' : ''}\n`)

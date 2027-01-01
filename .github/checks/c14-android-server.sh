@@ -1043,7 +1043,8 @@ output_digest() {
   [[ -n "$before" ]]
   follow_start() {
     timeout -k 5s 60s adb shell am instrument -w -r -e class "$package.OrderRecipeEditorTest#approvedSuspensionStart" \
-      -e mfFollowOn "$(jq -sc --argjson damage "$1" --arg positionId "$output" 'add + {$damage,$positionId}' "$state/operator-queue.json" "$state/follow.json" | base64 -w 0)" \
+      -e mfFollowOn "$(jq -sc --argjson damage "$1" --arg positionId "$output" --arg proxyOrigin "$(jq -er .origin "$state/proxy-queue.json")" \
+        'add + {$damage,$positionId,$proxyOrigin}' "$state/operator-queue.json" "$state/follow.json" | base64 -w 0)" \
       ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/follow.txt"
     grep -Fxq 'OK (1 test)' "$state/follow.txt"
   }
@@ -1125,7 +1126,8 @@ output_digest() {
   damaged=$(damage_digest)
   restore_copy mf_damaged_restored
   [[ $(damage_digest) == "$damaged" ]]
-  echo 'T15 Android damage: A5.8 critical, 1 kg isolated, 409 quality_restricted, unchanged positive QC and stock, exact restore'
+  grep -Fxq 'T15 output damage 200 dropped' "$state/queue-proxy.log"
+  echo 'T15 Android damage UI: lost ACK, denied without POST, same-key retry, A5.8 critical, 1 kg isolated, 409 quality_restricted, unchanged positive QC and stock, exact restore'
 
   queue_db=mf_negative
   export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
