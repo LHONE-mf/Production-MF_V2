@@ -113,7 +113,7 @@ internal fun WorkshopQueueScreen(
     acknowledge: (suspend (QueueOperation?, AckConfirmation?) -> AckView)? = null,
     read: suspend (String?) -> OperatorQueueSnapshot,
 ) {
-    // Keep only the explicit selection while this session refreshes its access.
+    // Keep the displayed workshop while this session refreshes its access.
     var selected by remember { mutableStateOf<String?>(null) }
     if (profile == null) {
         Text("Подтвердите полномочия по Wi-Fi")
@@ -130,8 +130,8 @@ internal fun WorkshopQueueScreen(
     val viewer = profile.name to profile.role
     var attempt by remember { mutableStateOf(0) }
     var workshops by remember(viewer) { mutableStateOf(emptyList<QueueWorkshop>()) }
-    var result by remember(viewer, network, visible, selected, attempt) { mutableStateOf<OperatorQueueSnapshot?>(null) }
-    var error by remember(viewer, network, visible, selected, attempt) { mutableStateOf<String?>(null) }
+    var result by remember(viewer, network, visible, attempt) { mutableStateOf<OperatorQueueSnapshot?>(null) }
+    var error by remember(viewer, network, visible, attempt) { mutableStateOf<String?>(null) }
 
     val workshopContext = selected ?: workshops.firstOrNull()?.id
     var proposal by remember(viewer, visible, workshopContext) { mutableStateOf<QueueMove?>(null) }
@@ -179,7 +179,7 @@ internal fun WorkshopQueueScreen(
 
     var refresh by remember { mutableStateOf(0) }
     // The default workshop comes from this read. Publishing it must not restart the load.
-    LaunchedEffect(viewer, network, visible, selected, attempt, profile.assignmentIds) {
+    LaunchedEffect(viewer, network, visible, attempt, profile.assignmentIds) {
         if (!visible) return@LaunchedEffect
         // Withdraw stale controls immediately, keeping forms for unaffected operations.
         // Only a new online queue read can add a personal mark.
@@ -209,6 +209,7 @@ internal fun WorkshopQueueScreen(
                 }
                 if (materialTarget?.let { !includes(it) } == true) materialTarget = null
                 if (materialRetry?.first?.let { !includes(it) } == true) materialRetry = null
+                if (selected == null) selected = snapshot.selected
                 workshops = snapshot.workshops
                 error = null
                 result = snapshot
@@ -266,6 +267,7 @@ internal fun WorkshopQueueScreen(
                 notice = ""
             }
             selected = workshop.id
+            attempt++
         }) {
             Text(if (workshop.id == workshopContext) "Выбран участок · ${workshop.code}" else workshop.code)
         }

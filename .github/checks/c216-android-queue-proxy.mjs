@@ -43,6 +43,7 @@ let materialPostsReceived = 0
 let queueReads = 0
 let measurementReads = 0
 let submissionPosts = 0
+let preparationPostsReceived = 0
 const recoveryTrace = []
 let preflight = null
 const submissionCommitted = Promise.withResolvers()
@@ -109,7 +110,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   }
   if (incoming.url === '/api/v1/__queue_probe') {
     outgoing.setHeader('Content-Type', 'application/json')
-    outgoing.end(JSON.stringify({ ...attempts, outputKeys, preflight, recoveryTrace, submissionPosts, materialPostsReceived, queueReads, measurementReads }))
+    outgoing.end(JSON.stringify({ ...attempts, outputKeys, preflight, recoveryTrace, submissionPosts, preparationPostsReceived, materialPostsReceived, queueReads, measurementReads }))
     return
   }
   // Opening the form succeeds. Only the first pre-submit check is unavailable.
@@ -140,7 +141,10 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   const consumption = incoming.method === 'POST' && incoming.url.endsWith('/mixing-inputs/consume')
   const remaining = incoming.method === 'POST' && incoming.url.endsWith('/mixing-inputs/confirm-remaining')
   const preparation = incoming.method === 'POST' && incoming.url.endsWith('/mixing-preparations')
-  if (preparation) preflight?.push('POST')
+  if (preparation) {
+    preparationPostsReceived++
+    preflight?.push('POST')
+  }
   const batchRead = incoming.method === 'GET' && incoming.url.endsWith('/mixing-preparations')
   if (batchRead && preflight?.length === 0) {
     preflight.push('batch 503')

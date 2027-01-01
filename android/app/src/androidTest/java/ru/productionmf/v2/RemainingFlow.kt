@@ -759,9 +759,12 @@ private fun QueueDeviceUi.recoverSubmission(
 }
 
 
-private fun preparationPosts(app: Application, fixture: JSONObject) = runBlocking {
-    WifiApi(app).use { it.request(fixture.getString("origin"), "/__queue_probe").getJSONArray("preparation") }
+private fun preparationProbe(app: Application, fixture: JSONObject) = runBlocking {
+    WifiApi(app).use { it.request(fixture.getString("origin"), "/__queue_probe") }
 }
+
+private fun preparationPosts(app: Application, fixture: JSONObject) =
+    preparationProbe(app, fixture).getJSONArray("preparation")
 
 private fun QueueDeviceUi.fillPreparation(pack: String, crew: Boolean, drying: String? = null) {
     press("Упаковки: $pack")
@@ -951,7 +954,11 @@ internal fun QueueDeviceUi.checkPreparationInput(app: Application, fixture: JSON
     assertEquals(0, preparationPosts(app, fixture).length())
     press("Записать наблюдение онлайн")
     await("Нет квитанции подготовки. Откройте подготовку снова по Wi-Fi.")
-    val first = preparationPosts(app, fixture).getJSONObject(0)
+    val probe = preparationProbe(app, fixture)
+    assertEquals("Preparation POSTs received by HTTPS proxy", 1, probe.getInt("preparationPostsReceived"))
+    val attempts = probe.getJSONArray("preparation")
+    assertEquals("Preparation responses received from server", 1, attempts.length())
+    val first = attempts.getJSONObject(0)
     assertEquals(201, first.getInt("status"))
     val receipt = JSONObject(first.getString("receipt"))
     val label = "Квитанция подготовки " + receipt.getString("eventId")

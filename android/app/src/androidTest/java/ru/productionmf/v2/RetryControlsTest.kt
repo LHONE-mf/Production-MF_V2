@@ -23,7 +23,9 @@ import androidx.core.app.ActivityOptionsCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -33,6 +35,55 @@ import org.junit.Test
 
 class MaterialRetryTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun refreshKeepsDisplayedWorkshopWhenAccessChangesDuringAnOlderRead() {
+        val network = NetworkRoutes().changes
+        val master = Profile("Мастер", "supervisor", listOf("А"))
+        val profile = mutableStateOf<Profile?>(master)
+        val a = QueueWorkshop("a", "А")
+        val b = QueueWorkshop("b", "Б")
+        val initial = OperatorQueueSnapshot(listOf(a), a.id, listOf(QueueOperation("Замес", "ПЗ")))
+        val release = CompletableDeferred<Unit>()
+        val finished = CompletableDeferred<Unit>()
+        val requests = mutableListOf<String?>()
+        compose.setContent {
+            Column {
+                WorkshopQueueScreen(profile.value, network) { selected ->
+                    requests += selected
+                    when (requests.size) {
+                        1 -> initial
+                        2 -> withContext(NonCancellable) {
+                            release.await()
+                            finished.complete(Unit)
+                            initial
+                        }
+                        else -> OperatorQueueSnapshot(listOf(b), selected ?: b.id, emptyList(), denied = selected == a.id)
+                    }
+                }
+            }
+        }
+        try {
+            compose.onNodeWithText("Выбран участок · А").assertExists()
+            compose.onNodeWithText("Обновить очередь").performClick()
+            compose.onNodeWithText("Загрузка очереди…").assertExists()
+            compose.runOnIdle {
+                assertEquals(2, requests.size)
+                profile.value = null
+            }
+            compose.onNodeWithText("Подтвердите полномочия по Wi-Fi").assertExists()
+            compose.runOnIdle { profile.value = master.copy(workshops = listOf("Б")) }
+            val denied = compose.onNodeWithText("Участок больше не закреплён за вами.")
+            denied.assertExists()
+            release.complete(Unit)
+            compose.waitUntil { finished.isCompleted }
+            denied.assertExists()
+            compose.onNodeWithText("Замес").assertDoesNotExist()
+            compose.onNodeWithText("На этот участок пока ничего не выдано.").assertDoesNotExist()
+            compose.runOnIdle { assertEquals(listOf(null, "a", "a"), requests) }
+        } finally {
+            release.complete(Unit)
+        }
+    }
 
     @Test fun openMaterialRequestSurvivesQueueRefreshUntilAccessIsWithdrawn() {
         val routes = NetworkRoutes()
