@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { bootstrap, connect, hashSecret, migrate, required, transaction } from './db.js'
 
-test('upgrades through 038 preserve assignments, orders, stock and originals without binding existing locations', async t => {
+test('upgrades through 039 preserve assignments, orders, stock and originals without binding existing locations', async t => {
   const owner = connect(required('C213_TEST_UPGRADE_OWNER_URL'))
   const runtime = connect(required('C213_TEST_UPGRADE_APP_URL'))
   t.after(async () => { await owner.end(); await runtime.end() })
@@ -210,7 +210,7 @@ test('upgrades through 038 preserve assignments, orders, stock and originals wit
   await migrate(owner, 'test', role)
   const after = await owner.query('SELECT filename,checksum,applied_at FROM c11_migrations ORDER BY filename')
   await migrate(owner, 'test', role)
-  assert.equal(after.rows.length, 38)
+  assert.equal(after.rows.length, 39)
   assert.equal(after.rows[24].filename, '025_mixing_submitted.sql')
   assert.equal(after.rows[25].filename, '026_component_preparation.sql')
   assert.equal(after.rows[26].filename, '027_preparation_mode.sql')
@@ -224,6 +224,7 @@ test('upgrades through 038 preserve assignments, orders, stock and originals wit
   assert.equal(after.rows[34].filename, '035_accounting_adjusted.sql')
   assert.equal(after.rows[35].filename, '036_reserve_released.sql')
   assert.equal(after.rows[37].filename, '038_version_ack.sql')
+  assert.equal(after.rows[38].filename, '039_late_submission.sql')
   assert.equal((await runtime.query('SELECT FROM operation_version_acknowledgements')).rowCount, 0)
   await assert.rejects(runtime.query('DELETE FROM operation_version_acknowledgements'), { code: '42501' })
   assert.equal(after.rows[36].filename, "037_damage.sql")

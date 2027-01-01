@@ -1,3 +1,4 @@
+import { conflictSubmission, lateSubmissions, verifySubmission, type Submission } from './late-submission.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../../db.js'
@@ -98,18 +99,24 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       const operationId = request.params.operationId.toLowerCase()
       await checkJournalAccess(tx, actor, operationId, fail)
       const { journal, batch, readings, units, coverage, snapshot, submission, current, verified } = await load(tx, actor, operationId, fail)
-      if (batch.transition && !verified) return fail(409, 'version_stale', 'Не удалось сверить факты перехода')
+      const conflicts = actor.role === 'operator' ? [] : await lateSubmissions(tx, actor.org_id, batch.id)
+      if (batch.transition && !verified) {
+        if (conflicts.length) return fail(409, 'late_mixing_submission',
+          'Конфликт передачи ' + conflicts[0].eventId + ' блокирует закрытие. Не удалось сверить факты перехода')
+        return fail(409, 'version_stale', 'Не удалось сверить факты перехода')
+      }
       const { missingMixingIndicators, suspensionMassMeasurementId } = journal
       if (actor.role === 'operator') return { ...journal, startAuthorizationId: batch.id, indicatorUnits: units,
         snapshot, submittedEventId: current ? submission.eventId : undefined, resubmissionRequired: !!submission && !current }
 
       // Same read-only snapshot as the journal. Never expose package data or infer permission to close.
+      const review = conflicts.length ? { ...journal, submissionConflicts: conflicts } : journal
       const reviewGaps = []
       if (missingMixingIndicators.length) reviewGaps.push('mixing_indicators')
       if (!suspensionMassMeasurementId) reviewGaps.push('suspension_mass')
       if (typeof coverage === 'string') reviewGaps.push(coverage)
       else if (coverage.missingConfirmationHandlingUnitIds.length) reviewGaps.push('remaining_confirmations')
-      if (!batch.effective.requirements?.materials?.length) return { ...journal, reviewGaps }
+      if (!batch.effective.requirements?.materials?.length) return { ...review, reviewGaps }
       const { missingConsumptionItemIds } = await missingComponentFacts(tx, actor, operationId, fail, batch)
       const unconfirmed = new Set(typeof coverage === 'string' ? [] : coverage.missingConfirmationHandlingUnitIds)
       const latestDraws = typeof coverage === 'string' ? undefined : coverage.sources.map(source => ({
@@ -127,15 +134,15 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         receivedAt: submission.receivedAt, revision: submission.revision, stale: !current }
       const submissionReview = submission && { eventId: submission.eventId, currentReadings: readings,
         matchesSubmittedDraws: submission.matchesSubmittedDraws, matchesSubmittedReadings: submission.matchesSubmittedReadings }
-      return { ...journal, balance, tolerances, latestSubmission, submissionReview, reviewGaps, hasMissingConsumptionFact: missingConsumptionItemIds.length > 0,
+      return { ...review, balance, tolerances, latestSubmission, submissionReview, reviewGaps, hasMissingConsumptionFact: missingConsumptionItemIds.length > 0,
         consumptionReview: { missingConsumptionItemIds, latestDraws } }
     }))
 
-  api.post<{ Params: { operationId: string }; Body: { versionId: string; startAuthorizationId: string; snapshot?: string } }>(
+  api.post<{ Params: { operationId: string }; Body: Submission }>(
     '/operations/:operationId/mixing-submissions', {
       schema: { params, body: { type: 'object', additionalProperties: false,
         required: ['versionId', 'startAuthorizationId'], properties: { versionId: uuid, startAuthorizationId: uuid,
-          snapshot: { type: 'string', pattern: '^[a-f0-9]{64}$' } } } },
+          signedOriginal: { type: 'string', maxLength: 2048 }, snapshot: { type: 'string', pattern: '^[a-f0-9]{64}$' } } } },
     }, async (request, reply) => {
       const operationId = request.params.operationId.toLowerCase()
       const kind = 'mixing_submitted'
@@ -148,6 +155,10 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         return command(tx, request, org, authorId + ':' + deviceId, kind, [operationId, canonicalJson(request.body)], async () => {
           await requireOpenMix(tx, org, operationId, fail)
           const { batch, journal, readings, coverage, snapshot, submission, current, verified } = await load(tx, actor, operationId, fail)
+          const signed = await verifySubmission(tx, actor, operationId, request.headers['idempotency-key'] as string, request.body, fail)
+          if (signed && batch.effective.version !== signed.event.versionId) {
+            return conflictSubmission(tx, actor, batch, signed, fail)
+          }
           if (batch.id !== request.body.startAuthorizationId.toLowerCase() || batch.effective.version !== request.body.versionId.toLowerCase()) {
             return fail(409, 'version_stale', 'Проверьте запуск и утверждённую версию ПЗ')
           }
@@ -170,7 +181,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
           }
           const latestDrawIds = await submissionDraws(tx, actor, operationId, fail, coverage, batch)
           if (!request.body.snapshot) return fail(409, 'version_stale', 'Обновите журнал перед передачей')
-          const eventId = randomUUID()
+          const eventId = signed?.event.eventId ?? randomUUID()
           const context = { operationId, versionId: batch.effective.version, startAuthorizationId: batch.id, eventId, authorId }
           const original = canonicalJson({ ...context, type: kind, deviceId, requestId: request.headers['idempotency-key'],
             payload: request.body, readings, latestDrawIds, snapshot, revision: (submission?.revision ?? 0) + 1 })

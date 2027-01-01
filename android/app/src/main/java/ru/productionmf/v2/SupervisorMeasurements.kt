@@ -116,6 +116,10 @@ private fun journal(data: JSONObject, operation: String, version: String): Journ
     val latest = data.optJSONObject("latestMeasurementIds")
     val missing = data.optJSONArray("missingMixingIndicators")
     val summary = buildList {
+        for (row in data.optJSONArray("submissionConflicts")?.objects().orEmpty()) {
+            add("Конфликт передачи версии ${row.getString("versionId")} · закрытие замеса заблокировано")
+            add("Автор ${row.getString("authorId")} · ${row.getString("receivedAt")} · ${row.getString("eventId")}")
+        }
         data.optJSONObject("latestSubmission")?.let {
             add("Передача №${it.getInt("revision")} · ${it.getString("receivedAt")} · Автор ${it.getString("authorId")} · ${it.getString("eventId")}")
             add(if (it.opt("stale") == false) "Передача актуальна на момент чтения."
@@ -199,8 +203,9 @@ internal fun SupervisorMeasurements(
             source = data
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: ApiRejected) {
-            message = "Замес ещё не начат или недоступен."
+        } catch (failure: ApiRejected) {
+            message = if (failure.code == "late_mixing_submission") failure.message.orEmpty()
+                else "Замес ещё не начат или недоступен."
         } catch (_: ServerScopeChanged) {
             message = "Серверная среда изменилась."
         } catch (_: IOException) {

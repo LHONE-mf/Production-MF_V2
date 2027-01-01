@@ -32,19 +32,32 @@ fi
 node scripts/c211-thirty.mjs "$state" "$@"
 if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve || ${1:-} == --t12 || ${T14_CLIENTS:-} == android ]]; then
   export PGHOST="$state" PGUSER=fixture
-  pg_dump -Fc postgres -f "$state/route.dump"
-  createdb restored
-  pg_restore --exit-on-error -d restored "$state/route.dump"
-  for database in postgres restored; do
-    for relation in server_events operation_version_acknowledgements event_variants event_processing security_audit stock_movements stock_positions \
-        command_idempotency physical_actions start_authorizations reservations transfers warehouse_transfer_receipts \
-        server_changes measurements measurement_corrections production_orders production_order_versions production_order_drafts order_decisions tech_cards tech_card_versions \
-        tech_card_version_decisions route_confirmations operation_dependencies operations operation_issues operation_assignments handling_units incoming_quality_cases quality_reports quality_decisions quality_holds \
-        active_quality_holds transferable_quality_holds c11_migrations; do
-      psql -XAt -v ON_ERROR_STOP=1 -d "$database" -c "SELECT to_jsonb(t) FROM $relation t ORDER BY 1" >> "$state/$database.rows"
+  verify_restore() {
+    pg_dump -Fc "$1" -f "$state/route.dump"
+    createdb "$2"
+    pg_restore --exit-on-error -d "$2" "$state/route.dump"
+    for database in "$1" "$2"; do
+      for relation in server_events operation_version_acknowledgements event_variants event_processing security_audit stock_movements stock_positions \
+          command_idempotency closed_operations physical_actions start_authorizations reservations transfers warehouse_transfer_receipts \
+          server_changes measurements measurement_corrections production_orders production_order_versions production_order_drafts order_decisions tech_cards tech_card_versions \
+          tech_card_version_decisions route_confirmations operation_dependencies operations operation_issues operation_assignments handling_units incoming_quality_cases quality_reports quality_decisions quality_holds \
+          active_quality_holds transferable_quality_holds c11_migrations; do
+        psql -XAt -v ON_ERROR_STOP=1 -d "$database" -c "SELECT to_jsonb(t) FROM $relation t ORDER BY 1" >> "$state/$database.rows"
+      done
     done
-  done
-  cmp "$state/postgres.rows" "$state/restored.rows"
-  echo 'Restored ledger, original evidence, audit and holds match'
+    cmp "$state/$1.rows" "$state/$2.rows"
+    echo 'Restored ledger, original evidence, audit and holds match'
+  }
+  verify_restore postgres restored
+  if [[ ${1:-} == --t12 ]]; then
+    verify_restore late late_restored
+    psql -XAt -v ON_ERROR_STOP=1 -d late_restored -c "
+      SELECT count(*) FROM server_events e JOIN event_processing p USING(event_id)
+      JOIN command_idempotency c ON c.org_id=e.org_id AND c.request_id=e.event_id AND c.operation='mixing_submitted'
+      JOIN security_audit a ON a.org_id=e.org_id AND a.action=e.kind AND a.detail=c.response
+      WHERE e.kind='mixing_submission' AND p.status='conflict' AND p.conflict_id::text=c.response->>'conflictId'
+        AND c.status_code=409 AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+        AND NOT EXISTS (SELECT FROM closed_operations WHERE org_id=e.org_id)" | grep -qx 1
+  fi
   if [[ ${1:-} == --t12 ]]; then node scripts/c211-thirty.mjs "$state" --t12-restored; fi
 fi

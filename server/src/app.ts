@@ -155,34 +155,7 @@ export async function buildApp(options: {
     return { ...result, csrfToken: csrf(secret), role }
   }
 
-  async function command(
-    tx: PoolClient, request: FastifyRequest, org: string, actor: string, operation: string,
-    input: unknown[], run: () => Promise<Outcome>, onMismatch?: (previous: unknown) => Promise<void>,
-  ) {
-    const header = request.headers['idempotency-key']
-    if (typeof header !== 'string' || !new RegExp(uuidPattern).test(header)) return invalid('Требуется Idempotency-Key (UUID)')
-    const id = header.toLowerCase()
-    const fingerprint = mac('command', JSON.stringify(input))
-    const previous = await tx.query<{ request_fingerprint: Buffer; status_code: number; response: unknown }>(`
-      SELECT request_fingerprint,status_code,response FROM command_idempotency
-      WHERE org_id=$1 AND actor_scope=$2 AND operation=$3 AND request_id=$4`, [org, actor, operation, id])
-    const row = previous.rows[0]
-    if (row) {
-      if (!timingSafeEqual(row.request_fingerprint, fingerprint)) {
-        const message = 'Этот ключ уже использован для другой команды'
-        if (!onMismatch) return fail(409, 'idempotency_mismatch', message)
-        // Commit evidence of conflicting originals without executing the command.
-        await onMismatch(row.response)
-        return { status: 409, body: { code: 'idempotency_mismatch', message } }
-      }
-      return { status: row.status_code, body: row.response, replayed: true as const }
-    }
-    const result = await run()
-    await tx.query(`
-      INSERT INTO command_idempotency (org_id,actor_scope,operation,request_id,request_fingerprint,status_code,response)
-      VALUES ($1,$2,$3,$4,$5,$6,$7)`, [org, actor, operation, id, fingerprint, result.status, result.body ?? null])
-    return result
-  }
+  const command = idempotentCommand(mac)
 
   app.addHook('onRequest', async (_request, reply) => {
     reply.header('X-Content-Type-Options', 'nosniff')
@@ -340,4 +313,35 @@ export async function buildApp(options: {
     registerIdentityRoutes(api, db, { fail, withAccess, command })
   }, { prefix: '/api/v1' })
   return app
+}
+
+export function idempotentCommand(mac: (purpose: string, data: string) => Buffer) {
+  return async function command(
+    tx: PoolClient, request: FastifyRequest, org: string, actor: string, operation: string,
+    input: unknown[], run: () => Promise<Outcome>, onMismatch?: (previous: unknown) => Promise<void>,
+  ) {
+    const header = request.headers['idempotency-key']
+    if (typeof header !== 'string' || !new RegExp(uuidPattern).test(header)) return invalid('Требуется Idempotency-Key (UUID)')
+    const id = header.toLowerCase()
+    const fingerprint = mac('command', JSON.stringify(input))
+    const previous = await tx.query<{ request_fingerprint: Buffer; status_code: number; response: unknown }>(`
+      SELECT request_fingerprint,status_code,response FROM command_idempotency
+      WHERE org_id=$1 AND actor_scope=$2 AND operation=$3 AND request_id=$4`, [org, actor, operation, id])
+    const row = previous.rows[0]
+    if (row) {
+      if (!timingSafeEqual(row.request_fingerprint, fingerprint)) {
+        const message = 'Этот ключ уже использован для другой команды'
+        if (!onMismatch) return fail(409, 'idempotency_mismatch', message)
+        // Commit evidence of conflicting originals without executing the command.
+        await onMismatch(row.response)
+        return { status: 409, body: { code: 'idempotency_mismatch', message } }
+      }
+      return { status: row.status_code, body: row.response, replayed: true as const }
+    }
+    const result = await run()
+    await tx.query(`
+      INSERT INTO command_idempotency (org_id,actor_scope,operation,request_id,request_fingerprint,status_code,response)
+      VALUES ($1,$2,$3,$4,$5,$6,$7)`, [org, actor, operation, id, fingerprint, result.status, result.body ?? null])
+    return result
+  }
 }

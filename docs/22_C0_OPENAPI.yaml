@@ -2656,6 +2656,11 @@ paths:
         Смена тела под тем же ключом даёт idempotency_mismatch. Новый ключ для уже переданного снимка, устаревший или отсутствующий snapshot
         или несовпадение запуска и версии дают version_stale. Недостающие факты и неподдерживаемая
         подготовка дают 409 invalid_request. Источник автора и времени регистрации — сервер.
+        Для действующей новой версии поздняя подписанная передача версии запуска получает
+        409 late_mixing_submission с неизменной квитанцией конфликта. Статус conflict,
+        conflictId, eventId, operationId, versionId, startAuthorizationId, authorId, deviceId,
+        occurredAt, receivedAt, originalHash (SHA-256 в hex), requirementsVersionId и transitionId.
+        Она не применяется к новой версии и блокирует закрытие. ACK не активирует переход.
       security:
       - bearerSession: []
       parameters:
@@ -2678,6 +2683,15 @@ paths:
               properties:
                 versionId: { type: string, format: uuid }
                 startAuthorizationId: { type: string, format: uuid }
+                signedOriginal:
+                  type: string
+                  maxLength: 2048
+                  description: >-
+                    Канонический JSON UTF-8 с отсортированными ключами. type равен mixing_submission,
+                    eventId равен Idempotency-Key в нижнем регистре, operationId из пути, versionId,
+                    startAuthorizationId и snapshot из тела, authorId и deviceId из сессии,
+                    occurredAt из телефона. deviceSignature в Base64 подписывает канонический
+                    JSON без самой подписи (SHA256withECDSA). Старые команды v1 остаются без подписи.
                 snapshot:
                   type: string
                   pattern: '^[a-f0-9]{64}$'
@@ -3165,6 +3179,18 @@ paths:
                           Пары идентификаторов на момент GET совпадают с оригиналом передачи.
                           При новом замере или новой правке итогового замера даже с тем же
                           числовым результатом возвращается false.
+                  submissionConflicts:
+                    type: array
+                    description: Поздние передачи версии запуска для мастера участка и начальника. Блокируют закрытие независимо от reviewGaps.
+                    items:
+                      type: object
+                      required: [eventId, versionId, authorId, receivedAt, conflictId]
+                      properties:
+                        eventId: { type: string, format: uuid }
+                        versionId: { type: string, format: uuid }
+                        authorId: { type: string, format: uuid }
+                        receivedAt: { type: string, format: date-time }
+                        conflictId: { type: [string, 'null'], format: uuid }
                   reviewGaps:
                     type: array
                     uniqueItems: true
@@ -6730,6 +6756,7 @@ components:
       - account_blocked
       - password_change_required
       - version_stale
+      - late_mixing_submission
       - start_confirmation_pending
       - insufficient_quantity
       - quality_restricted

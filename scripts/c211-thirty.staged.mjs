@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import Fastify from 'fastify'
+import { idempotentCommand } from '../server/dist/app.js'
 import { hashSecret } from '../server/dist/db.js'
 import { batchFacts } from '../server/dist/orders/mixing/batch-facts.js'
 import { currentBatch } from '../server/dist/orders/mixing/mixing-batch.js'
@@ -10,7 +11,7 @@ import { registerMixingClose } from '../server/dist/orders/mixing/mixing-close.j
 import { registerProductionQuality } from '../server/dist/orders/mixing/production-quality.js'
 
 // No listener. Supply sessions, command receipts and the uncommitted version inside the fixture transaction.
-export async function stagedMix(tx, fixture, batch, original, expected) {
+export async function stagedMix(tx, fixture, batch, original, expected, handoff) {
   const { organizationId: org, dest, workshopId, order } = fixture
   const { id, startVersion, effective: { version: versionId }, transition } = batch
   const { operationId } = transition
@@ -22,18 +23,12 @@ export async function stagedMix(tx, fixture, batch, original, expected) {
     async withAccess(request, mode, requirement, run) {
       const { rows: [actor] } = await tx.query(`SELECT e.org_id,e.id AS employee_id,e.role,s.device_id,
         e.access_revision FROM employees e JOIN sessions s ON (s.org_id,s.employee_id)=(e.org_id,e.id)
-        WHERE e.org_id=$1 AND e.login=$2 ORDER BY s.device_id NULLS LAST LIMIT 1`, [org, 'test-' + request.headers.role])
+        WHERE e.org_id=$1 AND e.login=$2 ORDER BY (s.device_id=$3) DESC NULLS LAST, s.device_id LIMIT 1`,
+      [org, 'test-' + request.headers.role, handoff && JSON.parse(handoff.body.signedOriginal).deviceId])
       assert.ok(actor)
       return run(tx, actor)
     },
-    async command(client, request, organization, scope, kind, input, run) {
-      const result = await run()
-      await client.query(`INSERT INTO command_idempotency
-        (org_id,actor_scope,operation,request_id,request_fingerprint,status_code,response)
-        VALUES ($1,$2,$3,$4,$5,$6,$7)`, [organization, scope, kind, request.headers['idempotency-key'],
-        hashSecret(JSON.stringify(input)), result.status, result.body])
-      return result
-    },
+    command: idempotentCommand((purpose, input) => hashSecret(purpose + input)),
   }
   async function load(client, actor, operation, fail) {
     const start = await currentBatch(client, actor, operation, fail)
@@ -44,9 +39,9 @@ export async function stagedMix(tx, fixture, batch, original, expected) {
   registerMixingMeasurements(app, access, load)
   registerMixingClose(app, access, load)
   registerProductionQuality(app, access, load)
-  async function call(role, url, payload, status = payload ? 201 : 200) {
+  async function call(role, url, payload, status = payload ? 201 : 200, key = randomUUID()) {
     const response = await app.inject({ method: payload ? 'POST' : 'GET', url, payload,
-      headers: { role, 'idempotency-key': randomUUID() } })
+      headers: { role, 'idempotency-key': key } })
     assert.equal(response.statusCode, status, url + ' ' + response.body)
     return response.json()
   }
@@ -93,6 +88,36 @@ export async function stagedMix(tx, fixture, batch, original, expected) {
     assert.deepEqual([review.versionId, review.submissionEventId], [versionId, receipt.eventId])
     const close = { versionId, submissionEventId: receipt.eventId, decision: 'close', locationId: dest,
       lotNumber: 'T12-v2', packageCode: 'T12-v2', packageKind: 'Бак' }
+    if (handoff) {
+      await tx.query('SAVEPOINT conflict')
+      const late = (body = handoff.body) => call('operator', op + '/mixing-submissions', body, 409, handoff.key)
+      const conflict = await late()
+      assert.equal(conflict.status, 'conflict')
+      assert.equal(conflict.eventId, handoff.key)
+      assert.deepEqual(await late(), conflict)
+      assert.equal((await late({ ...handoff.body, snapshot: '0'.repeat(64) })).code, 'idempotency_mismatch')
+      const { rows } = await tx.query(`SELECT e.original,p.status,p.conflict_id,c.response FROM server_events e
+        JOIN event_processing p USING(event_id) JOIN command_idempotency c ON c.request_id=e.event_id
+        WHERE e.event_id=$1 AND e.original_hash=sha256(convert_to(e.original,'UTF8')) AND c.status_code=409`, [handoff.key])
+      assert.deepEqual(rows, [{ original: handoff.body.signedOriginal, status: 'conflict', conflict_id: conflict.conflictId, response: conflict }])
+      await tx.query('SAVEPOINT withdrawn')
+      await tx.query('DELETE FROM employee_workshops WHERE org_id=$1 AND employee_id=$2', [org, actor.employee_id])
+      await call('operator', op + '/mixing-submissions', handoff.body, 403, handoff.key)
+      await tx.query('ROLLBACK TO withdrawn')
+      assert.deepEqual(await late(), conflict)
+      const blocked = await call('supervisor', op + '/measurements')
+      assert.equal(blocked.latestSubmission.eventId, receipt.eventId)
+      assert.deepEqual(blocked.submissionConflicts.map(c => c.conflictId), [conflict.conflictId])
+      assert.equal((await call('supervisor', op + '/close-review', undefined, 409)).code, conflict.code)
+      assert.equal((await call('supervisor', op + '/close', close, 409)).code, conflict.code)
+      assert.equal((await tx.query('SELECT count(*) FROM stock_movements')).rows[0].count, before)
+      await tx.query('SAVEPOINT invalid_facts')
+      await confirm(startVersion, start)
+      assert.equal((await call('supervisor', op + '/measurements', undefined, 409)).code, conflict.code)
+      await tx.query('ROLLBACK TO invalid_facts')
+      if (fixture.persistConflict) return
+      await tx.query('ROLLBACK TO conflict')
+    }
     await call('supervisor', op + '/close', { ...close, versionId: startVersion }, 409)
     const result = await call('supervisor', op + '/close', close)
     const [mix] = await call('chief', order + '/versions/' + startVersion + '/closed-mixes')
@@ -111,6 +136,6 @@ export async function stagedMix(tx, fixture, batch, original, expected) {
     console.log('T12 rollback handoff, archive, QC', transition.field, result.outputLotId)
   } finally {
     await app.close()
-    await tx.query('ROLLBACK TO staged')
+    if (!fixture.persistConflict) await tx.query('ROLLBACK TO staged')
   }
 }

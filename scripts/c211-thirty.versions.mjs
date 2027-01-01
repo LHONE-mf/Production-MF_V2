@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process'
+import { canonicalJson, connect } from '../server/dist/db.js'
 import { stagedMix } from './c211-thirty.staged.mjs'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
@@ -77,6 +79,13 @@ export async function publishNext({ db, get, send, chief, tech, master, operator
   return { current, change }
 }
 
+function signedHandoff(sign, deviceId, authorId, operationId, context) {
+  const key = randomUUID()
+  const signedOriginal = canonicalJson(sign({ ...context, type: 'mixing_submission', eventId: key, authorId,
+    operationId, deviceId, occurredAt: new Date().toISOString() }))
+  return { key, body: { ...context, signedOriginal } }
+}
+
 // Exercise the same writer and journal in an uncommitted transaction. No application event exists.
 async function versionedFacts(fixture, order, diff, reading, handedOff = false) {
   const { db, organizationId: org, draw } = fixture
@@ -95,6 +104,8 @@ async function versionedFacts(fixture, order, diff, reading, handedOff = false) 
     const start = { id, startVersion, closed: false }
     const base = { version: startVersion, requirements: order.versions.at(-1).snapshot.plan.requirements }
     const original = await batchFacts(tx, org, operationId, { ...start, effective: base })
+    const handoff = signedHandoff(fixture.sign, actor.device_id, actor.employee_id, operationId,
+      { versionId: startVersion, startAuthorizationId: id, snapshot: original.snapshot })
     const { rows: [{ at: effectiveAt }] } = await tx.query('SELECT to_jsonb(clock_timestamp()) AS at')
     const transition = { field, nextStage: diff.nextStage, viscosity: diff.viscosity, operationId, baseVersionId: startVersion,
       proposalId: version, startAuthorizationId: diff.projection.startAuthorizationId, eventId: randomUUID(), effectiveAt }
@@ -152,7 +163,11 @@ async function versionedFacts(fixture, order, diff, reading, handedOff = false) 
     assert.ok(mixed.readings.every(r => r.versionId === version))
     assert.equal(mixed.journal.latestMeasurementIds.viscosity, input.measurementId)
     assert.deepEqual(mixed.coverage, original.coverage)
-    if (!diff.viscosity) await stagedMix(tx, fixture, batch, original, mixed)
+    if (!diff.viscosity) await stagedMix(tx, fixture, batch, original, mixed, handoff)
+    if (fixture.persistConflict) {
+      await tx.query('COMMIT')
+      return
+    }
     const latest = randomUUID()
     await record({ measurementId: latest, occurredAt: (await tx.query('SELECT clock_timestamp()::text AS at')).rows[0].at })
     assert.equal((await read()).journal.latestMeasurementIds.viscosity, latest)
@@ -351,6 +366,16 @@ async function checkProposals(fixture, journal, nextOrder) {
   const target = await get(operator, ackPath)
   assert.deepEqual(target.diff, result)
   await versionedFacts(fixture, active, result, reading)
+  // Fork the existing synthetic route before handoff. Only this disposable copy commits the conflict.
+  const env = { ...process.env, PGHOST: fixture.state, PGUSER: 'fixture' }
+  const dump = fixture.state + '/before.dump'
+  execFileSync('pg_dump', ['-Fc', 'postgres', '-f', dump], { env })
+  execFileSync('createdb', ['late'], { env })
+  execFileSync('pg_restore', ['--exit-on-error', '-d', 'late', dump], { env })
+  const copy = connect('postgres://mf_thirty@localhost/late?host=' + fixture.state)
+  try {
+    await versionedFacts({ ...fixture, db: copy, persistConflict: true }, active, result, reading)
+  } finally { await copy.end() }
   const pending = await sign(target)
   const unchanged = await facts(db)
   for (const change of ["max_quantity=max_quantity+1", "used_at=used_at+interval '1 microsecond'"]) {
@@ -421,10 +446,34 @@ async function checkProposals(fixture, journal, nextOrder) {
   const refreshed = await get(operator, ackPath)
   assert.ok(refreshed.facts.some(f => f.eventId === recorded.eventId))
   const replayAndroid = process.env.T14_CLIENTS === "android" ? await androidAck(fixture, refreshed) : null
+  const phone = await fixture.secondPhone()
+  const clock = await send(phone, '/auth/offline-permit', { bootMarker: '1' }, 200)
   const ready = await sign(refreshed)
+  assert.notEqual(clock.deviceId, ready.deviceId)
+  assert.equal(clock.authorId, ready.authorId)
+  const pathSubmit = op + '/mixing-submissions'
+  const context = { versionId, startAuthorizationId: draw.startAuthorizationId, snapshot: (await get(operator, op + '/measurements')).snapshot }
+  const { key: handoffKey, body: handoffBody } = signedHandoff(fixture.signers.get('second-phone'), clock.deviceId, clock.authorId, operationId, context)
+  const deliver = (actor, status, input = handoffBody) => send(actor, pathSubmit, input, status, 'POST', handoffKey)
+  await deliver(operator, 403)
+  await deliver(outsider.a, 403)
+  await deliver(phone, 403, { ...handoffBody, snapshot: '0'.repeat(64) })
   const retry = await sign(refreshed)
   console.log('T12 proposals', first.proposalId, second.proposalId, 'source', reading.measurementId)
-  return { latest, active, extra, result, replayAndroid, foreign: outsider.chief, ackHash: receipt.originalHash, race: () => submit(ready, [200, 409]),
+  return { latest, active, extra, result, replayAndroid, deliver: async current => {
+    assert.deepEqual(current, context)
+    current.signedOriginal = handoffBody.signedOriginal
+    const accepted = await deliver(phone, 201)
+    assert.equal(accepted.eventId, handoffKey)
+    assert.deepEqual(await deliver(phone, 201), accepted)
+    await deliver(operator, 403)
+    await owner.query("UPDATE operation_assignments SET employee_id=(SELECT id FROM employees WHERE org_id=$1 AND login='test-teammate') WHERE operation_id=$2", [organizationId, operationId])
+    try { await deliver(phone, 403) } finally {
+      await owner.query('UPDATE operation_assignments SET employee_id=$1 WHERE operation_id=$2', [employee, operationId])
+    }
+    assert.deepEqual(await deliver(phone, 201), accepted)
+    return accepted
+  }, foreign: outsider.chief, ackHash: receipt.originalHash, race: () => submit(ready, [200, 409]),
     afterHandoff: async () => {
       await get(operator, ackPath, 409)
       await submit(retry, 409)

@@ -40,7 +40,8 @@ private fun JSONObject.rejectedSubmissions(version: String, start: String): List
             val raw = record.getString("body")
             val body = JSONObject(raw)
             if (body.getString("versionId") != version || body.getString("startAuthorizationId") != start) continue
-            add(RejectedCommand("Отклонённая передача", record.getString("reason"), record.getString("key"), raw))
+            val title = if (record.optString("code") == "late_mixing_submission") "Конфликт передачи" else "Отклонённая передача"
+            add(RejectedCommand(title, record.getString("reason"), record.getString("key"), raw))
         }
     }
 }
@@ -88,8 +89,16 @@ private suspend fun submitOrRead(
         checkSession()
         vault.saveCriticalStart(settings, session, author, address, saved)
     }
-    val original = command ?: JSONObject().put("key", UUID.randomUUID().toString())
-        .put("body", JSONObject().put("versionId", version).put("startAuthorizationId", start).put("snapshot", view.snapshot).toString())
+    val original = command ?: run {
+        val key = UUID.randomUUID().toString()
+        val body = JSONObject().put("versionId", version).put("startAuthorizationId", start).put("snapshot", view.snapshot)
+        val event = JSONObject(body.toString()).put("type", "mixing_submission").put("eventId", key)
+            .put("operationId", operation).put("authorId", author).put("deviceId", settings.deviceId)
+            .put("occurredAt", Instant.now().toString())
+        val signature = DeviceIdentity.signBytes(settings.deviceId, canonicalOrderPlan(event).toByteArray())
+        body.put("signedOriginal", canonicalOrderPlan(event.put("deviceSignature", signature)))
+        JSONObject().put("key", key).put("body", body.toString())
+    }
     if (command == null) {
         saved.put("pending", original)
         store()

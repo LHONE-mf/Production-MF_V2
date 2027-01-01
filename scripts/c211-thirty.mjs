@@ -143,7 +143,7 @@ async function firstShift(fixture) {
 async function secondShift(fixture) {
   const { organizationId, password, chief } = fixture
   const signers = new Map()
-  async function login(account) {
+  async function login(account, signer = account) {
     const deviceId = randomUUID()
     const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
     await rest('POST', '/devices', 201, headersWithKey({}),
@@ -159,7 +159,7 @@ async function secondShift(fixture) {
       organizationId, deviceId, challengeId, login: account, password,
       deviceSignature: sign('sha256', Buffer.from(nonce, 'base64url'), privateKey).toString('base64'),
     })
-    if (t02 || t12) signers.set(account, event => ({
+    if (t02 || t12) signers.set(signer, event => ({
       ...event, deviceSignature: sign('sha256', Buffer.from(canonicalJson(event)), privateKey).toString('base64')
     }))
     return { authorization: 'Bearer ' + sessionToken }
@@ -168,7 +168,8 @@ async function secondShift(fixture) {
   const a = await login('test-operator')
   const master = await login('test-supervisor')
   const teammate = t02 || fillMode ? await login('test-teammate') : undefined
-  const session = { ...fixture, tech, a, master, signers, teammate }
+  const session = { ...fixture, tech, a, master, signers, teammate,
+    secondPhone: () => login('test-operator', 'second-phone') }
   if (fixture.operators.length) {
     const crew = [a]
     for (const account of extraOperators) {
@@ -179,7 +180,7 @@ async function secondShift(fixture) {
   return session
 }
 
-async function route({ organizationId, password, locationId, dest, itemId, finished, suspension, workshopId, wh, qa, tech, a, master, chief, teammate, crew, signers }) {
+async function route({ organizationId, password, locationId, dest, itemId, finished, suspension, workshopId, wh, qa, tech, a, master, chief, teammate, crew, signers, secondPhone }) {
   const get = async (h, path, status = 200) => (await rest('GET', path, status, h)).body
   const send = async (h, path, data, status = 201, method = 'POST', key = randomUUID()) => (await rest(method, path, status, { ...h, 'Idempotency-Key': key }, data)).body
   chief['X-MF-Draft-Plan'] = '3'
@@ -399,7 +400,7 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
       beforeSubmit)
     if (t12) {
       const { checkVersions } = await import('./c211-thirty.versions.mjs')
-      const proof = await checkVersions({ db, owner, sign: signers.get('test-operator'), get, send, chief, tech, master, operator: a, order, cardId, requirements, draw,
+      const proof = await checkVersions({ db, owner, state, secondPhone, signers, sign: signers.get('test-operator'), get, send, chief, tech, master, operator: a, order, cardId, requirements, draw,
         dest, workshopId, origin, organizationId, password, otherShift: async () => secondShift(await firstShift(await seed(owner))) }, run)
       writeFileSync(state + '/t12.json', JSON.stringify({ organizationId, password, ...proof }), { mode: 0o600 })
     } else await run()
@@ -452,13 +453,13 @@ async function handoff(draw, targets, transferId, post, readJournal, beforeSubmi
   context.snapshot = (await readJournal(true)).snapshot
   let receipt
   if (beforeSubmit) {
-    const { race, extra } = await beforeSubmit()
+    const { race, extra, deliver } = await beforeSubmit()
     facts.push(extra)
     const refreshed = await readJournal(true)
     assert.notEqual(refreshed.snapshot, context.snapshot)
     await post('/mixing-submissions', context, 409)
     context.snapshot = refreshed.snapshot
-    const [ack, submitted] = await Promise.all([race(), post('/mixing-submissions', context)])
+    const [ack, submitted] = await Promise.all([race(), deliver(context)])
     assert.ok(ack.applied === false || ack.code === 'version_stale')
     receipt = submitted
   } else receipt = await post('/mixing-submissions', context, preparationRequired ? 409 : 201)

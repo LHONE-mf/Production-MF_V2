@@ -1,3 +1,4 @@
+import { lateSubmissions } from './late-submission.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
@@ -39,6 +40,9 @@ export function singleOutput(batch: Awaited<ReturnType<typeof readBatch>>['batch
 async function verifiedOutput(load: typeof readBatch, tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Decision | null,
   fail: RouteAccess['fail']) {
   const { batch, journal, current, submission, coverage, snapshot } = await load(tx, actor, operationId, fail)
+  if ((await lateSubmissions(tx, actor.org_id, batch.id)).length) {
+    return fail(409, 'late_mixing_submission', 'Конфликт передачи прежней версии блокирует закрытие замеса')
+  }
   if (batch.closed && !input) return { closed: true as const }
   if (batch.closed || (input && (!current || submission.eventId !== input.submissionEventId.toLowerCase() ||
       batch.effective.version !== input.versionId.toLowerCase()))) {
