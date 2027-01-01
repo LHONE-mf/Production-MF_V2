@@ -1052,7 +1052,10 @@ output_digest() {
       -e mfFollowOn "$(jq -sc --argjson damage "$1" --arg positionId "$output" --arg proxyOrigin "$(jq -er .origin "$state/proxy-queue.json")" \
         'add + {$damage,$positionId,$proxyOrigin}' "$state/operator-queue.json" "$state/follow.json" | base64 -w 0)" \
       ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/follow.txt"
-    grep -Fxq 'OK (1 test)' "$state/follow.txt"
+    if ! grep -Fxq 'OK (1 test)' "$state/follow.txt"; then
+      grep -E '^Material form (environment|profile) |^T15 output damage ' "$state/queue-proxy.log" | tail -15 >&2 || true
+      return 1
+    fi
   }
   follow_start false
   [[ $(unchanged) == "$before" ]]

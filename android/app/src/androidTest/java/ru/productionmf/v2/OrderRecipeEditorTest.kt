@@ -1,6 +1,7 @@
 package ru.productionmf.v2
 
 import android.util.Base64
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.performTextReplacement
@@ -81,11 +82,18 @@ class OrderRecipeEditorTest {
         fun find() {
             compose.onNodeWithText("Повреждение выпуска").performClick()
             compose.onNodeWithText("Код упаковки").performTextReplacement("web-pack")
-            compose.onNodeWithText("Найти выпуск").performClick()
+            compose.onNodeWithText("Найти выпуск").assertIsDisplayed().assertIsEnabled().performClick()
         }
         suspend fun posts() = api.request(proxy.origin, "/__queue_probe").getJSONArray("outputKeys")
         compose.setContent {
-            OutputDamageButton { code, report -> outputDamage(api, vault, proxy, token, author, code, report) }
+            OutputDamageButton { code, report ->
+                val pending = vault.pendingDamage(owner)
+                outputDamage(api, vault, proxy, token, author, code, report).also { result ->
+                    if (report == null && pending != null) {
+                        assertEquals(JSONObject(pending).getString("key"), result.getString("key"))
+                    }
+                }
+            }
         }
         find()
         await("Партия web-1 · А · Выдано / Android mix")
@@ -106,7 +114,10 @@ class OrderRecipeEditorTest {
         office.request("/auth/login", JSONObject().put("organizationId", fixture.getString("organizationId"))
             .put("login", "queue-chief").put("password", fixture.getString("password")))
         suspend fun scope(vararg ids: String) {
-            office.request("/employees/$author", JSONObject().put("workshopIds", JSONArray(ids.toList())), method = "PATCH")
+            val updated = office.request("/employees/$author", JSONObject().put("workshopIds", JSONArray(ids.toList())), method = "PATCH")
+            assertEquals(author, updated.getString("employeeId"))
+            val assigned = updated.getJSONArray("workshopIds")
+            assertEquals(ids.sorted(), List(assigned.length()) { assigned.getString(it) }.sorted())
         }
         val empty = fixture.getString("empty")
         scope(empty)
