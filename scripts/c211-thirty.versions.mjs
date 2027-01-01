@@ -187,6 +187,8 @@ async function versionedFacts(fixture, order, diff, reading, handedOff = false) 
   assert.deepEqual(await facts(db), before)
 }
 
+const applicability = { kind: 'planned', continuation: 'current_cycle', reason: 'Режим замеса сохраняется' }
+
 async function checkProposals(fixture, journal, nextOrder) {
   const { db, owner, order, draw, get, send, chief, tech, operator, master, workshopId, organizationId } = fixture
   const { operationId, versionId } = draw
@@ -229,8 +231,13 @@ async function checkProposals(fixture, journal, nextOrder) {
   const ackPath = '/operations/' + operationId + '/version-acknowledgements'
   await get(operator, ackPath, 409)
   const decision = preview + '/decision'
-  const input = { baseVersionId: versionId, operationId, action: 'approve', reason: 'Порядок проверен' }
+  const input = { applicability, baseVersionId: versionId, operationId, action: 'approve', reason: 'Порядок проверен' }
   const force = { ...input, action: 'force_approve', reason: 'Срочная проверка цели' }
+  for (const invalid of [undefined, {}, { ...applicability, kind: 'critical' }, { ...applicability, kind: 'noncritical' },
+    { ...applicability, continuation: undefined }, { ...applicability, reason: '  ' }, { ...applicability, kind: undefined }]) {
+    await send(tech, decision, { ...input, applicability: invalid }, 400)
+    await send(chief, decision, { ...force, applicability: invalid }, 400)
+  }
   for (const actor of [chief, master, operator]) await send(actor, decision, input, 403)
   await send(tech, decision, force, 403)
   await send({ cookie: chief.cookie }, decision, force, 403)
@@ -281,6 +288,8 @@ async function checkProposals(fixture, journal, nextOrder) {
   await send(chief, decision, force, 409)
   for (const actor of [master, tech, chief]) await get(actor, ackPath, 403)
   const evidence = await get(operator, ackPath)
+  assert.deepEqual(evidence.decision.applicability, applicability)
+  assert.deepEqual(entry.applicability, applicability)
   assert.deepEqual(evidence.diff, await get(chief, preview))
   await versionedFacts(fixture, approved, evidence.diff, reading)
   assert.equal(evidence.applied, false)
@@ -306,6 +315,9 @@ async function checkProposals(fixture, journal, nextOrder) {
   await submit({ ...stale, occurredAt: new Date(0).toISOString() }, 403)
   await submit({ ...stale, payload: { ...stale.payload, reason: 'Подмена' } }, 403)
   await submit(await sign(evidence, { versionId: first.proposalId }), 409)
+  const legacy = structuredClone(evidence)
+  delete legacy.decision.applicability
+  await submit(await sign(legacy), 409)
   await submit(await sign({ ...evidence, facts: [] }), 409)
   await submit(stale, 403, master)
   await owner.query('UPDATE operation_assignments SET revision=2 WHERE operation_id=$1', [operationId])
@@ -645,7 +657,7 @@ export async function checkVersions(fixture, run) {
   await browserOrders(fixture, final, approved, mix)
   const foreign = review.foreign
   await get(foreign, latest, 404)
-  await send(foreign, latest + '/decision', { action: 'force_approve', reason, baseVersionId: versionId, operationId }, 404)
+  await send(foreign, latest + '/decision', { applicability, action: 'force_approve', reason, baseVersionId: versionId, operationId }, 404)
   await get(foreign, archive, 404)
   await get({ ...chief, 'X-CSRF-Token': foreign['X-CSRF-Token'] }, archive, 403)
   await send(chief, '/auth/logout', undefined, 204)
@@ -790,6 +802,12 @@ async function browserOrders({ origin, organizationId, password }, current, appr
     if (!mix) {
       const head = current.versions[0]
       await page.getByText('Версия ' + head.version + ' · Предложение · ' + head.reason, { exact: true }).click()
+      for (const label of ['Плановая правка', 'Разрешаю продолжить текущий цикл']) {
+        const control = page.getByLabel(label)
+        assert.equal(await control.isChecked(), false)
+        await control.check()
+      }
+      await page.getByLabel('Обоснование продолжения').fill(approval.force.applicability.reason)
       await page.getByLabel('Причина утверждения предложения').fill(approval.force.reason)
       const response = page.waitForResponse(r => r.url().endsWith(approval.latest + '/decision'))
       await click('Форсировать утверждение предложения')

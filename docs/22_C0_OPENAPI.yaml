@@ -1547,8 +1547,9 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [baseVersionId, operationId, action]
+              required: [baseVersionId, operationId, action, applicability]
               properties:
+                applicability: { $ref: '#/components/schemas/MixApplicability' }
                 baseVersionId: { type: string, format: uuid }
                 operationId: { type: string, format: uuid }
                 action: { enum: [approve, force_approve] }
@@ -7334,6 +7335,15 @@ components:
           type: boolean
         snapshot:
           $ref: '#/components/schemas/OrderSnapshot'
+    MixApplicability:
+      description: Явное решение только для плановой правки. Исправление ошибки недоступно.
+      type: object
+      additionalProperties: false
+      required: [kind, continuation, reason]
+      properties:
+        kind: { const: planned }
+        continuation: { const: current_cycle }
+        reason: { type: string, maxLength: 500, pattern: '\S' }
     OrderDecision:
       type: object
       additionalProperties: false
@@ -7347,6 +7357,7 @@ components:
         versionId:
           type: string
           format: uuid
+        applicability: { $ref: '#/components/schemas/MixApplicability' }
         action:
           enum:
           - submit
@@ -8838,7 +8849,7 @@ components:
         assignmentRevision: { type: integer, minimum: 1 }
         decision:
           type: object
-          required: [id, authorId, reason, proposedAt, approvedBy, approvedAt, action, decisionReason]
+          required: [id, authorId, reason, proposedAt, approvedBy, approvedAt, action, decisionReason, applicability]
           properties:
             id: { type: string, format: uuid }
             authorId: { type: string, format: uuid }
@@ -8848,6 +8859,7 @@ components:
             approvedAt: { type: string, format: date-time }
             action: { enum: [approve, force_approve] }
             decisionReason: { type: string }
+            applicability: { $ref: '#/components/schemas/MixApplicability' }
         diff:
           allOf:
           - $ref: '#/components/schemas/MixProposalPreview'

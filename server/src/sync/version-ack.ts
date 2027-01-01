@@ -60,9 +60,14 @@ export function registerVersionAck(api: FastifyInstance, { withAccess, command, 
     }
     const { rows: [decision] } = await tx.query(`
       SELECT v.id, v.reason, v.author_id AS "authorId", to_jsonb(v.at) AS "proposedAt",
-        d.action, d.reason AS "decisionReason", d.author_id AS "approvedBy", to_jsonb(d.at) AS "approvedAt"
+        d.applicability, d.action, d.reason AS "decisionReason", d.author_id AS "approvedBy", to_jsonb(d.at) AS "approvedAt"
       FROM production_order_versions v JOIN order_decisions d ON (d.org_id,d.order_id,d.version_id)=(v.org_id,v.order_id,v.id)
       WHERE (v.org_id,v.order_id,v.base_version_id)=($1,$2,$3) AND v.proposal AND d.action IN ('approve','force_approve')
+        AND d.applicability IS NOT NULL AND EXISTS (
+          SELECT FROM command_idempotency c WHERE c.org_id=d.org_id AND c.actor_scope=d.author_id::text
+            AND c.operation='production_order_decide_mix' AND c.status_code=200 AND c.response->>'orderId'=d.order_id::text
+            AND c.response->'decisions' @> jsonb_build_array(jsonb_build_object(
+              'versionId',d.version_id,'action',d.action,'reason',d.reason,'authorId',d.author_id,'at',d.at,'applicability',d.applicability)))
       ORDER BY v.version DESC LIMIT 1`, [org, start.order_id, start.order_version_id])
     if (!decision) return stale()
     // reviewProposal also requires this to be the latest version, including undecided proposals.

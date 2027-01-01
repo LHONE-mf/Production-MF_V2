@@ -39,6 +39,7 @@ const object = (properties: object, required = Object.keys(properties)) =>
 const orderParams = object({ orderId: uuid })
 const draftInputs = { draftId: uuid, draftRevision: { type: 'integer', minimum: 1, maximum: 2147483647 },
   mixingStage: orderPlanSchema.properties.route.properties.mixingStage }
+type Applicability = { kind: 'planned'; continuation: 'current_cycle'; reason: string }
 const decisionActions = ['approve', 'force_approve', 'return', 'resubmit', 'continue_after_withdrawal', 'pause_after_withdrawal'] as const
 
 type DraftInput = { draftId: string; draftRevision: number; mixingStage?: string }
@@ -128,7 +129,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
             WHERE (c.org_id,c.version_id)=(v.org_id,v.tech_card_version_id) AND c.status='withdrawn')
         ) ORDER BY v.version DESC) FROM production_order_versions v WHERE (v.org_id,v.order_id)=(o.org_id,o.id)), '[]') AS versions,
         COALESCE((SELECT jsonb_agg(jsonb_build_object('versionId', d.version_id,'action', d.action,'reason', d.reason,
-          'authorId',d.author_id,'at',d.at) ORDER BY d.at,d.action)
+          'authorId',d.author_id,'at',d.at) || jsonb_strip_nulls(jsonb_build_object('applicability',d.applicability)) ORDER BY d.at,d.action)
           FROM order_decisions d WHERE (d.org_id,d.order_id)=(o.org_id,o.id)), '[]') AS decisions
       FROM production_orders o WHERE o.org_id=$1 AND o.id=$2`, [org, id])
     const order = rows[0] ?? missing()
@@ -319,11 +320,11 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
     return versionId
   }
 
-  async function recordDecision(tx: PoolClient, actor: AuthorizedActor, id: string, version: string, action: string, reason: string) {
-    await tx.query('INSERT INTO order_decisions (org_id,order_id,version_id,action,reason,author_id) VALUES ($1,$2,$3,$4,$5,$6)',
-      [actor.org_id, id, version, action, reason, actor.employee_id])
+  async function recordDecision(tx: PoolClient, actor: AuthorizedActor, id: string, version: string, action: string, reason: string, applicability?: Applicability) {
+    await tx.query('INSERT INTO order_decisions (org_id,order_id,version_id,action,reason,author_id,applicability) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+      [actor.org_id, id, version, action, reason, actor.employee_id, applicability])
     await audit(tx, actor.org_id, 'production_order_' + action, {
-      actor: actor.employee_id, device: actor.device_id, reason, detail: { orderId: id, versionId: version },
+      actor: actor.employee_id, device: actor.device_id, reason, detail: { orderId: id, versionId: version, applicability },
     })
   }
 
@@ -655,11 +656,12 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       return review.preview(actor)
     }, { bindWebSession: true }))
 
-  type MixDecision = { baseVersionId: string; operationId: string; action: 'approve' | 'force_approve'; reason?: string }
+  type MixDecision = { applicability: Applicability; baseVersionId: string; operationId: string; action: 'approve' | 'force_approve'; reason?: string }
   api.post<{ Params: ProposalParams; Body: MixDecision }>(proposalPath + '/decision', {
     schema: { params: proposalParams, body: object({
       baseVersionId: uuid, operationId: uuid, action: { enum: ['approve', 'force_approve'] }, reason: text(500),
-    }, ['baseVersionId', 'operationId', 'action']) },
+      applicability: object({ kind: { const: 'planned' }, continuation: { const: 'current_cycle' }, reason: text(500) }),
+    }, ['baseVersionId', 'operationId', 'action', 'applicability']) },
   }, async (request, reply) => {
     const id = request.params.orderId.toLowerCase()
     const version = request.params.proposalId.toLowerCase()
@@ -669,6 +671,8 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       const reason = request.body.reason?.trim()
       if (forced && !reason) return invalid('Укажите причину форсированного утверждения')
       const org = actor.org_id
+      const applicability = { ...request.body.applicability, reason: request.body.applicability.reason.trim() }
+      if (!applicability.reason) return invalid('Обоснуйте продолжение текущего цикла')
       const { diff, snapshot } = await reviewProposal(tx, org, id, version)
       if (diff.operationId !== operationId.toLowerCase() || diff.baseVersionId !== baseVersionId.toLowerCase() ||
           (await tx.query('SELECT 1 FROM order_decisions WHERE (org_id,order_id,version_id)=($1,$2,$3)', [org, id, version])).rowCount) {
@@ -676,7 +680,7 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
       }
       const { blockers } = await validatePlan(tx, org, snapshot, id)
       if (blockers.length) return fail(409, 'invalid_request', blockers.join('. '), { routeBlockers: blockers })
-      await recordDecision(tx, actor, id, version, action, reason || 'Проверено технологом')
+      await recordDecision(tx, actor, id, version, action, reason || 'Проверено технологом', applicability)
       return { status: 200, body: await detail(tx, org, id) }
     })
     return reply.code(outcome.status).send(outcome.body)

@@ -37,7 +37,7 @@ type Snapshot = { title: string; description: string; plan: Planning; proposedIt
 type Version = { versionId: string; baseVersionId: string | null; version: number; reason: string; authorId: string; at: string; proposal: boolean;
   cardWithdrawn: boolean; cardVersionId: string | null; cardDraftVersionId: string | null; snapshot: Snapshot }
 type Order = { orderId: string; number: string; status: string; currentVersionId: string; approvedVersionId: string | null;
-  routeConfirmation?: ConfirmedRoute; versions: Version[]; decisions: { action: string; reason: string; versionId: string; authorId: string; at: string }[] }
+  routeConfirmation?: ConfirmedRoute; versions: Version[]; decisions: { applicability?: { kind: 'planned'; continuation: 'current_cycle'; reason: string }; action: string; reason: string; versionId: string; authorId: string; at: string }[] }
 type Read = <T>(path: string) => Promise<T>
 type Write = <T>(path: string, body: object, key: string) => Promise<T>
 type Run = (action: () => Promise<unknown>, success?: string) => Promise<void>
@@ -197,6 +197,7 @@ function OrderHistory({ order, items, csrf, decide, busy, chief }: {
     <summary>Версии и решения</summary>
     {order.decisions.map(entry => <p key={entry.versionId + entry.action}>
       {order.versions.some(v => v.versionId === entry.versionId && v.proposal) && 'Предложение без применения · '}
+      {entry.applicability && <>Плановая правка · разрешено продолжить текущий цикл · {entry.applicability.reason}<br /></>}
       {actionNames[entry.action]} · версия {order.versions.find(v => v.versionId === entry.versionId)?.version} · {new Date(entry.at).toLocaleString()} · {entry.reason}<br /><small>Автор {entry.authorId}</small>
     </p>)}
     {order.versions.map(version => <details key={version.versionId}>
@@ -210,12 +211,19 @@ function OrderHistory({ order, items, csrf, decide, busy, chief }: {
         version.baseVersionId === order.currentVersionId && !order.decisions.some(d => d.versionId === version.versionId) &&
         <form className="inline-form" onSubmit={(event: FormEvent<HTMLFormElement>) => {
           event.preventDefault()
+          const form = new FormData(event.currentTarget)
           decide('/mix-proposals/' + version.versionId + '/decision', {
             baseVersionId: version.baseVersionId, operationId: mix.operationId,
-            action: chief ? 'force_approve' : 'approve', reason: new FormData(event.currentTarget).get('reason'),
+            action: chief ? 'force_approve' : 'approve', reason: form.get('reason'),
+            applicability: { kind: form.get('kind'), continuation: form.get('continuation'), reason: form.get('basis') },
           })
         }}>
-          <p>Замес продолжится по действующей версии. Это решение не переключает требования.</p>
+          <p>Это решение не переключает требования. Оператор подтверждает переход лично.</p>
+          <p>Исправление ошибки здесь утвердить нельзя. Критическая ошибка требует безопасной остановки и изоляции.
+            При некритической нужен отдельный выбор ответственного. До решения новые циклы запрещены.</p>
+          <label><input type="checkbox" name="kind" value="planned" required />Плановая правка</label>
+          <label><input type="checkbox" name="continuation" value="current_cycle" required />Разрешаю продолжить текущий цикл</label>
+          <label>Обоснование продолжения<textarea name="basis" maxLength={500} required /></label>
           <label>Причина утверждения предложения<textarea name="reason" maxLength={500} required={chief} /></label>
           <button disabled={busy}>{chief ? 'Форсировать утверждение предложения' : 'Утвердить предложение'}</button>
         </form>}
