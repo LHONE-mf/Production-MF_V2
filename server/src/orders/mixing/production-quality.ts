@@ -199,7 +199,8 @@ function registerRechecks(api: FastifyInstance, { withAccess, fail, command }: R
       action: { enum: ['prepare', 'approve', 'measure', 'decide'] }, conclusion: properties.conclusion,
       value: { type: 'string', maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$' } },
   } } }, async (request, reply) => {
-    const input = request.body
+    // The history compares JSON strings against PostgreSQL's canonical UUIDs.
+    const input = { ...request.body, decisionId: request.body.decisionId.toLowerCase(), previousId: request.body.previousId.toLowerCase() }
     const { action, decisionId, previousId, value, conclusion } = input
     const outcome = await withAccess(request, 'write', 'catalog', async (tx, actor) => {
       const { org_id: org, employee_id: authorId, device_id: deviceId, role } = actor

@@ -279,7 +279,8 @@ export async function verifyRechecks(owner: Pool, request: Request, readers: Rec
   expect(await post({ ...program, quantity: '1' }), 400)
   expect(await post(release, chief), 409)
   for (const value of ['0.999999999999999999', '0.5', '1']) {
-    const race = await Promise.all([post(program), post(program)])
+    const version = { ...program, decisionId: decisionId.toUpperCase(), previousId: previousId.toUpperCase() }
+    const race = await Promise.all([post(version), post(version)])
     assert.deepEqual(race.map(r => r.statusCode).sort(), [201, 409])
     previousId = expect(race.find(r => r.statusCode === 201)!, 201).eventId
     const old = previousId
