@@ -3,7 +3,8 @@ import { createServer, request } from 'node:https'
 import { checkServerIdentity } from 'node:tls'
 
 const [caFile, port, receiptKeys] = process.argv.slice(2)
-let loseInput = process.argv[5]
+const preparationOnly = process.argv[5] === '--preparation'
+let loseInput = preparationOnly ? null : process.argv[5]
 let loseDamage = true
 const outputKeys = []
 const ca = readFileSync(caFile)
@@ -308,7 +309,10 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
         outgoing.destroy()
         return
       }
-      if (preparation && tracked.length === 1 && response.statusCode === 201) {
+      // The queue and preparationInput exercise the first lost replies on android-route.
+      // The three independent fixtures start after those losses in the combined run.
+      const first = tracked.length === 1 && !(preparationOnly && (critical || preparation))
+      if (preparation && first && response.statusCode === 201) {
         outgoing.destroy()
         return
       }
@@ -327,11 +331,11 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
         outgoing.destroy()
         return
       }
-      if (critical && tracked.length === 1 && response.statusCode === 200) {
+      if (critical && first && response.statusCode === 200) {
         outgoing.destroy()
         return
       }
-      if (tracked.length === 1 && response.statusCode === (materialRequest ? 201 : 200)) return
+      if (first && response.statusCode === (materialRequest ? 201 : 200)) return
       outgoing.writeHead(response.statusCode, response.headers)
       outgoing.end(receipt)
     })

@@ -343,6 +343,114 @@ if ! command -v certutil >/dev/null; then
   sudo apt-get -qq update
   sudo apt-get -y install --no-install-recommends libnss3-tools
 fi
+queue_db=mf_android
+package=ru.productionmf.v2
+completed_preparations=()
+start_queue_proxy() {
+  node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 "$state/receipt-keys" "$1" > "$state/queue-proxy.log" 2>&1 &
+  proxy_pid=$!
+  curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
+    --cacert "$debug_ca" --connect-to '10.0.2.2:3444:127.0.0.1:3444' 'https://10.0.2.2:3444/api/v1/environment' |
+    jq -e '.environment == "test"' >/dev/null
+  if [[ $1 == --preparation ]]; then return 0; fi
+  jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' "$state/operator-queue.json" > "$state/proxy-queue.json"
+}
+
+# Capture synthetic evidence even when instrumentation fails, before any restore or emulator cleanup.
+queue_window_log() {
+  timeout 10s adb logcat -d -v epoch -s MFQueueWindow:I '*:S' || true
+  timeout 10s adb logcat -d -b events -v epoch |
+    grep -E 'wm_(on_(resume|pause|stop|destroy|create)_called|resume_activity|pause_activity)|am_(crash|anr|proc_died)' |
+    grep -F "$package" | tail -40 || true
+  timeout 10s adb logcat -d -b crash -v threadtime | grep -E 'FATAL EXCEPTION|Process: ru.productionmf|at ru.productionmf|Caused by:' >&2 || true
+  grep '^T15 HTTP ' "$state/queue-proxy.log" || true
+}
+
+run_consumption_ui() {
+  local mode=$1
+  local log="$state/consumption-$mode.txt"
+  timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
+    -e mfPartial "$mode" -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
+    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$log" || return 1
+  grep -Fxq 'OK (1 test)' "$log"
+}
+
+order_stock() {
+  queue_database "SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM stock_positions p WHERE org_id='$queue_org';
+    SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM stock_movements m WHERE org_id='$queue_org';
+    SELECT jsonb_agg(to_jsonb(r) ORDER BY to_jsonb(r)) FROM reservations r WHERE org_id='$queue_org';
+    SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM transfers t WHERE org_id='$queue_org'"
+}
+
+# Each preparation case uses a separate organization and a fresh emulator profile.
+preparation_case() {
+  node .github/checks/c216-android-queue-fixture.mjs --preparation "$1" |
+    jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' > "$state/proxy-queue.json"
+  queue_org=$(jq -er .organizationId "$state/proxy-queue.json")
+  critical_operation=$(jq -er .criticalOperation "$state/proxy-queue.json")
+  queue_operator=$(jq -er .first "$state/proxy-queue.json")
+  [[ $(adb get-serialno) == emulator-* ]]
+  adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
+  echo "T15 preparation enrollment $1 org=$queue_org"
+  run_consumption_ui preparationStart || {
+    queue_window_log
+    queue_database "SELECT now(),status,count(*) FROM devices WHERE org_id='$queue_org' GROUP BY status"
+    return 1
+  }
+  before_preparation=$(order_stock)
+  run_consumption_ui "$1"
+  [[ "$(order_stock)" == "$before_preparation" ]]
+  local expected=1
+  if [[ $1 == preparationConflict ]]; then expected=2; fi
+  [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='component_preparation_recorded'") == "$expected" ]]
+  [[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='component_preparation_recorded'") == "$expected" ]]
+  local item
+  item=$(jq -er .item "$state/proxy-queue.json")
+  if [[ $1 == preparationConflict ]]; then
+    check_preparation_event "$(jq -er .second "$state/proxy-queue.json")" "$item"
+    item=$(jq -er .itemB "$state/proxy-queue.json")
+  fi
+  check_preparation_event "$queue_operator" "$item"
+  completed_preparations+=("$1")
+}
+
+check_preparation_event() {
+  [[ $(queue_database "SELECT count(*) FROM server_events e JOIN event_processing ep USING(event_id)
+      JOIN security_audit s ON s.org_id=e.org_id AND s.detail->>'eventId'=e.event_id::text AND s.action=e.kind
+      WHERE e.org_id='$queue_org' AND e.author_id='$1' AND e.original::jsonb->>'itemId'='$2' AND e.kind='component_preparation_recorded'
+        AND s.actor_id=e.author_id AND ep.status='applied' AND e.original::jsonb->>'operationId'='$critical_operation'
+        AND e.original_hash=sha256(convert_to(e.original,'UTF8'))") == 1 ]]
+}
+
+independent_preparations() {
+  # Keep the second employee's first login in this scenario independent of T09 cursors.
+  preparation_case preparationPreflight
+  echo "Preparation preflight: 503 before POST, isolated pending, one authorized POST and audit, stock unchanged"
+  [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='preparation_mode_added'") == 1 ]]
+  [[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='preparation_mode_added' AND actor_id='$queue_operator'") == 1 ]]
+  echo "Preparation mode: original step 2 supplemented after preflight recovery, one event and audit, master readback, stock unchanged"
+  preparation_case preparationConflict
+  echo "Preparation conflict: unsent original archived, two components by two assigned authors, stock unchanged"
+  preparation_case preparationPackages
+  # order_stock already compared every position, reservation, movement and transfer with the pre-input snapshot.
+  local split_item
+  split_item=$(jq -er .item "$state/proxy-queue.json")
+  [[ $(queue_database "SELECT array_agg(h.code ORDER BY h.code) = ARRAY['Android mix','Android mix B']
+    AND count(DISTINCT h.id)=2 AND count(DISTINCT a.id)=1
+    AND bool_and(r.quantity=9 AND r.remaining=9 AND p.physical_quantity=9)
+  FROM start_authorizations a
+  JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
+  JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
+  JOIN handling_units h ON (h.org_id,h.lot_id,h.id)=(p.org_id,p.lot_id,p.handling_unit_id)
+  JOIN lots l ON (l.org_id,l.id)=(h.org_id,h.lot_id)
+  JOIN server_events e ON e.org_id=a.org_id AND e.kind='component_preparation_recorded'
+    AND e.original::jsonb->>'startAuthorizationId'=a.id::text
+    AND e.original::jsonb->>'versionId'=a.order_version_id::text
+  WHERE a.org_id='$queue_org' AND a.operation_id='$critical_operation' AND a.used_at IS NOT NULL
+    AND a.max_quantity=18 AND a.unit='kg' AND r.remaining>0 AND l.item_id='$split_item'") == t ]]
+  echo "Preparation packages: 2 x 9 kg reserved and unchanged, one component, replay, one event and audit, supervisor readback"
+}
+
 if [[ $ci_phase == android || $ci_phase == all ]]; then
   adb install -r android/app/build/outputs/apk/debug/app-debug.apk >/dev/null
   adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk >/dev/null
@@ -352,6 +460,12 @@ if [[ $ci_phase == android || $ci_phase == all ]]; then
   adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
   PATH="/usr/lib/postgresql/16/bin:$PATH" CHROME_BIN="$(command -v google-chrome)" \
   T14_CLIENTS=android T14_CA="$debug_ca" T14_KEY="$state/ca.key" scripts/c211-thirty.sh --t12
+  if [[ $ci_phase == android ]]; then
+    # Use the installed test APK and the original HTTPS server. Each case seeds its own organization.
+    start_queue_proxy --preparation
+    independent_preparations
+    [[ ${completed_preparations[*]} == 'preparationPreflight preparationConflict preparationPackages' ]]
+  fi
   adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
   if [[ $ci_phase == android ]]; then exit 0; fi
 fi
@@ -364,7 +478,6 @@ HOME="$state/browser" CHROME_BIN="$(command -v google-chrome)" node .github/chec
 queue_org=$(jq -er .organizationId "$state/operator-queue.json")
 queue_operation=$(jq -er .operation "$state/operator-queue.json")
 queue_operator=$(jq -er .first "$state/operator-queue.json")
-queue_db=mf_android
 # The preparation fixture switches queue_org before the second backup.
 readonly request_org="$queue_org"
 request_snapshot() {
@@ -461,21 +574,12 @@ check_mix_assignment
 [[ $(queue_database "SELECT count(*) FROM reservations WHERE org_id='$queue_org'") == 0 ]]
 [[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 0 ]]
 echo 'T15 Chromium HTTPS: private draft v3 rev1, 403, chief submit, technologist v2 approval, route and issue, unchanged stock'
-start_queue_proxy() {
-  node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 "$state/receipt-keys" "$1" > "$state/queue-proxy.log" 2>&1 &
-  proxy_pid=$!
-  curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
-    --cacert "$debug_ca" --connect-to '10.0.2.2:3444:127.0.0.1:3444' 'https://10.0.2.2:3444/api/v1/environment' |
-    jq -e '.environment == "test"' >/dev/null
-  jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' "$state/operator-queue.json" > "$state/proxy-queue.json"
-}
 start_queue_proxy ""
 [[ $(adb get-serialno) == emulator-* ]]
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk >/dev/null
 adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk >/dev/null
 adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
 # The first QA file belongs to the manual recovery test in the same disposable database.
-package=ru.productionmf.v2
 upload_case=$(queue_database "SELECT case_id FROM file_attachments WHERE source='qa' AND verified_at IS NOT NULL")
 [[ $upload_case =~ ^[0-9a-f-]{36}$ ]]
 timeout -k 5s 150s adb shell am instrument -w -r -e class "$package.ServerFlowTest#interruptOriginalUpload" \
@@ -596,15 +700,7 @@ timeout -k 5s 240s adb shell am instrument -w -r -e class "$queue_tests" \
   -e mfOperatorQueueFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
   ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/operator-queue.txt" || queue_status=$?
 echo "Server-backed OperatorQueueTest exit: $queue_status (124 = timeout)"
-# Capture synthetic evidence even when instrumentation fails, before any restore or emulator cleanup.
-queue_window_log() {
-  timeout 10s adb logcat -d -v epoch -s MFQueueWindow:I '*:S' || true
-  timeout 10s adb logcat -d -b events -v epoch |
-    grep -E 'wm_(on_(resume|pause|stop|destroy|create)_called|resume_activity|pause_activity)|am_(crash|anr|proc_died)' |
-    grep -F "$package" | tail -40 || true
-  timeout 10s adb logcat -d -b crash -v threadtime | grep -E 'FATAL EXCEPTION|Process: ru.productionmf|at ru.productionmf|Caused by:' >&2 || true
-  grep '^T15 HTTP ' "$state/queue-proxy.log" || true
-}
+
 queue_window_log
 queue_database "SELECT now(),'T15 input',t.id,r.action_id,m.arrived_at,m.quantity,l.code,p.physical_quantity
   FROM transfers t LEFT JOIN warehouse_transfer_receipts r ON (r.org_id,r.transfer_id)=(t.org_id,t.id)
@@ -704,15 +800,6 @@ echo "Critical start SQL: one confirmation, 1 kg reserved, 2 kg physically prese
     AND m.quantity=2 AND m.arrived_at IS NOT NULL AND receiver.login='queue-a' AND u.code='Учебная упаковка A'") == 1 ]]
 echo "Transfer receipt SQL: one accepted package and one credit of 2 kg, with the other package still waiting"
 # Keep the no-consumption checks above independent of this explicit posting phase.
-run_consumption_ui() {
-  local mode=$1
-  local log="$state/consumption-$mode.txt"
-  timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
-    -e mfPartial "$mode" -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
-    ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$log" || return 1
-  grep -Fxq 'OK (1 test)' "$log"
-}
-
 check_consumption() {
   local mode=$1 count=$2 package=$3 initial=$4 draw=$5 reserved=$6 physical=$7
   run_consumption_ui "$mode"
@@ -1267,12 +1354,6 @@ timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.Liv
   ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/recipe-card.txt"
 grep -Fxq 'OK (1 test)' "$state/recipe-card.txt"
 # Include the already received position and all reservations during revision, approval and demand reads.
-order_stock() {
-  queue_database "SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM stock_positions p WHERE org_id='$queue_org';
-    SELECT jsonb_agg(to_jsonb(m) ORDER BY id) FROM stock_movements m WHERE org_id='$queue_org';
-    SELECT jsonb_agg(to_jsonb(r) ORDER BY to_jsonb(r)) FROM reservations r WHERE org_id='$queue_org';
-    SELECT jsonb_agg(to_jsonb(t) ORDER BY id) FROM transfers t WHERE org_id='$queue_org'"
-}
 before_order=$(order_stock)
 # Reopen the same technologist session before the next fixture clears the emulator profile.
 form_start=$(wc -l < "$state/queue-proxy.log")
@@ -1494,44 +1575,6 @@ echo "A5.12 API 35: one workshop warning after restart, absent after conflict"
 [[ $(queue_database "SELECT count(*),sum(quantity) FROM stock_movements
   WHERE action_id IN ('$applied','$conflict','$missed') AND kind='warehouse_transfer_receipt'") == '1|4' ]]
 echo "A5.13 API 35: receipt signal, HTTPS applied/conflict, missed conflict recovered, sources intact, one +4"
-# Each preparation case uses a separate organization and a fresh emulator profile.
-preparation_case() {
-  node .github/checks/c216-android-queue-fixture.mjs --preparation "$1" |
-    jq '.officeOrigin = .origin | .origin = "https://10.0.2.2:3444"' > "$state/proxy-queue.json"
-  queue_org=$(jq -er .organizationId "$state/proxy-queue.json")
-  critical_operation=$(jq -er .criticalOperation "$state/proxy-queue.json")
-  queue_operator=$(jq -er .first "$state/proxy-queue.json")
-  [[ $(adb get-serialno) == emulator-* ]]
-  adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
-  echo "T15 preparation enrollment $1 org=$queue_org"
-  run_consumption_ui preparationStart || {
-    queue_window_log
-    queue_database "SELECT now(),status,count(*) FROM devices WHERE org_id='$queue_org' GROUP BY status"
-    return 1
-  }
-  before_preparation=$(order_stock)
-  run_consumption_ui "$1"
-  [[ "$(order_stock)" == "$before_preparation" ]]
-  local expected=1
-  if [[ $1 == preparationConflict ]]; then expected=2; fi
-  [[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='component_preparation_recorded'") == "$expected" ]]
-  [[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='component_preparation_recorded'") == "$expected" ]]
-  local item
-  item=$(jq -er .item "$state/proxy-queue.json")
-  if [[ $1 == preparationConflict ]]; then
-    check_preparation_event "$(jq -er .second "$state/proxy-queue.json")" "$item"
-    item=$(jq -er .itemB "$state/proxy-queue.json")
-  fi
-  check_preparation_event "$queue_operator" "$item"
-}
-
-check_preparation_event() {
-  [[ $(queue_database "SELECT count(*) FROM server_events e JOIN event_processing ep USING(event_id)
-      JOIN security_audit s ON s.org_id=e.org_id AND s.detail->>'eventId'=e.event_id::text AND s.action=e.kind
-      WHERE e.org_id='$queue_org' AND e.author_id='$1' AND e.original::jsonb->>'itemId'='$2' AND e.kind='component_preparation_recorded'
-        AND s.actor_id=e.author_id AND ep.status='applied' AND e.original::jsonb->>'operationId'='$critical_operation'
-        AND e.original_hash=sha256(convert_to(e.original,'UTF8'))") == 1 ]]
-}
 preparation_case preparationInput
 echo "Preparation input: same request after lost 201, one applied observation and audit, stock unchanged"
 check_consumption preparation 1 'Android mix' 18 18 0 2
@@ -1651,31 +1694,12 @@ check_remaining preparationJournal
 echo "T09 mode: step 2, original, author, receipt and audit preserved after authenticated Vault replay, stock unchanged"
 echo "T09 preparation: restored original, status, receipt and audit identical after Vault replay, one event and audit"
 echo "Preparation journal: operator observation read by supervisor, stock unchanged"
-# Keep the second employee's first login in this scenario independent of T09 cursors.
-preparation_case preparationPreflight
-echo "Preparation preflight: 503 before POST, isolated pending, one authorized POST and audit, stock unchanged"
-[[ $(queue_database "SELECT count(*) FROM server_events WHERE org_id='$queue_org' AND kind='preparation_mode_added'") == 1 ]]
-[[ $(queue_database "SELECT count(*) FROM security_audit WHERE org_id='$queue_org' AND action='preparation_mode_added' AND actor_id='$queue_operator'") == 1 ]]
-echo "Preparation mode: original step 2 supplemented after preflight recovery, one event and audit, master readback, stock unchanged"
-preparation_case preparationConflict
-echo "Preparation conflict: unsent original archived, two components by two assigned authors, stock unchanged"
-preparation_case preparationPackages
-# order_stock already compared every position, reservation, movement and transfer with the pre-input snapshot.
-split_item=$(jq -er .item "$state/proxy-queue.json")
-[[ $(queue_database "SELECT array_agg(h.code ORDER BY h.code) = ARRAY['Android mix','Android mix B']
-    AND count(DISTINCT h.id)=2 AND count(DISTINCT a.id)=1
-    AND bool_and(r.quantity=9 AND r.remaining=9 AND p.physical_quantity=9)
-  FROM start_authorizations a
-  JOIN reservations r ON (r.org_id,r.authorization_id)=(a.org_id,a.id)
-  JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
-  JOIN handling_units h ON (h.org_id,h.lot_id,h.id)=(p.org_id,p.lot_id,p.handling_unit_id)
-  JOIN lots l ON (l.org_id,l.id)=(h.org_id,h.lot_id)
-  JOIN server_events e ON e.org_id=a.org_id AND e.kind='component_preparation_recorded'
-    AND e.original::jsonb->>'startAuthorizationId'=a.id::text
-    AND e.original::jsonb->>'versionId'=a.order_version_id::text
-  WHERE a.org_id='$queue_org' AND a.operation_id='$critical_operation' AND a.used_at IS NOT NULL
-    AND a.max_quantity=18 AND a.unit='kg' AND r.remaining>0 AND l.item_id='$split_item'") == t ]]
-echo "Preparation packages: 2 x 9 kg reserved and unchanged, one component, replay, one event and audit, supervisor readback"
+if [[ $ci_phase == all ]]; then
+  independent_preparations
+  [[ ${completed_preparations[*]} == 'preparationInput preparationPreflight preparationConflict preparationPackages' ]]
+else
+  [[ ${completed_preparations[*]} == preparationInput ]]
+fi
 # Run after all queue logins, on the restored synthetic database, before retiring the proxy.
 adb shell pm clear "$package" | grep -Fxq Success
 item=$(queue_database "SELECT original::jsonb#>>'{payload,itemId}' FROM server_events WHERE kind='inventory_inbound' AND original::jsonb->>'physicalActionId'='$upload_case'")
