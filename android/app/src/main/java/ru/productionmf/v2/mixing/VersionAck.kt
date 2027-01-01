@@ -167,6 +167,7 @@ internal suspend fun versionAck(
         if (local != null && (local.has("pending") || local.has("receipt"))) {
             throw ApiRejected(409, "version_stale", "Передача замеса уже сохранена. Проверьте её результат до новой подписи.")
         }
+        check(evidence.getJSONObject("decision").getJSONObject("applicability").getString("reason").isNotBlank())
         ackDetails(evidence) // Reject incomplete or unknown evidence before enabling confirmation.
         val current = view(canonicalOrderPlan(evidence))
         if (confirmation == null) return@withLock current

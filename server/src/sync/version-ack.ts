@@ -64,7 +64,15 @@ export function registerVersionAck(api: FastifyInstance, { withAccess, command, 
       FROM production_order_versions v JOIN order_decisions d ON (d.org_id,d.order_id,d.version_id)=(v.org_id,v.order_id,v.id)
       WHERE (v.org_id,v.order_id,v.base_version_id)=($1,$2,$3) AND v.proposal AND d.action IN ('approve','force_approve')
         AND d.applicability IS NOT NULL AND EXISTS (
-          SELECT FROM command_idempotency c WHERE c.org_id=d.org_id AND c.actor_scope=d.author_id::text
+          SELECT FROM command_idempotency c
+          JOIN production_order_versions b ON (b.org_id,b.order_id,b.id)=(v.org_id,v.order_id,v.base_version_id)
+          WHERE c.org_id=d.org_id AND c.actor_scope=d.author_id::text
+            AND c.response->>'approvedVersionId'=b.id::text
+            AND c.response#>'{versions,0,snapshot}'=v.snapshot
+            AND c.response#>'{versions,0}' @> jsonb_build_object('versionId',v.id,'baseVersionId',b.id,
+              'version',v.version,'proposal',true,'authorId',v.author_id,'at',v.at,'reason',v.reason,'cardVersionId',v.tech_card_version_id)
+            AND EXISTS (SELECT FROM jsonb_array_elements(c.response->'versions') original
+              WHERE original->>'versionId'=b.id::text AND original->'snapshot'=b.snapshot)
             AND c.operation='production_order_decide_mix' AND c.status_code=200 AND c.response->>'orderId'=d.order_id::text
             AND c.response->'decisions' @> jsonb_build_array(jsonb_build_object(
               'versionId',d.version_id,'action',d.action,'reason',d.reason,'authorId',d.author_id,'at',d.at,'applicability',d.applicability)))

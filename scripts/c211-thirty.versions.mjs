@@ -394,6 +394,20 @@ async function checkProposals(fixture, journal, nextOrder) {
   const target = await get(operator, ackPath)
   assert.deepEqual(target.diff, result)
   await versionedFacts(fixture, active, result, reading)
+  // Negative integrity check only. Both altered plans still differ in exactly one allowed field.
+  for (const version of [active.versions[0], active.versions.at(-1)]) {
+    const changed = structuredClone(version.snapshot)
+    changed.plan.requirements.targets.find(t => t.mixingIndicator === 'viscosity').value = '3'
+    const replace = snapshot => owner.query('UPDATE production_order_versions SET snapshot=$1 WHERE id=$2',
+      [snapshot, version.versionId])
+    try {
+      await replace(changed)
+      await get(operator, ackPath, 409)
+    } finally {
+      await replace(version.snapshot)
+    }
+  }
+  assert.deepEqual(await get(operator, ackPath), target)
   const pending = await sign(target)
   // Fork the existing synthetic route before handoff. Only this disposable copy commits the conflict.
   const env = { ...process.env, PGHOST: fixture.state, PGUSER: 'fixture' }
