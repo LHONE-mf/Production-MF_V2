@@ -47,6 +47,7 @@ private fun JSONObject.rejectedSubmissions(version: String, start: String): List
 }
 
 private class SnapshotChanged : Exception()
+private class ReceiptMismatch : Exception()
 
 // A second Activity must not sign a new ACK while a handoff is being saved or retried.
 internal val submissionLock = Mutex()
@@ -89,7 +90,7 @@ private suspend fun submitOrRead(
         checkSession()
         vault.saveCriticalStart(settings, session, author, address, saved)
     }
-    val original = command ?: run {
+    if (command == null) {
         val key = UUID.randomUUID().toString()
         val body = JSONObject().put("versionId", version).put("startAuthorizationId", start).put("snapshot", view.snapshot)
         val event = JSONObject(body.toString()).put("type", "mixing_submission").put("eventId", key)
@@ -97,12 +98,11 @@ private suspend fun submitOrRead(
             .put("occurredAt", Instant.now().toString())
         val signature = DeviceIdentity.signBytes(settings.deviceId, canonicalOrderPlan(event).toByteArray())
         body.put("signedOriginal", canonicalOrderPlan(event.put("deviceSignature", signature)))
-        JSONObject().put("key", key).put("body", body.toString())
-    }
-    if (command == null) {
-        saved.put("pending", original)
+        saved.put("pending", JSONObject().put("key", key).put("body", body.toString()))
         store()
     }
+    // Even the first POST must come from the committed queue entry.
+    val original = command ?: checkNotNull(vault.criticalStart(settings, author, address)).getJSONObject("pending")
     currentCoroutineContext().ensureActive()
     return withContext(NonCancellable) {
         checkSession()
@@ -121,6 +121,10 @@ private suspend fun submitOrRead(
         check(receipt.getString("operationId") == operation && receipt.getString("authorId") == author &&
             receipt.getString("versionId") == version && receipt.getString("startAuthorizationId") == start)
         val event = receipt.getString("eventId")
+        // Older unsigned commands received a server-generated event ID.
+        if (event != original.getString("key") && JSONObject(original.getString("body")).has("signedOriginal")) {
+            throw ReceiptMismatch()
+        }
         UUID.fromString(event)
         Instant.parse(receipt.getString("receivedAt"))
         saved.remove("pending")
@@ -153,6 +157,9 @@ internal fun SubmissionControls(operation: String, stage: String, run: suspend (
             } catch (_: SnapshotChanged) {
                 view = null
                 error = "Данные изменились. Проверьте весь замес и откройте передачу снова."
+            } catch (_: ReceiptMismatch) {
+                view = null
+                error = "Квитанция относится к другой передаче. Откройте передачу снова по Wi-Fi."
             } catch (failure: Exception) {
                 view = null
                 error = if (failure is ApiRejected) failure.message

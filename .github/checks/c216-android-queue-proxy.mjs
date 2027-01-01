@@ -176,7 +176,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   if (queueMove) process.stdout.write(`Queue request: ${JSON.stringify(reason)}\n`)
   // This proxy outlives the source server. Use fresh upstream sockets for the restored
   // submission and its two preflight reads. Record stages only, never tokens or originals.
-  const recovery = attempts.submission.length >= 2 && attempts.submission.length < 4 &&
+  const recovery = attempts.submission.length >= 2 && attempts.submission.length < 5 &&
     (submission ? 'POST' : incoming.url === '/api/v1/environment' ? 'environment'
       : incoming.url.endsWith('/measurements') && incoming.method === 'GET' ? 'journal' : null)
   if (recovery) recoveryTrace.push(recovery)
@@ -290,6 +290,13 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
         if (successes === 2) {
           recoveryTrace.push('drop 201')
           outgoing.destroy()
+          return
+        }
+        if (successes === 3) {
+          // Keep the real receipt in the trace. Substitute only the ID on the wire.
+          const wrong = { ...JSON.parse(receipt), eventId: tracked[0].key }
+          outgoing.writeHead(201, { 'Content-Type': 'application/json' })
+          outgoing.end(JSON.stringify(wrong))
           return
         }
       }

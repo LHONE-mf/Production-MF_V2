@@ -735,7 +735,13 @@ check_consumption() {
 run_remaining_ui() {
   local phase=$1 log="$state/remaining-$1.txt"
   local extra=()
-  if [[ $phase == submission ]]; then extra=(-e stoppedPid "$(cat "$state/stopped-pid")"); fi
+  if [[ $phase == submission ]]; then
+    local signed_hash
+    signed_hash=$(queue_database "SELECT encode(sha256(convert_to(original::jsonb#>>'{payload,signedOriginal}','UTF8')),'base64')
+      FROM server_events WHERE org_id='$queue_org' AND kind='mixing_submitted' AND event_id::text=original::jsonb->>'requestId'")
+    [[ ${#signed_hash} == 44 ]]
+    extra=(-e stoppedPid "$(cat "$state/stopped-pid")" -e signedHash "$signed_hash")
+  fi
   timeout -k 5s 120s adb shell am instrument -w -r -e class ru.productionmf.v2.MixingConsumptionTest \
     "${extra[@]}" -e mfRemaining "$phase" -e mfConsumptionFixture "$(base64 -w 0 "$state/proxy-queue.json")" \
     ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$log"
