@@ -28,10 +28,11 @@ export async function storedVersionAck(tx: PoolClient, org: string, start: strin
     WHERE (a.org_id,s.id,a.operation_id,a.base_version_id,a.version_id)=($1,$2,$3,$4,$5)
       AND e.kind='operation_version_acknowledged' AND e.author_id=a.employee_id AND p.status='received'
       AND ($6::timestamptz IS NULL OR e.received_at <= $6) AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
-      AND e.original::jsonb @> jsonb_build_object('type',e.kind,'eventId',e.event_id,'authorId',e.author_id,
+      AND lower(e.original::jsonb->>'eventId')=e.event_id::text
+      AND e.original::jsonb @> jsonb_build_object('type',e.kind,'authorId',e.author_id,
         'deviceId',e.device_id,'startAuthorizationId',s.id,'versionId',a.base_version_id,
         'payload',jsonb_build_object('operationId',a.operation_id,'versionId',a.version_id))
-      AND c.status_code=200 AND c.response = jsonb_build_object('eventId',e.event_id,'authorId',e.author_id,
+      AND c.status_code=200 AND c.response = jsonb_build_object('eventId',e.original::jsonb->>'eventId','authorId',e.author_id,
         'deviceId',e.device_id,'receivedAt',to_char(e.received_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
         'operationId',a.operation_id,'startAuthorizationId',s.id,'proposalId',a.version_id,
         'baseVersionId',a.base_version_id,'originalHash',encode(e.original_hash,'hex'),'applied',false)`,
@@ -166,7 +167,7 @@ export function registerVersionAck(api: FastifyInstance, { withAccess, command, 
       })
       if (outcome.replayed) {
         const ack = await storedVersionAck(tx, org, startAuthorizationId, operation, versionId, payload.versionId)
-        if (ack?.eventId !== eventId || ack.hash !== hash.toString('hex')) {
+        if (ack?.eventId !== eventId.toLowerCase() || ack.hash !== hash.toString('hex')) {
           return fail(409, 'idempotency_mismatch', 'Не удалось сверить квитанцию с подписанным оригиналом. Сохраните его для повтора')
         }
       }

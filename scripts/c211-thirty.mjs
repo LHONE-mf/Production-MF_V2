@@ -643,7 +643,8 @@ try {
       SELECT a.event_id, a.base_version_id, a.version_id, e.original_hash, e.original, d.public_key, p.status
       FROM operation_version_acknowledgements a JOIN server_events e USING(org_id,event_id)
       JOIN devices d ON (d.org_id,d.id)=(e.org_id,e.device_id)
-      JOIN event_processing p USING(event_id) JOIN security_audit u ON u.detail->>'eventId'=e.event_id::text AND u.action=e.kind
+      JOIN event_processing p USING(event_id) JOIN security_audit u ON u.detail->>'eventId'=e.original::jsonb->>'eventId'
+        AND lower(u.detail->>'eventId')=e.event_id::text AND u.action=e.kind AND u.org_id=e.org_id
       WHERE e.original_hash=sha256(convert_to(e.original,'UTF8')) AND e.author_id=a.employee_id
         AND e.original::jsonb->>'versionId'=a.base_version_id::text AND e.original::jsonb#>>'{payload,versionId}'=a.version_id::text
         AND NOT EXISTS (SELECT FROM jsonb_array_elements(e.original::jsonb#>'{payload,evidence,facts}') f

@@ -316,13 +316,15 @@ async function checkProposals(fixture, journal, nextOrder) {
   await owner.query("UPDATE employees SET role='operator' WHERE id=$1", [employee])
   await submit(stale, 403)
   const staleProposal = await sign(evidence)
-  const attemptsAck = [await sign(evidence), await sign(evidence)]
+  const upperAck = () => sign(evidence, { eventId: randomUUID().toUpperCase() })
+  const attemptsAck = [await upperAck(), await upperAck()]
   const outcomes = await Promise.allSettled(attemptsAck.map(body => submit(body, [200, 409], { ...operator, 'x-test-drop': '1' })))
   const won = outcomes.findIndex(r => r.reason?.code === 'ECONNRESET')
   assert.notEqual(won, -1)
   assert.equal(outcomes[1 - won].value.code, 'version_stale')
   const originalAck = attemptsAck[won]
   const receipt = await submit(originalAck, 200)
+  assert.equal(receipt.eventId, originalAck.eventId)
   assert.equal(receipt.applied, false)
   assert.equal(receipt.originalHash, createHash('sha256').update(JSON.stringify(originalAck)).digest('hex'))
   assert.deepEqual(await submit(originalAck, 200), receipt)
@@ -375,7 +377,7 @@ async function checkProposals(fixture, journal, nextOrder) {
     [[second.proposalId, true], [first.proposalId, true], [versionId, false]])
   const after = await facts(db)
   assert.equal(after.originals.length, before.originals.length + 1)
-  after.originals = after.originals.filter(e => e.event_id !== originalAck.eventId)
+  after.originals = after.originals.filter(e => e.event_id !== originalAck.eventId.toLowerCase())
   assert.deepEqual(after, before)
   const target = await get(operator, ackPath)
   assert.deepEqual(target.diff, result)
