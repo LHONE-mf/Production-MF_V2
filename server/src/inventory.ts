@@ -186,13 +186,12 @@ const produced = (excludeOrder = 'NULL', whole = false) => `EXISTS (
       AND NOT EXISTS (SELECT FROM stock_movements other WHERE (other.org_id,other.position_id)=(p.org_id,p.id) AND other.id<>m.id)` : ''}
     AND (r.original::jsonb#>'{payload,parameters,qcRequired}'='false'::jsonb OR
       (r.original::jsonb#>'{payload,parameters,qcRequired}'='true'::jsonb AND EXISTS (
-        SELECT FROM server_events d JOIN event_processing dp ON dp.event_id=d.event_id AND dp.status='applied'
+        SELECT FROM production_quality_history d
         JOIN quality_holds hold ON (hold.org_id,hold.position_id)=(p.org_id,p.id) AND hold.reason='production_pending'
-        WHERE d.org_id=r.org_id AND d.kind='production_quality_decided'
-          AND d.original_hash=sha256(convert_to(d.original,'UTF8'))
-          AND (d.original::jsonb->>'resultEventId')::uuid=r.event_id
-          AND (d.original::jsonb->>'closeEventId')::uuid=e.event_id
-          AND d.original::jsonb @> jsonb_build_object('positionId',p.id,'holdId',hold.id,'conclusion','positive'))))
+        WHERE d.org_id=r.org_id AND d.body->>'conclusion'='positive'
+          AND (d.source->>'resultEventId')::uuid=r.event_id
+          AND (d.source->>'closeEventId')::uuid=e.event_id
+          AND d.source @> jsonb_build_object('positionId',p.id,'holdId',hold.id))))
 )`
 
 // Scan an exact package in the employee's workshop. Recheck the same facts under the organization lock.

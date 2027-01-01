@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { Pool } from 'pg'
-import { correctDensity, seedIssuedMix, outputDamageCommands, verifyProductionChain, operatorDelivery, expect, type Headers, type Request, type RawReceipt } from './production-chain-scenario.js'
+import { verifyRechecks, correctDensity, seedIssuedMix, outputDamageCommands, verifyProductionChain, operatorDelivery, expect, type Headers, type Request, type RawReceipt } from './production-chain-scenario.js'
 import { hashSecret, transaction } from '../db.js'
 
 function oneMicrosecondBefore(startedAt: string) {
@@ -1146,6 +1146,7 @@ export async function verifyCriticalStart({
     expect(await blocked.approve(), 409)
     assert.deepEqual(await choices(), [output.positionId])
     console.log('Subsequent PZ: exact output reserved once, stale approval denied, spare never substituted.')
+    await verifyRechecks(owner, request, readers, operator, chief, choices, output.positionId, negative, effects)
   }
 
   async function checkClose(batch: typeof first, qcRequired: boolean, raw?: RawReceipt, pending?: (id: string) => Promise<void>) {
@@ -1354,7 +1355,6 @@ export async function verifyCriticalStart({
     console.log('Production QC, full output:', accepted.conclusion, updated.availableQuantity, updated.qualityReason)
     return receipt
   }
-
 
 
   async function verifyReceivedStock() {

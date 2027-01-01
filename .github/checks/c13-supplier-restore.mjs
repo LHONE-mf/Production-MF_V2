@@ -27,6 +27,24 @@ const verifier = connect(owner.href)
 const db = connect(url.href)
 const origin = 'https://mf-test.example'
 try {
+  const { rows: rechecks } = await verifier.query(`
+    SELECT to_jsonb(e) AS event,to_jsonb(a) AS audit,to_jsonb(c) AS receipt,to_jsonb(q) AS hold,
+      to_jsonb(p) AS position,to_jsonb(m) AS movement,h.step
+    FROM production_quality_history h JOIN server_events e USING(org_id,event_id)
+    JOIN security_audit a ON a.org_id=e.org_id AND a.action=e.kind AND a.detail->>'eventId'=e.event_id::text
+    JOIN command_idempotency c ON c.org_id=e.org_id AND c.operation=e.kind AND c.response->>'eventId'=e.event_id::text
+    JOIN quality_holds q ON q.org_id=h.org_id AND q.id::text=h.source->>'holdId'
+    JOIN stock_positions p ON (p.org_id,p.id)=(q.org_id,q.position_id)
+    JOIN stock_movements m ON (m.org_id,m.position_id)=(p.org_id,p.id)
+    WHERE h.org_id=$1 AND h.source->>'conclusion'='negative'
+      AND NOT EXISTS (SELECT FROM active_quality_holds x WHERE (x.org_id,x.position_id)=(p.org_id,p.id))
+    ORDER BY h.step`, [expected.organizationId])
+  assert.deepEqual(rechecks.map(row => row.step), Array.from({ length: 16 }, (_, i) => i))
+  assert.equal(new Set(rechecks.map(row => row.movement.id)).size, 1)
+  assert.equal(JSON.parse(rechecks.at(-1).event.original).conclusion, 'positive')
+  const history = root + '/rechecks.json'
+  if (phase === 'source') await writeFile(history, JSON.stringify(rechecks), { flag: 'wx' })
+  else assert.equal(JSON.stringify(rechecks), await readFile(history, 'utf8'))
   const { rows: canister } = await db.query(`
     SELECT p.id,p.lot_id,p.handling_unit_id,p.physical_quantity,h.reason,m.kind,m.id AS movement,m.quantity,
       a.action_id,e.event_id,e.author_id,e.device_id,e.original,e.original_hash,

@@ -248,3 +248,69 @@ export function outputDamageCommands(request: Request, operator: Headers, receiv
   }
   return { scan, damage, rejectInvalid, verifyDamage }
 }
+
+export async function verifyRechecks(owner: Pool, request: Request, readers: Record<string, Headers>, operator: Headers,
+  chief: Headers, choices: () => Promise<string[]>, selected: string, negative: string, effects: () => Promise<unknown>) {
+  const before = await effects()
+  const recheckPath = '/production-quality/rechecks'
+  const qa = readers.localQa
+  const history = async () => expect(await request('GET', recheckPath, qa), 200).outputs[0].history
+  const [{ eventId: decisionId }] = await history()
+  let previousId = decisionId
+  const post = (body: object, who = qa, key = randomUUID(), lost = false) =>
+    request('POST', recheckPath, { ...who, 'idempotency-key': key }, { decisionId, previousId, scope: 'full', reason: 'Протокол испытания', ...body }, lost)
+  const program = { action: 'prepare', reason: 'Сплошной контроль плотности методом Тест' }
+  const approve = { action: 'approve' }
+  const release = { action: 'decide', conclusion: 'positive' }
+  for (const who of [readers.foreignQa, readers.qa, readers.foreignChief]) {
+    assert.deepEqual(expect(await request('GET', recheckPath, who), 200).outputs, [])
+    expect(await post(program, who), 404)
+  }
+  for (const who of [operator, readers.master, readers.warehouse]) expect(await post(program, who), 403)
+  expect(await post(program, readers.tech), 404)
+  const { rows: [scope] } = await owner.query(`
+    INSERT INTO employee_workshops (org_id,employee_id,workshop_id)
+    SELECT e.org_id,t.id,o.workshop_id FROM server_events e
+    JOIN operations o ON (o.org_id,o.id)=(e.org_id,(e.original::jsonb->>'operationId')::uuid)
+    JOIN employees t ON t.org_id=e.org_id AND t.login='test-technologist'
+    WHERE e.event_id=$1 RETURNING employee_id,workshop_id`, [decisionId])
+  expect(await post(approve, readers.tech), 403)
+  expect(await post({ ...program, scope: 'sample' }), 400)
+  expect(await post({ ...program, quantity: '1' }), 400)
+  expect(await post(release, chief), 409)
+  for (const value of ['0.999999999999999999', '0.5', '1']) {
+    const race = await Promise.all([post(program), post(program)])
+    assert.deepEqual(race.map(r => r.statusCode).sort(), [201, 409])
+    previousId = expect(race.find(r => r.statusCode === 201)!, 201).eventId
+    const old = previousId
+    previousId = expect(await post({ ...program, reason: 'Вся упаковка, метод Тест' }, readers.tech), 201).eventId
+    expect(await post({ ...approve, previousId: old }, chief), 409)
+    previousId = expect(await post(approve, chief), 201).eventId
+    const measure = { occurredAt: new Date().toISOString(), action: 'measure', value }
+    expect(await post(measure, chief), 403)
+    expect(await post({ ...measure, occurredAt: '2020-01-01T00:00:00Z' }), 409)
+    expect(await post(release), 409)
+    const key = randomUUID()
+    if (process.env.C218_TEST_TLS_DIR) await assert.rejects(post(measure, qa, key, true), /Receipt lost after commit/)
+    const measured = expect(await post(measure, qa, key), 201)
+    assert.deepEqual(expect(await post(measure, qa, key), 201), measured)
+    expect(await post({ ...measure, value: '2' }, qa, key), 409, 'idempotency_mismatch')
+    previousId = measured.eventId
+    assert.deepEqual(await choices(), [selected])
+    if (value !== '1') {
+      expect(await post(release), 409)
+      previousId = expect(await post({ action: 'decide', conclusion: 'negative' }), 201).eventId
+      assert.deepEqual(await choices(), [selected])
+    } else {
+      const { rows: [hold] } = await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) SELECT org_id,id,'isolation' FROM stock_positions WHERE id=$1 RETURNING id", [negative])
+      expect(await post(release, chief), 409)
+      await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold.id])
+      expect(await post(release, chief), 201)
+      assert.deepEqual(await choices(), [selected, negative].sort())
+    }
+  }
+  await owner.query('DELETE FROM employee_workshops WHERE (employee_id,workshop_id)=($1,$2)', [scope.employee_id, scope.workshop_id])
+  assert.deepEqual(expect(await request('GET', recheckPath, readers.tech), 200).outputs, [])
+  assert.equal((await history()).length, 16)
+  assert.deepEqual(await effects(), before)
+}

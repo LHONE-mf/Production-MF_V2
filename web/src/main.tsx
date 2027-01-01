@@ -47,7 +47,7 @@ function App() {
   const [devices, setDevices] = useState<Device[]>([])
   const [catalog, setCatalog] = useState<CatalogItem[]>()
   const [inventory, setInventory] = useState<Inventory>()
-  const [tab, setTab] = useState<'reconciliation' | 'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory' | 'cards' | 'quality' | 'productionQuality' | 'orders'>('employees')
+  const [tab, setTab] = useState<'reconciliation' | 'employees' | 'devices' | 'drafts' | 'catalog' | 'inventory' | 'cards' | 'quality' | 'rechecks' | 'productionQuality' | 'orders'>('employees')
   const [receiptFiles, setReceiptFiles] = useState<string>()
   const [damagePosition, setDamagePosition] = useState<string>()
   const [edit, setEdit] = useState<string>()
@@ -220,7 +220,9 @@ function App() {
               }}>Входной контроль</button>}
           {session.role === 'qa' && <button aria-pressed={tab === 'productionQuality'} disabled={busy} onClick={() => setTab('productionQuality')}>Производственный контроль</button>}
           </nav>
-          {tab !== 'productionQuality' && tab !== 'drafts' && tab !== 'cards' && tab !== 'quality' && tab !== 'orders' && session.role !== 'technologist' && <button className="secondary" onClick={() => void run(
+          {['qa', 'chief', 'technologist'].includes(session.role) && <button aria-pressed={tab === 'rechecks'} disabled={busy}
+            onClick={() => setTab('rechecks')}>Повторный контроль</button>}
+          {tab !== 'rechecks' && tab !== 'productionQuality' && tab !== 'drafts' && tab !== 'cards' && tab !== 'quality' && tab !== 'orders' && session.role !== 'technologist' && <button className="secondary" onClick={() => void run(
             tab === 'catalog' ? loadCatalog : tab === 'inventory' ? loadInventory : refresh,
           )} disabled={busy}>Обновить</button>}
         </div>
@@ -239,6 +241,7 @@ function App() {
             <p className="muted">{item.sku} · {itemKinds[item.kind]} · {item.unit}</p>
           </li>)}</ul>}
         </Card>}
+        {tab === 'rechecks' && <ProductionQuality key={session.csrfToken} csrf={session.csrfToken} repeatRole={session.role} />}
         {tab === 'productionQuality' && session.role === 'qa' && <ProductionQuality key={session.csrfToken} csrf={session.csrfToken} />}
         {tab === 'quality' && session.role === 'qa' && <OpeningQuality key={session.csrfToken} csrf={session.csrfToken} />}
         {tab === 'quality' && <IncomingQuality key={session.role} isQa={session.role === 'qa'} busy={busy} read={request}

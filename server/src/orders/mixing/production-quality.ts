@@ -16,8 +16,15 @@ const properties = { versionId: uuid, resultEventId: uuid, closeEventId: uuid, o
   conclusion: { enum: ['positive', 'negative'] },
   reason: { type: 'string', maxLength: 800, pattern: '^(?=[\\s\\S]*\\S)[^\\u0000]+$' } }
 
+async function meets(tx: PoolClient, criterion: { comparison: string; value: string }, value: string) {
+  const { rows: [{ passed }] } = await tx.query(`SELECT CASE $1::text
+    WHEN 'min' THEN $2::numeric >= $3::numeric WHEN 'max' THEN $2::numeric <= $3::numeric
+    WHEN 'equal' THEN $2::numeric = $3::numeric END AS passed`, [criterion.comparison, value, criterion.value])
+  return passed === true
+}
+
 async function inspectOutput(load: typeof readBatch, tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Omit<Decision, 'reason' | 'conclusion'> & Partial<Pick<Decision, 'conclusion'>>,
-  fail: RouteAccess['fail']) {
+  fail: RouteAccess['fail'], repeat = false) {
   const { batch, journal, current, submission, snapshot } = await load(tx, actor, operationId, fail)
   const { requirements: { criteria }, output } = singleOutput(batch, fail)
   if (!current || !batch.closed || batch.effective.version !== input.versionId.toLowerCase() ||
@@ -53,9 +60,15 @@ async function inspectOutput(load: typeof readBatch, tx: PoolClient, actor: Auth
         'payload',jsonb_build_object('operationId',$2::uuid,'outputLotId',l.id,'quantity',m.quantity::text,'unit',i.unit,
           'parameters',jsonb_build_object('qcRequired',true,'snapshot',$11::text,
             'handlingUnitId',p.handling_unit_id,'positionId',p.id,'movementId',m.id)))
-      AND NOT EXISTS (SELECT FROM server_events d WHERE d.org_id=r.org_id AND d.kind='production_quality_decided'
-        AND (d.original::jsonb->>'resultEventId')::uuid=r.event_id)
-    ${input.conclusion ? 'FOR UPDATE OF p' : ''}`, [actor.org_id, operationId, input.resultEventId, input.closeEventId, input.outputLotId,
+      AND ${repeat ? `NOT EXISTS (SELECT FROM stock_movements other WHERE (other.org_id,other.position_id)=(p.org_id,p.id) AND other.id<>m.id)
+        AND NOT EXISTS (SELECT FROM stock_positions other WHERE (other.org_id,other.lot_id)=(p.org_id,l.id) AND other.id<>p.id)
+        AND NOT EXISTS (SELECT FROM handling_units other WHERE (other.org_id,other.lot_id)=(p.org_id,l.id) AND other.id<>u.id)
+        AND (l.original_expires_at IS NULL OR l.original_expires_at>clock_timestamp())
+        AND NOT EXISTS (SELECT FROM received_damage d WHERE (d.org_id,d.position_id)=(p.org_id,p.id))
+        AND lower(r.original::jsonb#>>'{payload,parameters,receipt,locationId}')=p.location_id::text`
+        : `NOT EXISTS (SELECT FROM server_events d WHERE d.org_id=r.org_id AND d.kind='production_quality_decided'
+        AND (d.original::jsonb->>'resultEventId')::uuid=r.event_id)`}
+    ${!repeat && input.conclusion ? 'FOR UPDATE OF p' : ''}`, [actor.org_id, operationId, input.resultEventId, input.closeEventId, input.outputLotId,
     input.handlingUnitId, output.itemId, batch.effective.version, submission.eventId, batch.id, snapshot])
   if (!stock) return fail(409, 'version_stale', 'Нет ожидающего решения полного выхода замеса')
 
@@ -68,9 +81,7 @@ async function inspectOutput(load: typeof readBatch, tx: PoolClient, actor: Auth
         !['min', 'max', 'equal'].includes(criterion.comparison) || !/^-?\d+(\.\d+)?$/.test(criterion.value)) {
       return fail(409, 'invalid_request', 'Нужен явный показатель с совпадающими единицей и методом')
     }
-    const { rows: [{ passed }] } = await tx.query(`SELECT CASE $1::text
-      WHEN 'min' THEN $2::numeric >= $3::numeric WHEN 'max' THEN $2::numeric <= $3::numeric
-      WHEN 'equal' THEN $2::numeric = $3::numeric END AS passed`, [criterion.comparison, reading.value, criterion.value])
+    const passed = await meets(tx, criterion, reading.value)
     if (input.conclusion === 'positive' && passed !== true) return fail(409, 'invalid_request', 'Критерий ОТК не выполнен')
     checks.push({ criterion, ...(batch.transition && { versionId: reading.versionId }), measurementId: reading.measurementId, correctionId: reading.corrections.at(-1)?.correctionId ?? null,
       authorId: reading.authorId, value: reading.value, passed })
@@ -79,6 +90,7 @@ async function inspectOutput(load: typeof readBatch, tx: PoolClient, actor: Auth
 }
 
 export function registerProductionQuality(api: FastifyInstance, { withAccess, fail, command }: RouteAccess, load = readBatch) {
+  registerRechecks(api, { withAccess, fail, command }, load)
   api.get('/production-quality', (request, reply) => withAccess(request, 'read', 'inventory', async (tx, actor) => {
     if (actor.role !== 'qa') return fail(403, 'permission_denied', 'Требуется сотрудник ОТК')
     reply.header('Cache-Control', 'no-store')
@@ -132,6 +144,107 @@ export function registerProductionQuality(api: FastifyInstance, { withAccess, fa
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [org, eventId, authorId, deviceId, type, original, hashSecret(original), actor.access_revision])
         await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [eventId])
         await audit(tx, org, type, { actor: authorId, device: deviceId, detail: { eventId, operationId, resultEventId: input.resultEventId } })
+        return { status: 201, body: receipt }
+      })
+    })
+    return reply.code(outcome.status).send(outcome.body)
+  })
+}
+
+type Recheck = {
+  decisionId: string; previousId: string; scope: 'full'; action: 'prepare' | 'approve' | 'measure' | 'decide'
+  reason: string; occurredAt?: string; value?: string; conclusion?: Decision['conclusion']
+}
+
+function registerRechecks(api: FastifyInstance, { withAccess, fail, command }: RouteAccess, load: typeof readBatch) {
+  const path = '/production-quality/rechecks'
+  const type = 'production_recheck'
+  const roles = ['chief', 'qa', 'technologist']
+  async function review(tx: PoolClient, actor: AuthorizedActor, id?: string) {
+    const { rows } = await tx.query(`
+      SELECT h.root_id AS "decisionId",h.source,
+        jsonb_agg(jsonb_build_object('eventId',h.event_id,'hash',encode(h.original_hash,'hex'),
+          'at',h.received_at,'body',h.body) ORDER BY h.step) AS history
+      FROM production_quality_history h JOIN operations o ON (o.org_id,o.id)=(h.org_id,(h.source->>'operationId')::uuid)
+      WHERE h.org_id=$1 AND ($2::uuid IS NULL OR h.root_id=$2) AND h.source->>'conclusion'='negative'
+        AND ($3 OR EXISTS (SELECT FROM employee_workshops w
+          WHERE (w.org_id,w.workshop_id,w.employee_id)=(o.org_id,o.workshop_id,$4)))
+      GROUP BY h.root_id,h.source ORDER BY h.root_id`, [actor.org_id, id, actor.role === 'chief', actor.employee_id])
+    const available = []
+    const unavailable = new Error()
+    for (const { decisionId, source, history } of rows) {
+      try {
+        const output = await inspectOutput(load, tx, actor, source.operationId, source, () => { throw unavailable }, true)
+        if (output.checks.length !== 1 || !Object.entries(output).every(([key, value]) =>
+          key === 'holds' || canonicalJson(value) === canonicalJson(source[key]))) continue
+        const { operationId, versionId, resultEventId, closeEventId, outputLotId, handlingUnitId } = source
+        available.push({ ...output, operationId, source: { versionId, resultEventId, closeEventId, outputLotId, handlingUnitId },
+          decisionId, history })
+      } catch (error) {
+        if (error !== unavailable) throw error
+      }
+    }
+    return available
+  }
+
+  api.get(path, (request, reply) => withAccess(request, 'read', 'catalog', async (tx, actor) => {
+    if (!roles.includes(actor.role)) return fail(403, 'permission_denied', 'Нет доступа к повторному контролю')
+    reply.header('Cache-Control', 'no-store')
+    return { authorId: actor.employee_id, deviceId: actor.device_id, outputs: await review(tx, actor) }
+  }, { bindWebSession: !request.headers.authorization }))
+
+  api.post<{ Body: Recheck }>(path, { schema: { body: {
+    type: 'object', additionalProperties: false, required: ['decisionId', 'previousId', 'scope', 'action', 'reason'],
+    properties: { decisionId: uuid, previousId: uuid, scope: { const: 'full' }, occurredAt: { type: 'string', format: 'date-time' }, reason: properties.reason,
+      action: { enum: ['prepare', 'approve', 'measure', 'decide'] }, conclusion: properties.conclusion,
+      value: { type: 'string', maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$' } },
+  } } }, async (request, reply) => {
+    const input = request.body
+    const { action, decisionId, previousId, value, conclusion } = input
+    const outcome = await withAccess(request, 'write', 'catalog', async (tx, actor) => {
+      const { org_id: org, employee_id: authorId, device_id: deviceId, role } = actor
+      if (!roles.includes(role) || (role === 'technologist' && action !== 'prepare') || (action === 'measure' && role !== 'qa')) {
+        return fail(403, 'permission_denied', 'Нет полномочий для этого действия')
+      }
+      if ((action === 'measure') !== (input.occurredAt !== undefined) || (action === 'measure') !== (value !== undefined) || (action === 'decide') !== (conclusion !== undefined)) {
+        return fail(400, 'invalid_request', 'Проверьте поля повторного контроля')
+      }
+      const { rows: [scope] } = await tx.query(`
+        SELECT FROM server_events e JOIN operations o ON (o.org_id,o.id)=(e.org_id,(e.original::jsonb->>'operationId')::uuid)
+        WHERE (e.org_id,e.event_id,e.kind)=($1,$2,'production_quality_decided') AND ($3 OR EXISTS (
+          SELECT FROM employee_workshops w WHERE (w.org_id,w.workshop_id,w.employee_id)=(o.org_id,o.workshop_id,$4)))`,
+      [org, decisionId, role === 'chief', authorId])
+      if (!scope) return fail(404, 'not_found', 'Акт не найден')
+      return command(tx, request, org, authorId + ':' + deviceId, type, [canonicalJson(input)], async () => {
+        const [record] = await review(tx, actor, decisionId)
+        const previous = record?.history.at(-1)
+        const last = previous?.body
+        const allowed = {
+          prepare: last?.conclusion === 'negative' || last?.action === 'prepare',
+          approve: last?.action === 'prepare',
+          measure: last?.action === 'approve',
+          decide: last?.action === 'measure',
+        }
+        if (!allowed[action] || previous.eventId !== previousId || !record.holds.includes('production_negative')) {
+          return fail(409, 'version_stale', 'Проверьте акт, программу и этап повторного контроля')
+        }
+        if (input.occurredAt && !(await tx.query(`SELECT FROM server_events WHERE event_id=$1
+          AND $2::timestamptz BETWEEN received_at AND clock_timestamp()`, [previousId, input.occurredAt])).rowCount) {
+          return fail(409, 'invalid_request', 'Нужен новый замер после утверждения программы')
+        }
+        if (conclusion === 'positive' && (last.passed !== true || record.holds.length !== 1)) {
+          return fail(409, 'quality_restricted', 'Нет подтверждения соответствия всей партии')
+        }
+        const source = record.history[0].body
+        const eventId = randomUUID()
+        const receipt = { ...input, eventId, authorId, deviceId, requestId: request.headers['idempotency-key'],
+          operationId: source.operationId, positionId: source.positionId, quantity: source.quantity, unit: source.unit }
+        const original = canonicalJson({ ...receipt, type, previousHash: previous.hash, role,
+          ...(value !== undefined && { passed: await meets(tx, source.checks[0].criterion, value) }) })
+        await tx.query(`INSERT INTO server_events (org_id,event_id,author_id,device_id,kind,original,original_hash,scope_revision,dependency_id)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [org, eventId, authorId, deviceId, type, original, hashSecret(original), actor.access_revision, previousId])
+        await tx.query("INSERT INTO event_processing (event_id,status) VALUES ($1,'applied')", [eventId])
+        await audit(tx, org, type, { actor: authorId, device: deviceId, detail: { eventId, decisionId, previousId, action } })
         return { status: 201, body: receipt }
       })
     })
