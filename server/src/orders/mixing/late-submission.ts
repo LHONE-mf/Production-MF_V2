@@ -77,7 +77,10 @@ export async function lateSubmissions(tx: PoolClient, org: string, operation: st
     WHERE e.org_id=$1 AND e.kind='mixing_submission' AND e.original::jsonb->>'startAuthorizationId'=$2
     ORDER BY e.received_at,e.event_id`, [org, id, operation, startVersion, effective.version, transition?.eventId])
   if (!rows.length) return { pending: [], resolved: [] }
-  const ack = transition && await storedVersionAck(tx, org, id, operation, startVersion, effective.version, transition.effectiveAt)
+  const application = transition && (await tx.query(
+    'SELECT event_id FROM operation_version_applications WHERE org_id=$1 AND operation_id=$2', [org, operation])).rows[0]
+  const ack = transition && (!application || application.event_id === transition.eventId) &&
+    await storedVersionAck(tx, org, id, operation, startVersion, effective.version, transition.effectiveAt, !!application)
   const pending = [], resolved = []
   for (const { original, hash, valid, evidence, chief, reason, decidedAt, ...source } of rows) {
     const verified = valid && transition && ack && ack.diff?.field === transition.field &&

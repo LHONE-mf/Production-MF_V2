@@ -1313,7 +1313,7 @@ class ServerFlowTest {
             val env = api.request(origin, "/environment")
             val settings = ServerSettings(origin, "test", env.getString("instanceId"), data.getString("org"), data.getString("device"))
             fun saved() = vault.criticalStart(settings, author, address)?.optJSONObject(operation)
-            if (phase != "lost") assertEquals(data.getString("hash"), sourceChecksum(checkNotNull(saved()).getString("pending")))
+            if (phase != "lost" && phase != "apply") assertEquals(data.getString("hash"), sourceChecksum(checkNotNull(saved()).getString("pending")))
             val login = if (phase == "other") "test-supervisor" else "test-operator"
             loginDevice(api, vault, settings, login, data.getString("password"))
             ActivityScenario.launch(MainActivity::class.java).use {
@@ -1326,6 +1326,16 @@ class ServerFlowTest {
                         assertMissing("Мои подтверждения версий")
                         assertMissing("Повторить подписанный оригинал")
                         assertEquals(data.getString("hash"), sourceChecksum(checkNotNull(saved()).getString("pending")))
+                    } else if (phase == "apply") {
+                        press(open)
+                        type("Причина подтверждения", "Проверена новая цель")
+                        type("Что уже выполнено", "Сверены остатки")
+                        press("Лично подписать и применить новую цель к этому замесу")
+                        awaitContaining("Версия применена сервером.")
+                        val record = checkNotNull(saved()).getJSONArray("records").objects().single()
+                        val body = record.getString("body")
+                        assertEquals(APPLY_VERSION, JSONObject(body).getString("type"))
+                        verifyAckReceipt(body, record.getJSONObject("receipt"))
                     } else if (phase == "lost") {
                         press(open)
                         awaitContaining("Цель изменена. Нужен новый фактический замер вязкости.")

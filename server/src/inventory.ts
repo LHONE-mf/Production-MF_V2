@@ -168,14 +168,16 @@ const produced = (excludeOrder = 'NULL', whole = false) => `EXISTS (
   JOIN stock_movements m ON (m.org_id,m.action_id,m.position_id)=(a.org_id,a.action_id,p.id) AND m.kind='output'
   JOIN operations o ON o.org_id=r.org_id AND o.id::text=r.original::jsonb#>>'{payload,operationId}'
   JOIN closed_operations c ON (c.org_id,c.operation_id)=(o.org_id,o.id)
+  LEFT JOIN operation_version_applications x ON (x.org_id,x.operation_id)=(o.org_id,o.id)
   JOIN server_events e ON e.org_id=c.org_id AND e.event_id=c.event_id
   JOIN event_processing ep ON ep.event_id=e.event_id AND ep.status='applied'
   WHERE (r.org_id,r.event_id)=(lot.org_id,lot.created_event_id) AND r.kind='operation_result'
     AND o.workshop_id=l.workshop_id AND i.kind='intermediate' AND o.order_id IS DISTINCT FROM ${excludeOrder}::uuid
     AND r.original_hash=sha256(convert_to(r.original,'UTF8')) AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
-    AND e.original::jsonb @> jsonb_build_object('resultEventId',r.event_id,'decision','close','versionId',o.order_version_id)
+    AND e.original::jsonb @> jsonb_build_object('resultEventId',r.event_id,'decision','close','versionId',coalesce(x.version_id,o.order_version_id))
+    AND (x.event_id IS NULL OR r.original::jsonb#>>'{payload,parameters,transition,eventId}'=x.event_id::text)
     AND lower(r.original::jsonb#>>'{payload,parameters,itemId}')=i.id::text
-    AND r.original::jsonb @> jsonb_build_object('versionId',o.order_version_id,'physicalActionId',a.action_id,
+    AND r.original::jsonb @> jsonb_build_object('versionId',coalesce(x.version_id,o.order_version_id),'physicalActionId',a.action_id,
       'payload',jsonb_build_object('outputLotId',lot.id,'unit',i.unit,'quantity',m.quantity::text,
         'parameters',jsonb_build_object('positionId',p.id,'handlingUnitId',hu.id,'movementId',m.id)))
     ${whole ? `AND m.quantity=p.physical_quantity

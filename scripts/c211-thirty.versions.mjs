@@ -409,15 +409,31 @@ async function checkProposals(fixture, journal, nextOrder) {
   }
   assert.deepEqual(await get(operator, ackPath), target)
   const pending = await sign(target)
+  const application = await sign(target, { type: 'operation_version_apply' })
   // Fork the existing synthetic route before handoff. Only this disposable copy commits the conflict.
   const env = { ...process.env, PGHOST: fixture.state, PGUSER: 'fixture' }
   const dump = fixture.state + '/before.dump'
   execFileSync('pg_dump', ['-Fc', 'postgres', '-f', dump], { env })
   execFileSync('createdb', ['late'], { env })
   execFileSync('pg_restore', ['--exit-on-error', '-d', 'late', dump], { env })
+  execFileSync('createdb', ['-T', 'late', 'applied'], { env })
   if (process.env.T14_CLIENTS === 'web') {
+    await applyCopy(fixture, active, pending, application, ackPath)
     execFileSync('createdb', ['-T', 'late', 'disputed'], { env })
     await disputedDraw(fixture, pending, ackPath)
+  } else {
+    const db = connect('postgres://mf_thirty@localhost/applied?host=' + fixture.state)
+    const origin = 'https://127.0.0.1:38475'
+    const app = await buildApp({ ...fixture.settings, db, webOrigin: origin })
+    try {
+      await app.listen({ host: '127.0.0.1', port: 38475 })
+      const send = (actor, url, body, status) => fixture.rest('POST', url, status,
+        { ...actor, Origin: origin, 'Idempotency-Key': randomUUID() }, body, origin)
+      await androidAck({ ...fixture, db, send }, target, true)
+      const current = await fixture.rest('GET', '/operations/' + operationId + '/measurements', 200,
+        { ...operator, Origin: origin }, undefined, origin)
+      assert.equal(current.body.requirementsVersionId, result.proposalId)
+    } finally { await app.close(); await db.end() }
   }
   const copy = connect('postgres://mf_thirty@localhost/late?host=' + fixture.state)
   try {
@@ -452,6 +468,7 @@ async function checkProposals(fixture, journal, nextOrder) {
   const damage = hash => owner.query('UPDATE server_events SET original_hash=$2 WHERE event_id=$1', [draw.eventId, hash])
   const source = before.originals.find(e => e.event_id === draw.eventId)
   await damage(Buffer.alloc(32))
+  await submit(application, 409)
   await submit(pending, 409)
   await damage(source.original_hash)
   const extra = { measurementId: randomUUID(), parameter: 'Температура', value: '21', unit: '°C' }
@@ -491,6 +508,7 @@ async function checkProposals(fixture, journal, nextOrder) {
   }
   const [recorded, refused] = await Promise.all([measurement, competing])
   assert.equal(refused.code, 'version_stale')
+  await submit(application, 409)
   const refreshed = await get(operator, ackPath)
   assert.ok(refreshed.facts.some(f => f.eventId === recorded.eventId))
   const replayAndroid = process.env.T14_CLIENTS === "android" ? await androidAck(fixture, refreshed) : null
@@ -506,6 +524,7 @@ async function checkProposals(fixture, journal, nextOrder) {
   await deliver(operator, 403)
   await deliver(outsider.a, 403)
   await deliver(phone, 403, { ...handoffBody, snapshot: '0'.repeat(64) })
+  const lateApply = await sign(refreshed, { type: 'operation_version_apply' })
   const retry = await sign(refreshed)
   console.log('T12 proposals', first.proposalId, second.proposalId, 'source', reading.measurementId)
   return { latest, active, extra, result, replayAndroid, deliver: async current => {
@@ -513,6 +532,7 @@ async function checkProposals(fixture, journal, nextOrder) {
     current.signedOriginal = handoffBody.signedOriginal
     const accepted = await deliver(phone, 201)
     assert.equal(accepted.eventId, handoffKey)
+    await submit(lateApply, 409)
     assert.deepEqual(await deliver(phone, 201), accepted)
     await deliver(operator, 403)
     await owner.query("UPDATE operation_assignments SET employee_id=(SELECT id FROM employees WHERE org_id=$1 AND login='test-teammate') WHERE operation_id=$2", [organizationId, operationId])
@@ -704,6 +724,81 @@ async function disputedDraw({ state, settings, rest, operator, draw }, ack, ackP
   } finally { await app.close(); await db.end() }
 }
 
+async function applyCopy(fixture, order, ack, application, path) {
+  const { chief, master, operator, rest, settings, draw, state, sign } = fixture
+  const origin = 'https://127.0.0.1:38475'
+  const db = connect('postgres://mf_thirty@localhost/applied?host=' + state)
+  const app = await buildApp({ ...settings, db, webOrigin: origin })
+  app.addHook('onSend', async (request, reply, payload) => {
+    if (request.headers['x-test-drop'] && reply.statusCode === 200) reply.raw.destroy()
+    return payload
+  })
+  const { operationId, startAuthorizationId, versionId: base } = draw
+  const op = '/operations/' + operationId
+  const versionId = application.payload.versionId
+  const call = async (actor, url, status, body, key = randomUUID()) => (await rest(body ? 'POST' : 'GET', url, status,
+    { ...actor, Origin: origin, 'Idempotency-Key': key }, body, origin)).body
+  const journal = () => call(operator, op + '/measurements', 200)
+  const submit = (body, status, actor = operator) => call(actor, path, status, body, body.eventId)
+  const handoff = snapshot => signedHandoff(sign, application.deviceId, application.authorId, operationId,
+    { versionId: base, startAuthorizationId, snapshot })
+  try {
+    await app.listen({ host: '127.0.0.1', port: 38475 })
+    const before = await facts(db)
+    const old = await journal()
+    const late = handoff(old.snapshot)
+    assert.equal((await submit({ ...ack, type: application.type }, 403)).code, 'invalid_offline_proof')
+    await submit(application, 403, master)
+    const receipt = await submit(ack, 200)
+    assert.equal(receipt.applied, false)
+    assert.deepEqual(await journal(), old)
+    await assert.rejects(submit(application, 200, { ...operator, 'x-test-drop': '1' }), { code: 'ECONNRESET' })
+    const applied = await submit(application, 200)
+    assert.equal(applied.applied, true)
+    assert.equal(applied.originalHash, createHash('sha256').update(JSON.stringify(application)).digest('hex'))
+    assert.deepEqual(await submit(ack, 200), receipt)
+    await submit({ ...application, payload: { ...application.payload, reason: 'Замена' } }, 409)
+    const after = await facts(db)
+    after.originals = after.originals.filter(e => ![application.eventId, ack.eventId].includes(e.event_id))
+    assert.deepEqual(after, before)
+    const current = await journal()
+    assert.deepEqual([current.versionId, current.requirementsVersionId], [base, versionId])
+    assert.ok(current.measurements.every(m => m.versionId === base))
+    assert.ok(current.missingMixingIndicators.includes('viscosity'))
+    const context = { versionId, startAuthorizationId }
+    const send = (body, status) => call(operator, op + '/mixing-submissions', status, body)
+    await send({ ...context, snapshot: current.snapshot }, 409)
+    const record = (input, status = 201) => call(operator, op + '/measurements', status, {
+      ...context, measurementId: randomUUID(), occurredAt: new Date().toISOString(), sampleContext: {}, ...input })
+    const targets = order.versions[0].snapshot.plan.requirements.targets
+    for (const { field: parameter, unit, mixingIndicator } of targets) {
+      const reading = { parameter, unit, mixingIndicator, value: '2' }
+      await record({ ...reading, versionId: base }, 409)
+      await record(reading)
+    }
+    await record({ parameter: 'Масса суспензии', unit: 'kg', measurementPurpose: 'suspension_mass', value: '18' })
+    const ready = await journal()
+    const signed = signedHandoff(sign, application.deviceId, application.authorId, operationId,
+      { ...context, snapshot: ready.snapshot })
+    const submitted = await call(operator, op + '/mixing-submissions', 201, signed.body, signed.key)
+    const deliver = () => call(operator, op + '/mixing-submissions', 409, late.body, late.key)
+    const conflict = await deliver()
+    assert.equal(conflict.transitionId, application.eventId)
+    assert.deepEqual(await deliver(), conflict)
+    assert.equal((await call(master, op + '/close-review', 409)).code, 'late_mixing_submission')
+    await browserOrders({ ...fixture, origin }, order, null, null, { resolve: true })
+    const review = await call(master, op + '/close-review', 200)
+    assert.deepEqual([review.versionId, review.submissionEventId], [versionId, submitted.eventId])
+    await call(master, op + '/close', 201, { versionId, submissionEventId: submitted.eventId,
+      decision: 'close', locationId: fixture.dest, lotNumber: 'LIVE', packageCode: 'LIVE', packageKind: 'Бак' })
+    const [closed] = await call(chief, fixture.order + '/versions/' + base + '/closed-mixes', 200)
+    assert.equal(closed.transition.eventId, application.eventId)
+    assert.deepEqual(await submit(application, 200), applied)
+    assert.equal((await facts(db)).ledger.filter(m => m.kind === 'consumption').length, 1)
+    console.log('T12 HTTPS signed application, lost response, late v1, Chromium resolution, whole v2 closed')
+  } finally { await app.close(); await db.end() }
+}
+
 async function resolveCopy(fixture, order, diff, reading, ack, ackPath, foreign) {
   const { db, chief, master, operator, rest, settings, draw } = fixture
   const origin = 'https://127.0.0.1:38474'
@@ -852,11 +947,11 @@ async function browserOrders({ origin, organizationId, password }, current, appr
   }
 }
 
-async function androidAck({ db, send, chief, organizationId, password, draw }, evidence) {
+async function androidAck({ db, send, chief, organizationId, password, draw }, evidence, apply = false) {
   const { promisify } = await import('node:util')
   const { execFile } = await import('node:child_process')
   const device = randomUUID()
-  const fixture = { origin: 'https://10.0.2.2:38473', org: organizationId, password, device,
+  const fixture = { origin: apply ? 'https://10.0.2.2:38475' : 'https://10.0.2.2:38473', org: organizationId, password, device,
     author: draw.authorId, operationId: draw.operationId, versionId: draw.versionId, startId: draw.startAuthorizationId }
   const phase = async name => {
     const register = name === 'register'
@@ -869,6 +964,7 @@ async function androidAck({ db, send, chief, organizationId, password, draw }, e
   }
   await phase('register')
   await send(chief, '/devices/' + device + '/decision', { status: 'approved', reason: 'Synthetic T12' }, 200)
+  if (apply) return phase('apply')
   await phase('lost')
   const stored = async () => {
     const { rows } = await db.query(`SELECT original, encode(original_hash,'hex') AS hash FROM server_events

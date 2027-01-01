@@ -61,13 +61,13 @@ type Envelope = {
 export type DraftEvent = Envelope & { type: 'draft_saved'; payload: Edit & { draftId: string } }
 export type InboundEvent = Envelope & { type: 'inventory_inbound'; physicalActionId: string; payload: Inbound }
 export const ackSchema = object({
-  ...eventFields, envelopeVersion: { const: 1 }, type: { const: 'operation_version_acknowledged' },
+  ...eventFields, envelopeVersion: { const: 1 }, type: { enum: ['operation_version_acknowledged', 'operation_version_apply'] },
   versionId: uuid, startAuthorizationId: uuid, dependencies: { type: 'array', maxItems: 0 },
   payload: object({ operationId: uuid, versionId: uuid, reason: string(500, 1), completed: string(1000, 1),
     evidence: { type: 'object' } }),
 })
 export type VersionAck = Required<Envelope> & {
-  type: 'operation_version_acknowledged'; versionId: string; startAuthorizationId: string
+  type: 'operation_version_acknowledged' | 'operation_version_apply'; versionId: string; startAuthorizationId: string
   payload: { operationId: string; versionId: string; reason: string; completed: string; evidence: object }
 }
 export type Event = DraftEvent | InboundEvent
@@ -103,7 +103,7 @@ export function signedDraftFields(event: DraftEvent): Buffer {
 }
 
 export function signedEventFields(event: Event | ReserveEvent | VersionAck): Buffer {
-  if (event.type === 'operation_version_acknowledged' || event.type === 'reserve_released' || event.type === 'accounting_adjusted' || event.type === 'conflict_reviewed' || event.type === 'reserve_reconciled' || event.type === 'material_consumed') {
+  if (event.type !== 'inventory_inbound' && event.type !== 'draft_saved') {
     const { deviceSignature, ...envelope } = event
     return Buffer.from(canonicalJson(envelope))
   }

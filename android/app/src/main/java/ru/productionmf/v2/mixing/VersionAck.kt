@@ -61,14 +61,17 @@ internal fun ackDetails(data: JSONObject): String = buildString {
     }
 }
 
-internal data class AckConfirmation(val view: AckView, val reason: String, val completed: String)
+internal const val APPLY_VERSION = "operation_version_apply"
+internal data class AckConfirmation(val view: AckView, val reason: String, val completed: String, val apply: Boolean = false)
 
-private fun signedAck(evidence: JSONObject, permit: OfflinePermit, reason: String, completed: String): String {
+private fun signedAck(evidence: JSONObject, permit: OfflinePermit, confirmation: AckConfirmation): String {
+    val (_, reason, completed, apply) = confirmation
     require(reason.validReason() && completed.isNotBlank() && completed.length <= 1000 && '\u0000' !in completed)
     val diff = evidence.getJSONObject("diff")
     val payload = JSONObject().put("operationId", diff.getString("operationId")).put("versionId", diff.getString("proposalId"))
         .put("reason", reason).put("completed", completed).put("evidence", evidence)
-    val event = JSONObject().put("envelopeVersion", 1).put("type", "operation_version_acknowledged")
+    require(!apply || diff.getString("field") == "viscosityTarget")
+    val event = JSONObject().put("envelopeVersion", 1).put("type", if (apply) APPLY_VERSION else "operation_version_acknowledged")
         .put("eventId", UUID.randomUUID().toString()).put("authorId", permit.author).put("deviceId", permit.deviceId)
         .put("versionId", diff.getString("baseVersionId"))
         .put("startAuthorizationId", diff.getJSONObject("projection").getString("startAuthorizationId"))
@@ -92,13 +95,14 @@ internal fun verifyAckReceipt(body: String, receipt: JSONObject) {
     check(receipt.get("baseVersionId") == event.getString("versionId") &&
         receipt.get("operationId") == payload.getString("operationId") &&
         receipt.get("proposalId") == payload.getString("versionId") &&
-        receipt.get("applied") == false && receipt.get("originalHash") == sourceChecksum(body))
+        receipt.get("applied") == (event.getString("type") == APPLY_VERSION) && receipt.get("originalHash") == sourceChecksum(body))
     Instant.parse(receipt.getString("receivedAt"))
 }
 
 private fun JSONObject.ackHistory() = (optJSONArray("records") ?: JSONArray()).objects().asReversed().map {
     val event = JSONObject(it.getString("body"))
-    val result = if (it.has("receipt")) "Сохранено сервером. Версия не применена."
+    val result = if (it.optJSONObject("receipt")?.opt("applied") == true) "Версия применена сервером."
+        else if (it.has("receipt")) "Сохранено сервером. Версия не применена."
         else "Отклонено · " + it.getString("rejection")
     "$result\nВерсия ${event.getJSONObject("payload").getString("versionId")} · событие ${event.getString("eventId")}"
 }
@@ -161,7 +165,7 @@ internal suspend fun versionAck(
         check(evidence.get("applied") == false && evidence.getString("orderId") == operation.orderId &&
             diff.getString("operationId") == id && target == evidence.getJSONObject("decision").getString("id") &&
             target != base && projection.getString("startVersionId") == base && projection.getString("requirementsVersionId") == base)
-        if (records.objects().any { it.optJSONObject("receipt")?.getString("proposalId") == target }) return@withLock view()
+        if (diff.getString("field") != "viscosityTarget" && records.objects().any { it.optJSONObject("receipt")?.getString("proposalId") == target }) return@withLock view()
         val handoff = submissionAddress(id, base, projection.getString("startAuthorizationId"))
         val local = vault.criticalStart(settings, author, handoff)
         if (local != null && (local.has("pending") || local.has("receipt"))) {
@@ -180,7 +184,7 @@ internal suspend fun versionAck(
         check(permit.author == author && permit.time(clock()) != null)
         currentCoroutineContext().ensureActive()
         active()
-        signedAck(evidence, permit, confirmation.reason, confirmation.completed).also { saved.put("pending", it) }
+        signedAck(evidence, permit, confirmation).also { saved.put("pending", it) }
     }
     val event = JSONObject(body)
     val payload = event.getJSONObject("payload")
@@ -197,7 +201,7 @@ internal suspend fun versionAck(
         verifyAckReceipt(body, receipt)
         record.put("receipt", receipt)
     } catch (failure: ApiRejected) {
-        if (failure.code !in setOf("invalid_request", "version_stale", "invalid_offline_proof")) throw failure
+        if (failure.code !in setOf("invalid_request", "version_stale", "quality_restricted", "invalid_offline_proof")) throw failure
         record.put("rejection", failure.message)
     }
     records.put(record)

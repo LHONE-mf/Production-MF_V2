@@ -56,7 +56,7 @@ try {
 JS
 )
 db_query() { "$1" exec -T db psql -X -U postgres -d mf_test -At -v ON_ERROR_STOP=1 -c "$2"; }
-[[ "$(db_query source_test 'SELECT count(*) FROM c11_migrations')" = 41 ]]
+[[ "$(db_query source_test 'SELECT count(*) FROM c11_migrations')" = 42 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='018_warehouse_dispatch.sql'")" = 1 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='019_warehouse_transfer_receipts.sql'")" = 1 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='020_critical_start.sql'")" = 1 ]]
@@ -78,6 +78,7 @@ db_query() { "$1" exec -T db psql -X -U postgres -d mf_test -At -v ON_ERROR_STOP
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='038_version_ack.sql'")" = 1 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='039_late_submission.sql'")" = 1 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='040_submission_resolutions.sql'")" = 1 ]]
+[[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='042_mix_application.sql'")" = 1 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='041_mix_applicability.sql'")" = 1 ]]
 [[ "$(db_query source_test "SELECT count(*) FROM c11_migrations WHERE filename='008_production_orders.sql'")" = 1 ]]
 [[ "$(db_query source_test 'SELECT count(*) FROM route_confirmations')" = 0 ]]

@@ -37,7 +37,7 @@ if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve || ${1:-} == --t12 || 
     createdb "$2"
     pg_restore --exit-on-error -d "$2" "$state/route.dump"
     for database in "$1" "$2"; do
-      for relation in server_events submission_resolutions operation_version_acknowledgements event_variants event_processing security_audit stock_movements stock_positions \
+      for relation in server_events submission_resolutions operation_version_applications operation_version_acknowledgements event_variants event_processing security_audit stock_movements stock_positions \
           command_idempotency closed_operations physical_actions start_authorizations reservations transfers warehouse_transfer_receipts \
           server_changes measurements measurement_corrections production_orders production_order_versions production_order_drafts order_decisions tech_cards tech_card_versions \
           tech_card_version_decisions route_confirmations operation_dependencies operations operation_issues operation_assignments handling_units incoming_quality_cases quality_reports quality_decisions quality_holds \
@@ -50,6 +50,13 @@ if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve || ${1:-} == --t12 || 
   }
   verify_restore postgres restored
   if [[ ${1:-} == --t12 ]]; then
+    verify_restore applied applied_restored
+    psql -XAt -v ON_ERROR_STOP=1 -d applied_restored -c "
+      SELECT count(*) FROM operation_version_applications a JOIN server_events e USING(org_id,event_id)
+      JOIN event_processing p USING(event_id) JOIN command_idempotency c ON c.org_id=e.org_id AND c.request_id=e.event_id
+        AND c.operation=e.kind AND c.response->>'originalHash'=encode(e.original_hash,'hex')
+      WHERE e.kind='operation_version_apply' AND p.status='applied' AND c.response->'applied'='true'::jsonb
+        AND e.original_hash=sha256(convert_to(e.original,'UTF8'))" | grep -qx 1
     verify_restore late late_restored
     expected=2
     if [[ $T14_CLIENTS == android ]]; then expected=1; fi

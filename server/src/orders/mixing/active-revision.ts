@@ -26,6 +26,7 @@ export async function activeRevision(tx: PoolClient, org: string, order: string,
     JOIN employee_workshops w ON (w.org_id,w.employee_id,w.workshop_id)=(a.org_id,a.employee_id,o.workshop_id)
     WHERE (a.org_id,a.order_id,a.order_version_id,a.operation_id)=($1,$2,$3,$4)
       AND a.used_at IS NOT NULL AND e.role='operator' AND e.blocked_at IS NULL
+      AND NOT EXISTS (SELECT FROM operation_version_applications WHERE org_id=$1 AND operation_id=$4)
       AND NOT EXISTS (SELECT FROM closed_operations WHERE org_id=$1 AND operation_id=$4)
       AND NOT EXISTS (SELECT FROM operation_issues WHERE org_id=$1 AND operation_id=$5)
       AND (SELECT id FROM production_order_versions WHERE org_id=$1 AND order_id=$2 ORDER BY version DESC LIMIT 1)=$6`,

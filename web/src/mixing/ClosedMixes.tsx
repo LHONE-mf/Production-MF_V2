@@ -8,6 +8,7 @@ type ClosedMix = {
   submissionEventId: string; submittedBy: string; closeEventId: string; closedBy: string; closedAt: string
   resultEventId: string; outputLotId: string; quantity: string; unit: string; consumptionActionIds: string[]
   submissionResolutions?: Resolution[]
+  requirementsVersionId?: string
   measurements: Reading[]
 }
 
@@ -54,6 +55,7 @@ export function ClosedMixes({ csrf, orderId, versionId }: { csrf: string; orderI
       : result.map(mix => <section key={mix.operationId} style={{ overflowWrap: 'anywhere' }}>
         <h4>Закрытый замес · {mix.quantity} {mix.unit}</h4>
         <p>Партия {mix.outputLotId} · Версия ПЗ {mix.versionId}</p>
+        {mix.requirementsVersionId && <p>Версия требований результата · {mix.requirementsVersionId}</p>}
         <p>Старт {new Date(mix.startedAt).toLocaleString()} · Передал {mix.submittedBy}</p>
         <p>Закрыл {mix.closedBy} · {new Date(mix.closedAt).toLocaleString()}</p>
         <details>

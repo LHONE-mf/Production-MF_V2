@@ -28,7 +28,8 @@ private fun indicatorName(code: String) = indicatorNames[code] ?: throw JSONExce
 
 private fun observation(row: JSONObject) =
     "${row.getString("parameter")} — ${row.getString("value")} ${row.getString("unit")}\n" +
-        "Автор ${row.getString("authorId")} · ${row.getString("occurredAt")}"
+        "Автор ${row.getString("authorId")} · ${row.getString("occurredAt")}" +
+        (row.opt("versionId") as? String)?.let { "\nВерсия замера · $it" }.orEmpty()
 
 private const val unknownReview = "Сводка проверки недоступна."
 
@@ -116,6 +117,9 @@ private fun journal(data: JSONObject, operation: String, version: String): Journ
     val latest = data.optJSONObject("latestMeasurementIds")
     val missing = data.optJSONArray("missingMixingIndicators")
     val summary = buildList {
+        data.optString("requirementsVersionId").takeIf { it.isNotBlank() && it != version }?.let {
+            add("Запуск · $version\nДействуют требования · $it")
+        }
         for (row in data.optJSONArray("submissionConflicts")?.objects().orEmpty()) {
             add("Конфликт передачи версии ${row.getString("versionId")} · закрытие замеса заблокировано")
             add("Автор ${row.getString("authorId")} · ${row.getString("receivedAt")} · ${row.getString("eventId")}")

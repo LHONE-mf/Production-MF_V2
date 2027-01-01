@@ -164,7 +164,9 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         return fail(409, 'version_stale', 'Не удалось сверить факты перехода')
       }
       const { missingMixingIndicators, suspensionMassMeasurementId } = journal
-      if (actor.role === 'operator') return { ...journal, startAuthorizationId: batch.id, indicatorUnits: units,
+      const change = batch.transition && { transition: batch.transition,
+        viscosityTarget: batch.effective.requirements?.targets?.find(t => t.mixingIndicator === 'viscosity') }
+      if (actor.role === 'operator') return { ...journal, ...change, startAuthorizationId: batch.id, indicatorUnits: units,
         snapshot, submittedEventId: current ? submission.eventId : undefined, resubmissionRequired: !!submission && !current }
 
       const describe = actor.role === 'chief' ? await resolutionReview(tx, actor.org_id, facts, pending) : undefined
@@ -174,7 +176,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
           materials: decision.evidence.materials, ...row.binding } : row.source
       })
       const history = actor.role === 'chief' ? resolved : resolved.map(({ original, hash, ...summary }) => summary)
-      const review = { ...journal, ...(conflicts.length && { submissionConflicts: conflicts }),
+      const review = { ...journal, ...change, ...(conflicts.length && { submissionConflicts: conflicts }),
         ...(history.length && { submissionResolutions: history }) }
       const reviewGaps = []
       if (missingMixingIndicators.length) reviewGaps.push('mixing_indicators')

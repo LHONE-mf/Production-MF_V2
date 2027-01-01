@@ -1,4 +1,7 @@
-import { storedVersionAck } from '../orders/mixing/mixing-signatures.js'
+import { readBatch } from '../orders/mixing/mixing-measurements.js'
+import { singleOutput } from '../orders/mixing/mixing-close.js'
+import { submissionDraws } from '../orders/mixing/mixing-consumption.js'
+import { approvedChange, storedVersionAck } from '../orders/mixing/mixing-signatures.js'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { PoolClient } from 'pg'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../db.js'
@@ -58,25 +61,7 @@ export function registerVersionAck(api: FastifyInstance, { withAccess, command, 
     if (!await eligibleMixInputs(tx, org, start.id)) {
       return fail(409, 'quality_restricted', 'Проверьте качество сырья и обеспечение резервов замеса')
     }
-    const { rows: [decision] } = await tx.query(`
-      SELECT v.id, v.reason, v.author_id AS "authorId", to_jsonb(v.at) AS "proposedAt",
-        d.applicability, d.action, d.reason AS "decisionReason", d.author_id AS "approvedBy", to_jsonb(d.at) AS "approvedAt"
-      FROM production_order_versions v JOIN order_decisions d ON (d.org_id,d.order_id,d.version_id)=(v.org_id,v.order_id,v.id)
-      WHERE (v.org_id,v.order_id,v.base_version_id)=($1,$2,$3) AND v.proposal AND d.action IN ('approve','force_approve')
-        AND d.applicability IS NOT NULL AND EXISTS (
-          SELECT FROM command_idempotency c
-          JOIN production_order_versions b ON (b.org_id,b.order_id,b.id)=(v.org_id,v.order_id,v.base_version_id)
-          WHERE c.org_id=d.org_id AND c.actor_scope=d.author_id::text
-            AND c.response->>'approvedVersionId'=b.id::text
-            AND c.response#>'{versions,0,snapshot}'=v.snapshot
-            AND c.response#>'{versions,0}' @> jsonb_build_object('versionId',v.id,'baseVersionId',b.id,
-              'version',v.version,'proposal',true,'authorId',v.author_id,'at',v.at,'reason',v.reason,'cardVersionId',v.tech_card_version_id)
-            AND EXISTS (SELECT FROM jsonb_array_elements(c.response->'versions') original
-              WHERE original->>'versionId'=b.id::text AND original->'snapshot'=b.snapshot)
-            AND c.operation='production_order_decide_mix' AND c.status_code=200 AND c.response->>'orderId'=d.order_id::text
-            AND c.response->'decisions' @> jsonb_build_array(jsonb_build_object(
-              'versionId',d.version_id,'action',d.action,'reason',d.reason,'authorId',d.author_id,'at',d.at,'applicability',d.applicability)))
-      ORDER BY v.version DESC LIMIT 1`, [org, start.order_id, start.order_version_id])
+    const decision = await approvedChange(tx, org, start.order_id, start.order_version_id)
     if (!decision) return stale()
     // reviewProposal also requires this to be the latest version, including undecided proposals.
     const diff = await preview(tx, actor, start.order_id, decision.id)
@@ -112,6 +97,7 @@ export function registerVersionAck(api: FastifyInstance, { withAccess, command, 
     const operation = request.params.operationId.toLowerCase()
     const event = request.body
     const { eventId, authorId, deviceId, type, versionId, startAuthorizationId, payload } = event
+    const apply = type === 'operation_version_apply'
     const original = originals.get(request)
     if (!original || request.protocol !== 'https') return denied()
     if (request.headers['idempotency-key'] !== eventId || !payload.reason.trim() || !payload.completed.trim()) {
@@ -130,24 +116,34 @@ export function registerVersionAck(api: FastifyInstance, { withAccess, command, 
             payload.versionId !== current.decision.id || versionId === payload.versionId ||
             signedAt < Date.parse(current.decision.approvedAt) || current.facts.some(f => signedAt < Date.parse(f.receivedAt)) ||
             canonicalJson(current) !== canonicalJson(payload.evidence)) return stale()
+        if (apply && (current.diff.field !== 'viscosityTarget' || event.offlineProof.elapsedMillis !== 0 ||
+            (await tx.query('SELECT FROM reservations WHERE org_id=$1 AND authorization_id=$2 AND remaining<>0',
+              [org, start.id])).rowCount)) return stale()
         const { rows: [saved] } = await tx.query(`
           INSERT INTO server_events(org_id,event_id,author_id,device_id,kind,original,original_hash,scope_revision)
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING RETURNING received_at`,
         [org, eventId, authorId, deviceId, type, original, hash, actor.access_revision])
         if (!saved) return stale()
         const ack = await tx.query(`
-          INSERT INTO operation_version_acknowledgements(org_id,order_id,operation_id,employee_id,base_version_id,version_id,event_id)
+          INSERT INTO ${apply ? 'operation_version_applications' : 'operation_version_acknowledgements'}(org_id,order_id,operation_id,employee_id,base_version_id,version_id,event_id)
           VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
         [org, start.order_id, operation, authorId, versionId, payload.versionId, eventId])
         if (!ack.rowCount) return stale()
-        await tx.query("INSERT INTO event_processing(event_id,status) VALUES ($1,'received')", [eventId])
+        await tx.query("INSERT INTO event_processing(event_id,status) VALUES ($1,$2)", [eventId, apply ? 'applied' : 'received'])
         const body = { eventId, authorId, deviceId, operationId: operation, startAuthorizationId, baseVersionId: versionId,
-          proposalId: payload.versionId, applied: false, originalHash: hash.toString('hex'), receivedAt: saved.received_at.toISOString() }
+          proposalId: payload.versionId, applied: apply, originalHash: hash.toString('hex'), receivedAt: saved.received_at.toISOString() }
         await audit(tx, org, type, { actor: authorId, device: deviceId, reason: payload.reason, detail: body })
         return { status: 200, body }
       })
+      // Validate the persisted boundary, including the new receipt, before committing any change.
+      if (apply && !outcome.replayed) {
+        const { batch, verified, coverage } = await readBatch(tx, actor, operation, fail)
+        if (!verified || batch.transition?.eventId !== eventId.toLowerCase()) return stale()
+        singleOutput(batch, fail)
+        await submissionDraws(tx, actor, operation, fail, coverage, batch)
+      }
       if (outcome.replayed) {
-        const ack = await storedVersionAck(tx, org, startAuthorizationId, operation, versionId, payload.versionId)
+        const ack = await storedVersionAck(tx, org, startAuthorizationId, operation, versionId, payload.versionId, undefined, apply)
         if (ack?.eventId !== eventId.toLowerCase() || ack.hash !== hash.toString('hex')) {
           return fail(409, 'idempotency_mismatch', 'Не удалось сверить квитанцию с подписанным оригиналом. Сохраните его для повтора')
         }

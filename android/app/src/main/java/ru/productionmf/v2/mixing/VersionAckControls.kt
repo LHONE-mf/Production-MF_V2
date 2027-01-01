@@ -60,7 +60,8 @@ internal fun VersionAckControls(operation: QueueOperation?, run: suspend (QueueO
             title = { Text(operation?.let { "Личное подтверждение · ${it.stage}" } ?: "Личные подтверждения") },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text("Подпись не меняет версию и не подтверждает готовность замеса.")
+                    if (pending?.optString("type") == APPLY_VERSION) Text("Повтор запроса на применение новой цели к текущему замесу.")
+                    else Text("Личное подтверждение без применения сохраняет прежнюю версию. Готовность замеса подтверждается отдельно.")
                     Text("Оператор ${current.author}")
                     if (operation == null && pending == null) {
                         if (current.choices.isEmpty() && current.history.isEmpty()) Text("Нет личных подтверждений.")
@@ -83,6 +84,13 @@ internal fun VersionAckControls(operation: QueueOperation?, run: suspend (QueueO
                             label = { Text("Причина подтверждения") })
                         OutlinedTextField(completed, { if (it.length <= 1000) completed = it }, enabled = !busy,
                             label = { Text("Что уже выполнено") })
+                        if (JSONObject(current.evidence).getJSONObject("diff").getString("field") == "viscosityTarget") {
+                            Text("После полного расхода резерва и сверки остатков можно отдельно применить новую цель. Потребуются новые измерения показателей и массы.")
+                            OutlinedButton(enabled = !busy && reason.validReason() && completed.isNotBlank(),
+                                onClick = { request(AckConfirmation(current, reason, completed, apply = true)) }) {
+                                Text("Лично подписать и применить новую цель к этому замесу")
+                            }
+                        }
                     }
                     current.history.forEach { Text(it) }
                 }

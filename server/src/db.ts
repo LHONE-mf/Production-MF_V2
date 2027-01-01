@@ -136,7 +136,7 @@ export async function migrate(pool: Pool, environment: Environment, runtimeRole:
       GRANT UPDATE (remaining) ON reservations TO ${roleName};
       GRANT UPDATE (used_at) ON start_authorizations TO ${roleName};
       GRANT SELECT, INSERT ON tech_cards, tech_card_versions, tech_card_version_decisions TO ${roleName};
-      GRANT SELECT, INSERT ON production_orders, production_order_versions, order_decisions, operation_version_acknowledgements, submission_resolutions TO ${roleName};
+      GRANT SELECT, INSERT ON production_orders, production_order_versions, order_decisions, operation_version_acknowledgements, operation_version_applications, submission_resolutions TO ${roleName};
       GRANT UPDATE (status,current_version_id,approved_version_id) ON production_orders TO ${roleName};
       GRANT SELECT, INSERT ON route_confirmations, operations, operation_dependencies, operation_issues, operation_assignments, workshop_queue_reorders, material_requests TO ${roleName};
       GRANT SELECT ON closed_operations, current_operation_assignments TO ${roleName};

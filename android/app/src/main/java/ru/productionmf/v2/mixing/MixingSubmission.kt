@@ -75,14 +75,18 @@ private suspend fun submitOrRead(
     val batch = wifi.request(settings.origin, "$path/measurements", token = session)
     checkSession()
     check(batch.getString("operationId") == operation && batch.getString("operationStatus") == "Операция не закрыта")
-    val version = batch.getString("versionId")
+    val base = batch.getString("versionId")
+    val effective = batch.optString("requirementsVersionId", base)
     val start = batch.getString("startAuthorizationId")
+    val previous = if (base == effective) null else vault.criticalStart(settings, author, submissionAddress(operation, base, start))
+    val version = if (previous?.has("pending") == true) base else effective
     val address = submissionAddress(operation, version, start)
     val saved = vault.criticalStart(settings, author, address) ?: JSONObject()
     val command = saved.optJSONObject("pending")
     val view = SubmissionView(version, start, command?.getString("key"),
         if (command == null) batch.opt("submittedEventId") as? String else null,
-        saved.rejectedSubmissions(version, start), batch.getString("snapshot"), batch.getBoolean("resubmissionRequired"))
+        saved.rejectedSubmissions(version, start) + (if (version == base) emptyList() else previous?.rejectedSubmissions(base, start).orEmpty()),
+        batch.getString("snapshot"), batch.getBoolean("resubmissionRequired"))
     if (confirmed == null || view.event != null) return view
     if (command == null && confirmed.snapshot != view.snapshot) throw SnapshotChanged()
     check(confirmed.copy(snapshot = view.snapshot, stale = view.stale) == view)
@@ -177,6 +181,7 @@ internal fun SubmissionControls(operation: String, stage: String, run: suspend (
         title = { Text("Передача замеса · $stage") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("Версия передачи · ${current.version}")
                 Text(when {
                     current.event != null -> "Замес передан на проверку. Квитанция ${current.event}"
                     current.pending != null -> "Ответ не получен. Повторить исходный запрос с тем же ключом?"

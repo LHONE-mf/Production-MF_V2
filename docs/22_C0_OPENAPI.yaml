@@ -3040,7 +3040,11 @@ paths:
         Вариант исходного факта блокирует новое подтверждение. При нарушении связи
         квитанции с подписанным оригиналом повтор возвращает 409 idempotency_mismatch.
         Клиент сохраняет оригинал для повтора.
-        Получение не переключает версию и не разрешает работу по новой редакции.
+        operation_version_acknowledged всегда возвращает applied=false и не меняет требований.
+        operation_version_apply отдельно подписывает согласие применить новую цель вязкости
+        текущего замеса до первой передачи при нулевом остатке резерва и сверенных упаковках.
+        В evidence.applied зафиксировано состояние до команды. При успехе applied=true.
+        Версия запуска и резерв неизменны. Для передачи нужны новые показатели и масса.
       parameters:
       - { name: operationId, in: path, required: true, schema: { type: string, format: uuid } }
       - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
@@ -3056,7 +3060,7 @@ paths:
                 not: { required: [physicalActionId] }
                 properties:
                   envelopeVersion: { const: 1 }
-                  type: { const: operation_version_acknowledged }
+                  type: { enum: [operation_version_acknowledged, operation_version_apply] }
                   files: { maxItems: 0 }
                   dependencies: { maxItems: 0 }
                   payload:
@@ -3071,7 +3075,7 @@ paths:
                       evidence: { $ref: '#/components/schemas/MixAckEvidence' }
       responses:
         '200':
-          description: Оригинал принят без применения
+          description: Квитанция подписанного действия
           content:
             application/json:
               schema:
@@ -3085,7 +3089,7 @@ paths:
                   startAuthorizationId: { type: string, format: uuid }
                   baseVersionId: { type: string, format: uuid }
                   proposalId: { type: string, format: uuid }
-                  applied: { const: false }
+                  applied: { type: boolean, description: Истина только для operation_version_apply }
                   originalHash: { type: string, pattern: '^[a-f0-9]{64}$' }
                   receivedAt: { type: string, format: date-time }
         '400': { $ref: '#/components/responses/E400' }
@@ -3123,6 +3127,8 @@ paths:
                 properties:
                   operationId: { type: string, format: uuid }
                   versionId: { type: string, format: uuid }
+                  transition: { type: object, description: Подписанный переход и серверное время применения }
+                  viscosityTarget: { $ref: '#/components/schemas/OrderTarget' }
                   requirementsVersionId:
                     type: string
                     format: uuid
@@ -4843,6 +4849,7 @@ paths:
         dispatch, receipt, transfer_discrepancy_resolved: Отправитель в полномочиях, оператор/мастер принимающего участка
           для приёмки; мастер участка/начальник разрешает расхождение. Складскую приёмку готовых изделий подтверждает
           кладовщик после итогового ОТК.
+        operation_version_apply: Только назначенный оператор запуска через онлайн-команду version-acknowledgements. Через sync/events запрещено.
         material_consumed, operation_result, operation_version_acknowledged, operation_problem_reported: Назначенный
           исполнитель в пределах операции. Начальник/мастер в своих полномочиях и с индивидуальным авторством.
         operation_closed, operation_problem_resolved, reserve_reconciled: Мастер своего участка или начальник.
@@ -9103,6 +9110,7 @@ components:
           - reserve_released
           - transfer_discrepancy_resolved
           - operation_version_acknowledged
+          - operation_version_apply
           - operation_closed
           - operation_problem_reported
           - lot_expiry_extended
@@ -9400,7 +9408,7 @@ components:
       - if:
           properties:
             type:
-              const: operation_version_acknowledged
+              enum: [operation_version_acknowledged, operation_version_apply]
         then:
           properties:
             payload:

@@ -7,6 +7,7 @@ import { requireChiefSession } from '../OperationAssignment'
 
 type Indicator = keyof typeof indicatorNames
 export type Reading = {
+  versionId?: string
   measurementPurpose?: 'suspension_mass'
   mixingIndicator?: Indicator
   corrections?: { correctionId: string; oldValue: string; newValue: string; reason: string; authorId: string; occurredAt: string }[]
@@ -15,6 +16,7 @@ export type Reading = {
 }
 type Result = {
   requirementsVersionId?: string
+  viscosityTarget?: { value: string; unit: string }
   submissionConflicts?: Conflict[]
   submissionResolutions?: Resolution[]
   latestSubmission?: { eventId: string; authorId: string; receivedAt: string; revision: number; stale: boolean }
@@ -251,6 +253,9 @@ export function MixingMeasurements({ csrf, operationId, versionId, onClosed }: {
       : typeof result === 'string' ? <p role="alert">{result}</p>
       : <>
         <p role="status"><strong>{result.operationStatus}</strong></p>
+        {result.requirementsVersionId && result.requirementsVersionId !== versionId &&
+          <p>Запуск · {versionId}<br />Действуют требования · {result.requirementsVersionId}</p>}
+        {result.viscosityTarget && <p>Новая цель вязкости · {result.viscosityTarget.value} {result.viscosityTarget.unit}</p>}
         <ReviewSummary result={result} />
         <h4>Расход по компонентам</h4>
         <div style={{ overflowWrap: 'anywhere' }}><ConsumptionDetails result={result} /></div>
@@ -276,6 +281,7 @@ export function MixingMeasurements({ csrf, operationId, versionId, onClosed }: {
 
 export function MeasurementList({ measurements }: { measurements: Reading[] }) {
   return <ul className="records" style={{ overflowWrap: 'anywhere' }}>{measurements.map(row => <li key={row.measurementId}>
+    {row.versionId && <p>Версия измерения · {row.versionId}</p>}
     <strong>{row.parameter} — {row.value} {row.unit}</strong>
     <p><time dateTime={row.occurredAt}>{new Date(row.occurredAt).toLocaleString('ru-RU')}</time> · Автор {row.authorId}</p>
     <p>{row.measurementPurpose === 'suspension_mass' ? 'Масса суспензии' :

@@ -1,10 +1,11 @@
+import { storedVersionAck } from './mixing-signatures.js'
 import { canonicalJson } from '../../db.js'
 import type { PoolClient } from 'pg'
 import type { OrderPlan, Requirements } from '../../documents/order-planning.js'
 import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
 import { assignedOperator } from '../operation-assignments.js'
 
-// A proposal or its ACK never supplies this link. currentBatch is pinned to the start.
+// The issued route stays on the start version. Only a separate signed application changes requirements.
 export type BatchFacts = {
   id: string; startVersion: string; closed: boolean
   effective: { version: string; requirements: Requirements | null }
@@ -53,10 +54,10 @@ export async function matchesRequirements(tx: PoolClient, org: string, batch: Ba
 export async function currentBatch(tx: PoolClient, actor: AuthorizedActor, operationId: string,
   fail: RouteAccess['fail']): Promise<BatchFacts & { stage: string; route: OrderPlan['route'] }> {
   const org = actor.org_id
-  const { rows: [batch] } = await tx.query<{ id: string; startVersion: string; effectiveVersion: string; closed: boolean; stage: string; route: OrderPlan["route"]; requirements: Requirements | null }>(`
+  const { rows: [batch] } = await tx.query<{ id: string; startVersion: string; application: string | null; effectiveVersion: string; closed: boolean; stage: string; route: OrderPlan["route"]; requirements: Requirements | null }>(`
     SELECT a.id, o.stage, c.event_id IS NOT NULL AS closed, a.order_version_id AS "startVersion",
-      p.approved_version_id AS "effectiveVersion",
-      started.snapshot #> '{plan,route}' AS route, v.snapshot #> '{plan,requirements}' AS requirements
+      x.event_id AS application, coalesce(x.version_id,a.order_version_id) AS "effectiveVersion",
+      started.snapshot #> '{plan,route}' AS route, coalesce(target.snapshot,v.snapshot) #> '{plan,requirements}' AS requirements
     FROM start_authorizations a
     LEFT JOIN closed_operations c ON (c.org_id,c.operation_id)=(a.org_id,a.operation_id)
     JOIN production_order_versions started ON (started.org_id,started.order_id,started.id)=(a.org_id,a.order_id,a.order_version_id)
@@ -64,15 +65,26 @@ export async function currentBatch(tx: PoolClient, actor: AuthorizedActor, opera
     JOIN production_orders p ON (p.org_id,p.id)=(a.org_id,a.order_id)
     JOIN production_order_versions v ON (v.org_id,v.order_id,v.id)=(p.org_id,p.id,p.approved_version_id)
       AND p.current_version_id=v.id AND NOT v.proposal
-      -- Until a signed transition exists, only the startup version can be effective.
       AND v.id=a.order_version_id
+    LEFT JOIN operation_version_applications x ON (x.org_id,x.operation_id)=(a.org_id,a.operation_id)
+    LEFT JOIN production_order_versions target ON (target.org_id,target.order_id,target.id)=(a.org_id,a.order_id,x.version_id)
     WHERE (a.org_id,a.operation_id)=($1,$2) AND a.used_at IS NOT NULL AND p.status='approved'
       AND ($3 OR EXISTS (SELECT 1 FROM employee_workshops ew
         WHERE (ew.org_id,ew.workshop_id,ew.employee_id)=(o.org_id,o.workshop_id,$4)))`,
   [org, operationId, actor.role === 'chief', actor.employee_id])
   if (!batch) return fail(404, 'not_found', 'Начатый замес не найден')
-  const { effectiveVersion, requirements, ...start } = batch
-  return { ...start, effective: { version: effectiveVersion, requirements } }
+  const { application, effectiveVersion, requirements, ...start } = batch
+  const effective = { version: effectiveVersion, requirements }
+  if (!application) return { ...start, effective }
+  const proof = await storedVersionAck(tx, org, start.id, operationId, start.startVersion, effectiveVersion, undefined, true)
+  const stale = () => fail(409, 'version_stale', 'Не удалось сверить подписанное применение версии')
+  if (proof?.eventId !== application) return stale()
+  const { field, nextStage, viscosity } = proof.diff
+  const transition = { field, nextStage, viscosity, eventId: application, effectiveAt: proof.receivedAt,
+    operationId, startAuthorizationId: start.id, baseVersionId: start.startVersion, proposalId: effectiveVersion }
+  const result = { ...start, effective, transition }
+  if (!await matchesRequirements(tx, org, result, operationId)) return stale()
+  return result
 }
 
 export async function checkJournalAccess(tx: PoolClient, actor: AuthorizedActor, operationId: string, fail: RouteAccess['fail']) {

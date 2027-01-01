@@ -57,7 +57,7 @@ internal data class MeasurementInput(
 internal data class MeasurementView(
     val input: MeasurementInput, val confirmedAt: String? = null,
     val checking: Boolean = false, val rejections: List<String> = emptyList(),
-    val units: Map<MixingIndicator, String> = emptyMap(),
+    val units: Map<MixingIndicator, String> = emptyMap(), val target: String? = null,
 )
 
 private fun JSONObject.observation(): MeasurementInput {
@@ -75,9 +75,9 @@ private fun rejectedHistory(saved: JSONObject, author: String, batch: Measuremen
         for (i in history.length() - 1 downTo 0) {
             val record = history.getJSONObject(i)
             val item = record.observation()
-            if (record.getString("authorId") != author || item.version != batch.version ||
+            if (record.getString("authorId") != author ||
                 item.authorization != batch.authorization) continue
-            add(listOf(item.originalTime, item.mixingIndicator?.label, "${item.parameter} · ${item.value} ${item.unit}",
+            add(listOf(item.version, item.originalTime, item.mixingIndicator?.label, "${item.parameter} · ${item.value} ${item.unit}",
                 item.context.takeIf { it.isNotBlank() }, record.getString("reason")).filterNotNull().joinToString("\n"))
         }
     }
@@ -113,7 +113,7 @@ internal suspend fun mixingMeasurement(
     }
     check(vault.session() == session)
     check(batch.getString("operationId") == operationId && batch.getString("operationStatus") == "Операция не закрыта")
-    val version = batch.getString("versionId")
+    val version = batch.optString("requirementsVersionId", batch.getString("versionId"))
     val authorization = batch.getString("startAuthorizationId")
     val blank = MeasurementInput(version, authorization)
     fun fresh(): MeasurementView {
@@ -122,13 +122,14 @@ internal suspend fun mixingMeasurement(
             val unit = units?.opt(indicator.code) as? String
             if (unit.isNullOrBlank()) null else indicator to unit
         }.toMap()
-        return MeasurementView(blank, rejections = rejectedHistory(saved, author, blank), units = choices)
+        val target = batch.optJSONObject("viscosityTarget")?.let { "${it.getString("value")} ${it.getString("unit")}" }
+        return MeasurementView(blank, rejections = rejectedHistory(saved, author, blank), units = choices, target = target)
     }
     if (pending == null) return fresh()
     val original = pending.observation()
-    check(original.version == version && original.authorization == authorization)
+    check(original.authorization == authorization && original.version in listOf(version, batch.getString("versionId")))
     if (input == null) return MeasurementView(original, checking = pending.optBoolean("checking"))
-    check(input.version == version && input.authorization == authorization)
+    check(input.version == original.version && input.authorization == authorization)
     if (pending.remove("checking") != null) store()
     val key = pending.getString("id")
     val body = pending.getString("body")
@@ -136,7 +137,8 @@ internal suspend fun mixingMeasurement(
     val receipt = try {
         wifi.request(settings.origin, path, "POST", token = session, idempotencyKey = key, rawBody = body)
     } catch (failure: ApiRejected) {
-        if (failure.status == 400 && failure.code == "invalid_request") {
+        if ((failure.status == 400 && failure.code == "invalid_request") ||
+            (failure.status == 409 && failure.code == "version_stale" && original.version != version)) {
             val history = saved.optJSONArray("rejected") ?: JSONArray()
             history.put(pending.put("authorId", author).put("status", "rejected").put("code", failure.code)
                 .put("reason", failure.message.orEmpty().ifBlank { "Сервер отклонил измерение" }))
@@ -148,7 +150,7 @@ internal suspend fun mixingMeasurement(
         throw failure
     }
     val occurredAt = checkNotNull(original.originalTime)
-    check(receipt.getString("operationId") == operationId && receipt.getString("versionId") == version &&
+    check(receipt.getString("operationId") == operationId && receipt.getString("versionId") == original.version &&
         receipt.getString("startAuthorizationId") == authorization && receipt.getString("measurementId") == key &&
         receipt.getString("authorId") == author && receipt.getString("occurredAt") == occurredAt &&
         receipt.getString("eventId").isNotBlank() && receipt.getString("receivedAt").isNotBlank())
@@ -206,6 +208,8 @@ internal fun MeasurementControls(
         title = { Text("Измерение · $stage") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("Версия измерения · ${input.version}")
+                current.target?.let { Text("Новая цель вязкости · $it") }
                 if (current.rejections.isNotEmpty()) {
                     Text("Отклонено сервером. Оригиналы сохранены.")
                     current.rejections.forEach { Text(it) }
