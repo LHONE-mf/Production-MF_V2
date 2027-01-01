@@ -1,7 +1,7 @@
 import { SubmissionConflict, ResolutionHistory, type Conflict, type Resolution } from './SubmissionConflict'
 import { indicatorNames } from './indicators'
 import { MixingClose, type CloseDraft } from './MixingClose'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { request, RequestError } from '../api'
 import { requireChiefSession } from '../OperationAssignment'
 
@@ -186,13 +186,14 @@ function IndicatorSummary({ result }: { result: Result }) {
 export function MixingMeasurements({ csrf, operationId, versionId, onClosed }: {
   csrf: string; operationId: string; versionId: string; onClosed: (movement: string) => void
 }) {
+  const reasons = useMemo(() => new Map<string, string>(), [csrf, operationId, versionId])
   const draft = useRef<CloseDraft>(undefined)
   const [attempt, setAttempt] = useState(0)
   const [result, setResult] = useState<Result | string>()
 
   useLayoutEffect(() => {
     setResult(undefined)
-    if (!attempt) return
+    if (!attempt) return reasons.clear()
     const controller = new AbortController()
     const { signal } = controller
     const channel = new BroadcastChannel('mf-session-changed')
@@ -200,6 +201,7 @@ export function MixingMeasurements({ csrf, operationId, versionId, onClosed }: {
     function clear(message?: string) {
       controller.abort()
       window.clearTimeout(timer)
+      reasons.clear()
       setResult(message)
       if (!message) setAttempt(0)
     }
@@ -236,7 +238,7 @@ export function MixingMeasurements({ csrf, operationId, versionId, onClosed }: {
       window.removeEventListener('pagehide', hide)
       document.removeEventListener('visibilitychange', hide)
     }
-  }, [attempt, csrf, operationId, versionId])
+  }, [attempt, csrf, operationId, versionId, reasons])
 
   return <section aria-label="Промежуточные измерения">
     <div className="button-row">
@@ -262,7 +264,7 @@ export function MixingMeasurements({ csrf, operationId, versionId, onClosed }: {
           <h4>История подтверждённых измерений</h4>
           <MeasurementList measurements={result.measurements} />
         </>}
-        {result.submissionConflicts?.map(row => <SubmissionConflict key={row.eventId} row={row}
+        {result.submissionConflicts?.map(row => <SubmissionConflict key={row.eventId} row={row} reasons={reasons}
           operation={operationId} csrf={csrf} refresh={() => setAttempt(n => n + 1)} />)}
         <ResolutionHistory rows={result.submissionResolutions} />
         {(result.submissionConflicts || result.submissionResolutions) && <p>{displayedSubmission(result)

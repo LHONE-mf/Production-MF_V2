@@ -728,7 +728,14 @@ async function browserOrders({ origin, organizationId, password }, current, appr
       await page.getByText('Подписанный оригинал v1').click()
       await page.getByText(/Измерены четыре показателя и масса/).first().waitFor()
       await page.getByLabel('Основание решения').fill('Сверены оригинал и остаток')
-      await page.getByLabel(/Сверил оригинал/).check()
+      const confirmed = page.getByLabel(/Сверил оригинал/)
+      await confirmed.check()
+      const refreshed = page.waitForResponse(r => r.url().endsWith('/measurements'))
+      await click('Обновить измерения')
+      await refreshed
+      assert.equal(await page.getByLabel('Основание решения').inputValue(), 'Сверены оригинал и остаток')
+      assert.equal(await confirmed.isChecked(), false)
+      await confirmed.check()
       await click('Разрешить этот конфликт')
       await page.getByText(/Конфликт разрешён.*Сверены оригинал и остаток/).waitFor()
       return

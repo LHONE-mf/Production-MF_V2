@@ -11,8 +11,8 @@ export type Conflict = {
     lossObserved?: string; actualRemaining?: string; handlingUnitId: string } }[]
 }
 
-export function SubmissionConflict({ row, operation, csrf, refresh }: {
-  row: Conflict; operation: string; csrf: string; refresh: () => void
+export function SubmissionConflict({ row, operation, csrf, reasons, refresh }: {
+  row: Conflict; operation: string; csrf: string; reasons: Map<string, string>; refresh: () => void
 }) {
   const { conflictId, reviewHash, ack, transition, materials } = row
   const [busy, setBusy] = useState(false)
@@ -40,13 +40,15 @@ export function SubmissionConflict({ row, operation, csrf, refresh }: {
           await request('/operations/' + operation + '/submission-resolutions', {
             method: 'POST', csrf, idempotent: true, body: { conflictId, reviewHash, reason, decision: 'resolve' },
           })
+          reasons.delete(reviewHash)
           refresh()
         } catch (problem) {
           setError(problem instanceof RequestError ? problem.message : 'Ответ не получен. Обновите журнал и проверьте решение.')
           setBusy(false)
         }
       }}>
-        <label>Основание решения<textarea name="reason" maxLength={1000} required /></label>
+        <label>Основание решения<textarea name="reason" maxLength={1000} required
+          defaultValue={reasons.get(reviewHash)} onChange={event => reasons.set(reviewHash, event.target.value)} /></label>
         <label><input type="checkbox" required /> Сверил оригинал v1, переход и факты замеса. Материал и измерения не вызывают вопросов.</label>
         <button disabled={busy}>Разрешить этот конфликт</button>
         {error && <p role="alert">{error}</p>}
