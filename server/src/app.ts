@@ -62,6 +62,7 @@ const limited = (max: number) => ({ rateLimit: { max, timeWindow: '1 minute' } }
 export async function buildApp(options: {
   db: Pool; environment: Environment; webOrigin: string; signingSecret: Buffer;
   receiptWarningSeconds?: string;
+  testBatchLoader?: Parameters<typeof registerProductionOrders>[2];
   https?: ServerOptions; webRoot?: string; logger?: boolean;
 }) {
   const { db, environment, webOrigin, signingSecret } = options
@@ -301,7 +302,8 @@ export async function buildApp(options: {
     const profile = (tx: PoolClient, access: AuthorizedActor) => ownProfile(tx, access, fail)
     api.get('/me', request => withAccess(request, 'read', 'active', profile))
     const backupKey = Buffer.from(hkdfSync('sha256', signingSecret, instance.id, `mf-private-backup:${environment}:v1`, 32))
-    const previewMix = registerProductionOrders(api, { fail, withAccess, command })
+    const previewMix = registerProductionOrders(api, { fail, withAccess, command },
+      environment === 'test' ? options.testBatchLoader : undefined)
     registerDraftSync(api, { previewMix, receiptChanged: signals.receiptChanged, db, environment, instanceId: instance.id, syncEpoch: instance.sync_epoch, backupKey, mac, fail, withAccess, command, profile })
     registerCatalog(api, { fail, withAccess, command })
     registerInventory(api, { fail, withAccess, command })

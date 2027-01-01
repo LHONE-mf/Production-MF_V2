@@ -1,4 +1,5 @@
 import { lateSubmissions } from './late-submission.js'
+import { eligibleMixInputs } from '../../inventory.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { PoolClient } from 'pg'
@@ -40,7 +41,7 @@ export function singleOutput(batch: Awaited<ReturnType<typeof readBatch>>['batch
 async function verifiedOutput(load: typeof readBatch, tx: PoolClient, actor: AuthorizedActor, operationId: string, input: Decision | null,
   fail: RouteAccess['fail']) {
   const { batch, journal, current, submission, coverage, snapshot } = await load(tx, actor, operationId, fail)
-  if ((await lateSubmissions(tx, actor.org_id, batch.id)).length) {
+  if ((await lateSubmissions(tx, actor.org_id, operationId, batch)).pending.length) {
     return fail(409, 'late_mixing_submission', 'Конфликт передачи прежней версии блокирует закрытие замеса')
   }
   if (batch.closed && !input) return { closed: true as const }
@@ -55,6 +56,9 @@ async function verifiedOutput(load: typeof readBatch, tx: PoolClient, actor: Aut
   if (journal.missingMixingIndicators.length || !mass || typeof coverage === 'string' ||
       [...requirements.targets ?? [], ...requirements.criteria ?? []].some(row => !row.mixingIndicator)) {
     return fail(409, 'invalid_request', 'Не подтверждены обязательные записи ПЗ')
+  }
+  if (batch.transition && !await eligibleMixInputs(tx, actor.org_id, batch.id)) {
+    return fail(409, 'quality_restricted', 'Проверьте качество сырья и обеспечение резервов')
   }
   await submissionDraws(tx, actor, operationId, fail, coverage, batch)
   const org = actor.org_id

@@ -1,4 +1,5 @@
 import { conflictSubmission, lateSubmissions, verifySubmission, type Submission } from './late-submission.js'
+import { eligibleMixInputs } from '../../inventory.js'
 import { randomUUID } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import { audit, canonicalJson, hashSecret, uuidPattern } from '../../db.js'
@@ -25,6 +26,23 @@ export async function readBatch(tx: PoolClient, actor: AuthorizedActor, operatio
   const org = actor.org_id
   const batch = await currentBatch(tx, actor, operationId, fail)
   return { batch, ...await batchFacts(tx, org, operationId, batch) }
+}
+
+async function resolutionReview(tx: PoolClient, org: string, facts: Awaited<ReturnType<typeof readBatch>>,
+  pending: Awaited<ReturnType<typeof lateSubmissions>>['pending']) {
+  const { batch, coverage, snapshot, submission, current, journal } = facts
+  if (!pending.some(row => row.binding) || batch.closed || !facts.verified || typeof coverage === 'string' ||
+      coverage.adjusted || coverage.missingConfirmationHandlingUnitIds.length || !coverage.chargedMg || !await eligibleMixInputs(tx, org, batch.id)) return
+  const { rows: materials } = await tx.query(`
+    SELECT event_id AS "eventId", original::jsonb->'payload' AS observation FROM server_events
+    WHERE org_id=$1 AND event_id=ANY($2::uuid[]) ORDER BY event_id`, [org, [...coverage.drawEvents, ...coverage.confirmations]])
+  return ({ source, binding }: typeof pending[number]) => {
+    if (!binding) return
+    const evidence = { binding, snapshot, submissionEventId: submission?.eventId ?? null,
+      current: !!current, materials, readings: facts.readings }
+    const reviewHash = hashSecret(canonicalJson({ ...evidence, journal, source })).toString('hex')
+    return { evidence, reviewHash }
+  }
 }
 
 export function registerMixingMeasurements(api: FastifyInstance, { withAccess, fail, command }: RouteAccess, load = readBatch) {
@@ -86,7 +104,9 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
           !verified || !readings.length || canonicalJson(readings) !== canonicalJson(submitted)) {
         return fail(409, 'version_stale', 'Не удалось сверить измерения замеса')
       }
-      history.push({ ...mix, ...(transition && { requirementsVersionId: requirementsVersion, transition }), measurements: journal.measurements })
+      const historyRows = transition && await lateSubmissions(tx, actor.org_id, mix.operationId, batch)
+      if (historyRows?.pending.length) return fail(409, 'version_stale', 'Не удалось сверить решения по передаче')
+      history.push({ ...mix, ...(historyRows?.resolved.length && { submissionResolutions: historyRows.resolved }), ...(transition && { requirementsVersionId: requirementsVersion, transition }), measurements: journal.measurements })
     }
     return history
   }, { bindWebSession: true }))
@@ -94,23 +114,68 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
   const path = '/operations/:operationId/measurements'
   const params = { type: 'object', properties: { operationId: uuid }, required: ['operationId'] }
 
+  api.post<{ Params: { operationId: string }; Body: { conflictId: string; reviewHash: string; reason: string; decision: 'resolve' } }>(
+    '/operations/:operationId/submission-resolutions', {
+      schema: { params, body: { type: 'object', additionalProperties: false,
+        required: ['conflictId', 'reviewHash', 'reason', 'decision'], properties: {
+          conflictId: uuid, reviewHash: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+          reason: text(1000), decision: { const: 'resolve' } } } },
+    }, async (request, reply) => {
+      const operation = request.params.operationId.toLowerCase()
+      const { conflictId, reviewHash, reason } = request.body
+      const kind = 'mixing_submission_resolved'
+      const outcome = await withAccess(request, 'write', 'chief', async (tx, actor) => {
+        const { org_id: org, employee_id: chief } = actor
+        return command(tx, request, org, chief, kind, [operation, canonicalJson(request.body)], async () => {
+          const facts = await load(tx, actor, operation, fail)
+          const { batch, coverage } = facts
+          const { pending } = await lateSubmissions(tx, org, operation, batch)
+          const conflict = pending.find(row => row.source.conflictId === conflictId)
+          const stale = () => fail(409, 'version_stale', 'Обновите журнал и повторите сверку конфликта')
+          if (!conflict || !facts.verified || batch.closed || !batch.transition) return stale()
+          const review = (await resolutionReview(tx, org, facts, [conflict]))?.(conflict)
+          if (!review || review.reviewHash !== reviewHash) return stale()
+          await submissionDraws(tx, actor, operation, fail, coverage, batch)
+          const { eventId } = conflict.source
+          const { rows: [saved] } = await tx.query(`
+            INSERT INTO submission_resolutions(org_id,event_id,conflict_id,author_id,reason,evidence)
+            VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING decided_at`,
+          [org, eventId, conflictId, chief, reason, review.evidence])
+          if (!saved) return stale()
+          const body = { ...request.body, operationId: operation, eventId, chief, decidedAt: saved.decided_at.toISOString() }
+          await audit(tx, org, kind, { actor: chief, reason, detail: body })
+          return { status: 201, body }
+        })
+      }, { bindWebSession: true })
+      return reply.code(outcome.status).send(outcome.body)
+    })
+
   api.get<{ Params: { operationId: string } }>(path, { schema: { params } },
     request => withAccess(request, 'read', 'active', async (tx, actor) => {
       const operationId = request.params.operationId.toLowerCase()
       await checkJournalAccess(tx, actor, operationId, fail)
-      const { journal, batch, readings, units, coverage, snapshot, submission, current, verified } = await load(tx, actor, operationId, fail)
-      const conflicts = actor.role === 'operator' ? [] : await lateSubmissions(tx, actor.org_id, batch.id)
+      const facts = await load(tx, actor, operationId, fail)
+      const { journal, batch, readings, units, coverage, snapshot, submission, current, verified } = facts
+      const { pending, resolved } = actor.role === 'operator' ? { pending: [], resolved: [] }
+        : await lateSubmissions(tx, actor.org_id, operationId, batch)
       if (batch.transition && !verified) {
-        if (conflicts.length) return fail(409, 'late_mixing_submission',
-          'Конфликт передачи ' + conflicts[0].eventId + ' блокирует закрытие. Не удалось сверить факты перехода')
+        if (pending.length) return fail(409, 'late_mixing_submission',
+          'Конфликт передачи ' + pending[0].source.eventId + ' блокирует закрытие. Не удалось сверить факты перехода')
         return fail(409, 'version_stale', 'Не удалось сверить факты перехода')
       }
       const { missingMixingIndicators, suspensionMassMeasurementId } = journal
       if (actor.role === 'operator') return { ...journal, startAuthorizationId: batch.id, indicatorUnits: units,
         snapshot, submittedEventId: current ? submission.eventId : undefined, resubmissionRequired: !!submission && !current }
 
-      // Same read-only snapshot as the journal. Never expose package data or infer permission to close.
-      const review = conflicts.length ? { ...journal, submissionConflicts: conflicts } : journal
+      const describe = actor.role === 'chief' ? await resolutionReview(tx, actor.org_id, facts, pending) : undefined
+      const conflicts = pending.map(row => {
+        const decision = describe?.(row)
+        return decision ? { ...row.source, original: row.original, reviewHash: decision.reviewHash,
+          materials: decision.evidence.materials, ...row.binding } : row.source
+      })
+      const history = actor.role === 'chief' ? resolved : resolved.map(({ original, hash, ...summary }) => summary)
+      const review = { ...journal, ...(conflicts.length && { submissionConflicts: conflicts }),
+        ...(history.length && { submissionResolutions: history }) }
       const reviewGaps = []
       if (missingMixingIndicators.length) reviewGaps.push('mixing_indicators')
       if (!suspensionMassMeasurementId) reviewGaps.push('suspension_mass')

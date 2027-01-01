@@ -400,7 +400,7 @@ async function route({ organizationId, password, locationId, dest, itemId, finis
       beforeSubmit)
     if (t12) {
       const { checkVersions } = await import('./c211-thirty.versions.mjs')
-      const proof = await checkVersions({ db, owner, state, secondPhone, signers, sign: signers.get('test-operator'), get, send, chief, tech, master, operator: a, order, cardId, requirements, draw,
+      const proof = await checkVersions({ db, owner, state, rest, settings, secondPhone, signers, sign: signers.get('test-operator'), get, send, chief, tech, master, operator: a, order, cardId, requirements, draw,
         dest, workshopId, origin, organizationId, password, otherShift: async () => secondShift(await firstShift(await seed(owner))) }, run)
       writeFileSync(state + '/t12.json', JSON.stringify({ organizationId, password, ...proof }), { mode: 0o600 })
     } else await run()
@@ -577,7 +577,7 @@ const database = restored ? 'restored' : 'postgres'
 const pool = user => connect('postgres://' + user + '@localhost/' + database + '?host=' + state)
 const owner = pool('fixture')
 const db = pool('mf_thirty')
-let app, rendezvous, lost, targetPosition
+let settings, app, rendezvous, lost, targetPosition
 try {
   if (!restored) {
     await owner.query('CREATE ROLE mf_thirty LOGIN')
@@ -588,10 +588,11 @@ try {
       AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolbypassrls AND NOT has_table_privilege('security_audit','SELECT')`)
     assert.deepEqual(role.rows, [{ current_user: 'mf_thirty' }])
   }
-  app = await buildApp({
+  settings = {
     db, webRoot: clients ? 'web/dist' : undefined, environment: 'test', webOrigin: origin, signingSecret: randomBytes(48),
     https: { key: readFileSync(state + '/key'), cert: readFileSync(state + '/cert'), minVersion: 'TLSv1.2' }
-  })
+  }
+  app = await buildApp(settings)
   let loseExpense = t02 && clients === "android"
   let loseAck = t12 && clients === "android"
   if (t02 || t12) app.addHook('onSend', async (request, reply, payload) => {

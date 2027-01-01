@@ -1,3 +1,4 @@
+import { SubmissionConflict, ResolutionHistory, type Conflict, type Resolution } from './SubmissionConflict'
 import { indicatorNames } from './indicators'
 import { MixingClose, type CloseDraft } from './MixingClose'
 import { useLayoutEffect, useRef, useState } from 'react'
@@ -13,6 +14,9 @@ export type Reading = {
   sampleContext: Record<string, string>; authorId: string; lotId: string | null
 }
 type Result = {
+  requirementsVersionId?: string
+  submissionConflicts?: Conflict[]
+  submissionResolutions?: Resolution[]
   latestSubmission?: { eventId: string; authorId: string; receivedAt: string; revision: number; stale: boolean }
   balance?: { chargedMg: string; differenceMg: string }
   tolerances?: { mixType: string; toleranceText?: string }[]
@@ -249,7 +253,7 @@ export function MixingMeasurements({ csrf, operationId, versionId, onClosed }: {
         <h4>Расход по компонентам</h4>
         <div style={{ overflowWrap: 'anywhere' }}><ConsumptionDetails result={result} /></div>
         <IndicatorSummary result={result} />
-        <MixingClose key={attempt} draft={draft} operation={operationId} version={versionId} csrf={csrf}
+        <MixingClose key={attempt} draft={draft} operation={operationId} version={result.requirementsVersionId ?? versionId} csrf={csrf}
           submission={displayedSubmission(result)} refresh={movement => {
               if (movement) onClosed(movement)
               setAttempt(n => n + 1)
@@ -258,6 +262,12 @@ export function MixingMeasurements({ csrf, operationId, versionId, onClosed }: {
           <h4>История подтверждённых измерений</h4>
           <MeasurementList measurements={result.measurements} />
         </>}
+        {result.submissionConflicts?.map(row => <SubmissionConflict key={row.eventId} row={row}
+          operation={operationId} csrf={csrf} refresh={() => setAttempt(n => n + 1)} />)}
+        <ResolutionHistory rows={result.submissionResolutions} />
+        {(result.submissionConflicts || result.submissionResolutions) && <p>{displayedSubmission(result)
+          ? 'Передача всего замеса по v2 актуальна. Повторять её не требуется.'
+          : 'Для закрытия нужна актуальная передача всего замеса по v2.'}</p>}
       </>)}
   </section>
 }

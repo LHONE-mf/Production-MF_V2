@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { canonicalJson, connect } from '../server/dist/db.js'
+import { buildApp } from '../server/dist/app.js'
+import { currentBatch } from '../server/dist/orders/mixing/mixing-batch.js'
 import { stagedMix } from './c211-thirty.staged.mjs'
 import assert from 'node:assert/strict'
 import { createHash, randomUUID } from 'node:crypto'
@@ -166,7 +168,8 @@ async function versionedFacts(fixture, order, diff, reading, handedOff = false) 
     if (!diff.viscosity) await stagedMix(tx, fixture, batch, original, mixed, handoff)
     if (fixture.persistConflict) {
       await tx.query('COMMIT')
-      return
+      return { batch, second: signedHandoff(fixture.sign, actor.device_id, actor.employee_id, operationId,
+        { versionId: startVersion, startAuthorizationId: id, snapshot: original.snapshot }) }
     }
     const latest = randomUUID()
     await record({ measurementId: latest, occurredAt: (await tx.query('SELECT clock_timestamp()::text AS at')).rows[0].at })
@@ -366,6 +369,7 @@ async function checkProposals(fixture, journal, nextOrder) {
   const target = await get(operator, ackPath)
   assert.deepEqual(target.diff, result)
   await versionedFacts(fixture, active, result, reading)
+  const pending = await sign(target)
   // Fork the existing synthetic route before handoff. Only this disposable copy commits the conflict.
   const env = { ...process.env, PGHOST: fixture.state, PGUSER: 'fixture' }
   const dump = fixture.state + '/before.dump'
@@ -374,9 +378,10 @@ async function checkProposals(fixture, journal, nextOrder) {
   execFileSync('pg_restore', ['--exit-on-error', '-d', 'late', dump], { env })
   const copy = connect('postgres://mf_thirty@localhost/late?host=' + fixture.state)
   try {
-    await versionedFacts({ ...fixture, db: copy, persistConflict: true }, active, result, reading)
+    const fork = { ...fixture, db: copy, persistConflict: true }
+    if (process.env.T14_CLIENTS === 'android') await versionedFacts(fork, active, result, reading)
+    else await resolveCopy(fork, active, result, reading, pending, ackPath, outsider.chief)
   } finally { await copy.end() }
-  const pending = await sign(target)
   const unchanged = await facts(db)
   for (const change of ["max_quantity=max_quantity+1", "used_at=used_at+interval '1 microsecond'"]) {
     const { rows: [start] } = await owner.query(
@@ -636,6 +641,68 @@ export async function checkVersions(fixture, run) {
   return { archive, records, latest, ackCount, ackHash: review.ackHash, correctionId: correction.correctionId }
 }
 
+async function resolveCopy(fixture, order, diff, reading, ack, ackPath, foreign) {
+  const { db, chief, master, operator, rest, settings, draw } = fixture
+  const origin = 'https://127.0.0.1:38474'
+  const op = '/operations/' + draw.operationId
+  const path = op + '/submission-resolutions'
+  let staged
+  const app = await buildApp({ ...settings, db, webOrigin: origin,
+    async testBatchLoader(tx, actor, operation, fail) {
+      const start = await currentBatch(tx, actor, operation, fail)
+      assert.equal(start.id, staged.batch.id)
+      const batch = { ...start, transition: staged.batch.transition, effective: staged.batch.effective }
+      return { batch, ...await batchFacts(tx, actor.org_id, operation, batch) }
+    } })
+  const call = (actor, url, status, body, key = randomUUID()) => rest(body ? 'POST' : 'GET', url, status,
+    { ...actor, Origin: origin, 'Idempotency-Key': key }, body, origin)
+  try {
+    await app.listen({ host: '127.0.0.1', port: 38474 })
+    await call(operator, ackPath, 200, ack, ack.eventId)
+    staged = await versionedFacts(fixture, order, diff, reading)
+    const journal = async () => (await call(chief, op + '/measurements', 200)).body
+    const { submissionConflicts: [first], latestSubmission } = await journal()
+    assert.equal(first.ack.eventId, ack.eventId)
+    const decision = { conflictId: first.conflictId, reviewHash: first.reviewHash, decision: 'resolve', reason: 'Проверены партия и измерения' }
+    for (const actor of [operator, master, fixture.tech]) await call(actor, path, 403, decision)
+    await call(foreign, path, 404, decision)
+    await call(chief, path, 409, { ...decision, reviewHash: '0'.repeat(64) })
+    const { body, key } = staged.second
+    const late = () => call(operator, op + '/mixing-submissions', 409, body, key)
+    const other = await late()
+    assert.equal(other.body.code, 'late_mixing_submission')
+    const keys = [randomUUID(), randomUUID()]
+    const race = await Promise.all(keys.map(id => call(chief, path, [201, 409], decision, id)))
+    const won = race.findIndex(r => r.status === 201)
+    assert.equal(race[1 - won].body.code, 'version_stale')
+    assert.deepEqual((await call(chief, path, 201, decision, keys[won])).body, race[won].body)
+    await call(chief, path, 409, { ...decision, reason: 'Замена' }, keys[won])
+    assert.equal((await call(master, op + '/close-review', 409)).body.code, 'late_mixing_submission')
+    assert.equal((await journal()).submissionConflicts.length, 1)
+    await browserOrders({ ...fixture, origin }, order, null, null, { resolve: true })
+    const resolved = await journal()
+    assert.equal(resolved.submissionResolutions.length, 2)
+    assert.deepEqual(resolved.latestSubmission, latestSubmission)
+    assert.deepEqual((await late()).body, other.body)
+    const owner = connect('postgres://fixture@localhost/late?host=' + fixture.state)
+    try {
+      await owner.query('UPDATE reservations SET remaining=1 WHERE id=$1 AND remaining=0', [draw.reservationId])
+      assert.equal((await call(master, op + '/close-review', 409)).body.code, 'quality_restricted')
+      await owner.query('UPDATE reservations SET remaining=0 WHERE id=$1', [draw.reservationId])
+      await owner.query("UPDATE employees SET role='supervisor' WHERE id=$1", [race[won].body.chief])
+      await call(chief, path, 403, decision, keys[won])
+      await owner.query("UPDATE employees SET role='chief' WHERE id=$1", [race[won].body.chief])
+    } finally { await owner.end() }
+    const review = (await call(master, op + '/close-review', 200)).body
+    assert.equal(review.submissionEventId, latestSubmission.eventId)
+    await call(master, op + '/close', 201, { versionId: review.versionId, submissionEventId: review.submissionEventId,
+      decision: 'close', locationId: fixture.dest, lotNumber: 'T12-v2', packageCode: 'T12-v2', packageKind: 'Бак' })
+    const archive = await call(chief, fixture.order + '/versions/' + draw.versionId + '/closed-mixes', 200)
+    assert.deepEqual(archive.body[0].submissionResolutions, resolved.submissionResolutions)
+    console.log('T12 HTTPS: two individual decisions, concurrent replay, Chromium, unchanged v2 closed')
+  } finally { await app.close() }
+}
+
 async function browserOrders({ origin, organizationId, password }, current, approved, mix, approval) {
   const browser = await chromium.launch({ env: { ...process.env, HOME: process.env.T14_HOME },
     executablePath: process.env.CHROME_BIN || '/usr/bin/chromium', args: ['--no-proxy-server'] })
@@ -649,12 +716,22 @@ async function browserOrders({ origin, organizationId, password }, current, appr
     await click('Войти')
     await click('ПЗ')
     await click('Обновить ПЗ')
-    for (const order of mix ? [current] : [approved, current]) {
+    for (const order of mix || approval?.resolve ? [current] : [approved, current]) {
       const { title, plan } = order.versions.find(v => v.versionId === order.currentVersionId).snapshot
       const response = page.waitForResponse(r => r.url().endsWith('/production-orders/' + order.orderId))
       await click(order.number + ' · ' + title)
       assert.deepEqual(await (await response).json(), order)
       await page.locator('article').getByText('Учебный замес · ' + plan.requirements.operations[0].requirements + ' · Критическая стадия').first().waitFor()
+    }
+    if (approval?.resolve) {
+      await click('Показать измерения')
+      await page.getByText('Подписанный оригинал v1').click()
+      await page.getByText(/Измерены четыре показателя и масса/).first().waitFor()
+      await page.getByLabel('Основание решения').fill('Сверены оригинал и остаток')
+      await page.getByLabel(/Сверил оригинал/).check()
+      await click('Разрешить этот конфликт')
+      await page.getByText(/Конфликт разрешён.*Сверены оригинал и остаток/).waitFor()
+      return
     }
     await page.getByText('Версии и решения', { exact: true }).click()
     if (!mix) {

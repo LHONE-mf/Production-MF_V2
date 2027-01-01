@@ -37,7 +37,7 @@ if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve || ${1:-} == --t12 || 
     createdb "$2"
     pg_restore --exit-on-error -d "$2" "$state/route.dump"
     for database in "$1" "$2"; do
-      for relation in server_events operation_version_acknowledgements event_variants event_processing security_audit stock_movements stock_positions \
+      for relation in server_events submission_resolutions operation_version_acknowledgements event_variants event_processing security_audit stock_movements stock_positions \
           command_idempotency closed_operations physical_actions start_authorizations reservations transfers warehouse_transfer_receipts \
           server_changes measurements measurement_corrections production_orders production_order_versions production_order_drafts order_decisions tech_cards tech_card_versions \
           tech_card_version_decisions route_confirmations operation_dependencies operations operation_issues operation_assignments handling_units incoming_quality_cases quality_reports quality_decisions quality_holds \
@@ -51,13 +51,26 @@ if [[ ${T14_RELEASE:-} == 1 || ${1:-} == --shared-reserve || ${1:-} == --t12 || 
   verify_restore postgres restored
   if [[ ${1:-} == --t12 ]]; then
     verify_restore late late_restored
+    expected=2
+    if [[ $T14_CLIENTS == android ]]; then expected=1; fi
     psql -XAt -v ON_ERROR_STOP=1 -d late_restored -c "
       SELECT count(*) FROM server_events e JOIN event_processing p USING(event_id)
       JOIN command_idempotency c ON c.org_id=e.org_id AND c.request_id=e.event_id AND c.operation='mixing_submitted'
       JOIN security_audit a ON a.org_id=e.org_id AND a.action=e.kind AND a.detail=c.response
       WHERE e.kind='mixing_submission' AND p.status='conflict' AND p.conflict_id::text=c.response->>'conflictId'
         AND c.status_code=409 AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
-        AND NOT EXISTS (SELECT FROM closed_operations WHERE org_id=e.org_id)" | grep -qx 1
+        AND ($expected=2 OR NOT EXISTS (SELECT FROM closed_operations WHERE org_id=e.org_id))" | grep -qx "$expected"
+    if [[ $expected == 2 ]]; then
+      psql -XAt -v ON_ERROR_STOP=1 -d late_restored -c "
+        SELECT count(*) FROM submission_resolutions r JOIN security_audit a ON a.org_id=r.org_id
+          AND a.action='mixing_submission_resolved' AND a.actor_id=r.author_id AND a.reason=r.reason
+          AND a.detail->>'conflictId'=r.conflict_id::text
+        JOIN command_idempotency c ON c.org_id=r.org_id AND c.operation=a.action AND c.response=a.detail
+        JOIN server_events e ON (e.org_id,e.event_id)=(r.org_id,r.event_id)
+        WHERE r.evidence#>>'{binding,hash}'=encode(e.original_hash,'hex')
+          AND (SELECT count(*) FROM stock_movements WHERE kind='consumption')=1
+          AND (SELECT count(*) FROM closed_operations)=1" | grep -qx 2
+    fi
   fi
   if [[ ${1:-} == --t12 ]]; then node scripts/c211-thirty.mjs "$state" --t12-restored; fi
 fi

@@ -55,12 +55,56 @@ export async function conflictSubmission(tx: PoolClient, actor: AuthorizedActor,
   return { status: 409, body }
 }
 
-// No approved release predicate yet. Missing processing or receipt must never lift the block.
-export async function lateSubmissions(tx: PoolClient, org: string, start: string) {
-  return (await tx.query(`
-    SELECT e.event_id AS "eventId", e.author_id AS "authorId", e.received_at AS "receivedAt",
-      e.original::jsonb->>'versionId' AS "versionId", p.conflict_id AS "conflictId"
+// Keep the original in the blocking set even if its status, receipt or ACK cannot be verified.
+export async function lateSubmissions(tx: PoolClient, org: string, operation: string, batch: BatchFacts) {
+  const { transition, id, startVersion, effective } = batch
+  const { rows } = await tx.query(`
+    SELECT e.event_id AS "eventId", e.author_id AS "authorId", to_jsonb(e.received_at) AS "receivedAt",
+      e.original::jsonb->>'versionId' AS "versionId", p.conflict_id AS "conflictId",
+      e.original AS original, encode(e.original_hash,'hex') AS hash,
+      r.author_id AS chief, r.reason, r.decided_at AS "decidedAt", r.evidence,
+      p.status='conflict' AND p.reason_code='late_mixing_submission' AND p.conflict_id IS NOT NULL
+      AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+      AND e.original::jsonb @> jsonb_build_object('type',e.kind,'eventId',e.event_id,'authorId',e.author_id,
+        'deviceId',e.device_id,'operationId',$3::text,'versionId',$4::text)
+      AND c.status_code=409 AND c.response @> jsonb_build_object('code',p.reason_code,'status',p.status,
+        'conflictId',p.conflict_id,'eventId',e.event_id,'originalHash',encode(e.original_hash,'hex'),
+        'operationId',$3::text,'versionId',$4::text,'startAuthorizationId',$2::text,'authorId',e.author_id,
+        'deviceId',e.device_id,'requirementsVersionId',$5::text,'transitionId',$6::text) AS valid
     FROM server_events e LEFT JOIN event_processing p USING(event_id)
+    LEFT JOIN command_idempotency c ON (c.org_id,c.operation,c.actor_scope,c.request_id)=
+      (e.org_id,'mixing_submitted',e.author_id::text||':'||e.device_id::text,e.event_id)
+    LEFT JOIN submission_resolutions r ON (r.org_id,r.event_id,r.conflict_id)=(e.org_id,e.event_id,p.conflict_id)
     WHERE e.org_id=$1 AND e.kind='mixing_submission' AND e.original::jsonb->>'startAuthorizationId'=$2
-    ORDER BY e.received_at,e.event_id`, [org, start])).rows
+    ORDER BY e.received_at,e.event_id`, [org, id, operation, startVersion, effective.version, transition?.eventId])
+  if (!rows.length) return { pending: [], resolved: [] }
+  const { rows: [ack] } = await tx.query(`
+    SELECT e.event_id AS "eventId", e.author_id AS "authorId", encode(e.original_hash,'hex') AS hash,
+      e.original::jsonb#>>'{payload,completed}' AS completed, e.original::jsonb#>>'{payload,reason}' AS reason,
+      e.original::jsonb#>'{payload,evidence,diff}' AS diff, to_jsonb(e.received_at) AS "receivedAt"
+    FROM operation_version_acknowledgements a JOIN server_events e USING(org_id,event_id)
+    JOIN event_processing p USING(event_id)
+    JOIN start_authorizations s ON (s.org_id,s.operation_id,s.employee_id)=(a.org_id,a.operation_id,a.employee_id)
+    JOIN command_idempotency c ON (c.org_id,c.operation,c.actor_scope,c.request_id)=
+      (e.org_id,e.kind,e.author_id::text||':'||e.device_id::text,e.event_id)
+    WHERE (a.org_id,s.id,a.operation_id,a.base_version_id,a.version_id)=($1,$2,$3,$4,$5)
+      AND e.kind='operation_version_acknowledged' AND e.author_id=a.employee_id AND p.status='received'
+      AND e.received_at <= $6 AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+      AND e.original::jsonb @> jsonb_build_object('type',e.kind,'eventId',e.event_id,'authorId',e.author_id,
+        'deviceId',e.device_id,'startAuthorizationId',s.id,'versionId',a.base_version_id,
+        'payload',jsonb_build_object('operationId',a.operation_id,'versionId',a.version_id))
+      AND c.status_code=200 AND c.response @> jsonb_build_object('eventId',e.event_id,'authorId',e.author_id,
+        'operationId',a.operation_id,'startAuthorizationId',s.id,'proposalId',a.version_id,
+        'baseVersionId',a.base_version_id,'originalHash',encode(e.original_hash,'hex'),'applied',false)`,
+  [org, id, operation, startVersion, effective.version, transition?.effectiveAt])
+  const pending = [], resolved = []
+  for (const { original, hash, valid, evidence, chief, reason, decidedAt, ...source } of rows) {
+    const verified = valid && transition && ack && ack.diff?.field === transition.field &&
+      ack.diff.nextStage === transition.nextStage && canonicalJson(ack.diff.viscosity) === canonicalJson(transition.viscosity)
+    const binding = verified ? { hash, transition, ack } : undefined
+    if (binding && chief && canonicalJson(evidence.binding) === canonicalJson(binding)) {
+      resolved.push({ ...source, chief, reason, decidedAt, original, hash })
+    } else pending.push({ source, original, binding: chief ? undefined : binding })
+  }
+  return { pending, resolved }
 }

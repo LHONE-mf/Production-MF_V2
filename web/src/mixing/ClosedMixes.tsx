@@ -1,3 +1,4 @@
+import { ResolutionHistory, type Resolution } from './SubmissionConflict'
 import { useLayoutEffect, useState } from 'react'
 import { request, RequestError } from '../api'
 import { MeasurementList, validJournal, type Reading } from './MixingMeasurements'
@@ -6,6 +7,7 @@ type ClosedMix = {
   operationId: string; versionId: string; startedAt: string; startAuthorizationId: string
   submissionEventId: string; submittedBy: string; closeEventId: string; closedBy: string; closedAt: string
   resultEventId: string; outputLotId: string; quantity: string; unit: string; consumptionActionIds: string[]
+  submissionResolutions?: Resolution[]
   measurements: Reading[]
 }
 
@@ -60,6 +62,7 @@ export function ClosedMixes({ csrf, orderId, versionId }: { csrf: string; orderI
           <p>Расход · {mix.consumptionActionIds.join(', ')}</p>
           <p>Передача {mix.submissionEventId} · Результат {mix.resultEventId} · Закрытие {mix.closeEventId}</p>
         </details>
+        <ResolutionHistory rows={mix.submissionResolutions} />
         <MeasurementList measurements={mix.measurements} />
       </section>))}
   </>

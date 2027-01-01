@@ -83,6 +83,19 @@ export async function stagedMix(tx, fixture, batch, original, expected, handoff)
       return
     }
     assert.equal((await submit(expected.snapshot, 409)).code, 'version_stale')
+    if (fixture.persistConflict && process.env.T14_CLIENTS !== 'android') {
+      await tx.query('SAVEPOINT before_handoff')
+      await call('operator', op + '/mixing-submissions', handoff.body, 409, handoff.key)
+      const { submissionConflicts: [{ conflictId, reviewHash }] } = await call('chief', op + '/measurements')
+      const decision = { conflictId, reviewHash, decision: 'resolve', reason: 'Проверены исходные факты' }
+      await tx.query('SAVEPOINT reviewed')
+      await confirm(versionId)
+      await call('chief', op + '/submission-resolutions', decision, 409)
+      await tx.query('ROLLBACK TO reviewed')
+      await call('chief', op + '/submission-resolutions', decision)
+      assert.equal((await call('supervisor', op + '/close-review', undefined, 409)).code, 'version_stale')
+      await tx.query('ROLLBACK TO before_handoff')
+    }
     const receipt = await submit(refreshed.snapshot)
     const review = await call('supervisor', op + '/close-review')
     assert.deepEqual([review.versionId, review.submissionEventId], [versionId, receipt.eventId])

@@ -20,7 +20,7 @@ import {
 } from './mixing/mixing-consumption.js'
 import { registerMeasurementCorrections } from './measurement-corrections.js'
 import { activeRevision } from './mixing/active-revision.js'
-import { registerMixingMeasurements } from './mixing/mixing-measurements.js'
+import { registerMixingMeasurements, type readBatch } from './mixing/mixing-measurements.js'
 import { registerCriticalStart } from './critical-start.js'
 import { registerMixingPreparations } from './mixing/mixing-preparations.js'
 import { assignedOperator, registerOperationAssignments } from './operation-assignments.js'
@@ -59,7 +59,7 @@ type CurrentOrder = {
   approvedVersionId: string | null; snapshot: Snapshot; approvedSnapshot: Snapshot | null; createdBy: string;
 }
 
-export function registerProductionOrders(api: FastifyInstance, { withAccess, command, fail }: RouteAccess) {
+export function registerProductionOrders(api: FastifyInstance, { withAccess, command, fail }: RouteAccess, load?: typeof readBatch) {
   function requireRole(role: string, chiefOnly = false) {
     if (role !== 'chief' && (chiefOnly || role !== 'technologist')) fail(403, 'permission_denied', 'Недостаточно полномочий для ПЗ')
   }
@@ -540,9 +540,9 @@ export function registerProductionOrders(api: FastifyInstance, { withAccess, com
   })
 
   registerMixingPreparations(api, { withAccess, command, fail })
-  registerMixingMeasurements(api, { withAccess, command, fail })
-  registerMixingClose(api, { withAccess, command, fail })
-  registerProductionQuality(api, { withAccess, command, fail })
+  registerMixingMeasurements(api, { withAccess, command, fail }, load)
+  registerMixingClose(api, { withAccess, command, fail }, load)
+  registerProductionQuality(api, { withAccess, command, fail }, load)
   registerMeasurementCorrections(api, { withAccess, command, fail })
   registerCriticalStart(api, { withAccess, command, fail }, async (tx, org, orderId, operationId, versionId) => {
     const order = await currentOrder(tx, org, orderId)

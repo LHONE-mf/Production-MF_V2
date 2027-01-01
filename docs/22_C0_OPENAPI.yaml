@@ -1458,6 +1458,7 @@ paths:
                     outputLotId: { type: string, format: uuid }
                     quantity: { type: string }
                     unit: { type: string }
+                    submissionResolutions: { $ref: '#/components/schemas/SubmissionResolutions' }
                     consumptionActionIds: { type: array, items: { type: string, format: uuid } }
                     measurements:
                       type: array
@@ -2641,6 +2642,56 @@ paths:
         '403': { $ref: '#/components/responses/E403' }
         '404': { $ref: '#/components/responses/E404' }
         '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/submission-resolutions:
+    post:
+      operationId: resolveLateMixingSubmission
+      summary: Начальник разрешает один конфликт передачи версии запуска
+      description: >-
+        После сверки оригинала, подтверждения перехода, материала и измерений.
+        reviewHash относится к конкретному конфликту и точному снимку журнала.
+        Повтор с тем же ключом и телом возвращает сохранённое решение при действующем доступе.
+        Передача всего замеса по действующим требованиям проверяется отдельно при закрытии.
+      security:
+      - webSession: []
+      parameters:
+      - { name: operationId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      - { name: X-CSRF-Token, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [conflictId, reviewHash, reason, decision]
+              properties:
+                conflictId: { type: string, format: uuid }
+                reviewHash: { type: string, pattern: '^[a-f0-9]{64}$' }
+                reason: { type: string, minLength: 1, maxLength: 1000 }
+                decision: { const: resolve }
+      responses:
+        '201':
+          description: Отдельное решение без повторного расхода.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [conflictId, eventId, operationId, chief, reason, decidedAt, decision, reviewHash]
+                properties:
+                  conflictId: { type: string, format: uuid }
+                  eventId: { type: string, format: uuid }
+                  operationId: { type: string, format: uuid }
+                  chief: { type: string, format: uuid }
+                  reason: { type: string }
+                  decidedAt: { type: string, format: date-time }
+                  decision: { const: resolve }
+                  reviewHash: { type: string }
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
   /operations/{operationId}/mixing-submissions:
     post:
       operationId: submitMixingForReview
@@ -2660,7 +2711,7 @@ paths:
         409 late_mixing_submission с неизменной квитанцией конфликта. Статус conflict,
         conflictId, eventId, operationId, versionId, startAuthorizationId, authorId, deviceId,
         occurredAt, receivedAt, originalHash (SHA-256 в hex), requirementsVersionId и transitionId.
-        Она не применяется к новой версии и блокирует закрытие. ACK не активирует переход.
+        Она не применяется к новой версии и блокирует закрытие до отдельного решения начальника. ACK не активирует переход.
       security:
       - bearerSession: []
       parameters:
@@ -3181,7 +3232,7 @@ paths:
                           числовым результатом возвращается false.
                   submissionConflicts:
                     type: array
-                    description: Поздние передачи версии запуска для мастера участка и начальника. Блокируют закрытие независимо от reviewGaps.
+                    description: Неразрешённые поздние передачи для мастера и начальника. Только начальнику доступны оригинал и сведения для решения. Блокируют закрытие независимо от reviewGaps.
                     items:
                       type: object
                       required: [eventId, versionId, authorId, receivedAt, conflictId]
@@ -3191,6 +3242,13 @@ paths:
                         authorId: { type: string, format: uuid }
                         receivedAt: { type: string, format: date-time }
                         conflictId: { type: [string, 'null'], format: uuid }
+                        original: { type: string }
+                        hash: { type: string }
+                        reviewHash: { type: string }
+                        ack: { type: object }
+                        transition: { type: object }
+                        materials: { type: array, items: { type: object } }
+                  submissionResolutions: { $ref: '#/components/schemas/SubmissionResolutions' }
                   reviewGaps:
                     type: array
                     uniqueItems: true
@@ -6703,6 +6761,23 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
   schemas:
+    SubmissionResolutions:
+      type: array
+      description: Решения по передаче v1. Подписанный оригинал и его хеш доступны начальнику.
+      items:
+        type: object
+        required: [eventId, conflictId, authorId, receivedAt, versionId, chief, reason, decidedAt]
+        properties:
+          eventId: { type: string, format: uuid }
+          conflictId: { type: string, format: uuid }
+          authorId: { type: string, format: uuid }
+          receivedAt: { type: string, format: date-time }
+          versionId: { type: string, format: uuid }
+          chief: { type: string, format: uuid }
+          reason: { type: string }
+          decidedAt: { type: string, format: date-time }
+          original: { type: string }
+          hash: { type: string }
     OpeningReference:
       type: object
       additionalProperties: false
