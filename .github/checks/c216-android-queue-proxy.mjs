@@ -1,8 +1,9 @@
-import { appendFileSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { createServer, request } from 'node:https'
 import { checkServerIdentity } from 'node:tls'
 
 const [caFile, port, receiptKeys] = process.argv.slice(2)
+const followFile = process.argv[6]
 const preparationOnly = process.argv[5] === '--preparation'
 let loseInput = preparationOnly ? null : process.argv[5]
 let loseDamage = true
@@ -179,8 +180,8 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
   }
   const reason = qc ? 'qc' : closing ? 'closing' : preparation ? 'preparation' : submission ? 'submission' : remaining ? 'remaining' : consumption ? 'consumption' : measurement ? 'measurement' : critical ? (critical[1] ? "criticalConfirm" : "criticalCheck") : materialRequest ? "Запрос материалов" : queueMove ? JSON.parse(body).reason : null
   // The next mix runs on a restored branch. Keep its receipts out of the source mix's probe.
-  const followDraw = consumption && attempts.submission.length > 0 &&
-    attempts.submission[0].path !== incoming.url.replace('/mixing-inputs/consume', '/mixing-submissions')
+  const followDraw = consumption && followFile && existsSync(followFile) &&
+    incoming.url === `/api/v1/operations/${JSON.parse(readFileSync(followFile, 'utf8')).competing.operationId}/mixing-inputs/consume`
   const tracked = followDraw ? attempts.followDraw : Object.hasOwn(attempts, reason) ? attempts[reason] : null
   if (queueMove) process.stdout.write(`Queue request: ${JSON.stringify(reason)}\n`)
   // This proxy outlives the source server. Use fresh upstream sockets for the restored

@@ -347,7 +347,7 @@ queue_db=mf_android
 package=ru.productionmf.v2
 completed_preparations=()
 start_queue_proxy() {
-  node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 "$state/receipt-keys" "$1" > "$state/queue-proxy.log" 2>&1 &
+  node .github/checks/c216-android-queue-proxy.mjs "$debug_ca" 3444 "$state/receipt-keys" "$1" "$state/follow.json" > "$state/queue-proxy.log" 2>&1 &
   proxy_pid=$!
   curl --noproxy '*' --fail --silent --show-error --retry 10 --retry-connrefused --retry-delay 1 \
     --cacert "$debug_ca" --connect-to '10.0.2.2:3444:127.0.0.1:3444' 'https://10.0.2.2:3444/api/v1/environment' |
