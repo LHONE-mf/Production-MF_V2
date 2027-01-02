@@ -75,7 +75,7 @@ private val roleLabels = mapOf(
 )
 private val uuidPattern = Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
 
-enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards, ProductionQuality, IncomingQuality, Orders, WorkshopQueue, TransferReceipts }
+enum class Page { Loading, Setup, Device, Login, Password, Home, Profile, Drafts, Catalog, Inventory, TechCards, Density, ProductionQuality, IncomingQuality, Orders, WorkshopQueue, TransferReceipts }
 data class UiState(
     val page: Page = Page.Loading, val settings: ServerSettings? = null, val profile: Profile? = null,
     val status: String? = null, val busy: Boolean = false, val error: String? = null,
@@ -321,6 +321,15 @@ class FoundationModel internal constructor(
 
     private suspend fun <T> operatorCommand(action: suspend (ServerSettings, String, String) -> T) =
         workshopCommand("operator", action = action)
+
+    fun openDensity() {
+        if (!ui.value.busy && ui.value.profile?.role == "operator") ui.update { it.copy(page = Page.Density) }
+    }
+
+    internal suspend fun density(command: DensityCommand?) =
+        workshopCommand("operator", Page.Density) { settings, secret, author ->
+            proposeDensity(wifi, vault, settings, secret, author, command)
+        }
 
     fun openProductionQuality() {
         if (!ui.value.busy && ui.value.profile?.role == "qa") ui.update { it.copy(page = Page.ProductionQuality) }
@@ -612,7 +621,7 @@ class FoundationModel internal constructor(
     }
 
     private fun startSync() {
-        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.ProductionQuality, Page.IncomingQuality, Page.Orders, Page.WorkshopQueue, Page.TransferReceipts)) return
+        if (syncJob?.isActive == true || ui.value.page !in setOf(Page.Home, Page.Profile, Page.Drafts, Page.Catalog, Page.Inventory, Page.TechCards, Page.Density, Page.ProductionQuality, Page.IncomingQuality, Page.Orders, Page.WorkshopQueue, Page.TransferReceipts)) return
         val secret = token ?: return
         val settings = ui.value.settings ?: return
         val sync = DraftSync(getApplication(), wifi, vault, settings, secret, syncTrace)
@@ -877,6 +886,9 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                     if (ui.profile?.role in techCardRoles) Button(enabled = !ui.busy, onClick = model::openOrders) { Text("ПЗ") }
                     if (ui.draftAccess) Button(enabled = !ui.busy, onClick = model::openDrafts) { Text("Личные черновики ПЗ") }
                     if (ui.catalog != null) Button(enabled = !ui.busy, onClick = model::openCatalog) { Text("Номенклатура") }
+                    if (ui.profile?.role == "operator") Button(enabled = !ui.busy, onClick = model::openDensity) {
+                        Text("Исправить плотность")
+                    }
                     if (ui.profile?.role == "qa") Button(enabled = !ui.busy, onClick = model::openProductionQuality) {
                         Text("Производственный контроль")
                     }
@@ -900,6 +912,12 @@ private fun FoundationApp(model: FoundationModel = viewModel()) {
                             ui.busy, ui.recoveryNotice, model)
                     } ?: Text("Подтвердите допуск по Wi-Fi")
                     OutlinedButton(enabled = !ui.busy, onClick = model::openHome) { Text("На главный экран") }
+                }
+                Page.Density -> {
+                    if (ui.profile?.role == "operator") key(model.queueSessionIdentity, ui.profile?.workshops) {
+                        DensityScreen(model::density)
+                    }
+                    OutlinedButton(onClick = model::openHome) { Text("На главный экран") }
                 }
                 Page.ProductionQuality -> {
                     if (ui.profile?.role == "qa") key(model.queueSessionIdentity, ui.profile?.workshops) {

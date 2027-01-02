@@ -451,6 +451,11 @@ independent_preparations() {
   echo "Preparation packages: 2 x 9 kg reserved and unchanged, one component, replay, one event and audit, supervisor readback"
 }
 
+for nss in "$state/browser/.pki/nssdb" "$state/browser/.local/share/pki/nssdb"; do
+  mkdir -p "$nss"
+  certutil -N --empty-password -d "sql:$nss"
+  certutil -A -d "sql:$nss" -n mf-test -t 'C,,' -i "$debug_ca"
+done
 if [[ $ci_phase == android || $ci_phase == all ]]; then
   adb install -r android/app/build/outputs/apk/debug/app-debug.apk >/dev/null
   adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk >/dev/null
@@ -467,13 +472,15 @@ if [[ $ci_phase == android || $ci_phase == all ]]; then
     [[ ${completed_preparations[*]} == 'preparationPreflight preparationConflict preparationPackages' ]]
   fi
   adb shell pm clear ru.productionmf.v2 | grep -Fxq Success
-  if [[ $ci_phase == android ]]; then exit 0; fi
+  if [[ $ci_phase == android ]]; then
+    kill "$proxy_pid" "$server_pid"
+    wait "$proxy_pid" || true
+    wait "$server_pid"
+    proxy_pid= server_pid=
+    source .github/checks/density-android.sh
+    exit 0
+  fi
 fi
-for nss in "$state/browser/.pki/nssdb" "$state/browser/.local/share/pki/nssdb"; do
-  mkdir -p "$nss"
-  certutil -N --empty-password -d "sql:$nss"
-  certutil -A -d "sql:$nss" -n mf-test -t 'C,,' -i "$debug_ca"
-done
 HOME="$state/browser" CHROME_BIN="$(command -v google-chrome)" node .github/checks/c216-android-queue-fixture.mjs --opening > "$state/operator-queue.json"
 queue_org=$(jq -er .organizationId "$state/operator-queue.json")
 queue_operation=$(jq -er .operation "$state/operator-queue.json")

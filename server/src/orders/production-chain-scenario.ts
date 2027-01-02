@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { Pool, PoolClient } from 'pg'
@@ -438,7 +439,7 @@ export async function reuseOrders(request: Request, chief: Headers, readers: Rec
 }
 
 export async function checkClosedDensity(owner: Pool, request: Request, root: string, operator: Headers, otherOperator: Headers, chief: Headers,
-  readers: { master: Headers; localQa: Headers; foreignQa: Headers },
+  readers: { master: Headers; localQa: Headers; foreignQa: Headers; qa: Headers },
   reviewed: { positionId: string; source: { versionId: string }; checks: { measurementId: string; value: string }[] }, negative: boolean,
   decide: (id?: ReturnType<typeof randomUUID>, change?: object) => Promise<Response>,
   queue: () => Promise<{ checks: { value: string }[]; source: { densityApprovalId: string } }[]>,
@@ -451,6 +452,11 @@ export async function checkClosedDensity(owner: Pool, request: Request, root: st
   assert.deepEqual(own.source, reviewed.source)
   assert.deepEqual(own.checks[0], check)
   assert.deepEqual(await changes(otherOperator), [])
+  // Fork the synthetic Android fixture before either writer. No changes to the contract race below.
+  if (!negative && process.env.MF_DENSITY_CONTAINER) {
+    execFileSync('docker', ['exec', process.env.MF_DENSITY_CONTAINER, 'pg_dump', '-U', 'postgres',
+      '-Fc', '-f', '/tmp/density.dump', 'mf_density_seed'])
+  }
   const proposal = { ...reviewed.source, measurementId: check.measurementId, oldValue: check.value,
     newValue: negative ? '0.777' : '1.03', reason: 'Ошибка переноса показания' }
   const key = randomUUID()
@@ -474,6 +480,8 @@ export async function checkClosedDensity(owner: Pool, request: Request, root: st
   const approval = { ...reviewed.source, proposalId: offered.eventId, proposalHash: row.density.proposal.hash }
   const approve = (who: Headers, change = {}) => post('/density', { ...approval, ...change }, who)
   expect(await approve(operator), 403)
+  assert.deepEqual(await changes(readers.qa), [])
+  expect(await approve(readers.qa), 404)
   expect(await approve(readers.foreignQa), 404)
   expect(await approve(chief, { proposalId: randomUUID() }), 409)
   expect(await approve(chief, { proposalHash: '0'.repeat(64) }), 409)

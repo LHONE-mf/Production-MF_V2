@@ -53,7 +53,7 @@ const submissionCommitted = Promise.withResolvers()
 const committed = Promise.withResolvers()
 const leaveScreen = Promise.withResolvers()
 const lostConsumption = new Set()
-const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [], criticalContext: [], criticalCheck: [], criticalConfirm: [], measurement: [], consumption: [], followDraw: [], remaining: [], preparation: [], submission: [], closing: [], qc: [] }
+const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [], criticalContext: [], criticalCheck: [], criticalConfirm: [], measurement: [], consumption: [], followDraw: [], remaining: [], preparation: [], submission: [], closing: [], qc: [], density: [] }
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
@@ -155,13 +155,14 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     outgoing.end(JSON.stringify({ code: 'storage_unavailable', message: 'Проверка подготовки временно недоступна' }))
     return
   }
+  const density = incoming.method === 'POST' && incoming.url.endsWith('/density')
   const qc = incoming.method === 'POST' && incoming.url.endsWith('/production-quality')
   const closing = incoming.method === 'POST' && incoming.url.endsWith('/close')
   const submission = incoming.method === 'POST' && incoming.url.endsWith('/mixing-submissions')
   if (submission) submissionPosts += 1
   if (materialRequest) materialPostsReceived += 1
   const ack = t13 && incoming.method === 'POST' && incoming.url === '/api/v1/sync/ack'
-  const capture = qc || closing || ack || materialRequest || critical || measurement || consumption || remaining || preparation || submission
+  const capture = density || qc || closing || ack || materialRequest || critical || measurement || consumption || remaining || preparation || submission
   const chunks = []
   if (queueMove || capture) for await (const chunk of incoming) chunks.push(chunk)
   const body = queueMove || capture ? Buffer.concat(chunks) : null
@@ -178,7 +179,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
       await forwardAck.promise
     }
   }
-  const reason = qc ? 'qc' : closing ? 'closing' : preparation ? 'preparation' : submission ? 'submission' : remaining ? 'remaining' : consumption ? 'consumption' : measurement ? 'measurement' : critical ? (critical[1] ? "criticalConfirm" : "criticalCheck") : materialRequest ? "Запрос материалов" : queueMove ? JSON.parse(body).reason : null
+  const reason = density ? 'density' : qc ? 'qc' : closing ? 'closing' : preparation ? 'preparation' : submission ? 'submission' : remaining ? 'remaining' : consumption ? 'consumption' : measurement ? 'measurement' : critical ? (critical[1] ? "criticalConfirm" : "criticalCheck") : materialRequest ? "Запрос материалов" : queueMove ? JSON.parse(body).reason : null
   // The next mix runs on a restored branch. Keep its receipts out of the source mix's probe.
   const followDraw = consumption && followFile && existsSync(followFile) &&
     incoming.url === `/api/v1/operations/${JSON.parse(readFileSync(followFile, 'utf8')).competing.operationId}/mixing-inputs/consume`
@@ -318,7 +319,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
           return
         }
       }
-      if ((qc || closing) && tracked.length === 1 && response.statusCode === 201) {
+      if ((density || qc || closing) && tracked.length === 1 && response.statusCode === 201) {
         outgoing.destroy()
         return
       }
