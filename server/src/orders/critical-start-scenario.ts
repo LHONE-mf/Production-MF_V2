@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { Pool } from 'pg'
-import { reuseOrders, verifyRechecks, correctDensity, seedIssuedMix, outputDamageCommands, verifyProductionChain, operatorDelivery, expect, type Headers, type Request, type RawReceipt } from './production-chain-scenario.js'
+import { withRestrictions, reuseOrders, verifyRechecks, correctDensity, seedIssuedMix, outputDamageCommands, verifyProductionChain, operatorDelivery, expect, type Headers, type Request, type RawReceipt } from './production-chain-scenario.js'
 import { hashSecret, transaction } from '../db.js'
 
 function oneMicrosecondBefore(startedAt: string) {
@@ -1102,19 +1102,12 @@ export async function verifyCriticalStart({
     const reserve = (index: number, key = randomUUID()) =>
       send(orders[index], key, undefined, operator, orders[index].version, '1')
     const unchanged = await effects()
-    for (const reason of ['expired', 'output_damage', 'reserve_dispute']) {
-      if (reason === 'expired') {
-        await owner.query('UPDATE lots SET original_expires_at=statement_timestamp() WHERE id=$1', [rejected.outputLotId])
-      } else {
-        await owner.query('INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,$3)', [org, negative, reason])
-      }
+    await withRestrictions(owner, negative, async () => {
       assert.deepEqual(await choices(), [output.positionId])
       expect(await scan(failedBatch.operation), 404)
       expect(await reserve(0), 409)
       assert.deepEqual(await effects(), unchanged)
-      if (reason === 'expired') await owner.query('UPDATE lots SET original_expires_at=NULL WHERE id=$1', [rejected.outputLotId])
-      else await owner.query('DELETE FROM quality_holds WHERE position_id=$1 AND reason=$2', [negative, reason])
-    }
+    })
     const requests = [randomUUID(), randomUUID()]
     const race = await Promise.all(requests.map((key, i) => reserve(i, key)))
     assert.deepEqual(race.map(r => r.statusCode).sort(), [200, 409])

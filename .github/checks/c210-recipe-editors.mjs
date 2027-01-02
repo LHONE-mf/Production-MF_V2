@@ -128,8 +128,9 @@ export async function office(page) {
   let csrf
   const api = (path, body, method = body ? 'POST' : 'GET') => page.evaluate(async ({ path, method, body, csrf }) => {
     const headers = { 'X-MF-Draft-Plan': '3' }
+    if (csrf) headers['X-CSRF-Token'] = csrf
     if (body) Object.assign(headers, {
-      'Content-Type': 'application/json', 'X-CSRF-Token': csrf, 'Idempotency-Key': crypto.randomUUID(),
+      'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID(),
     })
     const response = await fetch('/api/v1' + path, { method, headers, body: JSON.stringify(body), cache: 'no-store' })
     if (!response.ok) throw Error(path + ' ' + response.status + ' ' + (await response.json()).message)

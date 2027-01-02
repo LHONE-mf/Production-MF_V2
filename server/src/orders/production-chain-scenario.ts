@@ -249,6 +249,23 @@ export function outputDamageCommands(request: Request, operator: Headers, receiv
   return { scan, damage, rejectInvalid, verifyDamage }
 }
 
+// Each obstacle is independent of the production hold, both at disposition and at reserve.
+export async function withRestrictions(owner: Pool, position: string, check: (reason: string) => Promise<void>) {
+  for (const reason of ['isolation', 'output_damage', 'reserve_dispute']) {
+    const { rows: [hold] } = await owner.query(`INSERT INTO quality_holds (org_id,position_id,reason)
+      SELECT org_id,id,$2 FROM stock_positions WHERE id=$1 RETURNING id`, [position, reason])
+    await check(reason)
+    assert.equal((await owner.query('SELECT FROM active_quality_holds WHERE position_id=$1 AND reason=$2',
+      [position, reason])).rowCount, 1)
+    await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold.id])
+  }
+  const { rows: [lot] } = await owner.query(`UPDATE lots SET original_expires_at=statement_timestamp()
+    WHERE id=(SELECT lot_id FROM stock_positions WHERE id=$1) AND original_expires_at IS NULL RETURNING id`, [position])
+  assert.ok(lot)
+  await check('expired')
+  assert.equal((await owner.query('UPDATE lots SET original_expires_at=NULL WHERE id=$1 AND original_expires_at<=now()', [lot.id])).rowCount, 1)
+}
+
 export async function verifyRechecks(owner: Pool, request: Request, readers: Record<string, Headers>, operator: Headers,
   chief: Headers, choices: () => Promise<string[]>, selected: string, negative: string, effects: () => Promise<unknown>,
   verifyRelease: (change: () => Promise<void>) => Promise<void>) {
@@ -304,9 +321,10 @@ export async function verifyRechecks(owner: Pool, request: Request, readers: Rec
       previousId = expect(await post({ action: 'decide', conclusion: 'negative' }), 201).eventId
       assert.deepEqual(await choices(), [selected])
     } else {
-      const { rows: [hold] } = await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) SELECT org_id,id,'isolation' FROM stock_positions WHERE id=$1 RETURNING id", [negative])
-      expect(await post(release, chief), 409)
-      await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold.id])
+      await withRestrictions(owner, negative, async reason => {
+        expect(await post(release, chief), 409, reason === 'expired' ? 'version_stale' : 'quality_restricted')
+        assert.deepEqual(await choices(), [selected])
+      })
       for (const who of [operator, readers.master, readers.tech]) expect(await post(release, who), 403)
       expect(await post(release, readers.foreignChief), 404)
       await verifyRelease(async () => {
