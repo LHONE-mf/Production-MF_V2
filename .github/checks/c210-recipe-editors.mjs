@@ -140,6 +140,24 @@ export async function office(page) {
   return api
 }
 
+export async function issueReuse(api, tech, draftId, baseRevision, spec, stage, workshopId, employeeId) {
+  const root = '/production-orders'
+  const saved = await api(root + '/drafts/' + draftId, { baseRevision, spec }, 'PUT')
+  const orderId = randomUUID()
+  const path = root + '/' + orderId
+  const order = await api(root, { draftId, draftRevision: saved.revision, orderId, mixingStage: stage })
+  const baseVersionId = order.currentVersionId
+  const approved = await tech(path + '/decision', { baseVersionId, action: 'approve' })
+  assert.deepEqual([approved.status, approved.approvedVersionId, approved.versions[0].snapshot.plan.route.selections],
+    ['approved', baseVersionId, spec.orderPlan.route.selections])
+  const operationId = randomUUID()
+  await api(path + '/route', { baseVersionId, selectedInputs: [],
+    operations: [{ operationId, stage, workshopId, predecessorIds: [] }] }, 'PUT')
+  await api(path + '/operations/' + operationId + '/issue', { baseVersionId }, 'PUT')
+  await api('/operations/' + operationId + '/assignment', { employeeId, reason: 'Учебный замес Б' })
+  return { operationId, orderId, versionId: baseVersionId }
+}
+
 export async function createReuseDraft(page, receipt) {
   const api = await office(page)
   const root = '/production-orders'

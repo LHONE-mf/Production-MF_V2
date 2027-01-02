@@ -146,6 +146,9 @@ class OrderRecipeEditorTest {
         val order = fixture.getJSONObject("competing")
         val operation = order.getString("operationId")
         val expected = fixture.getJSONObject("receipt")
+        val grams = fixture.optBoolean("density")
+        val unit = if (grams) "g" else "kg"
+        val quantity = if (grams) "1000" else "1"
         suspend fun consume(action: ConsumptionAction) = mixingConsumption(api, vault, settings, token, author, operation, action)
         suspend fun posts() = api.request(settings.origin, "/__queue_probe").getJSONArray("followDraw").objects()
         fun saved() = checkNotNull(vault.criticalStart(settings, author, "consumption:$operation"))
@@ -160,7 +163,7 @@ class OrderRecipeEditorTest {
             assertEquals(expected.getString("positionId"), source.position)
             assertEquals(expected.getString("outputLotId"), source.lot)
             assertEquals(expected.getString("handlingUnitId"), source.handlingUnit)
-            check(source.eligible && source.quantity == "1" && source.unit == "kg")
+            check(source.eligible && source.quantity == quantity && source.unit == unit)
             val input = checkNotNull(ConsumptionInput.read(choices.version, source, "0"))
             val preview = consume(ConsumptionAction.Preview(input)) as ConsumptionView.Preview
             assertEquals("0", preview.calculated)
@@ -178,7 +181,7 @@ class OrderRecipeEditorTest {
         val restored = consume(ConsumptionAction.Open) as ConsumptionView.Pending
         assertEquals(first.getString("key"), restored.key)
         val posted = consume(ConsumptionAction.Retry(restored.key)) as ConsumptionView.Posted
-        assertEquals("0 kg", posted.reserved)
+        assertEquals("0 $unit", posted.reserved)
         assertEquals(JSONObject(first.getString("receipt")).getString("movementId"), posted.movement)
         check(!saved().has("pending"))
         val attempts = posts()

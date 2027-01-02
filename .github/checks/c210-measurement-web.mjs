@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { chromium } from 'playwright-core'
-import { checkInitialOrder, checkRecipeEditors, checkSuspensionChoice, createReuseDraft, office } from './c210-recipe-editors.mjs'
+import { checkInitialOrder, checkRecipeEditors, checkSuspensionChoice, createReuseDraft, issueReuse, office } from './c210-recipe-editors.mjs'
 
 const fixture = JSON.parse(readFileSync(process.argv[2], 'utf8'))
 assert.equal(process.env.APP_ENV, 'test')
@@ -203,21 +203,7 @@ async function approveReuse() {
   const { spec, revision } = await api(root + '/drafts/' + cached.draftId)
   spec.orderPlan.route.selections = cached.selections
   async function issue(draftId, baseRevision) {
-    const saved = await api(root + '/drafts/' + draftId, { baseRevision, spec }, 'PUT')
-    const orderId = randomUUID()
-    const path = root + '/' + orderId
-    const stage = 'Замес'
-    const order = await api(root, { draftId, draftRevision: saved.revision, orderId, mixingStage: stage })
-    const baseVersionId = order.currentVersionId
-    const approved = await tech(path + '/decision', { baseVersionId, action: 'approve' })
-    assert.deepEqual([approved.status, approved.approvedVersionId, approved.versions[0].snapshot.plan.route.selections],
-      ['approved', baseVersionId, cached.selections])
-    const operationId = randomUUID()
-    await api(path + '/route', { baseVersionId, selectedInputs: [],
-      operations: [{ operationId, stage, workshopId: fixture.source, predecessorIds: [] }] }, 'PUT')
-    await api(path + '/operations/' + operationId + '/issue', { baseVersionId }, 'PUT')
-    await api('/operations/' + operationId + '/assignment', { employeeId: fixture.first, reason: 'Учебный замес Б' })
-    return { operationId, orderId, versionId: baseVersionId }
+    return issueReuse(api, tech, draftId, baseRevision, spec, 'Замес', fixture.source, fixture.first)
   }
   const target = await issue(cached.draftId, revision)
   const competing = await issue(randomUUID(), 0)
