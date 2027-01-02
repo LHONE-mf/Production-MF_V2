@@ -563,6 +563,7 @@ export async function verifyWarehouseMaterialRequests({
   const replacement = await loginRecipient(organizationId, 'operator', secondSite)
   const localQa = await loginRecipient(organizationId, 'qa', secondSite, undefined, productionRequest)
   const foreignQa = await loginRecipient(otherOrg, 'qa', undefined, undefined, productionRequest)
+  const foreignOperator = await loginRecipient(otherOrg, 'operator', undefined, undefined, productionRequest)
   const stockkeeper = await loginRecipient(organizationId, 'warehouse', secondSite, undefined, productionRequest)
   const outsideQa = await loginRecipient(organizationId, 'qa', firstSite, undefined, productionRequest)
   await verifyCriticalStart({ localQa, signDamage: operator.sign, operatorDevice: operator.device,
@@ -571,7 +572,7 @@ export async function verifyWarehouseMaterialRequests({
     verifyQuality: (position, before, after, change) =>
       verifyQuality(localQa.access, [outsideQa.access, foreignQa.access, operator.access, supervisor.access], position, before, after, change),
     receiveRaw: (itemId, locationId) => receiveRaw(stockkeeper, itemId, locationId),
-    readers: { localQa: localQa.access, foreignQa: foreignQa.access, master: supervisor.access, outsideMaster: outsideMaster.access,
+    readers: { foreignOperator: foreignOperator.access, localQa: localQa.access, foreignQa: foreignQa.access, master: supervisor.access, outsideMaster: outsideMaster.access,
     foreignChief, teammate: replacement.access, tech, qa, warehouse },
     owner, org: organizationId, workshop: secondSite, author: author.author_id,
     delivery: {

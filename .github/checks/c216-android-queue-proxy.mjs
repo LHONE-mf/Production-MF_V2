@@ -52,7 +52,7 @@ const submissionCommitted = Promise.withResolvers()
 const committed = Promise.withResolvers()
 const leaveScreen = Promise.withResolvers()
 const lostConsumption = new Set()
-const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [], criticalContext: [], criticalCheck: [], criticalConfirm: [], measurement: [], consumption: [], remaining: [], preparation: [], submission: [], closing: [], qc: [] }
+const attempts = { 'Проверка порядка': [], 'Отзыв участка': [], 'Запрос материалов': [], criticalContext: [], criticalCheck: [], criticalConfirm: [], measurement: [], consumption: [], followDraw: [], remaining: [], preparation: [], submission: [], closing: [], qc: [] }
 
 // Only this isolated test listener can hold a receipt after the real server commits it.
 createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(process.env.TLS_KEY_FILE) }, async (incoming, outgoing) => {
@@ -178,7 +178,10 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
     }
   }
   const reason = qc ? 'qc' : closing ? 'closing' : preparation ? 'preparation' : submission ? 'submission' : remaining ? 'remaining' : consumption ? 'consumption' : measurement ? 'measurement' : critical ? (critical[1] ? "criticalConfirm" : "criticalCheck") : materialRequest ? "Запрос материалов" : queueMove ? JSON.parse(body).reason : null
-  const tracked = Object.hasOwn(attempts, reason) ? attempts[reason] : null
+  // The next mix runs on a restored branch. Keep its receipts out of the source mix's probe.
+  const followDraw = consumption && attempts.submission.length > 0 &&
+    attempts.submission[0].path !== incoming.url.replace('/mixing-inputs/consume', '/mixing-submissions')
+  const tracked = followDraw ? attempts.followDraw : Object.hasOwn(attempts, reason) ? attempts[reason] : null
   if (queueMove) process.stdout.write(`Queue request: ${JSON.stringify(reason)}\n`)
   // This proxy outlives the source server. Use fresh upstream sockets for the restored
   // submission and its two preflight reads. Record stages only, never tokens or originals.
@@ -327,7 +330,7 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
       }
       // Drop the first committed reply for each consumption mode.
       const draw = consumption && JSON.parse(body)
-      const mode = consumption && (draw.lossReason ? 'preparation' : Object.hasOwn(draw, 'expectedReservedRemaining') ? 'partial' : 'full')
+      const mode = followDraw ? 'follow' : consumption && (draw.lossReason ? 'preparation' : Object.hasOwn(draw, 'expectedReservedRemaining') ? 'partial' : 'full')
       if (remaining && response.statusCode === 201 && JSON.parse(body).remeasured &&
           tracked.filter(entry => entry.key === incoming.headers['idempotency-key']).length === 1) {
         outgoing.destroy()

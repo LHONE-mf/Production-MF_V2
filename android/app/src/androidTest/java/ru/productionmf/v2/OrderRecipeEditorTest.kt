@@ -140,6 +140,56 @@ class OrderRecipeEditorTest {
         check(vault.pendingDamage(owner) == null)
     }
 
+    private suspend fun consumeReleased(fixture: JSONObject, api: WifiApi, vault: Vault, token: String, author: String) {
+        val settings = checkNotNull(vault.settings())
+        assertEquals(fixture.getString("proxyOrigin"), settings.origin)
+        val order = fixture.getJSONObject("competing")
+        val operation = order.getString("operationId")
+        val expected = fixture.getJSONObject("receipt")
+        suspend fun consume(action: ConsumptionAction) = mixingConsumption(api, vault, settings, token, author, operation, action)
+        suspend fun posts() = api.request(settings.origin, "/__queue_probe").getJSONArray("followDraw").objects()
+        fun saved() = checkNotNull(vault.criticalStart(settings, author, "consumption:$operation"))
+        if (fixture.getString("phase") == "draw") {
+            val checkStart = criticalStart(api, vault, settings, token, author, operation, StartAction.Check, null)
+            val started = criticalStart(api, vault, settings, token, author, operation, StartAction.Confirm,
+                checkNotNull(checkStart.live))
+            check(started.started && started.freshConfirmation)
+            val choices = consume(ConsumptionAction.Open) as ConsumptionView.Choose
+            assertEquals(order.getString("versionId"), choices.version)
+            val source = choices.sources.single()
+            assertEquals(expected.getString("positionId"), source.position)
+            assertEquals(expected.getString("outputLotId"), source.lot)
+            assertEquals(expected.getString("handlingUnitId"), source.handlingUnit)
+            check(source.eligible && source.quantity == "1" && source.unit == "kg")
+            val input = checkNotNull(ConsumptionInput.read(choices.version, source, "0"))
+            val preview = consume(ConsumptionAction.Preview(input)) as ConsumptionView.Preview
+            assertEquals("0", preview.calculated)
+            assertEquals("0", preview.difference)
+            val lost = runCatching { consume(ConsumptionAction.Confirm(input)) }.exceptionOrNull()
+            check(lost is java.io.IOException && lost !is ApiRejected)
+        }
+        val pending = saved().getJSONObject("pending")
+        val first = posts().single()
+        assertEquals(201, first.getInt("status"))
+        assertEquals(pending.getString("key"), first.getString("key"))
+        assertEquals(pending.getString("body"), first.getString("body"))
+        assertEquals("/api/v1/operations/$operation/mixing-inputs/consume", first.getString("path"))
+        if (fixture.getString("phase") == "draw") return
+        val restored = consume(ConsumptionAction.Open) as ConsumptionView.Pending
+        assertEquals(first.getString("key"), restored.key)
+        val posted = consume(ConsumptionAction.Retry(restored.key)) as ConsumptionView.Posted
+        assertEquals("0 kg", posted.reserved)
+        assertEquals(JSONObject(first.getString("receipt")).getString("movementId"), posted.movement)
+        check(!saved().has("pending"))
+        val attempts = posts()
+        assertEquals(2, attempts.size)
+        assertEquals(canonicalOrderPlan(JSONObject(first.getString("receipt"))),
+            canonicalOrderPlan(JSONObject(attempts.last().getString("receipt"))))
+        for (field in listOf("key", "body", "path", "status")) {
+            assertEquals(first.get(field), attempts.last().get(field))
+        }
+    }
+
     @Test fun approvedSuspensionStart() {
         val value = InstrumentationRegistry.getArguments().getString("mfFollowOn")
         assumeNotNull(value)
@@ -153,7 +203,12 @@ class OrderRecipeEditorTest {
             WifiApi(app).use { api ->
                 // Wait for Wi-Fi and default route callbacks before the queue snapshots the revision.
                 withTimeout(10_000) { api.networkChanges.first { it >= 2L } }
-                if (fixture.getString("phase") == "blocked") {
+                val phase = fixture.getString("phase")
+                if (phase == "draw" || phase == "retry") {
+                    consumeReleased(fixture, api, vault, token, author)
+                    return@use
+                }
+                if (phase == "blocked") {
                     val proxy = settings.copy(origin = fixture.getString("proxyOrigin"))
                     suspend fun scan() = outputDamage(api, vault, proxy, token, author, "web-pack", null)
                     val lost = runCatching { scan() }.exceptionOrNull()
@@ -183,14 +238,21 @@ class OrderRecipeEditorTest {
                 val body = api.request(settings.origin, path, token = token)
                 assertEquals(target.getString("versionId"), body.getString("versionId"))
                 body.remove("operationId")
-                val key = UUID.randomUUID().toString()
+                val proxy = checkNotNull(vault.settings())
+                val live = if (phase == "released") checkNotNull(criticalStart(api, vault, proxy, token, author,
+                    assigned(competing), StartAction.Check, null).live) else null
+                val key = live?.requestId ?: UUID.randomUUID().toString()
                 suspend fun reserve() = api.request(settings.origin, "/operations/${assigned(competing)}/critical-start",
                     "POST", JSONObject(body.toString()).put("versionId", competing.getString("versionId")), token, key)
                 val damage = fixture.optBoolean("damage")
                 val receipt = if (damage) {
                     registerDamage(fixture, api, vault, settings, token, author)
                     null
-                } else reserve().also {
+                } else (if (live == null) reserve() else {
+                    val post = api.request(proxy.origin, "/__queue_probe").getJSONArray("criticalCheck").objects()
+                        .single { it.getString("key") == key }
+                    JSONObject(post.getString("receipt")).also { assertEquals(live.token, it.getString("confirmationToken")) }
+                }).also {
                     check(!it.getBoolean("replayed") && it.has("confirmationToken"))
                     assertEquals(1, it.getJSONArray("reservationIds").length())
                 }

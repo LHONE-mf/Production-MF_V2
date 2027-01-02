@@ -24,7 +24,7 @@ export async function verifyCriticalStart({
   signDamage: (fields: Buffer) => string
   operatorDevice: string
   localQa: { author: string; device: string }
-  readers: Record<'localQa' | 'foreignQa' | 'master' | 'outsideMaster' | 'foreignChief' | 'teammate' | 'tech' | 'qa' | 'warehouse', Headers>;
+  readers: Record<'foreignOperator' | 'localQa' | 'foreignQa' | 'master' | 'outsideMaster' | 'foreignChief' | 'teammate' | 'tech' | 'qa' | 'warehouse', Headers>;
   operator: Headers; otherOperator: Headers; chief: Headers; request: Request;
 }) {
   const fixture = await transaction(owner, async tx => {
@@ -979,8 +979,8 @@ export async function verifyCriticalStart({
   await checkReuse()
 
   async function checkReuse() {
-    const { root, stage, headers, choices, submit, prepare } =
-      await reuseOrders(request, chief, readers, fixture.suspension, workshop, receiver)
+    const { root, stage, headers, choices, submit, prepare, consumeOutput } =
+      await reuseOrders(request, chief, readers, fixture.suspension, workshop, receiver, operator, effects)
     assert.deepEqual(await choices(), [])
     const raw = await receiveRaw(fixture.lossItem, fixture.location)
     const produced = await checkClose(pendingBatch, true, raw, async id => {
@@ -1041,25 +1041,8 @@ export async function verifyCriticalStart({
     const beforeDraw = await effects()
     const route = '/operations/' + batch.operation
     const inputs = route + '/mixing-inputs'
-    const sources = expect(await request('GET', inputs, operator), 200).sources
-    assert.equal(sources.length, 1)
-    const [source] = sources
-    assert.deepEqual([source.positionId, source.handlingUnitId, source.lotId, source.itemId, source.unit,
-      source.reservedRemaining, source.physicalQuantity, source.eligible],
-    [selected, produced.handlingUnitId, produced.outputLotId, fixture.suspension, 'g', '1000', '1000', true])
-
-    const draw = { versionId: batch.version, reservationId: source.reservationId, positionId: selected,
-      handlingUnitId: produced.handlingUnitId, lotId: produced.outputLotId, physicalActionId: randomUUID(),
-      expectedReservedRemaining: '1000', unit: 'g', quantity: '1000', remainingObserved: '0',
-      lossObserved: '0', occurredAt: start.startedAt }
-    const consume = inputs + '/consume'
-    expect(await request('POST', consume, headers(readers.teammate), draw), 403)
-    expect(await request('POST', consume, headers(operator), { ...draw, positionId: spare }), 409, 'version_stale')
-    assert.deepEqual(await effects(), beforeDraw)
     const deliver = operatorDelivery(owner, org, request, operator, receiver, operatorDevice, batch.operation, start.startAuthorizationId)
-    const { receipt: debit } = await deliver(consume, draw)
-    assert.equal(debit.reservedRemaining, '0')
-    assert.deepEqual(expect(await request('POST', consume, headers(operator), draw), 201), debit)
+    const debit = await consumeOutput(batch, produced, start.startedAt, deliver, [readers.teammate], { positionId: spare })
     expect(await send(loser, randomUUID(), undefined, operator, loser.version, '1'), 409, 'insufficient_quantity')
     assert.deepEqual(await choices(), [spare])
     await checkBases(inputs, debit, [produced.handlingUnitId])
@@ -1129,7 +1112,34 @@ export async function verifyCriticalStart({
     assert.deepEqual(lines.rows, [{ id: receipt.reservationIds[0], position_id: negative,
       lot_id: rejected.outputLotId, handling_unit_id: rejected.handlingUnitId, remaining: '1000' }])
     assert.deepEqual(await choices(), [output.positionId])
-    console.log('Rechecked output: exact reserve once, replay, independent expiry/damage/dispute, no substitution')
+
+    const next = orders[index]
+    const cachedKey = requests[index]
+    const deniedActors = [otherOperator, readers.master, readers.foreignOperator]
+    for (const actor of deniedActors) {
+      expect(await send(next, randomUUID(), receipt.startAuthorizationId, actor, next.version, '1'), 403)
+      expect(await confirm(next, cachedKey, receipt, randomUUID(), false, actor), 403)
+    }
+    await withRestrictions(owner, negative, async () => {
+      expect(await confirm(next, cachedKey, receipt), 409, 'quality_restricted')
+      assert.deepEqual(await effects(), reserved)
+    })
+    const freshKey = randomUUID()
+    const grant = expect(await send(next, freshKey, receipt.startAuthorizationId, operator, next.version, '1'), 200)
+    assert.deepEqual(grant.reservationIds, receipt.reservationIds)
+    assert.equal(grant.startAuthorizationId, receipt.startAuthorizationId)
+    const starts = await Promise.all([confirm(next, freshKey, grant), confirm(next, freshKey, grant)])
+    assert.deepEqual(starts.map(r => r.statusCode).sort(), [200, 409])
+    const started = expect(starts.find(r => r.statusCode === 200)!, 200)
+    const ready = await effects()
+    for (const field of ['positions', 'reserves', 'movements']) assert.deepEqual(ready[field], reserved[field])
+    const post = operatorDelivery(owner, org, request, operator, receiver, operatorDevice, next.operation, grant.startAuthorizationId)
+    const consumed = await consumeOutput(next, rejected, started.startedAt, post, deniedActors, { handlingUnitId: output.handlingUnitId })
+    assert.equal(consumed.reservationId, receipt.reservationIds[0])
+    const spent = await effects()
+    expect(await reserve(1 - index), 409)
+    assert.deepEqual(await effects(), spent)
+    console.log('Rechecked output: fresh start, exact 1000 g consumed once, replay, no substitution')
   }
 
   async function checkClose(batch: typeof first, qcRequired: boolean, raw?: RawReceipt, pending?: (id: string) => Promise<void>) {

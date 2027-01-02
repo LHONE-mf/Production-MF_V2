@@ -1149,7 +1149,7 @@ output_digest() {
         WHERE e.org_id='$queue_org' AND e.kind='production_recheck' ORDER BY e.event_id;
       SELECT to_jsonb(a) FROM physical_actions a WHERE org_id='$queue_org' ORDER BY action_id;
       SELECT to_jsonb(s) FROM security_audit s WHERE org_id='$queue_org' ORDER BY id;
-      SELECT to_jsonb(c) FROM command_idempotency c WHERE org_id='$queue_org' AND operation IN ('critical_start','critical_start_confirm','production_recheck') ORDER BY actor_scope,operation,request_id"
+      SELECT to_jsonb(c) FROM command_idempotency c WHERE org_id='$queue_org' AND operation IN ('critical_start','critical_start_confirm','production_recheck','material_consumed') ORDER BY actor_scope,operation,request_id"
   }
   reserve_and_restore() {
     before=$(unchanged)
@@ -1266,6 +1266,48 @@ output_digest() {
   competing=$(jq -er .competing.operationId "$state/follow.json")
   reserve_and_restore mf_rechecked_restored released
   echo 'T15 API 35: restricted scan reloaded, exact released package reserved once, replay and restore'
+
+  export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
+  start_server
+  follow_start false draw
+  kill "$server_pid"
+  wait "$server_pid"
+  server_pid=
+  version=$(jq -er .competing.versionId "$state/follow.json")
+  order=$(jq -er .competing.orderId "$state/follow.json")
+  [[ $(queue_database "SELECT count(*),sum(quantity),count(*) FILTER (WHERE kind='output' AND quantity=1)
+    FROM stock_movements WHERE org_id='$queue_org' AND position_id='$output'") == '2|0|1' ]]
+  [[ $(queue_database "SELECT count(*) FROM reservations r
+    JOIN start_authorizations a ON (a.org_id,a.id)=(r.org_id,r.authorization_id)
+    JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
+    JOIN stock_movements m ON (m.org_id,m.position_id,m.reservation_id)=(p.org_id,p.id,r.id)
+    JOIN physical_actions pa ON (pa.org_id,pa.action_id)=(m.org_id,m.action_id)
+    JOIN server_events e ON (e.org_id,e.event_id)=(pa.org_id,pa.event_id)
+    JOIN event_processing ep ON ep.event_id=e.event_id AND ep.status='applied'
+    JOIN command_idempotency k ON k.org_id=a.org_id AND k.operation='critical_start_confirm'
+      AND k.response->>'startAuthorizationId'=a.id::text AND (k.response->>'startedAt')::timestamptz=a.used_at
+    JOIN command_idempotency c ON c.org_id=e.org_id AND c.operation=e.kind AND c.request_id::text=e.original::jsonb->>'requestId'
+    JOIN security_audit s ON s.org_id=e.org_id AND s.action=e.kind AND s.detail->>'eventId'=e.event_id::text
+    WHERE a.org_id='$queue_org' AND a.operation_id='$competing' AND a.order_id='$order' AND a.order_version_id='$version'
+      AND a.employee_id='$queue_operator' AND a.device_id='$participant' AND a.max_quantity=1 AND a.unit='kg'
+      AND p.id='$output' AND p.physical_quantity=0 AND r.quantity=1 AND r.remaining=0
+      AND m.kind='consumption' AND m.quantity=-1 AND m.consumed_at>=a.used_at
+      AND e.kind='material_consumed' AND e.author_id=a.employee_id AND e.device_id=a.device_id
+      AND e.original_hash=sha256(convert_to(e.original,'UTF8')) AND s.actor_id=e.author_id AND s.device_id=e.device_id
+      AND c.status_code=201 AND c.response->>'eventId'=e.event_id::text AND c.response->>'reservedRemaining'='0'
+      AND e.original::jsonb->'payload' @> jsonb_build_object('positionId',p.id,'lotId',p.lot_id,'handlingUnitId',p.handling_unit_id,
+        'operationId',a.operation_id,'versionId',a.order_version_id,'startAuthorizationId',a.id,'reservationId',r.id,
+        'quantity','1','unit','kg','movementId',m.id,'physicalActionId',pa.action_id)") == 1 ]]
+  [[ $(queue_database "SELECT original FROM server_events WHERE org_id='$queue_org' AND kind='mixing_submitted'") == "$(cat "$state/handoff.json")" ]]
+  spent=$(follow_digest)
+  [[ -n "$spent" ]]
+  restore_copy mf_consumed_restored
+  [[ $(follow_digest) == "$spent" ]]
+  export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
+  start_server
+  follow_start false retry
+  [[ $(follow_digest) == "$spent" ]]
+  echo 'T15 API 35: fresh start, web-pack 1 kg consumed once, lost ACK, restored Vault retry, unchanged ledger'
 )
 docker stop "$database" >/dev/null
 database="$database-submission"

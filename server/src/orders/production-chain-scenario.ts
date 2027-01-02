@@ -341,7 +341,7 @@ export async function verifyRechecks(owner: Pool, request: Request, readers: Rec
 }
 
 export async function reuseOrders(request: Request, chief: Headers, readers: Record<string, Headers>,
-  itemId: string, workshop: string, receiver: string) {
+  itemId: string, workshop: string, receiver: string, operator: Headers, effects: () => Promise<Ledger>) {
   const root = '/production-orders'
   const stage = 'Следующий замес'
   const cardId = randomUUID()
@@ -400,5 +400,39 @@ export async function reuseOrders(request: Request, chief: Headers, readers: Rec
       { employeeId: receiver, reason: stage }), 200)
     return { order: orderId, version: baseVersionId, operation }
   }
-  return { root, stage, headers, choices, submit, prepare }
+  async function consumeOutput(batch: { operation: string; version: string }, produced: Output & { positionId: string },
+    startedAt: string, deliver: ReturnType<typeof operatorDelivery>, deniedActors: Headers[],
+    substitute: { positionId: string } | { handlingUnitId: string }) {
+    const selected = produced.positionId
+    const beforeDraw = await effects()
+    const inputs = '/operations/' + batch.operation + '/mixing-inputs'
+    const sources = expect(await request('GET', inputs, operator), 200).sources
+    assert.equal(sources.length, 1)
+    const [source] = sources
+    assert.deepEqual([source.positionId, source.handlingUnitId, source.lotId, source.itemId, source.unit,
+      source.reservedRemaining, source.physicalQuantity, source.eligible],
+    [selected, produced.handlingUnitId, produced.outputLotId, itemId, 'g', '1000', '1000', true])
+
+    const draw = { versionId: batch.version, reservationId: source.reservationId, positionId: selected,
+      handlingUnitId: produced.handlingUnitId, lotId: produced.outputLotId, physicalActionId: randomUUID(),
+      expectedReservedRemaining: '1000', unit: 'g', quantity: '1000', remainingObserved: '0',
+      lossObserved: '0', occurredAt: startedAt }
+    const consume = inputs + '/consume'
+    for (const actor of deniedActors) expect(await request('POST', consume, headers(actor), draw), 403)
+    expect(await request('POST', consume, headers(operator), { ...draw, ...substitute }), 409, 'version_stale')
+    assert.deepEqual(await effects(), beforeDraw)
+    const { receipt: debit } = await deliver(consume, draw)
+    assert.equal(debit.reservedRemaining, '0')
+    assert.deepEqual(expect(await request('POST', consume, headers(operator), draw), 201), debit)
+    const spent = await effects()
+    assert.deepEqual(spent.authorizations, beforeDraw.authorizations)
+    assert.deepEqual(spent.positions, beforeDraw.positions.map(p =>
+      p.id === selected ? { ...p, physical_quantity: 0 } : p))
+    assert.deepEqual(spent.reserves, beforeDraw.reserves.map(r =>
+      r.id === debit.reservationId ? { ...r, remaining: 0 } : r))
+    assert.deepEqual(spent.movements.filter(m => m.id !== debit.movementId), beforeDraw.movements)
+    assert.equal(spent.movements.length, beforeDraw.movements.length + 1)
+    return debit
+  }
+  return { root, stage, headers, choices, submit, prepare, consumeOutput }
 }

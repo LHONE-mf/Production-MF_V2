@@ -36,7 +36,7 @@ try {
     JOIN quality_holds q ON q.org_id=h.org_id AND q.id::text=h.source->>'holdId'
     JOIN stock_positions p ON (p.org_id,p.id)=(q.org_id,q.position_id)
     JOIN stock_movements m ON (m.org_id,m.position_id)=(p.org_id,p.id)
-    WHERE h.org_id=$1 AND h.source->>'conclusion'='negative'
+    WHERE h.org_id=$1 AND h.source->>'conclusion'='negative' AND m.kind='output'
       AND NOT EXISTS (SELECT FROM active_quality_holds x WHERE (x.org_id,x.position_id)=(p.org_id,p.id))
     ORDER BY h.step`, [expected.organizationId])
   assert.deepEqual(rechecks.map(row => row.step), Array.from({ length: 16 }, (_, i) => i))
@@ -48,13 +48,35 @@ try {
     JOIN production_order_versions v ON (v.org_id,v.id)=(a.org_id,a.order_version_id)
     JOIN command_idempotency c ON c.org_id=a.org_id AND c.operation='critical_start'
       AND c.response->>'startAuthorizationId'=a.id::text
-    WHERE r.org_id=$1 AND r.position_id=$2`, [expected.organizationId, rechecks[0].position.id])
-  assert.equal(reserved.length, 1)
-  assert.equal(reserved[0].reservation.remaining, 1000)
-  assert.deepEqual(reserved[0].receipt.response.reservationIds, [reserved[0].reservation.id])
+    WHERE r.org_id=$1 AND r.position_id=$2 ORDER BY c.request_id`, [expected.organizationId, rechecks[0].position.id])
+  assert.equal(reserved.length, 2) // Initial authorization and fresh online revalidation.
+  assert.equal(new Set(reserved.map(row => row.reservation.id)).size, 1)
+  assert.equal(new Set(reserved.map(row => row.receipt.request_id)).size, 2)
+  const [{ reservation, authorization }] = reserved
+  assert.deepEqual([reservation.quantity, reservation.remaining, rechecks[0].position.physical_quantity], [1000, 0, 0])
+  assert.ok(authorization.used_at)
+  const { rows: draws } = await verifier.query(`
+    SELECT to_jsonb(m) AS movement,to_jsonb(a) AS action,to_jsonb(e) AS event,to_jsonb(p) AS processing,
+      to_jsonb(s) AS audit,to_jsonb(c) AS receipt,to_jsonb(k) AS confirmation
+    FROM stock_movements m
+    LEFT JOIN physical_actions a ON (a.org_id,a.action_id)=(m.org_id,m.action_id)
+    LEFT JOIN server_events e ON (e.org_id,e.event_id)=(a.org_id,a.event_id)
+    LEFT JOIN event_processing p ON p.event_id=e.event_id
+    LEFT JOIN security_audit s ON s.org_id=e.org_id AND s.action=e.kind AND s.detail->>'eventId'=e.event_id::text
+    LEFT JOIN command_idempotency c ON c.org_id=e.org_id AND c.operation=e.kind AND c.request_id::text=e.original::jsonb->>'requestId'
+    LEFT JOIN command_idempotency k ON k.org_id=m.org_id AND k.operation='critical_start_confirm'
+      AND k.response->>'startAuthorizationId'=$3 AND k.status_code=200
+    WHERE m.org_id=$1 AND m.position_id=$2 AND m.kind<>'output'`, [expected.organizationId, reservation.position_id, authorization.id])
+  assert.equal(draws.length, 1)
+  const [spent] = draws
+  assert.deepEqual([spent.movement.kind, spent.movement.quantity, spent.movement.reservation_id, spent.processing.status,
+    spent.event.author_id, spent.audit.device_id, spent.receipt.response.movementId, spent.confirmation.response.versionId],
+  ['consumption', -1000, reservation.id, 'applied', authorization.employee_id, authorization.device_id,
+    spent.movement.id, authorization.order_version_id])
+  for (const row of reserved) assert.deepEqual(row.receipt.response.reservationIds, [reservation.id])
   const history = root + '/rechecks.json'
-  if (phase === 'source') await writeFile(history, JSON.stringify({ rechecks, reserved }), { flag: 'wx' })
-  else assert.equal(JSON.stringify({ rechecks, reserved }), await readFile(history, 'utf8'))
+  if (phase === 'source') await writeFile(history, JSON.stringify({ rechecks, reserved, draws }), { flag: 'wx' })
+  else assert.equal(JSON.stringify({ rechecks, reserved, draws }), await readFile(history, 'utf8'))
   const { rows: canister } = await db.query(`
     SELECT p.id,p.lot_id,p.handling_unit_id,p.physical_quantity,h.reason,m.kind,m.id AS movement,m.quantity,
       a.action_id,e.event_id,e.author_id,e.device_id,e.original,e.original_hash,
