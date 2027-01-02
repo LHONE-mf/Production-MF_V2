@@ -162,12 +162,12 @@ export async function createReuseDraft(page, receipt) {
   return draftId
 }
 
-export async function checkSuspensionChoice(page, receipt, draftId) {
+export async function checkSuspensionChoice(page, receipt, draftId, title = 'Повторное использование') {
   const api = await office(page)
   const path = '/production-orders/drafts/' + draftId
   const click = name => page.getByRole('button', { name, exact: true }).click()
   await click('Личные черновики ПЗ')
-  await click('Повторное использование')
+  await click(title)
   await click('Проверить полноту')
   await page.getByText('Стадии по требованиям · Замес').waitFor()
   await page.getByRole('button', { name: /Выбрать 1 kg .*web-1.*web-pack.*Android mix.*свободно 1 kg/ }).click()

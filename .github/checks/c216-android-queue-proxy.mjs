@@ -6,6 +6,7 @@ const [caFile, port, receiptKeys] = process.argv.slice(2)
 const preparationOnly = process.argv[5] === '--preparation'
 let loseInput = preparationOnly ? null : process.argv[5]
 let loseDamage = true
+let loseRestrictedScan = true
 const outputKeys = []
 const ca = readFileSync(caFile)
 // Separate listener lifetime for the two-draft API 35 test. Never log cursors or envelopes.
@@ -244,6 +245,14 @@ createServer({ cert: readFileSync(process.env.TLS_CERT_FILE), key: readFileSync(
         process.stdout.write('T09 regular 409\n')
       }
       if (incoming.url === '/api/v1/sync/snapshot') process.stdout.write(`T09 snapshot ${response.statusCode}\n`)
+    }
+    if (loseRestrictedScan && incoming.url === '/api/v1/inventory/output-damage?packageCode=web-pack' &&
+        incoming.method === 'GET' && response.statusCode === 404) {
+      loseRestrictedScan = false
+      console.log('T15 restricted scan 404 dropped')
+      response.resume()
+      outgoing.destroy()
+      return
     }
     if (outputDamage && outputKeys.length === 1 && response.statusCode === 200) {
       console.log('T15 output damage 200 dropped')

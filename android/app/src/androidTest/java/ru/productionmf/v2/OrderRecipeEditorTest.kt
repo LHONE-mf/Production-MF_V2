@@ -149,16 +149,33 @@ class OrderRecipeEditorTest {
         val settings = checkNotNull(vault.settings()).copy(origin = fixture.getString("origin"))
         val token = checkNotNull(vault.session())
         val author = fixture.getString("first")
-        val target = fixture.getJSONObject("target")
-        val competing = fixture.getJSONObject("competing")
         runBlocking {
             WifiApi(app).use { api ->
                 // Wait for Wi-Fi and default route callbacks before the queue snapshots the revision.
                 withTimeout(10_000) { api.networkChanges.first { it >= 2L } }
+                if (fixture.getString("phase") == "blocked") {
+                    val proxy = settings.copy(origin = fixture.getString("proxyOrigin"))
+                    suspend fun scan() = outputDamage(api, vault, proxy, token, author, "web-pack", null)
+                    val lost = runCatching { scan() }.exceptionOrNull()
+                    check(lost is java.io.IOException && lost !is ApiRejected)
+                    val denied = runCatching { scan() }.exceptionOrNull() as ApiRejected
+                    assertEquals(404, denied.status)
+                    assertEquals("not_found", denied.code)
+                    return@use
+                }
+                if (fixture.getString("phase") == "released") {
+                    val row = outputDamage(api, vault, settings, token, author, "web-pack", null)
+                    val expected = fixture.getJSONObject("receipt")
+                    assertEquals(expected.getString("positionId"), row.getString("positionId"))
+                    assertEquals(expected.getString("outputLotId"), row.getString("lotId"))
+                    assertEquals(expected.getString("handlingUnitId"), row.getString("handlingUnitId"))
+                }
                 val queue = readWorkshopQueue(api, settings, token, fixture.getString("source"), "operator")
                 fun assigned(order: JSONObject) = queue.operations.single {
                     it.assignedToMe && it.orderId == order.getString("orderId") && it.operationId == order.getString("operationId")
                 }.operationId
+                val target = fixture.getJSONObject("target")
+                val competing = fixture.getJSONObject("competing")
                 val operation = assigned(target)
                 val cached = criticalStart(api, vault, settings, token, author, operation, StartAction.Open, null)
                 assertEquals(StartView("1", "kg", false, false), cached)

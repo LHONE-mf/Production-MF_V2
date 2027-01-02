@@ -569,7 +569,7 @@ export async function verifyWarehouseMaterialRequests({
     verifyAssignments: (operation, change) => verifyAssignments(operator.access, replacement.access,
       [otherWorkshop.access, foreign.access, supervisor.access], operation, change),
     verifyQuality: (position, before, after, change) =>
-      verifyQuality(localQa.access, [outsideQa.access, foreignQa.access, operator.access], position, before, after, change),
+      verifyQuality(localQa.access, [outsideQa.access, foreignQa.access, operator.access, supervisor.access], position, before, after, change),
     receiveRaw: (itemId, locationId) => receiveRaw(stockkeeper, itemId, locationId),
     readers: { localQa: localQa.access, foreignQa: foreignQa.access, master: supervisor.access, outsideMaster: outsideMaster.access,
     foreignChief, teammate: replacement.access, tech, qa, warehouse },

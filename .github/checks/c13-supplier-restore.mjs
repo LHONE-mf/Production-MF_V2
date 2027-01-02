@@ -42,9 +42,19 @@ try {
   assert.deepEqual(rechecks.map(row => row.step), Array.from({ length: 16 }, (_, i) => i))
   assert.equal(new Set(rechecks.map(row => row.movement.id)).size, 1)
   assert.equal(JSON.parse(rechecks.at(-1).event.original).conclusion, 'positive')
+  const { rows: reserved } = await verifier.query(`
+    SELECT to_jsonb(r) AS reservation,to_jsonb(a) AS authorization,to_jsonb(c) AS receipt,to_jsonb(v) AS version
+    FROM reservations r JOIN start_authorizations a ON (a.org_id,a.id)=(r.org_id,r.authorization_id)
+    JOIN production_order_versions v ON (v.org_id,v.id)=(a.org_id,a.order_version_id)
+    JOIN command_idempotency c ON c.org_id=a.org_id AND c.operation='critical_start'
+      AND c.response->>'startAuthorizationId'=a.id::text
+    WHERE r.org_id=$1 AND r.position_id=$2`, [expected.organizationId, rechecks[0].position.id])
+  assert.equal(reserved.length, 1)
+  assert.equal(reserved[0].reservation.remaining, 1000)
+  assert.deepEqual(reserved[0].receipt.response.reservationIds, [reserved[0].reservation.id])
   const history = root + '/rechecks.json'
-  if (phase === 'source') await writeFile(history, JSON.stringify(rechecks), { flag: 'wx' })
-  else assert.equal(JSON.stringify(rechecks), await readFile(history, 'utf8'))
+  if (phase === 'source') await writeFile(history, JSON.stringify({ rechecks, reserved }), { flag: 'wx' })
+  else assert.equal(JSON.stringify({ rechecks, reserved }), await readFile(history, 'utf8'))
   const { rows: canister } = await db.query(`
     SELECT p.id,p.lot_id,p.handling_unit_id,p.physical_quantity,h.reason,m.kind,m.id AS movement,m.quantity,
       a.action_id,e.event_id,e.author_id,e.device_id,e.original,e.original_hash,

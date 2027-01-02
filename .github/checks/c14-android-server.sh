@@ -1132,42 +1132,48 @@ output_digest() {
       SELECT to_jsonb(s) FROM security_audit s WHERE org_id='$queue_org'
         AND NOT (action='critical_start_authorized' AND detail->>'operationId'='$competing') ORDER BY id"
   }
-  before=$(unchanged)
-  [[ -n "$before" ]]
   follow_start() {
     timeout -k 5s 60s adb shell am instrument -w -r -e class "$package.OrderRecipeEditorTest#approvedSuspensionStart" \
-      -e mfFollowOn "$(jq -sc --argjson damage "$1" --arg positionId "$output" --arg proxyOrigin "$(jq -er .origin "$state/proxy-queue.json")" \
-        'add + {$damage,$positionId,$proxyOrigin}' "$state/operator-queue.json" "$state/follow.json" | base64 -w 0)" \
+      -e mfFollowOn "$(jq -sc --argjson damage "$1" --arg phase "${2:-damage}" --arg positionId "$output" --arg proxyOrigin "$(jq -er .origin "$state/proxy-queue.json")" \
+        'add + {$damage,$positionId,$proxyOrigin,$phase}' "$state/operator-queue.json" "$state/follow.json" "$state/pending.json" | base64 -w 0)" \
       ru.productionmf.v2.test/androidx.test.runner.AndroidJUnitRunner | tr -d '\r' | tee "$state/follow.txt"
     if ! grep -Fxq 'OK (1 test)' "$state/follow.txt"; then
       grep -E '^Material form (environment|profile) |^T15 output damage ' "$state/queue-proxy.log" | tail -15 >&2 || true
       return 1
     fi
   }
-  follow_start false
-  [[ $(unchanged) == "$before" ]]
-  [[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 2 ]]
-  [[ $(queue_database "SELECT count(*) FROM reservations WHERE position_id='$output'") == 1 ]]
-  [[ $(queue_database "SELECT count(*) FROM start_authorizations a JOIN reservations r ON r.authorization_id=a.id
-      JOIN security_audit s ON s.org_id=a.org_id AND s.detail->>'startAuthorizationId'=a.id::text
-      JOIN command_idempotency c ON c.org_id=a.org_id AND c.response->>'startAuthorizationId'=a.id::text
-      WHERE a.operation_id='$competing' AND a.used_at IS NULL AND a.employee_id='$queue_operator' AND a.device_id='$participant'
-        AND r.position_id='$output' AND r.quantity=1 AND r.remaining=1
-        AND s.action='critical_start_authorized' AND s.actor_id=a.employee_id AND s.device_id=a.device_id
-        AND c.operation='critical_start' AND c.response->'reservationIds'=jsonb_build_array(r.id)") == 1 ]]
-  kill "$server_pid"
-  wait "$server_pid"
-  server_pid=
   follow_digest() {
     unchanged
     output_digest
-    queue_database "SELECT to_jsonb(s) FROM security_audit s WHERE org_id='$queue_org' ORDER BY id;
-      SELECT to_jsonb(c) FROM command_idempotency c WHERE org_id='$queue_org' AND operation IN ('critical_start','critical_start_confirm') ORDER BY actor_scope,operation,request_id"
+    queue_database "SELECT to_jsonb(e),to_jsonb(ep) FROM server_events e JOIN event_processing ep USING(event_id)
+        WHERE e.org_id='$queue_org' AND e.kind='production_recheck' ORDER BY e.event_id;
+      SELECT to_jsonb(a) FROM physical_actions a WHERE org_id='$queue_org' ORDER BY action_id;
+      SELECT to_jsonb(s) FROM security_audit s WHERE org_id='$queue_org' ORDER BY id;
+      SELECT to_jsonb(c) FROM command_idempotency c WHERE org_id='$queue_org' AND operation IN ('critical_start','critical_start_confirm','production_recheck') ORDER BY actor_scope,operation,request_id"
   }
-  reserved=$(follow_digest)
-  [[ -n "$reserved" ]]
-  restore_copy mf_reserved_restored
-  [[ $(follow_digest) == "$reserved" ]]
+  reserve_and_restore() {
+    before=$(unchanged)
+    [[ -n "$before" ]]
+    follow_start false "$2"
+    [[ $(unchanged) == "$before" ]]
+    [[ $(queue_database "SELECT count(*) FROM start_authorizations WHERE org_id='$queue_org'") == 2 ]]
+    [[ $(queue_database "SELECT count(*) FROM reservations WHERE position_id='$output'") == 1 ]]
+    [[ $(queue_database "SELECT count(*) FROM start_authorizations a JOIN reservations r ON r.authorization_id=a.id
+        JOIN security_audit s ON s.org_id=a.org_id AND s.detail->>'startAuthorizationId'=a.id::text
+        JOIN command_idempotency c ON c.org_id=a.org_id AND c.response->>'startAuthorizationId'=a.id::text
+        WHERE a.operation_id='$competing' AND a.used_at IS NULL AND a.employee_id='$queue_operator' AND a.device_id='$participant'
+          AND r.position_id='$output' AND r.quantity=1 AND r.remaining=1
+          AND s.action='critical_start_authorized' AND s.actor_id=a.employee_id AND s.device_id=a.device_id
+          AND c.operation='critical_start' AND c.response->'reservationIds'=jsonb_build_array(r.id)") == 1 ]]
+    kill "$server_pid"
+    wait "$server_pid"
+    server_pid=
+    reserved=$(follow_digest)
+    [[ -n "$reserved" ]]
+    restore_copy "$1"
+    [[ $(follow_digest) == "$reserved" ]]
+  }
+  reserve_and_restore mf_reserved_restored original
   echo 'T15 Android: approved target 409 insufficient_quantity, one competing reserve, unchanged orders and stock, exact restore'
   queue_db=mf_damaged
   export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
@@ -1229,7 +1235,7 @@ output_digest() {
   export DATABASE_URL="${DATABASE_URL%/*}/$queue_db"
   export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
   start_server
-  check_web_journal negative "$state/pending.json" "$state/reuse.json" "$fixture"
+  check_web_journal negative "$state/pending.json" "$state/reuse.json" "$fixture" "$state/rejected.json"
   kill "$server_pid"
   wait "$server_pid"
   server_pid=
@@ -1247,6 +1253,19 @@ output_digest() {
   check_chief_output negative
   [[ $(queue_database "SELECT count(*) FROM active_quality_holds WHERE org_id='$queue_org' AND reason='production_negative'") == 1 ]]
   echo 'T15 negative restore: same originals, lot, hold, receipts, audit, starts, inputs and one output'
+
+  export MIGRATION_DATABASE_URL="${MIGRATION_DATABASE_URL%/*}/$queue_db"
+  start_server
+  follow_start false blocked
+  grep -Fxq 'T15 restricted scan 404 dropped' "$state/queue-proxy.log"
+  check_web_journal recheck "$state/pending.json" "$state/rejected.json" "$state/rechecked.json"
+  [[ $(output_digest) == "$rejected" ]]
+  [[ $(queue_database "SELECT count(*) FROM production_quality_history WHERE org_id='$queue_org'
+    AND source->>'positionId'='$output' AND step=8 AND body->>'conclusion'='positive'") == 1 ]]
+  check_web_journal approve-reuse "$state/rechecked.json" "$fixture" "$state/follow.json"
+  competing=$(jq -er .competing.operationId "$state/follow.json")
+  reserve_and_restore mf_rechecked_restored released
+  echo 'T15 API 35: restricted scan reloaded, exact released package reserved once, replay and restore'
 )
 docker stop "$database" >/dev/null
 database="$database-submission"

@@ -250,7 +250,8 @@ export function outputDamageCommands(request: Request, operator: Headers, receiv
 }
 
 export async function verifyRechecks(owner: Pool, request: Request, readers: Record<string, Headers>, operator: Headers,
-  chief: Headers, choices: () => Promise<string[]>, selected: string, negative: string, effects: () => Promise<unknown>) {
+  chief: Headers, choices: () => Promise<string[]>, selected: string, negative: string, effects: () => Promise<unknown>,
+  verifyRelease: (change: () => Promise<void>) => Promise<void>) {
   const before = await effects()
   const recheckPath = '/production-quality/rechecks'
   const qa = readers.localQa
@@ -306,7 +307,12 @@ export async function verifyRechecks(owner: Pool, request: Request, readers: Rec
       const { rows: [hold] } = await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) SELECT org_id,id,'isolation' FROM stock_positions WHERE id=$1 RETURNING id", [negative])
       expect(await post(release, chief), 409)
       await owner.query('DELETE FROM quality_holds WHERE id=$1', [hold.id])
-      expect(await post(release, chief), 201)
+      for (const who of [operator, readers.master, readers.tech]) expect(await post(release, who), 403)
+      expect(await post(release, readers.foreignChief), 404)
+      await verifyRelease(async () => {
+        const decisions = await Promise.all([post(release, chief), post(release)])
+        assert.deepEqual(decisions.map(r => r.statusCode).sort(), [201, 409])
+      })
       assert.deepEqual(await choices(), [selected, negative].sort())
     }
   }
@@ -314,4 +320,67 @@ export async function verifyRechecks(owner: Pool, request: Request, readers: Rec
   assert.deepEqual(expect(await request('GET', recheckPath, readers.tech), 200).outputs, [])
   assert.equal((await history()).length, 16)
   assert.deepEqual(await effects(), before)
+}
+
+export async function reuseOrders(request: Request, chief: Headers, readers: Record<string, Headers>,
+  itemId: string, workshop: string, receiver: string) {
+  const root = '/production-orders'
+  const stage = 'Следующий замес'
+  const cardId = randomUUID()
+  const headers = (access = chief) => ({ ...access, 'idempotency-key': randomUUID() })
+  const { versionId } = expect(await request('POST', root + '/tech-cards', headers(readers.tech), {
+    cardId, code: 'T03-REUSE', reason: stage, requirements: {
+      applicability: { product: stage, format: 'Тест', resultKind: 'intermediate', itemId },
+      operations: [{ stage, critical: true, requirements: stage }], stageDependencies: [],
+      materials: [{ itemId, quantityPerBatch: '1000', preparationRequired: false }],
+      recipeBasis: { mass: '1', unit: 'kg' },
+      mixOutputs: [{ mixType: 'Б', itemId, qcRequired: false }],
+      targets: [{ field: 'Вязкость', mixingIndicator: 'viscosity', unit: 'Па·с', value: '1' },
+        { field: 'Помол', mixingIndicator: 'grind_fineness', unit: 'мкм', value: '1' },
+        { field: 'Сухой остаток', mixingIndicator: 'dry_solids_fraction', unit: '%', value: '1' }],
+      criteria: [{ field: 'Плотность', mixingIndicator: 'density', unit: 'г/см³', value: '1', comparison: 'min', method: 'Тест' }],
+    },
+  }), 201)
+  expect(await request('POST', root + '/tech-cards/' + cardId + '/versions/' + versionId + '/decision',
+    headers(readers.tech), { action: 'publish', reason: stage }), 204)
+  async function draft(positionId?: string) {
+    const draftId = randomUUID()
+    const selections = positionId ? [{ positionId, quantity: '1000', unit: 'g' }] : []
+    expect(await request('PUT', root + '/drafts/' + draftId, headers(), { baseRevision: 0, spec: {
+      title: stage, description: '', orderPlan: { source: { type: 'card', cardId, versionId },
+        result: { quantity: '1000', unit: 'g' },
+        route: { mixing: true, batches: [{ mixType: 'Б', mass: '1', unit: 'kg', count: 1 }], selections } },
+    } }), 200)
+    return { draftId, draftRevision: 1, mixingStage: stage }
+  }
+  const candidate = await draft()
+  const validate = (access = chief) => request('POST', root + '/validate', access, candidate)
+  expect(await validate(readers.foreignChief), 404)
+  expect(await validate(readers.tech), 403)
+  async function choices() {
+    const checked = expect(await validate(), 200)
+    if (checked.suspensionProposal) assert.deepEqual(checked.suspensionProposal.stages, [stage])
+    else assert.ok(checked.routeBlockers.length)
+    return (checked.suspensionProposal?.choices ?? []).map((row: { positionId: string }) => row.positionId).sort()
+  }
+  async function submit(positionId: string) {
+    const orderId = randomUUID()
+    const order = expect(await request('POST', root, headers(), { ...await draft(positionId), orderId }), 201)
+    const baseVersionId = order.currentVersionId
+    const path = root + '/' + orderId
+    return { orderId, path, baseVersionId, approve: () => request('POST', path + '/decision',
+      headers(readers.tech), { baseVersionId, action: 'approve' }) }
+  }
+  async function prepare(source: string) {
+    const { orderId, path, baseVersionId, approve } = await submit(source)
+    expect(await approve(), 200)
+    const operation = randomUUID()
+    expect(await request('PUT', path + '/route', headers(), { baseVersionId, selectedInputs: [],
+      operations: [{ operationId: operation, stage, workshopId: workshop, predecessorIds: [] }] }), 200)
+    expect(await request('PUT', path + '/operations/' + operation + '/issue', headers(), { baseVersionId }), 200)
+    expect(await request('POST', '/operations/' + operation + '/assignment', headers(),
+      { employeeId: receiver, reason: stage }), 200)
+    return { order: orderId, version: baseVersionId, operation }
+  }
+  return { root, stage, headers, choices, submit, prepare }
 }

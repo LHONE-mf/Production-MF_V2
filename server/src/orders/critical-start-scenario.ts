@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { Pool } from 'pg'
-import { verifyRechecks, correctDensity, seedIssuedMix, outputDamageCommands, verifyProductionChain, operatorDelivery, expect, type Headers, type Request, type RawReceipt } from './production-chain-scenario.js'
+import { reuseOrders, verifyRechecks, correctDensity, seedIssuedMix, outputDamageCommands, verifyProductionChain, operatorDelivery, expect, type Headers, type Request, type RawReceipt } from './production-chain-scenario.js'
 import { hashSecret, transaction } from '../db.js'
 
 function oneMicrosecondBefore(startedAt: string) {
@@ -20,7 +20,7 @@ export async function verifyCriticalStart({
   }
   receiveRaw: (itemId: string, locationId: string) => Promise<RawReceipt>
   verifyAssignments: (operation: string, change: () => Promise<void>) => Promise<void>
-  verifyQuality: (position: string, before: string | null, after: string, change: () => Promise<void>) => Promise<void>
+  verifyQuality: (position: string, before: string | null, after: string | null, change: () => Promise<void>) => Promise<void>
   signDamage: (fields: Buffer) => string
   operatorDevice: string
   localQa: { author: string; device: string }
@@ -979,45 +979,8 @@ export async function verifyCriticalStart({
   await checkReuse()
 
   async function checkReuse() {
-    const root = '/production-orders'
-    const stage = 'Следующий замес'
-    const cardId = randomUUID()
-    const headers = (access = chief) => ({ ...access, 'idempotency-key': randomUUID() })
-    const { versionId } = expect(await request('POST', root + '/tech-cards', headers(readers.tech), {
-      cardId, code: 'T03-REUSE', reason: stage, requirements: {
-        applicability: { product: stage, format: 'Тест', resultKind: 'intermediate', itemId: fixture.suspension },
-        operations: [{ stage, critical: true, requirements: stage }], stageDependencies: [],
-        materials: [{ itemId: fixture.suspension, quantityPerBatch: '1000', preparationRequired: false }],
-        recipeBasis: { mass: '1', unit: 'kg' },
-        mixOutputs: [{ mixType: 'Б', itemId: fixture.suspension, qcRequired: false }],
-        targets: [{ field: 'Вязкость', mixingIndicator: 'viscosity', unit: 'Па·с', value: '1' },
-          { field: 'Помол', mixingIndicator: 'grind_fineness', unit: 'мкм', value: '1' },
-          { field: 'Сухой остаток', mixingIndicator: 'dry_solids_fraction', unit: '%', value: '1' }],
-        criteria: [{ field: 'Плотность', mixingIndicator: 'density', unit: 'г/см³', value: '1', comparison: 'min', method: 'Тест' }],
-      },
-    }), 201)
-    expect(await request('POST', root + '/tech-cards/' + cardId + '/versions/' + versionId + '/decision',
-      headers(readers.tech), { action: 'publish', reason: stage }), 204)
-    async function draft(positionId?: string) {
-      const draftId = randomUUID()
-      const selections = positionId ? [{ positionId, quantity: '1000', unit: 'g' }] : []
-      expect(await request('PUT', root + '/drafts/' + draftId, headers(), { baseRevision: 0, spec: {
-        title: stage, description: '', orderPlan: { source: { type: 'card', cardId, versionId },
-          result: { quantity: '1000', unit: 'g' },
-          route: { mixing: true, batches: [{ mixType: 'Б', mass: '1', unit: 'kg', count: 1 }], selections } },
-      } }), 200)
-      return { draftId, draftRevision: 1, mixingStage: stage }
-    }
-    const candidate = await draft()
-    const validate = (access = chief) => request('POST', root + '/validate', access, candidate)
-    expect(await validate(readers.foreignChief), 404)
-    expect(await validate(readers.tech), 403)
-    async function choices() {
-      const checked = expect(await validate(), 200)
-      if (checked.suspensionProposal) assert.deepEqual(checked.suspensionProposal.stages, [stage])
-      else assert.ok(checked.routeBlockers.length)
-      return (checked.suspensionProposal?.choices ?? []).map((row: { positionId: string }) => row.positionId).sort()
-    }
+    const { root, stage, headers, choices, submit, prepare } =
+      await reuseOrders(request, chief, readers, fixture.suspension, workshop, receiver)
     assert.deepEqual(await choices(), [])
     const raw = await receiveRaw(fixture.lossItem, fixture.location)
     const produced = await checkClose(pendingBatch, true, raw, async id => {
@@ -1033,7 +996,8 @@ export async function verifyCriticalStart({
     const selected = produced.positionId
     assert.deepEqual(await choices(), [selected])
     const spare = (await checkClose(freeBatch, false)).positionId
-    const negative = (await checkClose(failedBatch, true)).positionId
+    const rejected = await checkClose(failedBatch, true)
+    const negative = rejected.positionId
     for (const batch of [freeBatch, failedBatch]) expect(await scan(batch.operation), 404)
     const broken = await checkClose(damagedBatch, true)
     const full = expect(await scan(damagedBatch.operation), 200)
@@ -1046,29 +1010,10 @@ export async function verifyCriticalStart({
     for (const field of ['positions', 'movements', 'reserves'] as const) assert.deepEqual(afterDamage[field], beforeDamage[field])
     const isolated = (await checkClose(isolatedBatch, true)).positionId
     assert.deepEqual(await choices(), [selected, spare].sort())
-    async function submit(positionId: string) {
-      const orderId = randomUUID()
-      const order = expect(await request('POST', root, headers(), { ...await draft(positionId), orderId }), 201)
-      const baseVersionId = order.currentVersionId
-      const path = root + '/' + orderId
-      return { orderId, path, baseVersionId, approve: () => request('POST', path + '/decision',
-        headers(readers.tech), { baseVersionId, action: 'approve' }) }
-    }
     for (const id of [fixture.position, negative, isolated]) expect(await (await submit(id)).approve(), 409)
     const stale = await submit(selected)
-    async function prepare(source = selected) {
-      const { orderId, path, baseVersionId, approve } = await submit(source)
-      expect(await approve(), 200)
-      const operation = randomUUID()
-      expect(await request('PUT', path + '/route', headers(), { baseVersionId, selectedInputs: [],
-        operations: [{ operationId: operation, stage, workshopId: workshop, predecessorIds: [] }] }), 200)
-      expect(await request('PUT', path + '/operations/' + operation + '/issue', headers(), { baseVersionId }), 200)
-      expect(await request('POST', '/operations/' + operation + '/assignment', headers(),
-        { employeeId: receiver, reason: stage }), 200)
-      return { order: orderId, version: baseVersionId, operation }
-    }
-    const one = await prepare()
-    const two = await prepare()
+    const one = await prepare(selected)
+    const two = await prepare(selected)
     assert.deepEqual(await choices(), [selected, spare].sort())
     expect(await request('POST', root + '/' + one.order + '/material-request', headers(readers.master),
       { baseVersionId: one.version }), 409, 'no_material_shortfall')
@@ -1146,7 +1091,52 @@ export async function verifyCriticalStart({
     expect(await blocked.approve(), 409)
     assert.deepEqual(await choices(), [output.positionId])
     console.log('Subsequent PZ: exact output reserved once, stale approval denied, spare never substituted.')
-    await verifyRechecks(owner, request, readers, operator, chief, choices, output.positionId, negative, effects)
+    await verifyRechecks(owner, request, readers, operator, chief, choices, output.positionId, negative, effects,
+      change => verifyQuality(negative, 'production_negative', null, change))
+    for (const actor of [operator, readers.master]) {
+      const row = expect(await scan(failedBatch.operation, actor), 200)
+      assert.deepEqual([row.positionId, row.packageCode, row.lotId, row.handlingUnitId],
+        [negative, failedBatch.operation, rejected.outputLotId, rejected.handlingUnitId])
+    }
+    const orders = [await prepare(negative), await prepare(negative)]
+    const reserve = (index: number, key = randomUUID()) =>
+      send(orders[index], key, undefined, operator, orders[index].version, '1')
+    const unchanged = await effects()
+    for (const reason of ['expired', 'output_damage', 'reserve_dispute']) {
+      if (reason === 'expired') {
+        await owner.query('UPDATE lots SET original_expires_at=statement_timestamp() WHERE id=$1', [rejected.outputLotId])
+      } else {
+        await owner.query('INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,$3)', [org, negative, reason])
+      }
+      assert.deepEqual(await choices(), [output.positionId])
+      expect(await scan(failedBatch.operation), 404)
+      expect(await reserve(0), 409)
+      assert.deepEqual(await effects(), unchanged)
+      if (reason === 'expired') await owner.query('UPDATE lots SET original_expires_at=NULL WHERE id=$1', [rejected.outputLotId])
+      else await owner.query('DELETE FROM quality_holds WHERE position_id=$1 AND reason=$2', [negative, reason])
+    }
+    const requests = [randomUUID(), randomUUID()]
+    const race = await Promise.all(requests.map((key, i) => reserve(i, key)))
+    assert.deepEqual(race.map(r => r.statusCode).sort(), [200, 409])
+    const index = race.findIndex(r => r.statusCode === 200)
+    const receipt = expect(race[index], 200)
+    const reserved = await effects()
+    const replay = expect(await reserve(index, requests[index]), 200)
+    assert.equal(replay.replayed, true)
+    assert.deepEqual(replay.reservationIds, receipt.reservationIds)
+    assert.equal(replay.startAuthorizationId, receipt.startAuthorizationId)
+    assert.deepEqual(await effects(), reserved)
+    assert.deepEqual(reserved.movements, unchanged.movements)
+    assert.deepEqual(reserved.positions, unchanged.positions)
+    assert.equal(reserved.reserves.length, unchanged.reserves.length + 1)
+    assert.equal(reserved.authorizations.length, unchanged.authorizations.length + 1)
+    const lines = await owner.query(`SELECT r.id,r.position_id,p.lot_id,p.handling_unit_id,r.remaining::text
+      FROM reservations r JOIN stock_positions p ON (p.org_id,p.id)=(r.org_id,r.position_id)
+      WHERE r.org_id=$1 AND r.authorization_id=$2`, [org, receipt.startAuthorizationId])
+    assert.deepEqual(lines.rows, [{ id: receipt.reservationIds[0], position_id: negative,
+      lot_id: rejected.outputLotId, handling_unit_id: rejected.handlingUnitId, remaining: '1000' }])
+    assert.deepEqual(await choices(), [output.positionId])
+    console.log('Rechecked output: exact reserve once, replay, independent expiry/damage/dispute, no substitution')
   }
 
   async function checkClose(batch: typeof first, qcRequired: boolean, raw?: RawReceipt, pending?: (id: string) => Promise<void>) {

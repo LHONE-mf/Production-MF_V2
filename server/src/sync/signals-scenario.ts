@@ -106,7 +106,7 @@ export function verifySignals(origin: string | undefined,
       await checkSignals(origin, process.env.C218_TEST_TLS_DIR, previous, others, change, { critical: verify })
       if (!process.env.C218_TEST_TLS_DIR) await verify()
     },
-    verifyQuality: async (actor: Headers, others: Headers[], position: string, before: string | null, after: string,
+    verifyQuality: async (actor: Headers, others: Headers[], position: string, before: string | null, after: string | null,
       change: () => Promise<void>) => {
       const read = async (headers: Headers) => {
         const response = await request('GET', '/sync/critical', headers)
@@ -118,7 +118,8 @@ export function verifySignals(origin: string | undefined,
       assert.equal(initial.qualityReason, before)
       const verify = async () => {
         const current = await read(actor)
-        assert.deepEqual([current.qualityReason, current.qualityState, current.availableQuantity], [after, 'restricted', '0'])
+        assert.deepEqual([current.qualityReason, current.qualityState, current.availableQuantity], after === null
+          ? [null, 'eligible', initial.physicalQuantity] : [after, 'restricted', '0'])
         assert.equal(current.physicalQuantity, initial.physicalQuantity)
         assert.equal(current.reservedQuantity, initial.reservedQuantity)
         for (const other of others) assert.equal(await read(other), undefined)

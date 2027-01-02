@@ -137,7 +137,58 @@ async function checkDisposition(conclusion) {
     error => error.message.includes('409 ') && error.message.includes(blocked))
   assert.equal((await api(root + '/' + orderId)).status, 'submitted')
   await checkOutput(qa, receipt, '0')
+  writeFileSync(process.argv[8], JSON.stringify({ spec, orderId, baseVersionId: order.currentVersionId }))
   console.log('T15 negative: restricted, foreign lot hidden, no choice, cached selection refused at approval 409')
+}
+
+async function recheckOutput() {
+  const { receipt } = JSON.parse(readFileSync(process.argv[5], 'utf8'))
+  const { spec, orderId, baseVersionId } = JSON.parse(readFileSync(process.argv[6], 'utf8'))
+  const { page: qa } = await openOrders('queue-qa')
+  const inspect = await office(qa)
+  const tech = await office((await openOrders('queue-tech')).page)
+  const { page } = await openOrders()
+  const chief = await office(page)
+  const path = '/production-quality/rechecks'
+  const { outputs } = await inspect(path)
+  assert.equal(outputs.length, 1)
+  const [{ decisionId, positionId, packageCode, history }] = outputs
+  assert.deepEqual([positionId, packageCode, history.length, history[0].body.conclusion],
+    [receipt.positionId, 'web-pack', 1, 'negative'])
+  let previousId = decisionId
+  async function record(actor, action, fields = {}) {
+    const ack = await actor(path, { decisionId, previousId, scope: 'full', action, reason: 'Сплошной QC-17', ...fields })
+    assert.deepEqual([ack.previousId, ack.positionId], [previousId, positionId])
+    previousId = ack.eventId
+  }
+  const draftId = randomUUID()
+  const title = 'После повторного ОТК'
+  delete spec.orderPlan.route.selections
+  await chief('/production-orders/drafts/' + draftId, { baseRevision: 0, spec: { ...spec, title } }, 'PUT')
+  const validate = () => chief('/production-orders/validate', { draftId, draftRevision: 1, mixingStage: 'Замес' })
+  async function unavailable() {
+    assert.equal((await checkOutput(qa, receipt, '0')).qualityReason, 'production_negative')
+    assert.equal((await validate()).suspensionProposal, undefined)
+    await assert.rejects(tech('/production-orders/' + orderId + '/decision', { baseVersionId, action: 'approve' }),
+      /409 .*Нет достаточного свободного выпуска/)
+  }
+  for (const value of ['1.3500', '1.3000']) {
+    await record(inspect, 'prepare')
+    await record(chief, 'approve')
+    await record(inspect, 'measure', { value, occurredAt: new Date().toISOString() })
+    await unavailable()
+    if (value === '1.3500') {
+      await record(inspect, 'decide', { conclusion: 'negative' })
+      await unavailable()
+    }
+  }
+  await record(chief, 'decide', { conclusion: 'positive' })
+  assert.equal((await checkOutput(qa, receipt, '1')).qualityState, 'eligible')
+  assert.deepEqual((await validate()).suspensionProposal.choices.map(c => [c.positionId, c.packageCode]),
+    [[positionId, packageCode]])
+  const reuse = await checkSuspensionChoice((await openOrders()).page, receipt, draftId, title)
+  writeFileSync(process.argv[7], JSON.stringify(reuse))
+  console.log('T15 QC-17: repeated rejection, passing measurement still blocked, explicit decision → web-pack')
 }
 
 async function approveReuse() {
@@ -578,6 +629,8 @@ async function checkJournal() {
 try {
   if (['positive', 'negative'].includes(process.argv[4])) {
     await checkDisposition(process.argv[4])
+  } else if (process.argv[4] === 'recheck') {
+    await recheckOutput()
   } else if (process.argv[4] === 'approve-reuse') {
     await approveReuse()
   } else if (process.argv[4] === 'initial') {
