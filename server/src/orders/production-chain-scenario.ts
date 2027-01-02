@@ -436,3 +436,76 @@ export async function reuseOrders(request: Request, chief: Headers, readers: Rec
   }
   return { root, stage, headers, choices, submit, prepare, consumeOutput }
 }
+
+export async function checkClosedDensity(owner: Pool, request: Request, root: string, operator: Headers, otherOperator: Headers, chief: Headers,
+  readers: { master: Headers; localQa: Headers; foreignQa: Headers },
+  reviewed: { positionId: string; source: { versionId: string }; checks: { measurementId: string; value: string }[] }, negative: boolean,
+  decide: (id?: ReturnType<typeof randomUUID>, change?: object) => Promise<Response>,
+  queue: () => Promise<{ checks: { value: string }[]; source: { densityApprovalId: string } }[]>,
+  inventory: () => Promise<{ availableQuantity: string }[]>) {
+  const post = (suffix: string, input: object, access: Headers, id = randomUUID()) =>
+    request('POST', root + suffix, { ...access, 'idempotency-key': id }, input)
+  const check = reviewed.checks[0]
+  const changes = async (who: Headers) => expect(await request('GET', '/production-quality/density', who), 200).outputs
+  const [own] = await changes(operator)
+  assert.deepEqual(own.source, reviewed.source)
+  assert.deepEqual(own.checks[0], check)
+  assert.deepEqual(await changes(otherOperator), [])
+  const proposal = { ...reviewed.source, measurementId: check.measurementId, oldValue: check.value,
+    newValue: negative ? '0.777' : '1.03', reason: 'Ошибка переноса показания' }
+  const key = randomUUID()
+  const propose = (who = operator, change = {}) => post('/density', { ...proposal, ...change }, who, key)
+  for (const who of [otherOperator, chief, readers.localQa, readers.master]) expect(await propose(who), 403)
+  expect(await propose(operator, { oldValue: '5' }), 409)
+  expect(await propose(operator, { newValue: check.value + '0' }), 409)
+  expect(await propose(operator, { reason: ' ' }), 400)
+  expect(await propose(operator, { quantity: '500' }), 400)
+  expect(await propose(operator, { versionId: randomUUID() }), 409)
+  if (process.env.C218_TEST_TLS_DIR) await assert.rejects(request('POST', root + '/density',
+    { ...operator, 'idempotency-key': key }, proposal, true), /Receipt lost after commit/)
+  const offered = expect(await propose(), 201)
+  assert.deepEqual(expect(await propose(), 201), offered)
+  expect(await propose(operator, { reason: 'Подмена' }), 409)
+  expect(await decide(), 409)
+  assert.deepEqual(await changes(readers.foreignQa), [])
+  const [row] = await changes(chief)
+  assert.deepEqual(await changes(readers.localQa), [row])
+  assert.equal(row.density.proposal.body.passed, !negative)
+  const approval = { ...reviewed.source, proposalId: offered.eventId, proposalHash: row.density.proposal.hash }
+  const approve = (who: Headers, change = {}) => post('/density', { ...approval, ...change }, who)
+  expect(await approve(operator), 403)
+  expect(await approve(readers.foreignQa), 404)
+  expect(await approve(chief, { proposalId: randomUUID() }), 409)
+  expect(await approve(chief, { proposalHash: '0'.repeat(64) }), 409)
+  if (!negative) {
+    await withRestrictions(owner, reviewed.positionId, async () => {
+      expect(await approve(chief), 409)
+      assert.deepEqual(await changes(chief), [])
+    })
+    const { rows: [plan] } = await owner.query('SELECT snapshot FROM production_order_versions WHERE id=$1', [reviewed.source.versionId])
+    const replace = (value: object) => owner.query('UPDATE production_order_versions SET snapshot=$2 WHERE id=$1',
+      [reviewed.source.versionId, value])
+    const altered = structuredClone(plan.snapshot)
+    altered.plan.requirements.criteria[0].value = '1.04'
+    await replace(altered)
+    try { expect(await approve(chief), 409) } finally { await replace(plan.snapshot) }
+  }
+  const actors = [chief, readers.localQa]
+  const keys = actors.map(() => randomUUID())
+  const submit = (index: number) => post('/density', approval, actors[index], keys[index])
+  const race = await Promise.all([submit(0), submit(1)])
+  assert.deepEqual(race.map(r => r.statusCode).sort(), [201, 409])
+  const winner = race.findIndex(r => r.statusCode === 201)
+  const approved = expect(race[winner], 201)
+  assert.deepEqual(expect(await submit(winner), 201), approved)
+  expect(await approve(chief), 409)
+  assert.deepEqual(await changes(chief), [])
+  expect(await decide(), 409)
+  expect(await decide(randomUUID(), { densityApprovalId: randomUUID() }), 409)
+  assert.equal((await inventory())[0].availableQuantity, '0')
+  const [updated] = await queue()
+  assert.equal(updated.checks[0].value, proposal.newValue)
+  assert.equal(updated.source.densityApprovalId, approved.eventId)
+  if (negative) expect(await decide(randomUUID(), { densityApprovalId: approved.eventId, conclusion: 'positive' }), 409, 'invalid_request')
+  return approved.eventId
+}

@@ -2892,7 +2892,7 @@ paths:
     get:
       operationId: reviewProductionQuality
       tags: [operations]
-      description: ОТК своих участков. Только полные закрытые выходы с production_pending и проверяемыми критериями. Без кеширования.
+      description: ОТК своих участков. Только полные закрытые выходы с production_pending и проверяемыми критериями. После предложения выход ждёт утверждения. После утверждения source содержит обязательный для решения densityApprovalId. Без кеширования.
       parameters:
       - { name: X-CSRF-Token, in: header, description: Обязателен для веб-сессии, schema: { type: string } }
       responses:
@@ -2923,6 +2923,8 @@ paths:
                             closeEventId: { type: string, format: uuid }
                             outputLotId: { type: string, format: uuid }
                             handlingUnitId: { type: string, format: uuid }
+                            densityApprovalId: { type: string, format: uuid }
+                        density: { type: object, description: Предложение и утверждение с оригиналами и временем приёма }
                         sku: { type: string }
                         name: { type: string }
                         lotNumber: { type: string }
@@ -2947,12 +2949,108 @@ paths:
         '401': { $ref: '#/components/responses/E401' }
         '403': { $ref: '#/components/responses/E403' }
         '503': { $ref: '#/components/responses/E503' }
+  /production-quality/density:
+    get:
+      operationId: reviewClosedDensity
+      tags: [operations]
+      description: >-
+        На одобренном устройстве назначенный оператор получает только свои последние замеры для предложения.
+        ОТК участка и начальник получают только ожидающие утверждения предложения. Без кеширования.
+      parameters:
+      - { name: X-CSRF-Token, in: header, description: Обязателен для веб-сессии, schema: { type: string } }
+      responses:
+        '200':
+          description: Выходы с идентификаторами источника, проверкой критерия и при утверждении оригиналом предложения.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authorId, deviceId, outputs]
+                properties:
+                  authorId: { type: string, format: uuid }
+                  deviceId: { type: [string, 'null'], format: uuid }
+                  outputs:
+                    type: array
+                    items:
+                      type: object
+                      required: [operationId, source, checks, lotNumber, packageCode]
+                      properties:
+                        operationId: { type: string, format: uuid }
+                        source: { type: object }
+                        checks: { type: array, items: { type: object } }
+                        lotNumber: { type: string }
+                        packageCode: { type: string }
+                        density:
+                          type: object
+                          required: [proposal]
+                          properties:
+                            proposal:
+                              type: object
+                              required: [body, hash, at]
+                              properties:
+                                body: { type: object }
+                                hash: { type: string, pattern: '^[a-f0-9]{64}$' }
+                                at: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '503': { $ref: '#/components/responses/E503' }
+  /operations/{operationId}/density:
+    post:
+      operationId: correctClosedDensity
+      tags: [operations]
+      description: >-
+        Назначенный автор с одобренного устройства предлагает исправление последней плотности.
+        ОТК участка или начальник отдельной командой утверждает конкретный ID и SHA-256 предложения.
+        Только целая неиспользованная упаковка до первичного заключения. Обе команды сохраняют production_pending.
+      parameters:
+      - { name: operationId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      - { name: X-CSRF-Token, in: header, description: Обязателен для веб-сессии, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [versionId, resultEventId, closeEventId, outputLotId, handlingUnitId]
+              properties:
+                versionId: { type: string, format: uuid }
+                resultEventId: { type: string, format: uuid }
+                closeEventId: { type: string, format: uuid }
+                outputLotId: { type: string, format: uuid }
+                handlingUnitId: { type: string, format: uuid }
+                measurementId: { type: string, format: uuid }
+                oldValue: { type: string, maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\.[0-9]+)?$' }
+                newValue: { type: string, maxLength: 36, pattern: '^-?(0|[1-9][0-9]*)(\.[0-9]+)?$' }
+                reason: { type: string, maxLength: 800, pattern: '\S' }
+                proposalId: { type: string, format: uuid }
+                proposalHash: { type: string, pattern: '^[a-f0-9]{64}$' }
+              oneOf:
+              - required: [measurementId, oldValue, newValue, reason]
+                not: { anyOf: [{required: [proposalId]}, {required: [proposalHash]}] }
+              - required: [proposalId, proposalHash]
+                not: { anyOf: [{required: [measurementId]}, {required: [oldValue]}, {required: [newValue]}, {required: [reason]}] }
+      responses:
+        '201':
+          description: Исходный запрос с ID события и команды, автором, устройством, операцией, позицией и количеством.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [eventId, requestId, authorId, deviceId, operationId, positionId, quantity, unit]
+        '400': { $ref: '#/components/responses/E400' }
+        '401': { $ref: '#/components/responses/E401' }
+        '403': { $ref: '#/components/responses/E403' }
+        '404': { $ref: '#/components/responses/E404' }
+        '409': { $ref: '#/components/responses/E409' }
+        '503': { $ref: '#/components/responses/E503' }
   /operations/{operationId}/production-quality:
     post:
       operationId: decideProductionQuality
       tags: [operations]
       description: >-
-        Только ОТК участка. Решение для всей неизрасходованной упаковки по закрытию и результату
+        Только ОТК участка. После правки необходим актуальный densityApprovalId. Решение для всей неизрасходованной упаковки по закрытию и результату
         той же утверждённой версии. Каждый критерий требует явного mixingIndicator, совпадения
         единицы и sampleContext.method последнего переданного замера. Для допуска должны пройти
         все проверки. Остальные блокировки сохраняются. Повтор с исходным ключом и телом
@@ -2975,6 +3073,7 @@ paths:
                 closeEventId: { type: string, format: uuid }
                 outputLotId: { type: string, format: uuid }
                 handlingUnitId: { type: string, format: uuid }
+                densityApprovalId: { type: string, format: uuid }
                 conclusion: { enum: [positive, negative] }
                 reason: { type: string, maxLength: 800, pattern: '^(?=[\s\S]*\S)[^\u0000]+$' }
       responses:

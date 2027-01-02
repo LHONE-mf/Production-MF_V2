@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import type { Pool } from 'pg'
-import { withRestrictions, reuseOrders, verifyRechecks, correctDensity, seedIssuedMix, outputDamageCommands, verifyProductionChain, operatorDelivery, expect, type Headers, type Request, type RawReceipt } from './production-chain-scenario.js'
+import { withRestrictions, reuseOrders, verifyRechecks, correctDensity, checkClosedDensity, seedIssuedMix, outputDamageCommands, verifyProductionChain, operatorDelivery, expect, type Headers, type Request, type RawReceipt } from './production-chain-scenario.js'
 import { hashSecret, transaction } from '../db.js'
 
 function oneMicrosecondBefore(startedAt: string) {
@@ -1260,7 +1260,7 @@ export async function verifyCriticalStart({
     assert.deepEqual([position.positionId, position.physicalQuantity, position.availableQuantity, position.qualityState],
       [receipt.positionId, '1000', qcRequired ? '0' : '1000', qcRequired ? 'unknown' : 'eligible'])
     const negative = batch === failedBatch
-    const input = { resultEventId: receipt.resultEventId.toUpperCase(), closeEventId: receipt.eventId.toUpperCase(), versionId: batch.version,
+    const input: { densityApprovalId?: string } & Record<string, string> = { resultEventId: receipt.resultEventId.toUpperCase(), closeEventId: receipt.eventId.toUpperCase(), versionId: batch.version,
       outputLotId: receipt.outputLotId, handlingUnitId: receipt.handlingUnitId,
       conclusion: negative ? 'negative' : 'positive', reason: negative ? 'Плотность ниже минимума' : 'Критерии выполнены' }
     const decide = (id = randomUUID(), change = {}, who = readers.localQa) =>
@@ -1311,6 +1311,8 @@ export async function verifyCriticalStart({
     }
     assert.deepEqual(await decisions(), [])
     assert.equal((await inventory())[0].availableQuantity, '0')
+    if (verifyDensity || negative) input.densityApprovalId = await checkClosedDensity(owner, request, root, operator, otherOperator, chief,
+      readers, reviewed, negative, decide, queue, inventory)
     if (batch === isolatedBatch) {
       await owner.query("INSERT INTO quality_holds (org_id,position_id,reason) VALUES ($1,$2,'isolation')", [org, receipt.positionId])
     }

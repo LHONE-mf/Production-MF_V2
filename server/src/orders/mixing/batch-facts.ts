@@ -161,3 +161,23 @@ export async function batchFacts(tx: PoolClient, org: string, operationId: strin
     !coverage.missingConfirmationHandlingUnitIds.length
   return { journal, readings, units, coverage, snapshot, submission, current, verified: verified && materialVersionsValid }
 }
+
+export async function closedDensity(tx: PoolClient, org: string, resultEventId: string, stale: () => never) {
+  const { rows: changes } = await tx.query(`
+    SELECT e.original::jsonb - ARRAY['requestId','deviceId'] AS body, to_jsonb(e.received_at) AS at, encode(e.original_hash,'hex') AS hash,
+      (p.status='applied' AND e.original_hash=sha256(convert_to(e.original,'UTF8'))
+        AND e.original::jsonb @> jsonb_build_object('eventId',e.event_id,'type',e.kind,'authorId',e.author_id,'deviceId',e.device_id)
+        AND lower(e.original::jsonb->>'resultEventId')=e.dependency_id::text
+        AND EXISTS (SELECT FROM command_idempotency c WHERE c.org_id=e.org_id AND c.operation=e.kind
+          AND c.status_code=201 AND c.response->>'eventId'=e.event_id::text AND e.original::jsonb @> c.response)
+        AND NOT EXISTS (SELECT FROM event_variants v WHERE v.event_id=e.event_id)) AS valid
+    FROM server_events e LEFT JOIN event_processing p USING(event_id)
+    WHERE e.org_id=$1 AND e.dependency_id=$2 AND e.kind IN ('density_proposed','density_approved')
+    ORDER BY e.kind DESC`, [org, resultEventId])
+  const [proposal, approval] = changes
+  if (!proposal) return
+  if (changes.some(step => !step.valid) || proposal.body.type !== 'density_proposed' ||
+      (approval && (approval.body.proposalId !== proposal.body.eventId || approval.body.proposalHash !== proposal.hash ||
+        approval.body.authorId === proposal.body.authorId))) return stale()
+  return { proposal, ...(approval && { approval }) }
+}

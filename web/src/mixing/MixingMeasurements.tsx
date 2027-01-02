@@ -1,3 +1,4 @@
+import { DensityHistory, type Density } from './DensityHistory'
 import { SubmissionConflict, ResolutionHistory, type Conflict, type Resolution } from './SubmissionConflict'
 import { indicatorNames } from './indicators'
 import { MixingClose, type CloseDraft } from './MixingClose'
@@ -15,6 +16,7 @@ export type Reading = {
   sampleContext: Record<string, string>; authorId: string; lotId: string | null
 }
 type Result = {
+  density?: Density
   requirementsVersionId?: string
   viscosityTarget?: { value: string; unit: string }
   submissionConflicts?: Conflict[]
@@ -268,6 +270,7 @@ export function MixingMeasurements({ csrf, operationId, versionId, onClosed }: {
         {!result.measurements.length ? <p>Подтверждённых измерений пока нет.</p> : <>
           <h4>История подтверждённых измерений</h4>
           <MeasurementList measurements={result.measurements} />
+          {result.density && <DensityHistory density={result.density}/>}
         </>}
         {result.submissionConflicts?.map(row => <SubmissionConflict key={row.eventId} row={row} reasons={reasons}
           operation={operationId} csrf={csrf} refresh={() => setAttempt(n => n + 1)} />)}

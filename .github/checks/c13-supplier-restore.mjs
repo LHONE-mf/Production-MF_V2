@@ -74,9 +74,27 @@ try {
   ['consumption', -1000, reservation.id, 'applied', authorization.employee_id, authorization.device_id,
     spent.movement.id, authorization.order_version_id])
   for (const row of reserved) assert.deepEqual(row.receipt.response.reservationIds, [reservation.id])
+  const { rows: density } = await verifier.query(`
+    SELECT to_jsonb(e) AS event,to_jsonb(a) AS audit,to_jsonb(c) AS receipt,to_jsonb(m) AS measurement,
+      to_jsonb(src) AS original,to_jsonb(r) AS result,to_jsonb(d) AS decision
+    FROM server_events e JOIN event_processing ep USING(event_id)
+    JOIN security_audit a ON a.org_id=e.org_id AND a.action=e.kind AND a.detail->>'eventId'=e.event_id::text
+    JOIN command_idempotency c ON c.org_id=e.org_id AND c.operation=e.kind AND c.response->>'eventId'=e.event_id::text
+    JOIN server_events r ON (r.org_id,r.event_id)=(e.org_id,e.dependency_id)
+    JOIN server_events d ON d.org_id=e.org_id AND d.kind='production_quality_decided'
+      AND lower(d.original::jsonb->>'resultEventId')=r.event_id::text
+    JOIN measurements m ON m.org_id=e.org_id AND m.id::text=d.original::jsonb#>>'{checks,0,measurementId}'
+    JOIN server_events src ON (src.org_id,src.event_id)=(m.org_id,m.event_id)
+    WHERE e.org_id=$1 AND e.kind IN ('density_proposed','density_approved') AND ep.status='applied'
+      AND e.original_hash=sha256(convert_to(e.original,'UTF8')) AND src.original_hash=sha256(convert_to(src.original,'UTF8'))
+    ORDER BY e.dependency_id,e.kind DESC`, [expected.organizationId])
+  assert.equal(density.length, 4)
+  for (const { event, decision } of density.filter(row => row.event.kind === 'density_approved')) {
+    assert.equal(JSON.parse(decision.original).densityApprovalId, event.event_id)
+  }
   const history = root + '/rechecks.json'
-  if (phase === 'source') await writeFile(history, JSON.stringify({ rechecks, reserved, draws }), { flag: 'wx' })
-  else assert.equal(JSON.stringify({ rechecks, reserved, draws }), await readFile(history, 'utf8'))
+  if (phase === 'source') await writeFile(history, JSON.stringify({ rechecks, reserved, draws, density }), { flag: 'wx' })
+  else assert.equal(JSON.stringify({ rechecks, reserved, draws, density }), await readFile(history, 'utf8'))
   const { rows: canister } = await db.query(`
     SELECT p.id,p.lot_id,p.handling_unit_id,p.physical_quantity,h.reason,m.kind,m.id AS movement,m.quantity,
       a.action_id,e.event_id,e.author_id,e.device_id,e.original,e.original_hash,

@@ -1,3 +1,4 @@
+import { DensityHistory, type Density } from './DensityHistory'
 import { ResolutionHistory, type Resolution } from './SubmissionConflict'
 import { useLayoutEffect, useState } from 'react'
 import { request, RequestError } from '../api'
@@ -7,6 +8,7 @@ type ClosedMix = {
   operationId: string; versionId: string; startedAt: string; startAuthorizationId: string
   submissionEventId: string; submittedBy: string; closeEventId: string; closedBy: string; closedAt: string
   resultEventId: string; outputLotId: string; quantity: string; unit: string; consumptionActionIds: string[]
+  density?: Density
   submissionResolutions?: Resolution[]
   requirementsVersionId?: string
   measurements: Reading[]
@@ -66,6 +68,7 @@ export function ClosedMixes({ csrf, orderId, versionId }: { csrf: string; orderI
         </details>
         <ResolutionHistory rows={mix.submissionResolutions} />
         <MeasurementList measurements={mix.measurements} />
+        {mix.density && <DensityHistory density={mix.density}/>}
       </section>))}
   </>
 }

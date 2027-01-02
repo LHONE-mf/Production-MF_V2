@@ -6,7 +6,7 @@ import { audit, canonicalJson, hashSecret, uuidPattern } from '../../db.js'
 import { massInMilligrams, mixingIndicator, type MixingIndicator } from '../../documents/order-planning.js'
 import type { PoolClient } from 'pg'
 import type { AuthorizedActor, RouteAccess } from '../../identity/route-access.js'
-import { batchFacts, indicatorUnits, observations } from './batch-facts.js'
+import { batchFacts, closedDensity, indicatorUnits, observations } from './batch-facts.js'
 import { missingComponentFacts, submissionDraws } from './mixing-consumption.js'
 import { type BatchFacts, matchesRequirements, checkJournalAccess, currentBatch, requireOpenMix, versionError } from './mixing-batch.js'
 import { assignedOperator } from '../operation-assignments.js'
@@ -106,7 +106,9 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
       }
       const historyRows = transition && await lateSubmissions(tx, actor.org_id, mix.operationId, batch)
       if (historyRows?.pending.length) return fail(409, 'version_stale', 'Не удалось сверить решения по передаче')
-      history.push({ ...mix, ...(historyRows?.resolved.length && { submissionResolutions: historyRows.resolved }), ...(transition && { requirementsVersionId: requirementsVersion, transition }), measurements: journal.measurements })
+      const density = await closedDensity(tx, actor.org_id, mix.resultEventId,
+        () => fail(409, 'version_stale', 'Не удалось сверить исправление плотности'))
+      history.push({ ...mix, ...(density && { density }), ...(historyRows?.resolved.length && { submissionResolutions: historyRows.resolved }), ...(transition && { requirementsVersionId: requirementsVersion, transition }), measurements: journal.measurements })
     }
     return history
   }, { bindWebSession: true }))
@@ -165,9 +167,15 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
         return fail(409, 'version_stale', 'Не удалось сверить факты перехода')
       }
       const { missingMixingIndicators, suspensionMassMeasurementId } = journal
+      const { rows: [close] } = batch.closed ? await tx.query(`
+        SELECT e.original::jsonb->>'resultEventId' AS result FROM closed_operations c JOIN server_events e USING(org_id,event_id)
+        WHERE (c.org_id,c.operation_id)=($1,$2) AND e.original_hash=sha256(convert_to(e.original,'UTF8'))`,
+      [actor.org_id, operationId]) : { rows: [] }
+      const density = close && await closedDensity(tx, actor.org_id, close.result,
+        () => fail(409, 'version_stale', 'Не удалось сверить исправление плотности'))
       const change = batch.transition && { transition: batch.transition,
         viscosityTarget: batch.effective.requirements?.targets?.find(t => t.mixingIndicator === 'viscosity') }
-      if (actor.role === 'operator') return { ...journal, ...change,
+      if (actor.role === 'operator') return { ...journal, ...change, ...(density && { density }),
         submissionBlocked: (await versionError(tx, actor.org_id, operationId))?.permitted === false || undefined,
         startAuthorizationId: batch.id, indicatorUnits: units,
         snapshot, submittedEventId: current ? submission.eventId : undefined, resubmissionRequired: !!submission && !current }
@@ -179,7 +187,7 @@ export function registerMixingMeasurements(api: FastifyInstance, { withAccess, f
           materials: decision.evidence.materials, ...row.binding } : row.source
       })
       const history = actor.role === 'chief' ? resolved : resolved.map(({ original, hash, ...summary }) => summary)
-      const review = { ...journal, ...change, ...(conflicts.length && { submissionConflicts: conflicts }),
+      const review = { ...journal, ...change, ...(density && { density }), ...(conflicts.length && { submissionConflicts: conflicts }),
         ...(history.length && { submissionResolutions: history }) }
       const reviewGaps = []
       if (missingMixingIndicators.length) reviewGaps.push('mixing_indicators')

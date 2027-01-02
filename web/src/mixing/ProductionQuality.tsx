@@ -1,3 +1,4 @@
+import { DensityHistory, type Density } from './DensityHistory'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { request, RequestError } from '../api'
 
@@ -10,6 +11,7 @@ type Step = { eventId: string; at: string; hash: string; body: {
   occurredAt?: string; value?: string; passed?: boolean; conclusion?: 'positive' | 'negative'
 } }
 type Output = {
+  density?: Density
   history?: Step[]
   source: { versionId: string; resultEventId: string; closeEventId: string; outputLotId: string; handlingUnitId: string }
   positionId: string; operationId: string; name: string; sku: string; lotNumber: string; packageCode: string
@@ -39,8 +41,8 @@ function valid(row: Output, repeat: boolean) {
 }
 
 const repeatPath = '/production-quality/rechecks'
-export function ProductionQuality({ csrf, repeatRole }: { csrf: string; repeatRole?: string }) {
-  const prefixFor = (id: string) => storage(id) + (repeatRole ? '-repeat:' : ':')
+export function ProductionQuality({ csrf, repeatRole, density }: { csrf: string; repeatRole?: string; density?: boolean }) {
+  const prefixFor = (id: string) => storage(id) + (density ? '-density:' : repeatRole ? '-repeat:' : ':')
   const [review, show] = useState<Review>()
   const [pending, save] = useState<Pending[]>([])
   const [message, report] = useState('')
@@ -64,7 +66,7 @@ export function ProductionQuality({ csrf, repeatRole }: { csrf: string; repeatRo
     window.addEventListener('offline', clear)
     document.addEventListener('visibilitychange', clear)
     lock(true)
-    request<Review>(repeatRole ? repeatPath : '/production-quality', { cache: 'no-store', csrf, signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) }).then(data => {
+    request<Review>(density ? '/production-quality/density' : repeatRole ? repeatPath : '/production-quality', { cache: 'no-store', csrf, signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) }).then(data => {
       if (signal.aborted) return
       if (!uuid.test(data.authorId) || data.deviceId !== null) throw Error()
       if (!data.outputs.every(row => valid(row, !!repeatRole))) throw Error()
@@ -81,7 +83,7 @@ export function ProductionQuality({ csrf, repeatRole }: { csrf: string; repeatRo
       window.removeEventListener('offline', clear)
       document.removeEventListener('visibilitychange', clear)
     }
-  }, [csrf, revision, repeatRole])
+  }, [csrf, revision, repeatRole, density])
 
   async function send(command: Pending) {
     const active = lifetime.current
@@ -102,14 +104,14 @@ export function ProductionQuality({ csrf, repeatRole }: { csrf: string; repeatRo
       if (saved && original !== saved) throw Error()
       sessionStorage.setItem(name, original)
       if (!saved) save(previous => [...previous, command])
-      const ack = await request<Record<string, string | null>>(repeatRole ? repeatPath : '/operations/' + operationId + '/production-quality',
+      const ack = await request<Record<string, string | null>>(repeatRole ? repeatPath : '/operations/' + operationId + (density ? '/density' : '/production-quality'),
         { method: 'POST', body, csrf, idempotencyKey: key, signal: AbortSignal.any([active, AbortSignal.timeout(15000)]) })
       if (active.aborted) return
       if (!uuid.test(ack.eventId ?? '') || ack.deviceId !== null ||
           !Object.entries({ ...body, requestId: key, authorId, operationId, positionId, quantity, unit })
             .every(([field, value]) => ack[field] === value)) throw Error()
       finish()
-      report((repeatRole ? 'Запись подтверждена сервером · ' : 'Решение подтверждено сервером · ') + ack.eventId)
+      report((density ? 'Правка утверждена. Требуется отдельное заключение ОТК · ' : repeatRole ? 'Запись подтверждена сервером · ' : 'Решение подтверждено сервером · ') + ack.eventId)
     } catch (error) {
       if (active.aborted) return
       if (error instanceof RequestError && [400, 409].includes(error.status)) {
@@ -119,7 +121,7 @@ export function ProductionQuality({ csrf, repeatRole }: { csrf: string; repeatRo
     } finally { if (!active.aborted) lock(false) }
   }
 
-  return <section><h2>{repeatRole ? 'Повторный контроль' : 'Производственный контроль'}</h2>
+  return <section><h2>{density ? 'Исправления плотности' : repeatRole ? 'Повторный контроль' : 'Производственный контроль'}</h2>
     {message && <p role="status">{message}</p>}
     <button disabled={busy} onClick={() => { show(undefined); save([]); report(''); refresh(n => n + 1) }}>Обновить выходы</button>
     {review && pending.map(item => <p key={item.key}>Нет подтверждения · запрос {item.key}
@@ -127,6 +129,7 @@ export function ProductionQuality({ csrf, repeatRole }: { csrf: string; repeatRo
     {review && !pending.length && !review.outputs.length && <p>Нет доступных выходов для решения</p>}
     {review?.outputs.filter(row => !pending.some(item => item.operationId === row.operationId)).map(row => repeatRole
       ? <Repeat key={row.positionId} row={row} role={repeatRole} busy={busy} send={send}/>
+      : density ? <DensityReview key={row.positionId} row={row} busy={busy} send={send}/>
       : <form key={row.positionId} onSubmit={event => {
           event.preventDefault()
           const fields = new FormData(event.currentTarget)
@@ -145,6 +148,7 @@ export function ProductionQuality({ csrf, repeatRole }: { csrf: string; repeatRo
               <p key={i}>{c.field} · {c.mixingIndicator} · {c.method} · {c.comparison} {c.value} {c.unit}<br/>
                 Факт {value} {c.unit} · {passed ? 'Соответствует' : 'Не соответствует'}<br/>
                 Автор {authorId} · замер {measurementId}{correctionId && ' · исправление ' + correctionId}</p>)}
+            {row.density && <DensityHistory density={row.density!}/>}
             <label>Заключение<select required name="conclusion"><option value="">Выберите решение</option>
               {Object.entries(labels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>
             <label>Основание решения<input name="reason" required maxLength={800}/></label>
@@ -210,4 +214,22 @@ function Repeat({ row, role, busy, send }: { row: Output; role: string; busy: bo
       </>}
     </fieldset>
   </form>
+}
+
+function DensityReview({ row, busy, send }: { row: Output; busy: boolean; send: (command: Pending) => Promise<void> }) {
+  const proposal = row.density?.proposal
+  if (!proposal || row.density?.approval || !uuid.test(proposal.body.eventId) || !/^[a-f0-9]{64}$/.test(proposal.hash)) return null
+  const { operationId, positionId, quantity, unit, source } = row
+  return <fieldset disabled={busy}>
+    <legend>{row.name} · партия {row.lotNumber} · {row.packageCode} · {quantity} {unit}</legend>
+    <p>Версия ПЗ {source.versionId} · предложение {proposal.body.eventId}</p>
+    <DensityHistory density={row.density!}/>
+    <p>Партия останется заблокированной до отдельного решения ОТК.</p>
+    <button onClick={() => {
+      if (window.confirm('Утвердить исправление ' + proposal.body.oldValue + ' → ' + proposal.body.newValue + ' для партии ' + row.lotNumber + '?')) {
+        void send({ operationId, positionId, quantity, unit, key: crypto.randomUUID(),
+          body: { ...source, proposalId: proposal.body.eventId, proposalHash: proposal.hash } })
+      }
+    }}>Утвердить исправление</button>
+  </fieldset>
 }
