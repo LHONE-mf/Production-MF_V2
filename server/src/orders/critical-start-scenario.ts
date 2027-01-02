@@ -1115,6 +1115,10 @@ export async function verifyCriticalStart({
 
     const next = orders[index]
     const cachedKey = requests[index]
+    // A cached approval from the other issued order cannot renew or confirm this start.
+    expect(await send(next, randomUUID(), receipt.startAuthorizationId, operator, orders[1 - index].version, '1'), 409, 'version_stale')
+    expect(await confirm(next, keys[winner], expect(attempts[winner], 200)), 409, 'version_stale')
+    assert.deepEqual(await effects(), reserved)
     const deniedActors = [otherOperator, readers.master, readers.foreignOperator]
     for (const actor of deniedActors) {
       expect(await send(next, randomUUID(), receipt.startAuthorizationId, actor, next.version, '1'), 403)

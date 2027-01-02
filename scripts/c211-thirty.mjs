@@ -94,8 +94,10 @@ async function rest(method, path, status, headers = {}, payload, endpoint = orig
       req.end(payload && JSON.stringify(payload))
     })
     code = response.status
-    assert.ok([status].flat().includes(code), method + ' ' + path.split('?')[0] + ' HTTP ' + code)
     const body = response.raw && JSON.parse(response.raw)
+    const refusal = method === 'GET' && path.endsWith('/version-acknowledgements') && code === 409
+      ? ' ' + body.code + ' ' + body.message : ''
+    assert.ok([status].flat().includes(code), method + ' ' + path.split('?')[0] + ' HTTP ' + code + refusal)
     ok = true
     return { status: code, headers: response.headers, body }
   } catch (error) {

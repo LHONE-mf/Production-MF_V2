@@ -519,6 +519,8 @@ async function checkProposals(fixture, journal, nextOrder) {
   await submit(application, 409)
   await submit(pending, 409)
   await damage(source.original_hash)
+  // Reject a broken restore here, before a competing observation can change the evidence.
+  assert.deepEqual(await get(operator, ackPath), target)
   const extra = { measurementId: randomUUID(), parameter: 'Температура', value: '21', unit: '°C' }
   const op = '/operations/' + operationId
   await send(operator, op + '/measurements', { ...extra, versionId: second.proposalId,
@@ -552,7 +554,9 @@ async function checkProposals(fixture, journal, nextOrder) {
   assert.equal(refused.code, 'version_stale')
   await submit(application, 409)
   const refreshed = await get(operator, ackPath)
-  assert.ok(refreshed.facts.some(f => f.eventId === recorded.eventId))
+  const added = refreshed.facts.filter(f => f.eventId === recorded.eventId)
+  assert.deepEqual(added.map(f => [f.kind, f.measurementId, f.versionId]), [['measurement_recorded', extra.measurementId, versionId]])
+  assert.deepEqual({ ...refreshed, facts: refreshed.facts.filter(f => f.eventId !== recorded.eventId) }, target)
   const replayAndroid = process.env.T14_CLIENTS === "android" ? await androidAck(fixture, refreshed) : null
   const phone = await fixture.secondPhone()
   const clock = await send(phone, '/auth/offline-permit', { bootMarker: '1' }, 200)
